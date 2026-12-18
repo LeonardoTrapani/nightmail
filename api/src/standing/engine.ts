@@ -11,6 +11,7 @@ import { queueTenantStatus, resumeHostedConnection, tenantStatusDrift, terminalC
 import { dailyLimit, ESTABLISHED, GOOD_STANDING, establishedBy, EVALUATION, evaluated, FREEZE_FLOOR, GROWTH, moveScore, nextGrowth, nextStanding, noticeReasons, quality, stepRank, type DayEvidence, type GrowthHour, type DomainAuth, type Factor, type LadderInput, type Reason, type ScoreState, type Step, type TrackRecord, type Window } from '../standing-model.js';
 import { DISPLAY_SCORE_ID_PREFIX, DISPLAY_SCORE_JOB } from './sender-score.js';
 import { productName } from '../brand.js';
+import { getStandingAutoPauseMode, loadRuntimeOverrides } from '../operator/overrides.js';
 import { checkSignInMail, standingAlert } from '../operator/alerts.js';
 import { emailAccepted, emailBounced, emailComplained, emailDelivered, emailHas, hasRealRecipient } from '../sending/outcomes.js';
 
@@ -714,6 +715,7 @@ async function evaluateCandidates(
   const finished: { workspaceId: string; limited: boolean }[] = [];
   const evaluatedIds: string[] = [];
   let changed = 0;
+  if (runtime.config.multiTenant && rows.length) await loadRuntimeOverrides(runtime);
   for (const row of rows) {
     if (!await renewActiveLease(runtime.db, options.lease)) return { evaluatedIds, changed, leaseLost: true };
     const ladderOnly = Boolean(options.deferDueScores && row.evidence_due);
@@ -733,6 +735,11 @@ async function evaluateCandidates(
       try { await alertExempt(runtime, row.workspace_id, next, input); }
       catch (error) { if (!isLockBusy(error) && !isTimedOut(error)) throw error; }
       next = { ...next, step: 'warn', pauseKind: null, ...(prev.step === 'warn' ? { since: prev.since } : {}) };
+    }
+    if (!row.paused_at && next.step === 'pause' && getStandingAutoPauseMode(runtime, row.workspace_id) === 'monitor_only') {
+      log('warn', { code: 'STANDING_AUTO_PAUSE_SUPPRESSED', workspaceId: row.workspace_id, reasons: next.reasons.map(r => r.code), screened: input.screened, rejected: input.rejected });
+      const capped = prev.step === 'restrict' ? 'restrict' : 'warn';
+      next = { ...next, step: capped, pauseKind: null, ...(prev.step === capped ? { since: prev.since } : {}) };
     }
     // An owner's marketing release and an operator's hold after a self-resume both end on their own.
     const releaseExpired = !!row.release_until && Date.parse(row.release_until) <= now.getTime();

@@ -14,6 +14,12 @@ import { EVALUATION } from './standing-model.js';
 
 const optional = <T extends z.ZodType>(schema: T) => z.preprocess(v => v === '' ? undefined : v, schema.optional());
 const accountId = z.string().regex(/^\d{12}$/);
+const jevfApiKey = z.string().regex(/^[!-~]+$/);
+const jevfModel = z.string().trim().min(1).max(100);
+const jevfEndpoint = z.string().url().refine(value => {
+  const url = URL.parse(value), host = url?.hostname.replace(/\.$/, '');
+  return url?.protocol === 'https:' && !url.username && !url.password && host !== 'opencode.ai' && !/(^|\.)typesafe\.ai$/.test(host ?? '');
+}, 'Use an https JevF endpoint.');
 // The account service's authentication context for each sign-in method it offers: Google and GitHub (its
 // acr_values_supported), and its own email sign-ins, an emailed link or code and an email with a password, which it
 // reports but doesn't let an app request.
@@ -253,13 +259,13 @@ const values = z.object({
   // (about 7 KB for a message with few link hosts): src/screening/classifier.ts chunksFor.
   JEV_MESSAGE_LIMIT_BYTES: z.preprocess(v => v === '' ? undefined : v, z.coerce.number().int().min(4096).max(256 * 1024).default(SEND_LIMITS.screen.messageBytes)),
   JEV_CAMPAIGN_LIMIT_BYTES: z.preprocess(v => v === '' ? undefined : v, z.coerce.number().int().min(4096).max(256 * 1024).default(SEND_LIMITS.screen.campaignBytes)),
-  // JevF is the only classifier for outbound mail and inbound decisions.
-  JEVF_API_KEY: optional(z.string().regex(/^[!-~]+$/)),
-  JEVF_ENDPOINT: z.preprocess(v => v === '' ? undefined : v, z.string().url().refine(value => {
-    const url = URL.parse(value), host = url?.hostname.replace(/\.$/, '');
-    return url?.protocol === 'https:' && !url.username && !url.password && host !== 'opencode.ai' && !/(^|\.)typesafe\.ai$/.test(host ?? '');
-  }, 'Use an https JevF endpoint.').default('https://jevf-inference.opencode.ai/v1/systemone')),
-  JEVF_MODEL: z.preprocess(v => v === '' ? undefined : v, z.string().trim().min(1).max(100).default('jevf')),
+  // JevF is the classifier for outbound mail and inbound decisions; optional secondary handles failover.
+  JEVF_API_KEY: optional(jevfApiKey),
+  JEVF_ENDPOINT: z.preprocess(v => v === '' ? undefined : v, jevfEndpoint.default('https://jevf-inference.opencode.ai/v1/systemone')),
+  JEVF_MODEL: z.preprocess(v => v === '' ? undefined : v, jevfModel.default('jevf')),
+  JEVF_SECONDARY_API_KEY: optional(jevfApiKey),
+  JEVF_SECONDARY_ENDPOINT: optional(jevfEndpoint),
+  JEVF_SECONDARY_MODEL: optional(jevfModel),
   JEVF_DEADLINE_MS: z.preprocess(v => v === '' ? undefined : v, z.coerce.number().int().min(100).max(30000).default(5000)),
   JEVF_MAX_CONCURRENCY: z.preprocess(v => v === '' ? undefined : v, z.coerce.number().int().min(1).max(64).default(8)),
 });
@@ -369,8 +375,11 @@ function disabled(feature: Feature, reason?: string) {
   }
   return undefined;
 }
+const primaryClassifierCredentials = new Set<string>(['JEVF_API_KEY', 'JEVF_ENDPOINT']);
+const secondaryClassifierCredentials = new Set<string>(['JEVF_SECONDARY_API_KEY', 'JEVF_SECONDARY_ENDPOINT']);
 const classifierSettings = new Set<string>(['JEVF_API_KEY', 'JEVF_ENDPOINT', 'JEVF_MODEL', 'JEVF_DEADLINE_MS', 'JEVF_MAX_CONCURRENCY',
-  'JEVF_SCREEN_THRESHOLD', 'JEV_SCREEN_MODE', 'JEV_MESSAGE_LIMIT_BYTES', 'JEV_CAMPAIGN_LIMIT_BYTES', 'NIGHTMAIL_HOSTED_SCREEN'] satisfies (keyof typeof values.shape)[]);
+  'JEVF_SCREEN_THRESHOLD', 'JEV_SCREEN_MODE', 'JEV_MESSAGE_LIMIT_BYTES', 'JEV_CAMPAIGN_LIMIT_BYTES', 'NIGHTMAIL_HOSTED_SCREEN',
+  'JEVF_SECONDARY_API_KEY', 'JEVF_SECONDARY_ENDPOINT', 'JEVF_SECONDARY_MODEL'] satisfies (keyof typeof values.shape)[]);
 const reportedClassifierSettings = new Set<string>();
 export function loadConfig(input: Record<string, unknown>, devWorker = isDevWorker): Config {
   const raw: Record<string, unknown> = {...input, ...Object.fromEntries(settingKeys.map(key => [key, namesOf(key).map(name => input[name]).find(value => value !== undefined && value !== null)]))};
@@ -387,7 +396,7 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
     const invalid = new Set(parsed.error.issues.map(issue => issue.path[0]));
     for (const name of classifierSettings) if (invalid.has(name)) {
       screenSettingIssues.push(name);
-      delete raw[name]; // Use safe defaults for policy and limits; keep the provider unavailable.
+      delete raw[name]; // Fall back to the safe default; only primary credential/endpoint errors disable screen.
     }
     for (const feature of Object.keys(featureSettings) as Feature[]) {
       if (featureSettings[feature].some(key => invalid.has(key))) {
@@ -481,6 +490,11 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
   let supportAddressIds = list(v.NIGHTMAIL_SUPPORT_ADDRESS_IDS ?? '');
   if (supportAddressIds.some(id => !/^mbx_[0-9a-f]{32}$/.test(id))) { disabled('supportEmail'); supportAddressIds = []; }
   const url = new URL(v.PUBLIC_URL);
+  const hasSecondaryInput = ['JEVF_SECONDARY_ENDPOINT', 'JEVF_SECONDARY_API_KEY'].some(name => (input[name] != null && input[name] !== '') || screenSettingIssues.includes(name));
+  if (hasSecondaryInput) {
+    if (!v.JEVF_SECONDARY_ENDPOINT && !screenSettingIssues.includes('JEVF_SECONDARY_ENDPOINT')) screenSettingIssues.push('JEVF_SECONDARY_ENDPOINT');
+    if (!v.JEVF_SECONDARY_API_KEY && !screenSettingIssues.includes('JEVF_SECONDARY_API_KEY')) screenSettingIssues.push('JEVF_SECONDARY_API_KEY');
+  }
   if (!v.JEVF_API_KEY && !screenSettingIssues.includes('JEVF_API_KEY') &&
       ((v.MULTI_TENANT === 'true' && v.ENABLE_LIVE_SES === 'true' && v.NIGHTMAIL_HOSTED_SCREEN === 'true') ||
         Object.entries(input).some(([name, value]) => name.startsWith('JEVF_') && classifierSettings.has(name) && value != null && value !== ''))) screenSettingIssues.push('JEVF_API_KEY');
@@ -488,8 +502,12 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
     reportedClassifierSettings.add(name);
     log('error', { code: 'OPTIONAL_FEATURE_DISABLED', feature: 'contentScreen', settings: [name] });
   }
-  const screen: Config['screen'] = !screenSettingIssues.length && v.JEVF_API_KEY ? { mode: v.JEV_SCREEN_MODE,
-    jevf: { apiKey: v.JEVF_API_KEY, endpoint: v.JEVF_ENDPOINT, model: v.JEVF_MODEL, threshold: v.JEVF_SCREEN_THRESHOLD, deadlineMs: v.JEVF_DEADLINE_MS, maxConcurrency: v.JEVF_MAX_CONCURRENCY } } : undefined;
+  const primaryBlocked = !v.JEVF_API_KEY || screenSettingIssues.some(name => primaryClassifierCredentials.has(name));
+  const secondaryBlocked = !v.JEVF_SECONDARY_ENDPOINT || !v.JEVF_SECONDARY_API_KEY || screenSettingIssues.some(name => secondaryClassifierCredentials.has(name));
+  const secondary = !secondaryBlocked ? { apiKey: v.JEVF_SECONDARY_API_KEY!, endpoint: v.JEVF_SECONDARY_ENDPOINT!, model: v.JEVF_SECONDARY_MODEL ?? v.JEVF_MODEL } : undefined;
+  const screen: Config['screen'] = !primaryBlocked ? { mode: v.JEV_SCREEN_MODE,
+    jevf: { apiKey: v.JEVF_API_KEY!, endpoint: v.JEVF_ENDPOINT, model: v.JEVF_MODEL, threshold: v.JEVF_SCREEN_THRESHOLD, deadlineMs: v.JEVF_DEADLINE_MS, maxConcurrency: v.JEVF_MAX_CONCURRENCY },
+    ...(secondary ? { secondary } : {}) } : undefined;
   const previousOrigins = list(v.PREVIOUS_PUBLIC_URLS).map(value => { try { const u = new URL(value); if (u.protocol === 'https:' && u.origin !== url.origin) return u.origin; } catch { /* refused below */ } throw new ApiError(503, 'CONFIG_INVALID', 'PREVIOUS_PUBLIC_URLS lists https origins other than PUBLIC_URL, separated by commas.'); });
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname))) throw new ApiError(503, 'CONFIG_INVALID', 'PUBLIC_URL must use HTTPS, except for localhost development.');
   if (url.username || url.password || url.search || url.hash || !['', '/'].includes(url.pathname)) throw new ApiError(503, 'CONFIG_INVALID', 'PUBLIC_URL must be a canonical origin without credentials, a path, query or fragment.');

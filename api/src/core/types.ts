@@ -77,6 +77,7 @@ export interface Storage {
   list?(prefix: string, after?: string): Promise<{ objects: { key: string; uploaded: Date }[]; cursor?: string }>;
 }
 export type ScreenModel = { apiKey: string; endpoint: string; model: string; threshold: number };
+export type ScreenTarget = { apiKey: string; endpoint: string; model: string };
 type JevFModel = ScreenModel & { deadlineMs: number; maxConcurrency: number };
 export interface Config {
   /** Requests per minute per credential. */
@@ -223,7 +224,7 @@ export interface Config {
   inboundTopicArns?: string[];
   reputationAlertUrl?: string;
   // Outbound harm screening and opted-in inbound Ritual decisions.
-  screen?: { mode: 'reject' | 'flag'; jevf: JevFModel };
+  screen?: { mode: 'reject' | 'flag'; jevf: JevFModel; secondary?: ScreenTarget };
   screenSettingIssues?: string[];
   // Screened-text limits (src/screening/classifier.ts): one message, and one campaign screened once for all its recipients.
   screenLimits: { messageBytes: number; campaignBytes: number };

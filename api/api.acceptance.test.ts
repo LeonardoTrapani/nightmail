@@ -40097,6 +40097,217 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.equal(sharedFormatRefusal({mime:'x'},policy(config,fresh))?.code,'SEALED_MAIL_UNAVAILABLE');
     assert.equal(sharedFormatRefusal({mime:'x'},policy(config,trusted)),undefined);
     assert.equal(sharedFormatRefusal({raw:'x',mime:'x'},policy(config,{...fresh,shared:false})),undefined);
+    // Split local contentRules from external classifierMode.
+    assert.deepEqual(policy(config,{...fresh,probation:true,screen:true},{classifierMode:'bypass_hosted'}),{shared:true,hosted:true,trusted:false,rules:'probation',screened:true,required:false});
+    assert.deepEqual(policy(config,{...fresh,probation:true},{classifierMode:'bypass_hosted'}),{shared:true,hosted:true,trusted:false,rules:'probation',screened:false,required:false});
+    assert.deepEqual(policy(config,{...fresh,probation:true,screen:true},{classifierMode:'bypass_all'}),{shared:true,hosted:true,trusted:false,rules:'probation',screened:false,required:false});
+    assert.deepEqual(policy(config,{...fresh,shared:false,screen:true},{classifierMode:'bypass_all'}),{shared:false,hosted:false,trusted:false,rules:null,screened:false,required:false});
+    assert.deepEqual(policy(config,{...fresh,probation:true},{classifierMode:'flag'}),{shared:true,hosted:true,trusted:false,rules:'probation',screened:true,required:false});
+    assert.deepEqual(policy(config,{...fresh,probation:true},{contentRules:'standard_only'}),{shared:true,hosted:true,trusted:false,rules:'standard',screened:true,required:true});
+    assert.deepEqual(policy(config,{...fresh,probation:true},{contentRules:'off'}),{shared:true,hosted:true,trusted:false,rules:null,screened:true,required:true});
+  });
+
+  test('break-glass control plane: runtime_overrides API/CLI, bypass_all preserving local rules, release-held safety, secondary failover, campaign budget refund/deadline, and screen-unavailable alert', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => t.test('synthetic transports', async t => {
+      const { clearRuntimeOverridesCache, loadRuntimeOverrides, getStandingAutoPauseMode } = await import('./src/operator/overrides.js');
+      const { resetClassifierBreaker, screenSnapshot, screenWindow, screenInput } = await import('./src/screening/classifier.js');
+      const { originRequest } = await import('./src/adapters/origin-edge.js');
+      const { runOverrideCli } = await import('./scripts/override.js');
+      const { healthTick, readHealth } = await import('./src/operator/health/routes.js');
+      const { runDispatcher } = await import('./src/sending/dispatcher.js');
+      const { initialGate } = await import('./src/sending/quota.js');
+      const { SESv2Client, GetAccountCommand } = await import('@aws-sdk/client-sesv2');
+      t.after(() => { clearRuntimeOverridesCache(runtime); resetClassifierBreaker(); });
+
+      const wid = runtime.config.workspaceId, acct = '112223330099';
+      const primaryUrl = 'https://primary-bg.synthetic.invalid/v1/systemone';
+      const secondaryUrl = 'https://secondary-bg.synthetic.invalid/v1/systemone';
+      const topic = `arn:aws:sns:${REGION}:${acct}:fixture`;
+      Object.assign(runtime.config, {
+        multiTenant: true, hostedScreen: true, liveEnabled: true,
+        aws: { accessKeyId: 'fixture', secretAccessKey: 'fixture' },
+        screen: {
+          mode: 'reject',
+          jevf: { endpoint: primaryUrl, apiKey: 'primary-key', model: 'jevf-p', threshold: 0.7, deadlineMs: 4000, maxConcurrency: 8 },
+          secondary: { endpoint: secondaryUrl, apiKey: 'secondary-key', model: 'jevf-s' },
+        },
+      });
+      await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,feedback_topic_arn) VALUES($1,$2,'ready',$3)`, [REGION, acct, topic]);
+      await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state) VALUES($1,$1,'shared','ready',$2,$3,'ready')`, [wid, REGION, acct]);
+      await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES('bg.invalid',$1,$1,'verified')`, [wid]);
+      const key = ok(await local('POST', '/v1/api-keys', { name: 'bg-send', permissions: ['send', 'read', 'manage'] }), 201);
+      const auth = { authorization: `Bearer ${key.secret}` };
+
+      // 0. HTTP operator RBAC + CRUD (GET/POST/DELETE /v1/operator/overrides) + idempotency.
+      error(await local('GET', '/v1/operator/overrides'), 403, 'OPERATOR_REQUIRED');
+      await db.query(`INSERT INTO platform_operators(user_id,role,reason) VALUES($1,'operator:read','break-glass fixture') ON CONFLICT (user_id) DO UPDATE SET role='operator:read'`, [manager!.userId]);
+      assert.deepEqual(ok(await local('GET', '/v1/operator/overrides')), { data: [] });
+      error(await local('POST', '/v1/operator/overrides', { key: 'standing.auto_pause', value: 'monitor_only', minutes: 10, reason: 'Read-only operator must fail' }), 403, 'OPERATOR_REQUIRED');
+      await db.query(`UPDATE platform_operators SET role='operator' WHERE user_id=$1`, [manager!.userId]);
+      const created = ok(await local('POST', '/v1/operator/overrides', { key: 'standing.auto_pause', value: 'monitor_only', minutes: 10, reason: 'Staff HTTP override set drill', ticketRef: 'INC-1' }, undefined, { 'Idempotency-Key': 'bg-ovr-1' }), 201);
+      const replayed = ok(await local('POST', '/v1/operator/overrides', { key: 'standing.auto_pause', value: 'monitor_only', minutes: 10, reason: 'Staff HTTP override set drill', ticketRef: 'INC-1' }, undefined, { 'Idempotency-Key': 'bg-ovr-1' }), 201);
+      assert.equal(replayed.id, created.id);
+      assert.equal(ok(await local('GET', '/v1/operator/overrides')).data.length, 1);
+      const ended = ok(await local('DELETE', `/v1/operator/overrides/${created.id}`, { reason: 'End staff HTTP override drill' }));
+      assert.equal(ended.active, false);
+      assert.equal(ok(await local('GET', '/v1/operator/overrides')).data.length, 0);
+
+      // 1. CLI set/list/end + origin.read_sample_rate wiring + audit via='script' + TTL CHECK constraint.
+      const lines: string[] = [];
+      await assert.rejects(() => runOverrideCli(db, ['set', 'origin.read_sample_rate', '0.5', '--minutes', '1441', '--reason', 'Too long TTL test']), /1440/);
+      const rateRow = await runOverrideCli(db, ['set', 'origin.read_sample_rate', '0', '--minutes', '10', '--reason', 'Kill canary reads during drill'], l => lines.push(l)) as Json;
+      assert.equal(rateRow.key, 'origin.read_sample_rate');
+      const prevPublicUrl = runtime.config.publicUrl;
+      runtime.config.publicUrl = 'https://canary-bg.example';
+      await loadRuntimeOverrides(runtime, { force: true });
+      const fakeEnv = { PUBLIC_URL: 'https://canary-bg.example', NIGHTMAIL_ORIGIN_TRAFFIC: 'canary', NIGHTMAIL_ORIGIN_SAMPLE_RATE: '1', NIGHTMAIL_ORIGIN_URL: 'http://127.0.0.1:8789', NIGHTMAIL_ORIGIN_TOKEN: 'a'.repeat(64), NIGHTMAIL_ORIGIN_VPC: { fetch: async () => new Response() } };
+      const sampleReq = new Request(`https://canary-bg.example/v1/emails/email_${'a'.repeat(32)}`, { headers: { authorization: `Bearer ${key.secret}`, 'cf-connecting-ip': '203.0.113.10' } });
+      assert.equal(originRequest(fakeEnv, sampleReq, new URL(sampleReq.url), sampleReq.headers), undefined, 'origin.read_sample_rate=0 kills canary routing');
+      await runOverrideCli(db, ['end', rateRow.id, '--reason', 'Restore canary reads after drill'], () => {});
+      await loadRuntimeOverrides(runtime, { force: true });
+      assert.ok(originRequest(fakeEnv, sampleReq, new URL(sampleReq.url), sampleReq.headers) !== undefined, 'ending override restores NIGHTMAIL_ORIGIN_SAMPLE_RATE');
+      runtime.config.publicUrl = prevPublicUrl;
+      const auditCount = (await db.query(`SELECT count(*)::int AS n FROM hosted_operator_audit WHERE workspace_id='platform' AND via='script' AND action IN ('runtime-override-set','runtime-override-end')`)).rows[0].n;
+      assert.equal(auditCount, 2);
+
+      // 2. Standing auto_pause override.
+      assert.equal(getStandingAutoPauseMode(runtime, wid), 'on');
+      const standRow = await runOverrideCli(db, ['set', 'standing.auto_pause', 'monitor_only', '--minutes', '15', '--reason', 'Pause auto-pause during calibration'], () => {}) as Json;
+      await loadRuntimeOverrides(runtime, { force: true });
+      assert.equal(getStandingAutoPauseMode(runtime, wid), 'monitor_only');
+      await runOverrideCli(db, ['end', standRow.id, '--reason', 'Re-enable standing auto-pause'], () => {});
+
+      // 3. Health: screen-unavailable alert on >=5 outage failures, 0 ok, >=2 workspaces; NOT on 1 workspace or when ok>0; active override warning vs critical.
+      await db.query(`DELETE FROM content_screen_calls`);
+      await db.query(`DELETE FROM health_alerts`);
+      for (let i = 0; i < 5; i++) {
+        await db.query(`INSERT INTO content_screen_calls(created_at, outcome, workspace_id) VALUES (now(), 'http_503', $1)`, [wid]);
+      }
+      await healthTick(runtime, { queues: [] }, { force: true, post: async () => {} });
+      assert.equal((await db.query(`SELECT 1 FROM health_alerts WHERE key='screen-unavailable'`)).rowCount, 0, 'Single workspace must not fire screen-unavailable');
+      await db.query(`INSERT INTO content_screen_calls(created_at, outcome, workspace_id) VALUES (now(), 'timeout', 'ws_other_bg')`);
+      await healthTick(runtime, { queues: [] }, { force: true, post: async () => {} });
+      assert.equal((await db.query(`SELECT severity FROM health_alerts WHERE key='screen-unavailable'`)).rows[0]?.severity, 'critical');
+      await db.query(`INSERT INTO content_screen_calls(created_at, outcome, workspace_id) VALUES (now(), 'ok', $1)`, [wid]);
+      await db.query(`UPDATE health_alerts SET seen_at=now()-interval '4 minutes' WHERE key='screen-unavailable'`);
+      await healthTick(runtime, { queues: [] }, { force: true, post: async () => {} });
+      assert.equal((await db.query(`SELECT 1 FROM health_alerts WHERE key='screen-unavailable'`)).rowCount, 0, 'An ok call clears screen-unavailable');
+      // screenSettingIssues also triggers critical screen-unavailable.
+      runtime.config.screenSettingIssues = ['JEVF_DEADLINE_MS'];
+      await healthTick(runtime, { queues: [] }, { force: true, post: async () => {} });
+      assert.equal((await db.query(`SELECT severity FROM health_alerts WHERE key='screen-unavailable'`)).rows[0]?.severity, 'critical');
+      delete runtime.config.screenSettingIssues;
+
+      // 4. Secondary classifier failover (3 consecutive failures open circuit for 30s -> routes to secondary; pin back to primary reverses it).
+      const hits: string[] = [];
+      let primaryStatus = 503;
+      const seenDeadlines: number[] = [];
+      const origTimeout = AbortSignal.timeout;
+      t.mock.method(AbortSignal, 'timeout', (ms: number) => { seenDeadlines.push(ms); return origTimeout.call(AbortSignal, ms); });
+      t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => {
+        const u = String(url);
+        hits.push(u);
+        if (u === primaryUrl) {
+          if (primaryStatus !== 200) return new Response(null, { status: primaryStatus });
+          return Response.json({ model: 'jevf-p', answers: { harm: { noul: 0.01 } } });
+        }
+        return Response.json({ model: 'jevf-s', answers: { harm: { noul: 0.02 } } });
+      });
+      const mkSnap = (text: string) => ({ testCampaignId: null, from: 'a@bg.invalid', to: ['r@example.invalid'], cc: [], bcc: [], replyTo: [], region: REGION, kind: 'transactional' as const, subject: 'S', text, attachments: [], tracking: false, headers: [] });
+      for (let i = 0; i < 3; i++) await assert.rejects(() => screenSnapshot(runtime, mkSnap(`fail-${i}`), true), { code: 'CONTENT_SCREEN_UNAVAILABLE' });
+      const routed = await screenSnapshot(runtime, mkSnap('failover-ok'), true);
+      assert.equal(routed?.model, 'jevf-s', '4th call routes to secondary while breaker is open');
+      const pinPrimary = await runOverrideCli(db, ['set', 'screen.classifier_target', 'primary', '--minutes', '5', '--reason', 'Force primary during failover test'], () => {}) as Json;
+      await loadRuntimeOverrides(runtime, { force: true });
+      primaryStatus = 200;
+      const pinned = await screenSnapshot(runtime, mkSnap('pinned-primary'), true);
+      assert.equal(pinned?.model, 'jevf-p', 'screen.classifier_target=primary overrides open breaker');
+      await runOverrideCli(db, ['end', pinPrimary.id, '--reason', 'Return to auto failover target'], () => {});
+      await loadRuntimeOverrides(runtime, { force: true });
+
+      // 5. Campaign screenWindow honors `until` (> 500ms) and refunds screen_budget on CONTENT_SCREEN_UNAVAILABLE.
+      const input = await screenInput(runtime, { ...mkSnap('campaign window check'), kind: 'marketing' });
+      let charged = 0, refunded = 0;
+      seenDeadlines.length = 0;
+      primaryStatus = 503;
+      const origSec = runtime.config.screen!.secondary;
+      runtime.config.screen!.secondary = undefined;
+      await assert.rejects(() => screenWindow(runtime, input, 0, { workspaceId: wid, campaignId: 'cmp_1', kind: 'marketing' }, undefined, async () => { charged++; }, Date.now() + 8000, async () => { refunded++; }), { code: 'CONTENT_SCREEN_UNAVAILABLE' });
+      assert.deepEqual([charged, refunded], [1, 1], 'Budget refunded on CONTENT_SCREEN_UNAVAILABLE');
+      assert.ok(seenDeadlines.some(ms => ms > 1000 && ms <= 4000), `Expected JEVF_DEADLINE_MS-bounded deadline, got ${seenDeadlines}`);
+      runtime.config.screen!.secondary = origSec;
+
+      // 6. bypass_all skips JevF even for explicit screen: true (and when config.screen is undefined) while keeping local contentRules intact, and stamps audited skipped verdict without counting hosted_screen_hourly.
+      const bypass = await runOverrideCli(db, ['set', 'screen.classifier', 'bypass_all', '--minutes', '10', '--reason', 'Emergency outage bypass drill'], () => {}) as Json;
+      await loadRuntimeOverrides(runtime, { force: true });
+      const healthPage = await readHealth(runtime);
+      assert.equal(healthPage.overrides?.find(o => o.id === bypass.id)?.severity, 'critical');
+      await healthTick(runtime, { queues: [] }, { force: true, post: async () => {} });
+      assert.equal((await db.query(`SELECT severity FROM health_alerts WHERE key='runtime-override'`)).rows[0]?.severity, 'critical');
+      // Keep a local warning override test too.
+      const warnOvr = await runOverrideCli(db, ['set', 'origin.read_sample_rate', '0.2', '--minutes', '10', '--reason', 'Check warning severity on non-bypass override'], () => {}) as Json;
+      assert.equal((await readHealth(runtime)).overrides?.find(o => o.id === warnOvr.id)?.severity, 'warning');
+      await runOverrideCli(db, ['end', warnOvr.id, '--reason', 'Done checking warning severity'], () => {});
+      const savedScreen = runtime.config.screen;
+      runtime.config.screen = undefined;
+      hits.length = 0;
+      // Probation HTML with script/hidden bidi stays sanitized via local contentRules even during bypass_all.
+      const bypassedSend = ok(await local('POST', '/v1/emails/send', { from: 'a@bg.invalid', to: 'r@example.invalid', subject: 'Hi', text: 'Safe text', html: '<p>Safe text</p><script>alert(1)</script>', screen: true }, 'live', auth), 202);
+      assert.equal(hits.length, 0, 'No JevF fetch during bypass_all even with screen: true');
+      assert.deepEqual(bypassedSend.screen, { status: 'skipped' });
+      const byRow = (await db.query(`SELECT screened, snapshot->'screenVerdict' AS v, snapshot->>'html' AS html FROM sending_emails WHERE id=$1`, [bypassedSend.id])).rows[0];
+      assert.equal(byRow.screened, true);
+      assert.equal(byRow.v.status, 'skipped');
+      assert.equal(byRow.v.reason, `override:${bypass.id}`);
+      assert.equal(byRow.v.rules, 'probation', 'Local probation contentRules stayed active during bypass_all');
+      assert.ok(!String(byRow.html ?? '').includes('<script'), 'Probation HTML sanitization stripped script tag during bypass_all');
+      assert.equal((await db.query(`SELECT coalesce(sum(screened),0)::int AS n FROM hosted_screen_hourly WHERE workspace_id=$1`, [wid])).rows[0].n, 0, 'Bypassed send never increments hosted_screen_hourly');
+      // End bypass and verify dispatch still sends the audited-skipped row (and rejects bare legacy skipped).
+      runtime.config.screen = savedScreen;
+      await runOverrideCli(db, ['end', bypass.id, '--reason', 'End emergency bypass drill'], () => {});
+      await loadRuntimeOverrides(runtime, { force: true });
+
+      // 7. release-held only releases queued/scheduled NOT screened AND attempt_started_at IS NULL; never touches acceptance_unknown or attempt_started_at IS NOT NULL; never increments hosted_screen_hourly.
+      const baseSnap = JSON.stringify({ kind: 'transactional', from: 'a@bg.invalid', to: ['rel@example.invalid'], cc: [], bcc: [], replyTo: [], region: REGION, subject: 'Held', text: 'Body', attachments: [], tracking: false, headers: [] });
+      await db.query(`INSERT INTO sending_emails(id,workspace_id,actor_key_id,region,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,screened,status,attempt_started_at)
+        VALUES
+          ('em_bg_ok',$1,$2,$3,'a@bg.invalid','["rel@example.invalid"]','[]','[]','Held',$4::jsonb,false,false,'queued',NULL),
+          ('em_bg_sched',$1,$2,$3,'a@bg.invalid','["rel@example.invalid"]','[]','[]','Held',$4::jsonb,false,false,'scheduled',NULL),
+          ('em_bg_mkt',$1,$2,$3,'a@bg.invalid','["rel@example.invalid"]','[]','[]','Held',$5::jsonb,false,false,'queued',NULL),
+          ('em_bg_unk',$1,$2,$3,'a@bg.invalid','["rel@example.invalid"]','[]','[]','Held',$4::jsonb,false,false,'acceptance_unknown',NULL),
+          ('em_bg_att',$1,$2,$3,'a@bg.invalid','["rel@example.invalid"]','[]','[]','Held',$4::jsonb,false,false,'queued',now())`,
+        [wid, key.id, REGION, baseSnap, baseSnap.replace('"transactional"', '"marketing"')]);
+      const rel = await runOverrideCli(db, ['release-held', '--workspace', wid, '--kind', 'transactional', '--limit', '10', '--reason', 'Release held transactional mail after outage'], () => {}) as Json;
+      assert.deepEqual(rel.ids.sort(), ['em_bg_ok', 'em_bg_sched']);
+      const states = Object.fromEntries((await db.query(`SELECT id, status, screened, snapshot->'screenVerdict'->>'status' AS vs, snapshot->'screenVerdict'->>'reason' AS vr FROM sending_emails WHERE id LIKE 'em_bg_%'`)).rows.map(r => [r.id, r]));
+      assert.equal(states.em_bg_ok.screened, true);
+      assert.equal(states.em_bg_ok.vs, 'skipped');
+      assert.match(states.em_bg_ok.vr, /^override:rel_/);
+      assert.equal(states.em_bg_sched.screened, true);
+      assert.equal(states.em_bg_mkt.screened, false, 'kind filter respected');
+      assert.equal(states.em_bg_unk.screened, false, 'acceptance_unknown untouched');
+      assert.equal(states.em_bg_att.screened, false, 'attempt_started_at IS NOT NULL untouched');
+      assert.equal((await db.query(`SELECT coalesce(sum(screened),0)::int AS n FROM hosted_screen_hourly WHERE workspace_id=$1`, [wid])).rows[0].n, 0, 'release-held never increments hosted_screen_hourly');
+
+      // Dispatcher sends the audited-skipped rows (em_bg_ok and bypassedSend) with zero JevF calls and preserves TenantName/EmailTags/ConfigurationSetName.
+      const sentIds: string[] = [];
+      t.mock.method(SESv2Client.prototype, 'send', async (cmd: any) => {
+        if (cmd instanceof GetAccountCommand) return { SendingEnabled: true, SendQuota: { MaxSendRate: 200, Max24HourSend: 100000, SentLast24Hours: 0 } };
+        sentIds.push(cmd.input.EmailTags.find((x: Json) => x.Name === 'bane_email_id').Value);
+        assert.ok(cmd.input.TenantName, 'TenantName preserved');
+        return { MessageId: randomUUID() };
+      });
+      hits.length = 0;
+      await runDispatcher(runtime, { region: REGION, accountId: acct, gate: initialGate() });
+      assert.equal(hits.length, 0);
+      assert.ok(sentIds.includes('em_bg_ok') && sentIds.includes(bypassedSend.id), `Expected released & bypassed rows to send, got ${sentIds}`);
+
+      // Also verify HTTP release-held endpoint (including empty batch) and API-key 403.
+      const httpRel = ok(await local('POST', '/v1/operator/screen/release-held', { workspaceId: wid, kind: 'marketing', limit: 10, reason: 'Release remaining marketing held mail' }));
+      assert.deepEqual(httpRel.ids, ['em_bg_mkt']);
+      const denied = await fetch(new Request(`${PUBLIC_ORIGIN}/v1/operator/overrides`, { headers: auth }));
+      assert.equal(denied.status, 403);
+    }));
   });
 
   test('probation mail is delivered as the copy the screen read',async t=>{
@@ -40549,8 +40760,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual([await status(bound), delivered.size - before, screened.length - start], [['accepted', 'accepted', 'accepted'], 3, 0]);
       (globalThis.fetch as unknown as { mock: { restore(): void } }).mock.restore();
 
-      // Retries never re-bill or skip: every request is charged before it is made, a failed one included, and an
-      // interrupted copy resumes at its next window.
+      // Retries never re-bill or skip: each request reserves budget before it is made and refunds on
+      // CONTENT_SCREEN_UNAVAILABLE, and an interrupted copy resumes at its next window.
       const paragraphs = (n: number) => Array.from({ length: n }, (_, i) => `<p>Section ${i}: what changed this month in sync, search and sharing, and how to try it from your dashboard.</p>`).join('');
       const flaky = await campaign('Flaky', `<h1>Hello {{first_name}}</h1>${paragraphs(70)}`, names(3));
       let calls = 0;
@@ -40563,7 +40774,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const rows = await verdicts(flaky), requests = rows.reduce((n, r) => n + r.requests, 0);
       assert.ok(rows.every(r => r.judged && r.windows === r.requests) && requests > 4, `${requests} requests over ${rows.length} copies`);
       assert.ok(rows.every(r => r.model === 'fixture' && r.threshold === 0.7), 'Every window of a copy keeps the one deciding model and cutoff.');
-      assert.equal((await charged(flaky)).charged, calls, 'Every request was charged, failed ones included.');
+      assert.equal((await charged(flaky)).charged, requests, 'Only answered requests remain charged; CONTENT_SCREEN_UNAVAILABLE calls are refunded.');
       assert.equal(calls, requests + Math.floor(calls / 3), 'Each window was asked until it succeeded, and never again.');
       (globalThis.fetch as unknown as { mock: { restore(): void } }).mock.restore();
       start = screened.length; assert.equal((await dispatch()).sent, 3); assert.equal(screened.length, start);
@@ -64423,19 +64634,37 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(loadConfig({ ...base, JEVF_API_KEY: 'synthetic-jevf-key', JEVF_ENDPOINT: 'https://jev.synthetic.invalid/v1/systemone', JEVF_MODEL: 'jev-test', JEVF_SCREEN_THRESHOLD: '0.70' }).screen,
         { mode: 'reject', jevf: { apiKey: 'synthetic-jevf-key', endpoint: 'https://jev.synthetic.invalid/v1/systemone', model: 'jev-test', threshold: 0.70, deadlineMs: 5000, maxConcurrency: 8 } });
       assert.equal(loadConfig({ ...base, JEVF_API_KEY: 'synthetic-jevf-key', JEVF_ENDPOINT: 'https://jevf.example.invalid/v1/systemone' }).screen?.jevf.endpoint, 'https://jevf.example.invalid/v1/systemone', 'A self-hosted HTTPS JevF endpoint is supported.');
-      // A malformed provider or policy setting disables the provider, by its exact name, and leaves safe defaults.
+      // A malformed primary credential/endpoint disables the provider, by its exact name, and leaves safe defaults.
       for (const [override, issue] of [
         [{ JEVF_ENDPOINT: 'http://jevf.example.invalid/v1/systemone' }, 'JEVF_ENDPOINT'],
         [{ JEVF_ENDPOINT: 'https://api.typesafe.ai/v1/systemone' }, 'JEVF_ENDPOINT'],
         [{ JEVF_ENDPOINT: 'https://opencode.ai/inference/systemone/v1/systemone' }, 'JEVF_ENDPOINT'],
         [{ JEVF_ENDPOINT: 'https://user:pass@jevf.example.invalid/v1/systemone' }, 'JEVF_ENDPOINT'],
-        [{ JEVF_SCREEN_THRESHOLD: '2' }, 'JEVF_SCREEN_THRESHOLD'],
-        [{ JEV_SCREEN_MODE: 'maybe' }, 'JEV_SCREEN_MODE'],
       ] as const) {
         const broken = loadConfig({ ...base, JEVF_API_KEY: 'synthetic-jevf-key', ...override });
         assert.deepEqual([broken.screen, broken.screenSettingIssues], [undefined, [issue]], JSON.stringify(override));
         assert.deepEqual(broken.screenLimits, { messageBytes: 65536, campaignBytes: 131072 }, 'A bad setting defaults safe.');
       }
+      // A malformed non-credential classifier knob falls back to its default and records the issue without nulling config.screen.
+      for (const [override, issue, check] of [
+        [{ JEVF_SCREEN_THRESHOLD: '2' }, 'JEVF_SCREEN_THRESHOLD', (s: NonNullable<ReturnType<typeof loadConfig>['screen']>) => s.jevf.threshold === 0.50],
+        [{ JEV_SCREEN_MODE: 'maybe' }, 'JEV_SCREEN_MODE', (s: NonNullable<ReturnType<typeof loadConfig>['screen']>) => s.mode === 'reject'],
+        [{ JEVF_DEADLINE_MS: '50' }, 'JEVF_DEADLINE_MS', (s: NonNullable<ReturnType<typeof loadConfig>['screen']>) => s.jevf.deadlineMs === 5000],
+        [{ JEVF_MAX_CONCURRENCY: '0' }, 'JEVF_MAX_CONCURRENCY', (s: NonNullable<ReturnType<typeof loadConfig>['screen']>) => s.jevf.maxConcurrency === 8],
+      ] as const) {
+        const degraded = loadConfig({ ...base, JEVF_API_KEY: 'synthetic-jevf-key', ...override });
+        assert.ok(degraded.screen && check(degraded.screen), JSON.stringify(override));
+        assert.deepEqual(degraded.screenSettingIssues, [issue], JSON.stringify(override));
+        assert.deepEqual(degraded.screenLimits, { messageBytes: 65536, campaignBytes: 131072 }, 'A bad setting defaults safe.');
+      }
+      // Optional secondary classifier: defaults model to JEVF_MODEL; invalid secondary does not null primary.
+      const withSecondary = loadConfig({ ...base, JEVF_API_KEY: 'synthetic-primary', JEVF_MODEL: 'jevf-m', JEVF_SECONDARY_API_KEY: 'synthetic-secondary', JEVF_SECONDARY_ENDPOINT: 'https://backup.example.invalid/v1/systemone' });
+      assert.deepEqual(withSecondary.screen?.secondary, { apiKey: 'synthetic-secondary', endpoint: 'https://backup.example.invalid/v1/systemone', model: 'jevf-m' });
+      assert.equal(withSecondary.screenSettingIssues, undefined);
+      const badSecondary = loadConfig({ ...base, JEVF_API_KEY: 'synthetic-primary', JEVF_SECONDARY_API_KEY: 'synthetic-secondary', JEVF_SECONDARY_ENDPOINT: 'http://backup.example.invalid/v1/systemone' });
+      assert.equal(badSecondary.screen?.jevf.apiKey, 'synthetic-primary');
+      assert.equal(badSecondary.screen?.secondary, undefined);
+      assert.deepEqual(badSecondary.screenSettingIssues, ['JEVF_SECONDARY_ENDPOINT']);
       // Screened-text limits: 24 KiB per message, 48 KiB per campaign (screened once), both configurable.
       assert.deepEqual(loadConfig(base).screenLimits, { messageBytes: 65536, campaignBytes: 131072 });
       assert.deepEqual(loadConfig({ ...base, JEV_MESSAGE_LIMIT_BYTES: '16384', JEV_CAMPAIGN_LIMIT_BYTES: '65536' }).screenLimits, { messageBytes: 16384, campaignBytes: 65536 });
@@ -64536,10 +64765,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const base = { BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN, JEVF_API_KEY: 'screen-log-fixture-key' };
     const placeholders = loadConfig({ ...base, JEVF_API_KEY: '', JEVF_ENDPOINT: '', JEVF_MODEL: undefined });
     assert.deepEqual([placeholders.screen, placeholders.screenSettingIssues], [undefined, undefined], 'Blank optional settings leave screening off without a Health warning.');
-    for (const [setting, value] of [['JEVF_ENDPOINT', 'http://jevf.screen-log.invalid/v1/systemone'], ['JEVF_DEADLINE_MS', '50']] as const) {
+    for (const [setting, value, disables] of [['JEVF_ENDPOINT', 'http://jevf.screen-log.invalid/v1/systemone', true], ['JEVF_DEADLINE_MS', '50', false]] as const) {
       const first = loadConfig({ ...base, [setting]: value }), again = loadConfig({ ...base, [setting]: value });
-      assert.deepEqual([first.screen, first.screenSettingIssues], [undefined, [setting]]);
-      assert.deepEqual([again.screen, again.screenSettingIssues], [undefined, [setting]]);
+      assert.deepEqual([first.screen === undefined, first.screenSettingIssues], [disables, [setting]]);
+      assert.deepEqual([again.screen === undefined, again.screenSettingIssues], [disables, [setting]]);
     }
     const content = lines.map(line => JSON.parse(line)).filter(line => line.code === 'OPTIONAL_FEATURE_DISABLED');
     assert.deepEqual(content.map(line => [line.feature, line.settings, 'reason' in line]), [['contentScreen', ['JEVF_ENDPOINT'], false], ['contentScreen', ['JEVF_DEADLINE_MS'], false]]);

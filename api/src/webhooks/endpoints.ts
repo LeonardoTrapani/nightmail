@@ -1037,8 +1037,18 @@ const forwardBlocked = () => new ApiError(422, 'FORWARD_BLOCKED', 'Automated, ju
  */
 export async function forwardAttachments(runtime: Runtime, w: string, m: Received) {
   const rows = m.attachmentCount ? await runtime.db.select().from(mailAttachments).where(and(eq(mailAttachments.workspaceId, w), eq(mailAttachments.messageId, m.id))).orderBy(mailAttachments.id) : [];
-  const { storeAttachmentBytes } = rows.length ? await wrapModuleLoad(() => import('../sending/mime.js')) : { storeAttachmentBytes: undefined };
-  const screened = rows.length && runtime.config.hostedScreen ? (await wrapModuleLoad(() => import('../screening/screened-html.js'))).screenedAttachment : undefined;
+  const mime = rows.length ? await wrapModuleLoad(() => import('../sending/mime.js')) : undefined;
+  const storeAttachmentBytes = mime?.storeAttachmentBytes;
+  let rulesOverride: 'enforce' | 'standard_only' | 'off' | undefined;
+  if (rows.length && runtime.config.multiTenant) {
+    const ov = await wrapModuleLoad(() => import('../operator/overrides.js'));
+    await ov.loadRuntimeOverrides(runtime);
+    rulesOverride = ov.screenPolicyOverrides(runtime, w, 'forward').contentRules;
+  }
+  const htmlChecks = rows.length && mime?.hostedContentRulesActive(runtime.config, { contentRules: rulesOverride }) ? await wrapModuleLoad(() => import('../screening/screened-html.js')) : undefined;
+  const screened = htmlChecks ? (rulesOverride === 'standard_only'
+    ? (fn: string, ct: string, bytes: Uint8Array, inline: boolean) => { htmlChecks.shownAttachment(fn, ct, bytes, inline); return {}; }
+    : htmlChecks.screenedAttachment) : undefined;
   const files: Awaited<ReturnType<NonNullable<typeof storeAttachmentBytes>>>[] = [], left: string[] = [], contentIds = new Set<string>();
   let bytes = 0;
   for (const file of rows) {

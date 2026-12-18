@@ -14,7 +14,8 @@ import type { EmailStatus, EmailSnapshot, CampaignDraft, ReviewedRecipient, emai
 import { idempotencyKey } from '../core/idempotency.js';
 import { loadScreen, BatchInput } from './schemas.js';
 import { materializeCampaignEmail, campaignVerdicts } from '../campaigns/materialize.js';
-import { resolveHostedContentPolicy, sharedFormatRefusal, attachmentRows, verifiedAttachment } from './mime.js';
+import { resolveHostedContentPolicy, sharedFormatRefusal, screenSourceOf, attachmentRows, verifiedAttachment } from './mime.js';
+import { loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
 import { flushScreenObservability, admitEmails } from './front-door.js';
 import { LINK_RECORD_RECHECK_MS } from '../campaigns/run.js';
 
@@ -39,6 +40,7 @@ const HELD_OUTAGE_ABORT = 4;
  *  and `email.rejected` webhook/event. Outages back off and abort the sweep early; logs one held-backlog summary line. */
 export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT, budgetMs = HELD_SCREEN_BUDGET_MS): Promise<{ leased: number; passed: number; rejected: number; deferred: number; remaining: number }> {
   const mx = runtime.config.multiTenant, started = Date.now(), deadline = started + budgetMs;
+  if (mx) await loadRuntimeOverrides(runtime);
   type HeldRow = {
     id: string; workspace_id: string; region: string; actor_key_id: string; review_id: string | null; review_ordinal: number | null;
     campaign_id: string | null; from_address: string; to_addresses: string[]; cc_addresses: string[]; bcc_addresses: string[];
@@ -60,8 +62,10 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
     const wid = r.workspace_id, id = r.id, ver = r.dispatch_version;
     const snapshot = r.snapshot;
     // The connection is read only on a multi-tenant installation, so a single-tenant one never has shared mail.
-    const conn = r.connection, policy = resolveHostedContentPolicy(runtime.config, { shared: conn?.kind === 'shared', poolTier: conn?.pool_tier, legacyNames: conn?.legacy_names,
-      from: r.from_address, probation: r.on_probation, simulated: isSimulatedSes(runtime) || r.simulated, kind: snapshot.kind, screen: snapshot.screen });
+    const conn = r.connection, policyInput = { shared: conn?.kind === 'shared', poolTier: conn?.pool_tier, legacyNames: conn?.legacy_names,
+      from: r.from_address, probation: r.on_probation, simulated: isSimulatedSes(runtime) || r.simulated, kind: snapshot.kind, screen: snapshot.screen };
+    const overrides = screenPolicyOverrides(runtime, wid, r.campaign_id ? 'campaign' : screenSourceOf(r.actor_key_id, snapshot));
+    const policy = resolveHostedContentPolicy(runtime.config, policyInput, overrides);
     const { hosted, required, rules } = policy;
 
     // A row that could not be judged now (an outage, a failure of its own) waits 45 s out of oldest-first order so
@@ -114,7 +118,30 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
 
     try {
       if (mx && !conn && !r.simulated && !isSimulatedSes(runtime)) { await releaseHeld('connection'); return; }
-      if (!policy.screened) { await passHeld(snapshot, false); return; }
+      if (!policy.screened) {
+        if (overrides.classifierOverrideId && resolveHostedContentPolicy(runtime.config, policyInput).screened) {
+          const refusal = sharedFormatRefusal(snapshot, policy);
+          if (refusal) { await rejectHeld(refusal.code); return; }
+          let copy = snapshot;
+          if (!snapshot.deferredCampaign && rules) {
+            const delivery = await import('../screening/screened-html.js');
+            copy = delivery.hostedCopy(snapshot, rules === 'probation');
+            if (snapshot.attachments.length) {
+              const a: Actor = { workspaceId: wid, keyId: r.actor_key_id, permissions: ['manage'], domains: [] };
+              const attRows = await attachmentRows(runtime.db, a, snapshot.attachments);
+              for (const attRow of attRows) {
+                const body = await verifiedAttachment(runtime, attRow);
+                if (rules === 'standard') delivery.shownAttachment(attRow.filename, attRow.contentType, body, attRow.disposition === 'inline');
+                else delivery.screenedAttachment(attRow.filename, attRow.contentType, body, attRow.disposition === 'inline');
+              }
+            }
+          }
+          await passHeld({ ...(rules === 'probation' && !snapshot.deferredCampaign ? copy : snapshot),
+            screenVerdict: { status: 'skipped', reason: `override:${overrides.classifierOverrideId}`, rules: snapshot.deferredCampaign ? null : rules, ...(snapshot.deferredCampaign ? { campaignCopy: true } : {}) } }, false);
+          return;
+        }
+        await passHeld(snapshot, false); return;
+      }
       if (!settings) { await releaseHeld(); return; }
       const refusal = sharedFormatRefusal(snapshot, policy);
       if (refusal) { await rejectHeld(refusal.code); return; }
@@ -180,7 +207,7 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
       screen ??= await loadScreen();
       const result = await screen.screenSnapshot(scopedRt, copy, required, { emailId: id, workspaceId: wid, region: r.region, kind: copy.kind, required }, deadline);
       if (!result) { await releaseHeld(); return; }
-      if (result.spam >= result.threshold && (required || settings.mode === 'reject')) {
+      if (result.spam >= result.threshold && overrides.classifierMode !== 'flag' && (required || settings.mode === 'reject')) {
         await rejectHeld('CONTENT_REJECTED_SPAM', { spam: result.spam, model: result.model, threshold: result.threshold }, hosted);
         return;
       }

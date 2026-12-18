@@ -44,7 +44,19 @@ type OriginRead = { service: OriginService; request: Request };
 
 const defaultSampleRate = 0.01;
 
+let sampleRateOverride: { origin: string; rate: number; expiresAt: number } | undefined;
+/** Updates the isolate-local cached `origin.read_sample_rate` override populated by loadRuntimeOverrides. */
+export function setOriginSampleRateOverride(origin: string, rate: number | undefined, expiresAt = 0) {
+  if (rate === undefined || !Number.isFinite(rate) || rate < 0 || rate > 1 || Date.now() >= expiresAt) {
+    if (!origin || sampleRateOverride?.origin === origin) sampleRateOverride = undefined;
+    return;
+  }
+  sampleRateOverride = { origin, rate, expiresAt };
+}
+
 function originSampleRate(env: object): number {
+  const origin = 'PUBLIC_URL' in env && typeof env.PUBLIC_URL === 'string' ? env.PUBLIC_URL : '';
+  if (sampleRateOverride && sampleRateOverride.origin === origin && Date.now() < sampleRateOverride.expiresAt) return sampleRateOverride.rate;
   const raw = setting(env, 'ORIGIN_SAMPLE_RATE');
   if (raw === undefined) return defaultSampleRate;
   if (!raw || raw.trim() !== raw) return 0;

@@ -7,6 +7,7 @@ import { keepScreenCall, outbound } from './calls.js';
 import { cssRules, selectorList, selectorSubjects, stringEnd, unescapeCss, VISIBLE_WORDS } from './screened-html.js';
 import { formattedSender } from '../sending/mime.js';
 import { SEND_LIMITS } from '../sending/limits.js';
+import { getClassifierTargetOverride, loadRuntimeOverrides } from '../operator/overrides.js';
 
 // The outbound gate asks whether the mail would deceive or harm its recipient. JevF judges every window.
 
@@ -361,10 +362,22 @@ async function body(snapshot: EmailSnapshot, limitBytes: number, scope: 'message
  *  ended (outcome) and how long it took (ms), for the email's own record (src/sending/dispatcher.ts DISPATCH_EMAIL). */
 export type ScreenCall = { emailId?: string; workspaceId?: string; campaignId?: string; region?: string; shard?: number; kind?: string; required?: boolean; outcome?: string; ms?: number };
 /** How one request went, filled in by jevQuestions as it goes. Only assignments: recording never throws or waits. */
-type CallTiming = { classifier?: 'jevf'; model?: string; score?: number; threshold?: number; inFlight?: number; sesInFlight?: number; requestBytes?: number; headersMs?: number; ms?: number; outcome?: string; phase?: 'headers' | 'body'; httpStatus?: number; responseBytes?: number;
+type CallTiming = { classifier?: 'jevf'; target?: 'secondary'; model?: string; score?: number; threshold?: number; inFlight?: number; sesInFlight?: number; requestBytes?: number; headersMs?: number; ms?: number; outcome?: string; phase?: 'headers' | 'body'; httpStatus?: number; responseBytes?: number;
   requestId?: string; cfRay?: string; serverTiming?: string; retryAfter?: string; errorType?: string; errorCode?: string; errorMessage?: string };
 const CAMPAIGN_SAMPLE = 0.1;
 let inFlight = 0;
+const PRIMARY_BREAKER_FAILURES = 3;
+const PRIMARY_BREAKER_OPEN_MS = 30_000;
+type BreakerState = { failures: number; openUntil: number; probing: boolean };
+const primaryBreakers = new Map<string, BreakerState>();
+/** Resets the per-isolate primary JevF circuit breaker (for tests). */
+export function resetClassifierBreaker(endpoint?: string) {
+  if (endpoint) primaryBreakers.delete(endpoint);
+  else primaryBreakers.clear();
+}
+const isBreakerFailure = (timing: CallTiming) =>
+  timing.outcome === 'timeout' || timing.outcome === 'network' || timing.outcome === 'invalid' ||
+  timing.httpStatus === 429 || (timing.httpStatus !== undefined && timing.httpStatus >= 500 && timing.httpStatus < 600);
 function failed(timing: CallTiming, started: number, phase: 'headers' | 'body', error: unknown) {
   try {
     const { name, cause, message } = error as { name?: unknown; cause?: { code?: unknown }; message?: unknown };
@@ -430,23 +443,53 @@ export async function jevQuestions(endpoint:string,apiKey:string,model:string,st
 /** One window, one verdict. Each actual request has its own deadline, campaign charge and record. */
 // `until`: no caller waits for the answer (screenHeldMail), so a request has the configured deadline (JEVF_DEADLINE_MS),
 // cut to what is left of the run's budget, but never below the accept path's.
-async function evaluate(runtime: Runtime, state: unknown, call: ScreenCall | undefined, window: number, windows: number, sample: number, charge?: () => Promise<void>, until?: number): Promise<ScreenResult> {
-  const settings = runtime.config.screen!.jevf, timing: CallTiming = { classifier: 'jevf' };
+async function evaluate(runtime: Runtime, state: unknown, call: ScreenCall | undefined, window: number, windows: number, sample: number, charge?: () => Promise<void>, until?: number, refund?: () => Promise<void>): Promise<ScreenResult> {
+  const screenCfg = runtime.config.screen!, settings = screenCfg.jevf, secondary = screenCfg.secondary;
+  const timing: CallTiming = { classifier: 'jevf' };
   const deadline = Math.min(settings.deadlineMs, until === undefined ? DEADLINE_MS : Math.max(DEADLINE_MS, until - Date.now()));
-  if (charge) await charge();
-  const at = Date.now(), { endpoint, apiKey, model } = settings;
+  let charged = false;
+  if (charge) { await charge(); charged = true; }
+  let useSecondary = false, probingPrimary = false;
+  if (secondary) {
+    await loadRuntimeOverrides(runtime);
+    const source = call?.kind === 'inbound' ? 'inbound' : call?.campaignId ? 'campaign' : undefined;
+    const pin = getClassifierTargetOverride(runtime, call?.workspaceId, source);
+    if (pin === 'secondary') useSecondary = true;
+    else if (pin === 'auto') {
+      const breaker = primaryBreakers.get(settings.endpoint), now = Date.now();
+      if (breaker && now < breaker.openUntil) useSecondary = true;
+      else if (breaker && breaker.openUntil > 0) {
+        if (breaker.probing) useSecondary = true;
+        else { breaker.probing = true; probingPrimary = true; }
+      }
+    }
+    if (useSecondary) timing.target = 'secondary';
+  }
+  const at = Date.now(), { endpoint, apiKey, model } = useSecondary ? secondary! : settings;
   try {
     const parsed = await jevQuestions(endpoint,apiKey,model,state,QUESTIONS,deadline,timing) as { model?: unknown; answers?: { harm?: { noul?: unknown } } } | null;
     const score = parsed?.answers?.harm?.noul;
     if (typeof score !== 'number' || !Number.isFinite(score) || score < 0 || score > 1) { timing.outcome='invalid'; throw new ApiError(503, 'CONTENT_SCREEN_UNAVAILABLE', 'The content classifier returned no valid harm score.', undefined, true); }
     timing.outcome = 'ok'; timing.score = score; timing.threshold = settings.threshold;
+    if (!useSecondary && secondary) primaryBreakers.delete(settings.endpoint);
     // Only a model identifier may enter verdicts or logs; an upstream can return arbitrary strings.
     timing.model = typeof parsed?.model === 'string' && /^[a-zA-Z0-9._:/-]{1,100}$/.test(parsed.model) ? parsed.model : model;
     return { spam: score, model: timing.model, threshold: settings.threshold };
   } catch (error) {
+    if (!useSecondary && secondary) {
+      if (isBreakerFailure(timing)) {
+        if (primaryBreakers.size > 64 && !primaryBreakers.has(settings.endpoint)) primaryBreakers.clear();
+        const breaker = primaryBreakers.get(settings.endpoint) ?? { failures: 0, openUntil: 0, probing: false };
+        breaker.failures++;
+        breaker.probing = false;
+        if (probingPrimary || breaker.failures >= PRIMARY_BREAKER_FAILURES) breaker.openUntil = Date.now() + PRIMARY_BREAKER_OPEN_MS;
+        primaryBreakers.set(settings.endpoint, breaker);
+      } else if (probingPrimary) primaryBreakers.delete(settings.endpoint);
+    }
     // A body read can throw a raw stream error/AbortError. Treat it as a retryable outage as well.
-    if (!(error instanceof ApiError)) throw new ApiError(503, 'CONTENT_SCREEN_UNAVAILABLE', 'The content classifier could not be reached.', undefined, true);
-    throw error;
+    const out = error instanceof ApiError ? error : new ApiError(503, 'CONTENT_SCREEN_UNAVAILABLE', 'The content classifier could not be reached.', undefined, true);
+    if (charged && refund && out.code === 'CONTENT_SCREEN_UNAVAILABLE') await refund().catch(() => {});
+    throw out;
   } finally {
     logCall(timing,call,window,windows,sample,at,runtime.db);
   }
@@ -571,9 +614,9 @@ export async function screenInput(runtime: Runtime, snapshot: EmailSnapshot): Pr
   const state = classifierState({ ...snapshot, to: ['recipient'], cc: [], bcc: [] }, true, textHtmlOverlap);
   return { requests: bodies.map(state) };
 }
-/** One window of a campaign copy. Charge its review before making the JevF request. */
-export async function screenWindow(runtime: Runtime, input: ScreenInput, window: number, call?: ScreenCall, _key?: string, charge?: () => Promise<void>): Promise<ScreenResult> {
+/** One window of a campaign copy. Reserves its review's budget before the request and refunds on CONTENT_SCREEN_UNAVAILABLE. */
+export async function screenWindow(runtime: Runtime, input: ScreenInput, window: number, call?: ScreenCall, _key?: string, charge?: () => Promise<void>, until?: number, refund?: () => Promise<void>): Promise<ScreenResult> {
   const settings = runtime.config.screen;
   if (!settings) throw new ApiError(503, 'CONTENT_SCREEN_UNAVAILABLE', 'Hosted content screening is unavailable.', undefined, true);
-  return evaluate(runtime, input.requests[window], call, window, input.requests.length, CAMPAIGN_SAMPLE, charge);
+  return evaluate(runtime, input.requests[window], call, window, input.requests.length, CAMPAIGN_SAMPLE, charge, until, refund);
 }

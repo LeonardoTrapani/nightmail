@@ -20,6 +20,7 @@ import { loadParse5, unsubscribePlaceholder, findCampaign, loadScreen, probeSize
 import { originAllowed, FEEDBACK_LAG_HOLD_MS } from '../sending/events.js';
 import { listMailedCleanly, campaignHealth, rampHistory, rampBatch, rampHealth } from './stats.js';
 import { campaignMessage } from './views.js';
+import { loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
 import { keyedOrigin, type RunRow, campaignScreened, currentScreen, screenCampaignStep, campaignRejected, placeholderKeys, staticMessage, reviewedMail, recipientChunk, staleReview, SCREEN_AHEAD, screenAhead, saveScreen, isSupportedContentHash, unsupportedHashFormat, readRun } from './materialize.js';
 import { type AttachmentFacts, validateInterpolationTemplate, validateHtmlUrls, sizeCheck, withPreheader } from '../sending/mime.js';
 import { marketingFooter, actorAssets, campaignTopic, requiredNoticesAllowed } from '../sending/front-door.js';
@@ -87,7 +88,7 @@ async function finalizeCapture(runtime: Runtime, a: Actor, row: RunRow, jobId: s
       }
       throw error;
     }
-    if (campaignScreened(runtime, hosted)) {
+    if (campaignScreened(runtime, hosted, screenPolicyOverrides(runtime, a.workspaceId, 'campaign'))) {
       const limits = runtime.config.screenLimits, screen = await loadScreen();
       const needed = (rev.captured_count + 10) * screen.chunksFor(limits.campaignBytes);
       await db.execute(sql`UPDATE sending_campaign_reviews SET screen_budget = greatest(coalesce(screen_budget, 0), ${needed}) WHERE workspace_id = ${a.workspaceId} AND id = ${row.reviewId}`);
@@ -110,7 +111,7 @@ async function finalizeCapture(runtime: Runtime, a: Actor, row: RunRow, jobId: s
  * (avoiding 40001 conflicts). Static campaigns validate addresses and stamp s1: content_hash inline during capture.
  */
 async function captureStep(runtime: Runtime, a: Actor, row: RunRow, jobId: string) {
-  const screenState = campaignScreened(runtime, row.account?.kind === 'shared') ? currentScreen(row) : undefined;
+  const screenState = campaignScreened(runtime, row.account?.kind === 'shared', screenPolicyOverrides(runtime, a.workspaceId, 'campaign')) ? currentScreen(row) : undefined;
   if (screenState !== undefined && screenState?.template?.threshold === undefined) return screenCampaignStep(runtime, a, row);
   if (screenState?.template && screenState.template.spam >= screenState.template.threshold!) return campaignRejected(runtime, a, row, screenState);
 
@@ -202,7 +203,7 @@ async function captureStep(runtime: Runtime, a: Actor, row: RunRow, jobId: strin
 // preparing: validate the next chunk of frozen recipients (every substitution, URL and MIME size) and keep only each
 // message's digest; when the whole list is validated the campaign moves to its schedule or straight to sending.
 async function prepareStep(runtime: Runtime, a: Actor, row: RunRow, jobId: string) {
-  const state = campaignScreened(runtime, row.account?.kind === 'shared') ? currentScreen(row) : undefined;
+  const state = campaignScreened(runtime, row.account?.kind === 'shared', screenPolicyOverrides(runtime, a.workspaceId, 'campaign')) ? currentScreen(row) : undefined;
   if (state !== undefined && state?.template?.threshold === undefined) return screenCampaignStep(runtime, a, row);
   if (state?.template && state.template.spam >= state.template.threshold!) return campaignRejected(runtime, a, row, state);
   const ref = campaignRef(a, row.id), review = row.review;
@@ -491,7 +492,7 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
   // Screened campaigns release only recipients whose copies have verdicts; a refused share past the screen's restrict
   // line (src/standing-model.ts) pauses the campaign once, for its owner to review.
   let screenedThrough = Number.POSITIVE_INFINITY;
-  let state = campaignScreened(runtime, hosted) ? currentScreen(row) : undefined;
+  let state = campaignScreened(runtime, hosted, screenPolicyOverrides(runtime, a.workspaceId, 'campaign')) ? currentScreen(row) : undefined;
   if (state !== undefined && state?.template?.threshold === undefined) {
     await screenCampaignStep(runtime, a, row);
     return 'again';
@@ -662,6 +663,7 @@ export const runCampaign: JobHandler = async (runtime, payload, job) => {
   const ref = campaignRef(a, campaignId), started = Date.now();
   try {
     for (;;) {
+      await loadRuntimeOverrides(runtime);
       const row = await readRun(runtime, a, campaignId);
       if (!row || !(CAMPAIGN_RUNNING as readonly string[]).includes(row.state)) return;
       if (row.account?.pauseReason && row.expanded < row.total) throw new ApiError(409, 'HOSTED_SENDING_PAUSED', row.account.pauseReason);

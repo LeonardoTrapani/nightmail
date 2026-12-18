@@ -4,7 +4,7 @@ import { ApiError, databaseCodeOf, errors, logError, transientDatabaseError } fr
 import { log } from '../../log.js';
 import { response, security } from '../../core/http.js';
 import type { App, Ctx, DbExecutor, Runtime } from '../../core/types.js';
-import { ABUSE, CAMPAIGNS, DATABASE, DIRECT_MAIL, DLQ, JOBS, JOBS_LATE, QUEUE, QUEUES, REQUESTS, SQLSTATES, SUPPORT_AI, TICK, WAKE_QUEUES } from './thresholds.js';
+import { ABUSE, CAMPAIGNS, DATABASE, DIRECT_MAIL, DLQ, JOBS, JOBS_LATE, OVERRIDES, QUEUE, QUEUES, REQUESTS, SCREEN, SQLSTATES, SUPPORT_AI, TICK, WAKE_QUEUES } from './thresholds.js';
 import { countDatabaseError, LATENCY_BUCKETS, WRITE_LIMITS } from './counters.js';
 import { slackCard, supportCostAlert } from '../alerts.js';
 import { aiCostToday } from '../../support/ai-cost.js';
@@ -67,6 +67,8 @@ const KINDS = {
   'errors': { emoji: ':x:', label: 'Errors', about: 'One error code was logged repeatedly in five minutes.', severity: 'warning', unit: 'lines', section: 'requests' },
   'dispatcher-failing': { emoji: ':rotating_light:', label: 'Dispatcher failing', about: 'A mail dispatcher’s runs failed three times in fifteen minutes.', severity: 'warning', unit: 'failures', section: 'requests' },
   'link-domain-held': { emoji: ':no_entry:', label: 'Marketing link domain held', about: 'Marketing mail using a link domain is held after a blocklist hit.', severity: 'critical', unit: 'domains', section: 'database' },
+  'screen-unavailable': { emoji: ':rotating_light:', label: 'Content classifier unavailable', about: 'The content classifier is failing across workspaces or has an invalid setting.', severity: 'critical', unit: 'failures', section: 'database' },
+  'runtime-override': { emoji: ':warning:', label: 'Runtime override active', about: 'A temporary break-glass runtime override is currently in force.', severity: 'warning', unit: 'overrides', section: 'database' },
   'database-errors': { emoji: ':card_file_box:', label: 'Database errors', about: 'The database returned errors to requests and jobs.', severity: 'critical', unit: 'errors', section: 'requests' },
   'database-connections': { emoji: ':card_file_box:', label: 'Database connections', about: 'The database is using most of its allowed connections.', severity: 'warning', unit: 'connections', section: 'database' },
   'database-transaction': { emoji: ':card_file_box:', label: 'Long transaction', about: 'A database transaction has been open for ten minutes.', severity: 'warning', unit: 'seconds', section: 'database' },
@@ -129,7 +131,10 @@ type Database = { heldDomains?: string[]; /** What the support AI cost since UTC
   abuseUndelivered?: { late: number; failed: number; expired: number; high: number; unconfirmed?: number; limited?: number };
   abuseFailures?: Record<string,{count:number;seconds:number}> | null;
   /** Sample runs in a row that set no marks: a session it can't see the start of held the write lock on sent-mail events, or the check failed. */ abuseSampleHeld?: number | null;
-  /** Seconds since the oldest outstanding observation or due time, by stage. */ abuseBehind?: Record<string, number | null> | null; connections: number; maxConnections: number; longTransactions: number; oldestTransactionSeconds: number; slowQueries: number; lockWaits: number; sizeBytes: number };
+  /** Seconds since the oldest outstanding observation or due time, by stage. */ abuseBehind?: Record<string, number | null> | null;
+  screenCalls?: { failures: number; ok: number; workspaces: number } | null;
+  activeOverrides?: { id: string; key: string; value: unknown; scope: unknown; expiresAt: string }[];
+  connections: number; maxConnections: number; longTransactions: number; oldestTransactionSeconds: number; slowQueries: number; lockWaits: number; sizeBytes: number };
 /** What one tick measured. A probe that failed is null: unknown, which is not the same as fine. */
 export type Sample = { queues: QueueSample[]; late: Late[] | null; failed: Failed[] | null; directMail?: DirectMail | null; campaigns: CampaignRow[] | null; counters: CounterRow[] | null; database: Database | null;
   /** Our own inbound mail server's hosts: absent while it is off (no NIGHTMAIL_MX_HEALTH_TOPIC), null when its read failed. */ mx?: MxSample | null };
@@ -182,9 +187,11 @@ const Health = z.object({
   mxControls: z.object({ version: z.number().int(), levers: z.array(z.object({ id: z.string(), kind: z.string(), slot: z.string().nullable().describe('The slot a drain names; what a network or domain lever names is in GET /v1/operator/mx/levers.'), code: z.string(), expiresAt: z.string() })),
     slots: z.array(z.object({ slot: z.string(), version: z.number().int().nullable(), ready: z.boolean(), drained: z.boolean(), stopping: z.boolean(), ageSeconds: z.number().int().nullable(), reason: z.string().nullable(), stale: z.boolean() })) }).nullable().optional()
     .describe('Hosted: the own MX levers in force (src/operator/mx-levers.ts) and the version of the rules each slot applied at its last pull; stale: no confirmed apply for 30 seconds. Null: they could not be read.'),
+  overrides: z.array(z.object({ id: z.string(), key: z.string(), value: z.unknown(), scope: z.unknown().nullable(), createdBy: z.string(), expiresAt: z.string(), version: z.number().int(), severity: z.enum(['warning', 'critical']) })).optional()
+    .describe('Hosted: active break-glass runtime overrides currently in force (critical for screen.classifier=bypass_all, warning otherwise).'),
 }).openapi('OperatorHealth');
 type Health = z.infer<typeof Health>;
-type Measured = Omit<Health, 'generatedAt' | 'stale' | 'delivery' | 'alerts' | 'settings' | 'devClaimSuffix' | 'mxControls'>;
+type Measured = Omit<Health, 'generatedAt' | 'stale' | 'delivery' | 'alerts' | 'settings' | 'devClaimSuffix' | 'mxControls' | 'overrides'>;
 type Rollup = Measured & { memory: Memory };
 
 /** A quantile's upper bound from a latency histogram: the bucket it falls in, or the slowest request for the last one. */
@@ -199,7 +206,7 @@ export function quantile(hist: number[], q: number, slowest: number) {
  * The rules. Pure: one tick's sample and the memory of the ticks before it give what is on the page, the conditions
  * that hold (findings) and the memory for the next tick. `now` is in seconds.
  */
-export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes: number | null = null): { rollup: Rollup; findings: Finding[]; blind: Set<Section>; blindKey: (key: string) => boolean } {
+export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes: number | null = null, screenSettingIssues: readonly string[] = []): { rollup: Rollup; findings: Finding[]; blind: Set<Section>; blindKey: (key: string) => boolean } {
   const streaks: Record<string, number> = {}, findings: Finding[] = [], blind = new Set<Section>(), behind = new Set<string>();
   // The condition has held this many ticks in a row, this one included.
   const held = (key: string, condition: boolean, sustain: number) => { if (condition) streaks[key] = (memory.streaks[key] ?? 0) + 1; return condition && streaks[key]! >= sustain; };
@@ -357,7 +364,16 @@ export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes:
 
   let database: Rollup['database'] = null;
   if (sample.database) {
-    const { heldDomains, supportAiToday, abuseUndelivered, abuseBehind, abuseFailures, abuseSampleHeld, ...d } = sample.database;
+    const { heldDomains, supportAiToday, abuseUndelivered, abuseBehind, abuseFailures, abuseSampleHeld, screenCalls, activeOverrides, ...d } = sample.database;
+    const screenOutage = !!screenCalls && screenCalls.failures >= SCREEN.failures && screenCalls.ok === 0 && screenCalls.workspaces >= SCREEN.workspaces;
+    const screenParts: string[] = [];
+    if (screenOutage) screenParts.push(`${count(screenCalls!.failures)} classifier failures and 0 ok across ${count(screenCalls!.workspaces)} workspaces in ${SCREEN.windowMinutes} min`);
+    if (screenSettingIssues.length) screenParts.push(`invalid classifier setting${screenSettingIssues.length === 1 ? '' : 's'}: ${screenSettingIssues.map(id).join(', ')}`);
+    if (screenParts.length) find('screen-unavailable', null, screenOutage ? screenCalls!.failures : screenSettingIssues.length, `${screenParts.join('; ')}.`, SCREEN.remindMinutes, 'critical');
+    if (activeOverrides?.length) {
+      const hasBypassAll = activeOverrides.some(o => o.key === 'screen.classifier' && o.value === 'bypass_all');
+      find('runtime-override', null, activeOverrides.length, `${count(activeOverrides.length)} active override${activeOverrides.length === 1 ? '' : 's'}: ${activeOverrides.map(o => `${id(o.key)} ${id(String(o.value))}`).join(', ')}.`, OVERRIDES.remindMinutes, hasBypassAll ? 'critical' : 'warning');
+    }
     for (const domain of heldDomains ?? []) find('link-domain-held', domain, 1, `Marketing releases using ${id(domain)} are paused after a confirmed DBL listing.`, DATABASE.remindMinutes);
     if (supportAiToday !== undefined && supportAiToday >= SUPPORT_AI.dailyLineUsd)
       find('support-ai-cost', null, supportAiToday, `${dollars(supportAiToday)} since midnight UTC, past the ${dollars(SUPPORT_AI.dailyLineUsd)} daily line.`, SUPPORT_AI.remindMinutes);
@@ -583,7 +599,15 @@ export async function measure(runtime: Pick<Runtime, 'db' | 'config'>, queues: Q
         'limited',count(*) FILTER (WHERE status='stored' AND limited>=${ABUSE.rateLimitedMost} AND created_at>=now()-make_interval(mins=>${ABUSE.lateMinutes})),
         'unconfirmed',count(*) FILTER (WHERE status='unconfirmed' AND sent_at>now()-interval '1 day'))
         FROM abuse_alerts WHERE created_at>now()-interval '2 days') AS "abuseUndelivered",
-      ${abuse?.abuseLag ?? sql`NULL`} AS "abuseBehind",${abuse?.abuseFailures ?? sql`NULL`} AS "abuseFailures",${abuse ? sql`(SELECT sample_held FROM abuse_state WHERE id='monitor')` : sql`NULL`} AS "abuseSampleHeld",(SELECT count(*) FROM pg_stat_activity WHERE datname=current_database())::int AS connections,
+      ${abuse?.abuseLag ?? sql`NULL`} AS "abuseBehind",${abuse?.abuseFailures ?? sql`NULL`} AS "abuseFailures",${abuse ? sql`(SELECT sample_held FROM abuse_state WHERE id='monitor')` : sql`NULL`} AS "abuseSampleHeld",
+      (SELECT json_build_object(
+        'failures', count(*) FILTER (WHERE outcome = ANY(${sql.param([...SCREEN.outageOutcomes])}::text[]))::int,
+        'ok', count(*) FILTER (WHERE outcome = 'ok')::int,
+        'workspaces', count(DISTINCT workspace_id) FILTER (WHERE outcome = ANY(${sql.param([...SCREEN.outageOutcomes])}::text[]) AND workspace_id IS NOT NULL)::int
+      ) FROM content_screen_calls WHERE created_at >= now() - make_interval(mins => ${SCREEN.windowMinutes})) AS "screenCalls",
+      coalesce((SELECT json_agg(json_build_object('id', id, 'key', key, 'value', value, 'scope', scope, 'expiresAt', to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')) ORDER BY version DESC, created_at DESC)
+        FROM runtime_overrides WHERE ended_at IS NULL AND expires_at > now()), '[]'::json) AS "activeOverrides",
+      (SELECT count(*) FROM pg_stat_activity WHERE datname=current_database())::int AS connections,
       current_setting('max_connections')::int AS "maxConnections",(SELECT count(*) FROM ${activity} AND xact_start<now()-interval '1 minute')::int AS "longTransactions",
       coalesce((SELECT extract(epoch FROM now()-min(xact_start)) FROM ${activity}),0)::int AS "oldestTransactionSeconds",
       (SELECT count(*) FROM ${activity} AND state='active' AND query_start<now()-interval '30 seconds')::int AS "slowQueries",
@@ -709,7 +733,7 @@ export async function healthTick(runtime: Pick<Runtime, 'db' | 'config'>, input:
     const sample = await measure(runtime, input.queues ?? [], memory);
     const ses = await sesHealth(runtime, memory.ses);
     statements += ses.statements;
-    const { rollup, findings, blind, blindKey } = evaluate(sample, memory, Math.floor(Date.now() / 1000), config.databaseDiskBytes ?? null);
+    const { rollup, findings, blind, blindKey } = evaluate(sample, memory, Math.floor(Date.now() / 1000), config.databaseDiskBytes ?? null, config.screenSettingIssues ?? []);
     findings.push(...ses.findings);
     if (ses.registryUnknown) blind.add('ses');
     rollup.memory.ses = ses.memory;
@@ -831,10 +855,14 @@ export async function readHealth(runtime: Pick<Runtime, 'db' | 'config'>): Promi
       };
       return { slot, version, ready, drained, stopping, ageSeconds, reason, stale };
     }) }), () => null) : undefined;
+  const overrides = runtime.config.multiTenant ? await import('../overrides.js').then(async ov => {
+    const rows = await ov.listRuntimeOverrides(runtime.db);
+    return rows.map(({ id, key, value, scope, createdBy, expiresAt, version }) => ({ id, key, value, scope, createdBy, expiresAt, version, severity: ov.overrideSeverity(key, value) }));
+  }).catch(() => undefined) : undefined;
   return { generatedAt: state?.generatedAt ?? null, stale: state?.stale ?? true, delivery: runtime.config.operatorSlackWebhookUrl ? 'slack' : 'off',
     alerts: known.map(alert => ({ ...alert, label: KINDS[alert.kind as Kind].label, about: KINDS[alert.kind as Kind].about, words: alert.words.replaceAll('`', ''), runbook: runbookOf(alert.kind as Kind),
       summary: words.get(alert.key)?.summary ?? null, workspace: words.get(alert.key)?.workspace ?? null })), ...measured, mx: runtime.config.mxHealthTopic ? measured.mx : null,
-    settings: [...disabledSettings(), ...(runtime.config.screenSettingIssues ? [{ feature: 'contentScreen', settings: runtime.config.screenSettingIssues, reason: 'invalid' as const }] : [])], ...(runtime.config.devClaimSuffix ? { devClaimSuffix: runtime.config.devClaimSuffix } : {}), ...(mxControls === undefined ? {} : { mxControls }) };
+    settings: [...disabledSettings(), ...(runtime.config.screenSettingIssues ? [{ feature: 'contentScreen', settings: runtime.config.screenSettingIssues, reason: 'invalid' as const }] : [])], ...(runtime.config.devClaimSuffix ? { devClaimSuffix: runtime.config.devClaimSuffix } : {}), ...(mxControls === undefined ? {} : { mxControls }), ...(overrides === undefined ? {} : { overrides }) };
 }
 
 export function registerHealth(app: App) {

@@ -26,7 +26,8 @@ import { contentBytes, SEND_LIMITS } from './limits.js';
 import { SETUP_SENDER, SETUP_EMAIL } from '../ses/setup-email.js';
 import { isBuiltinHost, assertBuiltinStillSends, assertBuiltinInput, assertBuiltinRecipients, awaitBuiltinSetup, builtinReplyPolicy } from '../domains/builtin-domain.js';
 import { type SendRequest, loadScreen, loadSendingSesv2, sharedAttachmentAccess, domainAttachmentAccess, loadOpsUnsub, scope, SENDING_LIMITS, normalizeSender, ProtocolSendInput, BatchInput, SingleSendInput, batchContent, batchMemory, SendInput, Receipt } from './schemas.js';
-import { escaped, type AttachmentFacts, sesHeaders, validateHtmlUrls, sizeCheck, renderedMimeHeaders, formattedSender, type ContentRules, type AttachmentProblem, resolveHostedContentPolicy, sharedFormatRefusal, verifiedAttachment, attachmentRefusal, refusedAttachments } from './mime.js';
+import { escaped, type AttachmentFacts, sesHeaders, validateHtmlUrls, sizeCheck, renderedMimeHeaders, formattedSender, type ContentRules, type ScreenPolicyOverrides, type AttachmentProblem, resolveHostedContentPolicy, sharedFormatRefusal, screenSourceOf, verifiedAttachment, attachmentRefusal, refusedAttachments } from './mime.js';
+import { hasAnyActiveScreenOverride, loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
 import { scheduledEvent, queueRelease } from './scheduled.js';
 
 // `url` is Nightmail's own link for the recipient. A campaign with its own unsubscribe page (`page`) links the footer
@@ -82,7 +83,9 @@ function structuredSnapshot(input:SendRequest & {region:string}):EmailSnapshot {
   return { testCampaignId: null, untrustedContent: !!input.headers?.some(h => h.name.toLowerCase() === 'in-reply-to'), from: input.from, ...(input.fromName !== undefined ? { fromName: input.fromName } : {}), to: Array.isArray(input.to) ? input.to : [input.to], cc: input.cc, bcc: input.bcc, replyTo: input.replyTo, region: input.region, kind: input.kind, subject: input.subject ?? '', html: input.html, text: input.text, attachments: input.attachments, tracking: input.tracking ?? input.kind === 'marketing', headers: [...(input.headers ?? []).map(header => ({ Name: header.name, Value: header.value })), ...unsubHeaders], ...(input.screen && input.kind === 'transactional' ? { screen: true } : {}), ...(input.topicId && input.kind === 'marketing' ? { topicId: input.topicId } : {}) };
 }
 // A live Hosted campaign needs screening coverage before dispatch, even when the classifier is unavailable.
-export function screenedAtDispatch(runtime: Runtime, shared: boolean) {
+export function screenedAtDispatch(runtime: Runtime, shared: boolean, overrides?: ScreenPolicyOverrides) {
+  const mode = (overrides ?? screenPolicyOverrides(runtime)).classifierMode;
+  if (mode === 'bypass_hosted' || mode === 'bypass_all') return false;
   return !isSimulatedSes(runtime) && shared && runtime.config.hostedScreen;
 }
 /** The screen's refusal of one message, or undefined when it fits the per-message limit. */
@@ -218,10 +221,24 @@ export async function flushScreenObservability(runtime: Runtime) {
   if (runtime.deferNudge) runtime.deferNudge(async rt => { await flushScreenCalls(rt.db, runtime.db); });
   else await flushScreenCalls(runtime.db);
 }
-export function mayScreenAtAccept(runtime: Runtime, items: readonly (Pick<EmailSnapshot, 'screen' | 'kind'> | { snapshot: Pick<EmailSnapshot, 'screen' | 'kind'> })[]) {
+export function mayScreenAtAccept(runtime: Runtime, items: readonly (Pick<EmailSnapshot, 'screen' | 'kind'> | { snapshot: Pick<EmailSnapshot, 'screen' | 'kind'> })[], overrides?: ScreenPolicyOverrides) {
   if (isSimulatedSes(runtime)) return false;
-  if (runtime.config.multiTenant && runtime.config.hostedScreen) return true;
+  const mode = (overrides ?? screenPolicyOverrides(runtime)).classifierMode ?? 'enforce';
+  if (mode === 'bypass_all') return false;
+  if (mode !== 'bypass_hosted' && runtime.config.multiTenant && runtime.config.hostedScreen) return true;
   return items.some(item => { const m = 'snapshot' in item ? item.snapshot : item; return m.screen && m.kind === 'transactional'; });
+}
+/** Whether an accept must still enter screenOutgoingAtAccept for external screening, local contentRules, or stamping an audited bypass verdict. */
+export function mayRunAcceptPolicy(runtime: Runtime, items: readonly (Pick<EmailSnapshot, 'screen' | 'kind'> | { snapshot: Pick<EmailSnapshot, 'screen' | 'kind'> })[], overrides?: ScreenPolicyOverrides) {
+  if (isSimulatedSes(runtime)) return false;
+  const o = overrides ?? screenPolicyOverrides(runtime);
+  if (mayScreenAtAccept(runtime, items, o)) return true;
+  if ((o.classifierMode === 'bypass_hosted' || o.classifierMode === 'bypass_all') && mayScreenAtAccept(runtime, items, {})) return true;
+  return !!runtime.config.multiTenant && (o.contentRules === 'enforce' || o.contentRules === 'standard_only');
+}
+function hostedClassifierBypassed(runtime: Runtime, workspaceId?: string, keyId?: string, snapshot?: Pick<EmailSnapshot, 'mailApp'>) {
+  const mode = screenPolicyOverrides(runtime, workspaceId, screenSourceOf(keyId, snapshot)).classifierMode;
+  return mode === 'bypass_hosted' || mode === 'bypass_all';
 }
 /**
  * Why one destination `d.email` can't receive a message, or NULL. Reads its contact as `c` (audience_contacts, LEFT
@@ -280,15 +297,18 @@ export type Prescreen = { verdicts: Map<string, ScreenResult>; collect?: boolean
  *  at accept time before anything enters sending_emails. Parallelizes batch screening with bounded concurrency. */
 async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[], decided: Admitted, probation: boolean, batch: boolean, db: DbExecutor = runtime.db, prescreen?: Prescreen) {
   if (isSimulatedSes(runtime)) return;
+  await loadRuntimeOverrides(runtime);
   const settings = runtime.config.screen;
   const allAttachIds = [...new Set(out.flatMap(m => m.snapshot.attachments))];
   let loadedAttachments: Map<string, typeof attachments.$inferSelect> | undefined;
-  type ScreenTask = { index: number; message: Outgoing; copy: EmailSnapshot; hosted: boolean; required: boolean; rules: ContentRules; region: string };
+  type ScreenTask = { index: number; message: Outgoing; copy: EmailSnapshot; hosted: boolean; required: boolean; flagOnly: boolean; rules: ContentRules; region: string };
   const tasks: ScreenTask[] = [], unsendable: AttachmentProblem[] = [];
   for (const [i, m] of out.entries()) {
     const route = decided.mails[i]!, conn = route.connection;
-    const { hosted, rules, screened, required, ...policy } = resolveHostedContentPolicy(runtime.config, { shared: conn?.kind === 'shared', poolTier: conn?.pool_tier, legacyNames: conn?.legacy_names,
-      from: m.snapshot.from, probation, simulated: isSimulatedSes(runtime), kind: m.snapshot.kind, screen: m.snapshot.screen });
+    const overrides = screenPolicyOverrides(runtime, a.workspaceId, screenSourceOf(a.keyId, m.snapshot));
+    const policyInput = { shared: conn?.kind === 'shared', poolTier: conn?.pool_tier, legacyNames: conn?.legacy_names,
+      from: m.snapshot.from, probation, simulated: isSimulatedSes(runtime), kind: m.snapshot.kind, screen: m.snapshot.screen };
+    const { hosted, rules, screened, required, ...policy } = resolveHostedContentPolicy(runtime.config, policyInput, overrides);
     const refusal = sharedFormatRefusal(m.snapshot, policy);
     if (refusal) throw atItem(refusal, batch ? i : undefined);
     let copy = m.snapshot;
@@ -323,7 +343,12 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
         m.snapshot.screenVerdict = verdict;
         continue;
       }
-      tasks.push({ index: i, message: m, copy, hosted, required, rules, region: route.region });
+      tasks.push({ index: i, message: m, copy, hosted, required, flagOnly: overrides.classifierMode === 'flag', rules, region: route.region });
+    } else if (!prescreen?.collect && overrides.classifierOverrideId && resolveHostedContentPolicy(runtime.config, policyInput).screened) {
+      if (rules === 'probation') m.snapshot = copy;
+      m.snapshot.screenVerdict = { status: 'skipped', reason: `override:${overrides.classifierOverrideId}`, rules };
+      m.screenSummary = { status: 'skipped' };
+      m.countScreened = false;
     }
   }
   if (unsendable.length) throw attachmentRefusal(unsendable, batch);
@@ -364,7 +389,7 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
             continue;
           }
           failing = 0;
-          const rejected = result.spam >= result.threshold && (task.required || settings.mode === 'reject');
+          const rejected = result.spam >= result.threshold && !task.flagOnly && (task.required || settings.mode === 'reject');
           verdicts[pos] = { kind: 'judged', task, result, rejected };
         } catch (error) {
           if (error instanceof ApiError && error.code === 'CONTENT_SCREEN_UNAVAILABLE') {
@@ -429,8 +454,9 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
 /** Pre-checks admission (balance, limits, domain, attachments, oversize), suppression, and content screening outside DB write locks. */
 export async function prepareFrontDoor(runtime: Runtime, a: Actor, out: Outgoing[], batch: boolean, scheduledAt?: string, skipSuppression = false, timings?: ServerTimings) {
   const cfg = runtime.config, sim = isSimulatedSes(runtime);
+  if (!sim) await loadRuntimeOverrides(runtime);
   for (const [i, m] of out.entries()) {
-    if (cfg.screen && !sim && cfg.hostedScreen) m.oversize = await screenRefusal(runtime, m.snapshot, batch ? i : undefined);
+    if (cfg.screen && !sim && cfg.hostedScreen && !hostedClassifierBypassed(runtime, a.workspaceId, a.keyId, m.snapshot)) m.oversize = await screenRefusal(runtime, m.snapshot, batch ? i : undefined);
   }
   const check = await admission(runtime, a.workspaceId, actorJson(a), { stage: 'send', locks: 'none', mails: admissionMails(runtime, out),
     ...(scheduledAt ? scheduledCharges(runtime, out, scheduledAt) : charges(runtime, out)) }, undefined, actorAssets(a, out.flatMap(m => m.snapshot.attachments)));
@@ -460,8 +486,9 @@ async function admitSends(call: SendCall, body: unknown, out: Outgoing[], identi
   // A scheduled send keeps the region it asked for, if any: its release resolves the sender's region again.
   if (at) for (const m of out) if (m.snapshot.region) m.snapshot.requestedRegion = m.snapshot.region;
   let expanded = 0;
+  const actorId = 'actor' in identity ? identity.actor : undefined;
   for (const [i, m] of out.entries()) {
-    if (cfg.screen && !sim && cfg.hostedScreen) m.oversize = await screenRefusal(runtime, m.snapshot, batch ? i : undefined);
+    if (cfg.screen && !sim && cfg.hostedScreen && !hostedClassifierBypassed(runtime, actorId?.workspaceId, actorId?.keyId, m.snapshot)) m.oversize = await screenRefusal(runtime, m.snapshot, batch ? i : undefined);
     expanded += Buffer.byteLength(JSON.stringify(m.snapshot)) + 40;
     if (batch && expanded > SENDING_LIMITS.expandedCampaignBytes) m.invalid ??= new ApiError(413, 'BATCH_CONTENT_TOO_LARGE', `Expanded batch content exceeds the ${SENDING_LIMITS.expandedCampaignBytes / 1024 / 1024} MiB limit. Submit smaller batches.`);
   }
@@ -612,7 +639,8 @@ export async function admitEmails(call: SendCall, a: Actor, input: SendRequest |
   if (platformTestTo) for (const m of out) m.platformTestTo = platformTestTo;
   // A reply by header joins the conversation it answers only when its sender can read that message.
   await joinReplies(call.db ?? call.runtime.db, actorMailAccess(a), out.map(m => m.snapshot));
-  const screened = mayScreenAtAccept(call.runtime, out), needsPrep = out.some(m => m.template) || screened;
+  if (!isSimulatedSes(call.runtime)) await loadRuntimeOverrides(call.runtime);
+  const screened = out.some(m => mayRunAcceptPolicy(call.runtime, [m], screenPolicyOverrides(call.runtime, a.workspaceId, screenSourceOf(a.keyId, m.snapshot)))), needsPrep = out.some(m => m.template) || screened;
   if (!needsPrep) return admitSends(call, input, out, { actor: a }, { batch, scheduledAt });
   return claimedSend(call, a, input, async () => {
     if (out.some(m => m.template)) await renderTemplates(call.runtime, a, out, batch, scheduledAt);
@@ -655,7 +683,8 @@ export async function admitRelayed(runtime: Runtime, inputs: RelayedMessage[], c
   const each: Awaited<ReturnType<typeof relayedMessage>>[] = [];
   for (const input of inputs) each.push(await relayedMessage(runtime, input));
   const out = each.flatMap(e => e.out), batch = out.length > 1;
-  if (mayScreenAtAccept(runtime, out)) {
+  if (!isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime);
+  if (hasAnyActiveScreenOverride(runtime) || mayScreenAtAccept(runtime, out)) {
     const { rows: [keyRow] } = await runtime.db.execute<Principal>(sql`WITH ${credential} SELECT k.*, b.used FROM credential k LEFT JOIN budget b ON true`);
     if (!keyRow) throw new ApiError(401, 'AUTH_INVALID', 'The API key is invalid or has been revoked.');
     const a = authorize(keyRow);
@@ -679,8 +708,8 @@ export async function tryAtomicKeyAdmission(c:Ctx,credentialCtes:(charge?:SQL)=>
   const parsed=batch?BatchInput.safeParse(body):SingleSendInput.safeParse(body);
   if(!parsed.success)return;
   const input=parsed.data,mails='emails' in input?input.emails:[input];
-  // Fall through to the authenticated handler whenever front-door content screening may run (keeps JevF outside DB locks).
-  if (mayScreenAtAccept(c.env, mails)) return;
+  // Fall through to the authenticated handler whenever front-door content screening or a cached screen override applies (keeps JevF outside DB locks without adding a blocking DB round trip to the 1-statement fast path; worker.ts refreshes overrides in waitUntil).
+  if (hasAnyActiveScreenOverride(c.env) || mayScreenAtAccept(c.env, mails)) return;
   // A send that names a sender is resolved by its handler (senders/gate.ts sendThrough).
   if(input.senderId!==undefined||('replyAddressId' in input && input.replyAddressId)||('replyMailboxId' in input && input.replyMailboxId)||('scheduledAt' in input && input.scheduledAt)||mails.some(m=>m.template || m.kind==='marketing' || isBuiltinHost(c.env.config,m.from.split('@')[1]!) || m.attachments.some(a=>a.includes('\0')) || m.headers?.some(h=>h.name.toLowerCase()==='in-reply-to')))return;
   const key=c.req.header('Idempotency-Key');if(key!==undefined && !validIdempotencyKey(key))return;
@@ -722,7 +751,10 @@ export async function queueMailboxEmail(runtime: Runtime, db: DbExecutor, held: 
     headers: [...(parsed.data.headers ?? []), ...request.headers.map(h => ({ name: h.Name, value: h.Value }))] }]);
   const snapshot = await prepare(parsed.data, null);
   if (request.mime) passThrough(snapshot, request.mime, !!isBulk);
-  const cfg = runtime.config, oversize = cfg.screen && !isSimulatedSes(runtime) && cfg.hostedScreen ? await screenRefusal(runtime, snapshot) : undefined;
+  const cfg = runtime.config, sim = isSimulatedSes(runtime);
+  if (!sim) await loadRuntimeOverrides(runtime);
+  const mailboxOverrides = screenPolicyOverrides(runtime, a.workspaceId, screenSourceOf(a.keyId, snapshot));
+  const oversize = cfg.screen && !sim && cfg.hostedScreen && mailboxOverrides.classifierMode !== 'bypass_hosted' && mailboxOverrides.classifierMode !== 'bypass_all' ? await screenRefusal(runtime, snapshot) : undefined;
   const message: Outgoing = { snapshot, recipients: hostedCost(request.to, request.cc, request.bcc), marketing: !!isBulk, oversize };
   // The mailbox rules admitted this sender and these attachments; the sending log's reader rule is for other callers.
   const decided = admitted(runtime, (await db.execute<{ s: Admitted | Refused }>(sql`SELECT ${await admission(runtime, a.workspaceId, actorJson(a),
@@ -744,7 +776,8 @@ export async function queueMailboxEmail(runtime: Runtime, db: DbExecutor, held: 
   snapshot.mailbox = true;
   message.snapshot = snapshot;
   await checkRecipientsEligible(db, a.workspaceId, [message], false);
-  if (mayScreenAtAccept(runtime, [message])) {
+  const acceptOverrides = screenPolicyOverrides(runtime, a.workspaceId, screenSourceOf(a.keyId, snapshot));
+  if (mayRunAcceptPolicy(runtime, [message], acceptOverrides)) {
     const prob = cfg.multiTenant ? (await db.execute<{ p: ProbationReason | null }>(sql`SELECT ${probationReason(sql`${a.workspaceId}`)} AS p`)).rows[0]?.p !== null : false;
     await screenOutgoingAtAccept(runtime, a, [message], decided, prob, false, db, prescreen);
   }

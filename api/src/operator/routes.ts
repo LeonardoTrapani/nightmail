@@ -20,6 +20,8 @@ import { diskAlertSetup } from './disk-alert.js';
 import { registerOperatorLists } from './lists.js';
 import { registerMxLevers } from './mx-levers.js';
 import { registerOperatorReparseAppended } from './reparse-appended.js';
+import { ReleaseHeldInput, ReleaseHeldResultSchema, RuntimeOverrideEndInput, RuntimeOverrideInput, RuntimeOverrideSchema, endRuntimeOverride, listRuntimeOverrides, loadRuntimeOverrides, releaseHeldMailTx, setRuntimeOverride, wakeReleasedPartitions } from './overrides.js';
+import { log } from '../log.js';
 
 // The operator API: Anomaly staff with a platform role act on any Hosted workspace through one audited path. The
 // /operator dashboard area, Ryan's support platform (phase 2) and scripts are its clients. Roles live in
@@ -243,6 +245,63 @@ export function registerOperator(app: App) {
   registerOperatorLists(app);
   registerMxLevers(app);
   registerOperatorReparseAppended(app);
+  app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'get', path: '/v1/operator/overrides', operationId: 'operatorListOverrides',
+    description: 'Lists active break-glass runtime overrides (and optionally those ended or expired in the last 7 days).',
+    request: { query: z.object({ includeEnded: z.enum(['true', 'false']).optional() }) },
+    responses: { 200: response(z.object({ data: z.array(RuntimeOverrideSchema) })), ...errors } }), async c => {
+    await operatorActor(c, 'operator:read');
+    return c.json({ data: await listRuntimeOverrides(c.env.db, c.req.valid('query').includeEnded === 'true') }, 200);
+  });
+  app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'post', path: '/v1/operator/overrides', operationId: 'operatorSetOverride',
+    description: 'Sets a TTL-bounded (1–1440 min) break-glass runtime override, ending any active override for the same key and scope.',
+    request: { headers: z.object({ 'Idempotency-Key': Mutation['Idempotency-Key'] }), body: json(RuntimeOverrideInput) },
+    responses: { 201: response(RuntimeOverrideSchema), ...errors } }), async c => {
+    const operator = await operatorActor(c, 'operator'), body = c.req.valid('json');
+    const created = await mutate(c, operator, 'platform', body, async tx => {
+      const { row, audit } = await setRuntimeOverride(tx, body, operator.userId);
+      return { result: row, audit };
+    });
+    await loadRuntimeOverrides(c.env, { force: true });
+    log('info', { code: 'RUNTIME_OVERRIDE', action: 'set', id: created.id, key: created.key, version: created.version, expiresAt: created.expiresAt });
+    return c.json(created, 201);
+  });
+  app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'delete', path: '/v1/operator/overrides/{id}', operationId: 'operatorEndOverride',
+    description: 'Ends an active runtime override before its expiry. Accepts reason and optional ticketRef in the JSON body or query string.',
+    request: { params: z.object({ id: z.string().min(1).max(100) }),
+      query: z.object({ reason: Reason.optional(), ticketRef: TicketRef }),
+      headers: z.object({ 'Idempotency-Key': Mutation['Idempotency-Key'] }) },
+    responses: { 200: response(RuntimeOverrideSchema), ...errors } }), async c => {
+    const operator = await operatorActor(c, 'operator'), overrideId = c.req.valid('param').id, q = c.req.valid('query');
+    let rawBody: unknown;
+    if (/^application\/json(?:\s*;|$)/i.test(c.req.header('content-type') ?? '')) rawBody = await c.req.json().catch(() => { throw new ApiError(400, 'INVALID_JSON', 'Request body must be valid JSON.'); });
+    const parsed = RuntimeOverrideEndInput.safeParse({
+      reason: rawBody && typeof rawBody === 'object' && 'reason' in rawBody ? (rawBody as { reason?: unknown }).reason : q.reason,
+      ...(rawBody && typeof rawBody === 'object' && 'ticketRef' in rawBody ? { ticketRef: (rawBody as { ticketRef?: unknown }).ticketRef } : q.ticketRef ? { ticketRef: q.ticketRef } : {}),
+    });
+    if (!parsed.success) throw new ApiError(422, 'VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Give a reason of at least 10 characters.', parsed.error.issues[0]?.path.join('.') || 'reason');
+    const ended = await mutate(c, operator, 'platform', { id: overrideId, ...parsed.data }, async tx => {
+      const { row, audit } = await endRuntimeOverride(tx, overrideId, operator.userId, parsed.data.reason, parsed.data.ticketRef);
+      return { result: row, audit };
+    });
+    await loadRuntimeOverrides(c.env, { force: true });
+    log('info', { code: 'RUNTIME_OVERRIDE', action: 'end', id: ended.id, key: ended.key });
+    return c.json(ended, 200);
+  });
+  app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'post', path: '/v1/operator/screen/release-held', operationId: 'operatorReleaseHeldMail',
+    description: 'Atomically releases a bounded batch (<= 500) of held unscreened queued/scheduled emails with attempt_started_at IS NULL, stamping an audited skipped verdict without incrementing hosted_screen_hourly, and wakes dispatchers.',
+    request: { headers: z.object({ 'Idempotency-Key': Mutation['Idempotency-Key'] }), body: json(ReleaseHeldInput) },
+    responses: { 200: response(ReleaseHeldResultSchema), ...errors } }), async c => {
+    const operator = await operatorActor(c, 'operator'), body = c.req.valid('json');
+    let partitions: Awaited<ReturnType<typeof releaseHeldMailTx>>['partitions'] = [];
+    const released = await mutate(c, operator, 'platform', body, async tx => {
+      const out = await releaseHeldMailTx(tx, body, c.env);
+      partitions = out.partitions;
+      return { result: out.result, audit: out.audit };
+    });
+    if (partitions.length) await wakeReleasedPartitions(c.env, partitions);
+    log('info', { code: 'SCREEN_HELD_RELEASED', releaseId: released.releaseId, released: released.released, verdictReason: released.verdictReason });
+    return c.json(released, 200);
+  });
   app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'post', path: '/v1/operator/users/{userId}/workspaces', operationId: 'operatorCreateWorkspaceForUser',
     description: `Create a workspace owned and sponsored by a user, bypassing non-staff Hosted eligibility (the hard cap of ${maxOwnedWorkspaces} owned workspaces still applies).`,
     request: { params: z.object({ userId: z.string().min(1).max(100) }), headers: z.object({ 'Idempotency-Key': Mutation['Idempotency-Key'] }), body: json(z.object({ name: z.string().trim().min(1).max(120) }).strict()) },

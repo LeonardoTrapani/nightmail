@@ -354,19 +354,45 @@ export function renderedMimeHeaders(block:string) {
 }
 /** The Hosted content rules a message goes out under: the probation copy, as written under the image rule, or as written. */
 export type ContentRules = 'probation' | 'standard' | null;
+export type ClassifierMode = 'enforce' | 'flag' | 'bypass_hosted' | 'bypass_all';
+export type ContentRulesMode = 'enforce' | 'standard_only' | 'off';
+export type ScreenPolicyOverrides = { classifierMode?: ClassifierMode; contentRules?: ContentRulesMode; classifierOverrideId?: string };
+const AUDITED_SKIP_REASON = /^override:[a-zA-Z0-9_-]{1,100}$/;
+/** True only for an audited break-glass skip verdict (`override:<id>`); legacy bare `{ status: 'skipped' }` stays unjudged. */
+export const isAuditedSkipVerdict = (v: EmailSnapshot['screenVerdict'] | undefined): boolean =>
+  v?.status === 'skipped' && typeof v.reason === 'string' && AUDITED_SKIP_REASON.test(v.reason);
+/** Whether a direct or scheduled message already holds a verdict dispatch may accept without holding. */
+export const hasUsableScreenVerdict = (v: EmailSnapshot['screenVerdict'] | undefined): boolean =>
+  v?.status === 'passed' || v?.status === 'platform' || isAuditedSkipVerdict(v);
+/** Coarse source label used when matching optional `scope.source` on runtime overrides. */
+export const screenSourceOf = (keyId?: string, snapshot?: Pick<EmailSnapshot, 'mailApp'>): string =>
+  keyId?.startsWith('forward:') ? 'forward' : keyId?.startsWith('relay:') ? 'relay' : snapshot?.mailApp ? 'smtp' : 'api';
+/** Whether local zero-I/O Hosted content/attachment rules apply (decoupled from `screen.classifier` overrides; keeps NIGHTMAIL_HOSTED_SCREEN=false compatible). */
+export function hostedContentRulesActive(config: Pick<Runtime['config'], 'hostedScreen'> & { multiTenant?: boolean }, overrides?: Pick<ScreenPolicyOverrides, 'contentRules'>): boolean {
+  if (overrides?.contentRules === 'off') return false;
+  if (overrides?.contentRules === 'enforce' || overrides?.contentRules === 'standard_only') return config.multiTenant ?? !!config.hostedScreen;
+  return !!config.hostedScreen;
+}
 /**
  * How one message is screened and delivered, decided the same at accept (screenOutgoingAtAccept), for held mail
  * (screenHeldMail), for a campaign's copies (campaignRules) and at dispatch (sending/claim.ts prepareMail). `hosted`: shared
  * sending with the Hosted screen on. `trusted`: the trusted pool tier, never for a built-in domain's mail, which gets a
  * new sender's rules whatever the connection's tier. `screened`: a verdict must exist before sending; `required`: reject above threshold
- * even when the installation has selected advisory mode.
+ * even when the installation has selected advisory mode. Local `contentRules` (`rules`) stays independent of `classifierMode`.
  */
 export function resolveHostedContentPolicy(config: Pick<Runtime['config'], 'hostedScreen' | 'trustedPool' | 'builtinDomain'>,
-  m: { shared: boolean; poolTier?: string | null; legacyNames?: boolean | null; from: string; probation: boolean; simulated: boolean; kind: EmailSnapshot['kind']; screen?: boolean }) {
+  m: { shared: boolean; poolTier?: string | null; legacyNames?: boolean | null; from: string; probation: boolean; simulated: boolean; kind: EmailSnapshot['kind']; screen?: boolean },
+  overrides?: ScreenPolicyOverrides) {
   const hosted = m.shared && !!config.hostedScreen, builtin = isBuiltinHost(config, m.from.split('@')[1] ?? '');
   const trusted = !builtin && !!config.trustedPool && m.poolTier === 'trusted' && m.legacyNames === false;
-  const rules: ContentRules = m.simulated || !hosted || trusted ? null : m.probation || builtin ? 'probation' : 'standard';
-  return { shared: m.shared, hosted, trusted, rules, screened: !m.simulated && (hosted || (!!m.screen && m.kind === 'transactional')), required: hosted && (!trusted || m.kind === 'marketing') };
+  const rulesMode = overrides?.contentRules;
+  const rulesEnabled = rulesMode === 'off' ? false : rulesMode !== undefined ? m.shared : hosted;
+  const rules: ContentRules = m.simulated || !rulesEnabled || trusted ? null : rulesMode === 'standard_only' ? 'standard' : m.probation || builtin ? 'probation' : 'standard';
+  const classifierMode = overrides?.classifierMode ?? 'enforce';
+  const explicit = !!m.screen && m.kind === 'transactional';
+  const screened = m.simulated || classifierMode === 'bypass_all' ? false : classifierMode === 'bypass_hosted' ? explicit : hosted || explicit;
+  const required = classifierMode === 'enforce' && hosted && (!trusted || m.kind === 'marketing');
+  return { shared: m.shared, hosted, trusted, rules, screened, required };
 }
 export type HostedContentPolicy = ReturnType<typeof resolveHostedContentPolicy>;
 /** Shared sending sends only structured content, and a signed or encrypted message as written only from the trusted tier:

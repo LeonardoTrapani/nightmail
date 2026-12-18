@@ -19,6 +19,7 @@ import { checkedDispatchAttachments, FEEDBACK_LAG_FRESH_MS } from '../sending/ev
 import { campaignMessage } from './views.js';
 import { attachmentRows, sizeCheck, resolveHostedContentPolicy, withPreheader } from '../sending/mime.js';
 import { marketingFooter, screenedAtDispatch, type Footer } from '../sending/front-door.js';
+import { screenPolicyOverrides } from '../operator/overrides.js';
 
 export async function visibleEmailContent(runtime: Runtime,a: Actor,row: typeof emails.$inferSelect, untrustedContent: boolean) {
   // Sent campaign emails store a stub; queued ones have no body yet (html/text null, as before).
@@ -171,7 +172,7 @@ export async function readRun(runtime: Runtime, a: Actor, campaignId: string): P
 }
 /** How a campaign's copies are delivered, as each message of it is (resolveHostedContentPolicy). */
 const campaignRules = (runtime: Runtime, row: RunRow) => resolveHostedContentPolicy(runtime.config, { shared: row.account?.kind === 'shared', poolTier: row.account?.poolTier,
-  legacyNames: row.account?.legacyNames, from: row.review.draft.from, probation: row.account?.probation != null, simulated: isSimulatedSes(runtime), kind: 'marketing' }).rules;
+  legacyNames: row.account?.legacyNames, from: row.review.draft.from, probation: row.account?.probation != null, simulated: isSimulatedSes(runtime), kind: 'marketing' }, screenPolicyOverrides(runtime, row.workspaceId, 'campaign')).rules;
 /** The review's screening state, when it is for the review's content. */
 export const currentScreen = (row: RunRow) => row.review.screen?.contentHash === row.review.hash ? row.review.screen : null;
 export const staleReview = () => new ApiError(409,'SENDER_BINDING_CHANGED','The reviewed sending binding is no longer ready.');
@@ -206,8 +207,8 @@ export type CopyVerdict = (ScreenResult & { key: string }) | { refused: ApiError
  * unsubscribe link set back to the placeholder (screenedAs). Each distinct copy is screened as a single message is
  * (src/screening/classifier.ts screenInput), once: a verdict is durable per campaign and key (sending_campaign_screens), copies with
  * the same key share it, a relaunch of the same campaign reuses it, and an interrupted screen resumes at its next
- * request. Every request is charged to the review's budget before it is made, whether or not it succeeds, so a retry
- * asks only for what is left. Returns, per copy, its verdict, the refusal of a copy over the campaign limit, or null when
+ * request. Every request reserves budget on the review before it is made and refunds it on CONTENT_SCREEN_UNAVAILABLE,
+ * so an upstream outage cannot permanently exhaust a clean campaign's budget. Returns, per copy, its verdict, the refusal of a copy over the campaign limit, or null when
  * the deadline came first.
  */
 export async function campaignVerdicts(runtime: Runtime, ref: CampaignScreenRef, copies: EmailSnapshot[], deadline: number): Promise<CopyVerdict[]> {
@@ -241,13 +242,17 @@ export async function campaignVerdicts(runtime: Runtime, ref: CampaignScreenRef,
       WHERE workspace_id=${ref.workspaceId} AND id=${ref.reviewId} AND screen_charged<screen_budget`);
     if (!charged.rowCount) throw new ApiError(422, 'CONTENT_SCREEN_BUDGET_EXCEEDED', 'This campaign has used the classifier requests its audience allows; its unscreened copies are not sent.');
   };
+  const refund = async () => {
+    await runtime.db.execute(sql`UPDATE sending_campaign_reviews SET screen_charged=greatest(0, screen_charged-1)
+      WHERE workspace_id=${ref.workspaceId} AND id=${ref.reviewId} AND screen_charged>0`);
+  };
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(4, work.length) }, async () => {
     while (next < work.length && Date.now() < deadline) {
       const key = work[next++]!, input = inputs.get(key)!;
       let row = rows.get(key)!;
       while (!row.judged) {
-        const result = await screen.screenWindow(runtime, input, row.windows, call, key, charge);
+        const result = await screen.screenWindow(runtime, input, row.windows, call, key, charge, deadline, refund);
         const winner = row.threshold === null || row.model === null ? result : screen.decisiveVerdict({ spam: row.spam, model: row.model, threshold: row.threshold }, result);
         const [moved] = (await runtime.db.execute<Row>(sql`UPDATE sending_campaign_screens SET windows=windows+1,spam=${winner.spam},model=${winner.model},threshold=${winner.threshold},
           judged_at=CASE WHEN windows+1>=requests THEN clock_timestamp() END

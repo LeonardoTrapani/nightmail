@@ -391,6 +391,9 @@ function afterwards(env: Env, ctx: ExecutionContext | undefined, work: (runtime:
 async function flushDueCounters(env: Env, ctx: ExecutionContext | undefined) {
   try { const { countersDue, flushCounters } = await import('./operator/health/counters.js'); if (countersDue()) afterwards(env, ctx, runtime => flushCounters(runtime.db)); } catch { /* Counted again with the next batch. */ }
 }
+async function refreshDueOverrides(env: Env, ctx: ExecutionContext | undefined) {
+  try { const { isRuntimeOverridesStale, loadRuntimeOverrides } = await import('./operator/overrides.js'); if (isRuntimeOverridesStale(env.HYPERDRIVE)) afterwards(env, ctx, runtime => loadRuntimeOverrides(runtime)); } catch { /* Fail-closed; next request retries. */ }
+}
 /**
  * The support platform's service-binding entrypoint (api/README.md "Support integration"): the bane-support Worker in
  * the same account binds `{ service: "bane-production" | "bane-dev", entrypoint: "SupportPlatform" }` and calls these
@@ -545,7 +548,10 @@ export default {
       const runtimeMs = performance.now() - runtimeStarted;
       // What this isolate counted (app.ts logRequest), written after the response, at most every 20 seconds. Without a
       // context (a handler called directly) nothing is written, and nothing here can throw into the request.
-      if (runtimeDepsPromise && typeof ctx?.waitUntil === 'function') ctx.waitUntil(flushDueCounters(env, ctx));
+      if (runtimeDepsPromise && typeof ctx?.waitUntil === 'function') {
+        ctx.waitUntil(flushDueCounters(env, ctx));
+        if ('MULTI_TENANT' in env && env.MULTI_TENANT === 'true' && env.HYPERDRIVE) ctx.waitUntil(refreshDueOverrides(env, ctx));
+      }
       // The campaign room's accepted upgrade goes back as it is: a copy would drop its socket.
       if (response.webSocket) return response;
       return workerResponse(response, admissionMs, runtimeMs, !!origin, feedbackIngress);

@@ -325,7 +325,8 @@ async function mailboxRequests(runtime: Runtime, db: DbExecutor, message: Outgoi
 const sentLifecycle = (current: MailboxRow) => current.kind==='inbox'?(current.expiresAt?'ephemeral' as const:'kept' as const):current.retentionMode==='forever'&&permanentMailbox(current)?'kept' as const:'default' as const;
 /** Whether a mailbox send is screened at accept (queueMailboxEmail's own test), so is worth a prescreen. */
 export async function screensMailboxSend(runtime: Runtime, screen?: boolean) {
-  const { mayScreenAtAccept } = await wrapModuleLoad(() => import('../sending/front-door.js'));
+  const [{ mayScreenAtAccept }, { loadRuntimeOverrides }, { isSimulatedSes }] = await wrapModuleLoad(() => Promise.all([import('../sending/front-door.js'), import('../operator/overrides.js'), import('../core/ses.js')]));
+  if (!isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime);
   return mayScreenAtAccept(runtime, [{ kind: 'transactional', screen: !!screen }]);
 }
 /**

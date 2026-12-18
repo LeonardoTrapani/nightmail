@@ -23,6 +23,7 @@ import { dispatchWakeKey } from '../src/sending/dispatcher.js';
 import { measureScreen } from '../src/screening/classifier.js';
 import { SingleSendInput, normalizeSender } from '../src/sending/schemas.js';
 import { RISKS, peekHygieneLists, forgetHygieneLists } from '../src/audience/hygiene/lists.js';
+import { seedRuntimeOverrides } from '../src/operator/overrides.js';
 import { isBuiltinHost } from '../src/domains/builtin-domain.js';
 import { screenSnapshot } from '../src/screening/classifier.js';
 import { externalMcpGrant } from '../src/auth/oidc-resource.js';
@@ -226,6 +227,7 @@ const apps = new Map<Config, ReturnType<typeof createApp>>();
 async function send(config: Config, scenario: Scenario, body: string, key: string | null, answer: typeof answering): Promise<Run> {
   const statements: Statement[] = [], db = fakeDb(config, scenario, statements);
   const runtime = { config, db, storage: {} } as unknown as Runtime;
+  seedRuntimeOverrides(runtime, []);
   // As src/server.ts sets it on Node: a transactional send wakes the dispatcher's priority partition.
   runtime.dispatch = async (region, account, _count, _kind, priority) => { if (priority) await runtime.db.execute(sql`SELECT pg_notify('bane_priority', ${dispatchWakeKey(region, account)})`); };
   let app = apps.get(config);

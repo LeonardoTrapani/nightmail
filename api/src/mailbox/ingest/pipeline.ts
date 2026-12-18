@@ -589,6 +589,10 @@ const SCREEN_INGEST_MS = 2000;
 async function contentScreened(runtime:Runtime,workspaceId:string,receipt:IngestInput,notification:ReceivedNotification,verdicts:Verdicts,sesMessageId:string,sourceKey:string,notAfter:Date|undefined,pool:ReturnType<typeof s3Pool>){
   const settings=runtime.config.screen;
   if(!settings || !runtime.config.hostedScreen || verdicts.spam!=='PASS' || verdicts.virus!=='PASS')return false;
+  const { loadRuntimeOverrides, screenPolicyOverrides } = await import('../../operator/overrides.js');
+  await loadRuntimeOverrides(runtime);
+  const classifierMode = screenPolicyOverrides(runtime, workspaceId, 'inbound').classifierMode ?? 'enforce';
+  if (classifierMode === 'bypass_hosted' || classifierMode === 'bypass_all') return false;
   const ownMx=mxIdPattern.test(sesMessageId);
   try {
     const {GetObjectCommand}=await loadIngestS3();
@@ -602,7 +606,7 @@ async function contentScreened(runtime:Runtime,workspaceId:string,receipt:Ingest
     if(!result || result.spam<result.threshold)return false;
     const scored={workspaceId,ownMx,score:result.spam,threshold:result.threshold};
     // Flag mode screens without acting, as it does for sends that don't require it.
-    if(settings.mode!=='reject'){log('info',{code:'INBOUND_SCREEN_FLAGGED',...scored});return false;}
+    if(settings.mode!=='reject' || classifierMode==='flag'){log('info',{code:'INBOUND_SCREEN_FLAGGED',...scored});return false;}
     if(receipt.relay && await (await import('../relay/replies.js')).relayExempt(runtime,workspaceId,await headerBlock(raw),{envelopeFrom:notification.mail?.source?.toLowerCase()??null,sesFrom:notification.mail?.commonHeaders?.from,verdicts,amazon:!ownMx})){
       log('info',{code:'RELAY_REPLY_SCREEN_LIFTED',...scored});return false;
     }

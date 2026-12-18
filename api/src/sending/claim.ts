@@ -7,7 +7,8 @@ import { log } from '../log.js';
 import type { Runtime, DbExecutor } from '../core/types.js';
 import { type EmailSnapshot, type CampaignDraft, type ReviewedRecipient, attachments, type EmailStatus } from '../db/sending.js';
 import { checkedDispatchAttachments, originAllowed, approvedOriginUser, statusForEvent, rank, publicEventType, queueSimulatedFeedback } from './events.js';
-import { resolveHostedContentPolicy, sharedFormatRefusal, verifiedAttachment, sizeCheck, inlineMessage } from './mime.js';
+import { resolveHostedContentPolicy, sharedFormatRefusal, isAuditedSkipVerdict, hasUsableScreenVerdict, screenSourceOf, verifiedAttachment, sizeCheck, inlineMessage } from './mime.js';
+import { loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
 import { materializeCampaignEmail } from '../campaigns/materialize.js';
 import { recipientIneligibleReasonSql } from './front-door.js';
 import { type TenantState, pauseCampaign, terminalColumns, terminalEvents, finishCampaigns, reopenQueuedCampaigns, operationWebhookFanoutCtes, simulatedFeedbackCtes } from '../core/states.js';
@@ -238,10 +239,11 @@ export async function prepareMail(leased: Leased & { owner: Owner }, loadAttachm
   const { runtime, a } = leased.owner;
   let mail = leased.mail;
   if (mail.simulated && !isSimulatedSes(runtime)) throw new ApiError(409, 'SES_MODE_CHANGED', 'This message was queued for simulated delivery. Submit it again to send through SES.');
+  if (!isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime);
   const policy = resolveHostedContentPolicy(runtime.config, {
     shared: !!leased.owner.tenantName, poolTier: leased.owner.poolTier, legacyNames: leased.owner.legacyNames,
     from: mail.from, probation: !!leased.owner.probation, simulated: isSimulatedSes(runtime), kind: mail.snapshot.kind, screen: mail.snapshot.screen,
-  });
+  }, screenPolicyOverrides(runtime, mail.workspaceId, mail.campaignId ? 'campaign' : screenSourceOf(mail.actorKeyId, mail.snapshot)));
   // Mail queued before screen-at-accept (migration 459), or by an older isolate during the rollout, has no verdict. It never
   // goes out unscreened: it leaves the mail room's queue (screened = false) for the screen sweep.
   if (policy.screened) {
@@ -254,15 +256,15 @@ export async function prepareMail(leased: Leased & { owner: Owner }, loadAttachm
       const judged = verified?.probation === probation && template?.threshold !== undefined && template.spam < template.threshold &&
         progress && progress.contentHash === review?.reviewHash && mail.reviewOrdinal !== null &&
         mail.reviewOrdinal > verified.after && mail.reviewOrdinal <= progress.screenedThrough;
-      if (!judged && !(verdict?.status === 'passed' && verdict.campaignCopy && (verdict.rules === 'probation') === probation)) throw new HeldForScreen();
-    } else if (verdict?.status !== 'passed' && verdict?.status !== 'platform') throw new HeldForScreen();
+      if (!judged && !isAuditedSkipVerdict(verdict) && !(verdict?.status === 'passed' && verdict.campaignCopy && (verdict.rules === 'probation') === probation)) throw new HeldForScreen();
+    } else if (!hasUsableScreenVerdict(verdict)) throw new HeldForScreen();
   }
   let rows: AttachmentRow[] | undefined;
   let unsubscribe: Prepared['unsubscribe'];
   let stored: Prepared['stored'];
   if (mail.snapshot.deferredCampaign) {
     const materialized = await materializeCampaignEmail(runtime, a, mail, leased.review, await loadAttachments(mail));
-    stored = mail.snapshot.screenVerdict?.campaignCopy ? { ...materialized.stored, screenVerdict: mail.snapshot.screenVerdict } : materialized.stored;
+    stored = mail.snapshot.screenVerdict?.campaignCopy || isAuditedSkipVerdict(mail.snapshot.screenVerdict) ? { ...materialized.stored, screenVerdict: mail.snapshot.screenVerdict } : materialized.stored;
     mail = materialized.mail; rows = materialized.rows; unsubscribe = materialized.unsubscribe;
   }
   let s = mail.snapshot;

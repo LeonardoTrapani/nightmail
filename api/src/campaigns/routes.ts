@@ -25,7 +25,9 @@ import { CampaignCreate, Campaign, keyed, draftRegion, draftSender, draftAudienc
 import { statsDue, storedStats, queueCampaignsStats, listedStats, queueCampaignStats, campaignStats } from './stats.js';
 import { assertBlockContent, linkBudgetLoader, sendEstimates, campaignUrl, CAMPAIGN_PROGRESS_CACHE_SECONDS, CAMPAIGN_PROGRESS_SCOPE, campaignSummaryColumns, campaignViews, CAMPAIGN_PROGRESS_NOTE, agentVisit, campaignWithFooter, previewParts, savedCampaignAudience, editable, displayAudience, reviewPart, campaignAdvisory, campaignStateColumns, campaignTimes, campaignMessage, admitCampaignTest } from './views.js';
 import { linkAttachments, attachmentRows, bytesDigest } from '../sending/mime.js';
-import { draftTopic, requiredNoticesAllowed, claimedSend, sendCall, footerParts, type Outgoing, mayScreenAtAccept, prepareFrontDoor } from '../sending/front-door.js';
+import { draftTopic, requiredNoticesAllowed, claimedSend, sendCall, footerParts, type Outgoing, mayRunAcceptPolicy, prepareFrontDoor } from '../sending/front-door.js';
+import { isSimulatedSes } from '../core/ses.js';
+import { loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
 import { campaignThrough, unknownSenderField } from '../senders/gate.js';
 import { campaignRef, launch, cancelCampaignWork, reserveCampaign, hostedAutoPauseRequired } from './launch.js';
 
@@ -233,7 +235,8 @@ export function registerCampaigns(app: App) {
       const snapshot = { ...message, testCampaignId: campaignId, ...origin ? { linkOrigin: origin } : {} };
       footerParts(snapshot, unsubscribePlaceholder(origin ?? c.env.config.publicUrl), footer);
       const out: Outgoing[] = [{ snapshot, recipients: hostedCost(input.to), marketing: false }];
-      if (mayScreenAtAccept(c.env, out)) await prepareFrontDoor(c.env, a, out, false);
+      if (!isSimulatedSes(c.env)) await loadRuntimeOverrides(c.env);
+      if (mayRunAcceptPolicy(c.env, out, screenPolicyOverrides(c.env, a.workspaceId, 'api'))) await prepareFrontDoor(c.env, a, out, false);
       return { out, campaign: { id: campaignId, revision: row.revision } };
     }, { batch: false, replayed: (db, receipt) => campaignReplay(a, campaignId)(db, receipt) });
     return c.json(Receipt.parse(result), 202);
