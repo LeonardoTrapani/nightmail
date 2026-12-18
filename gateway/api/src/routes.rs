@@ -26,11 +26,13 @@ use crate::guard::{Admission, Failures, Verdict, counts_failures};
 use crate::health::Counters;
 use crate::log::{self, RequestLine};
 use crate::proxy::{Proxy, admission_peer, forward, read_whole};
+use crate::reads;
 use crate::respond::{Failure, RequestId, add_timing, respond};
 use crate::send::{self, Batch, Send, Submission};
 use crate::server::Peer;
 use crate::{clock, config};
 
+#[derive(Clone, Copy)]
 pub struct Route {
     pub operation_id: &'static str,
     pub method: &'static str,
@@ -65,15 +67,15 @@ pub const OWNED: [Route; 3] = [GET_EMAIL, SEND_EMAIL, SEND_EMAIL_BATCH];
 const BODY_DEADLINE: Duration = Duration::from_secs(10);
 
 /// How an owned route's answers are written, counted and timed.
-struct Answering {
+pub(crate) struct Answering {
     /// The request line's route template, and the method.
-    route: &'static str,
-    method: &'static str,
+    pub(crate) route: &'static str,
+    pub(crate) method: &'static str,
     /// The health counters' route key.
-    health: &'static str,
-    success: StatusCode,
+    pub(crate) health: &'static str,
+    pub(crate) success: StatusCode,
     /// The Server-Timing entry the statement is timed under.
-    timing: &'static str,
+    pub(crate) timing: &'static str,
 }
 
 const GET_EMAIL_ANSWERS: Answering = Answering {
@@ -261,9 +263,69 @@ async fn guarded(
     {
         return send_email(proxy, owned, peer, started, guard, head, request).await;
     }
-    let Some(target) = get_email_target(&request) else {
-        return pass_through(proxy, owned, peer, &guard, request).await;
-    };
+    if let Some(target) = get_email_target(&request) {
+        let reads_only = proxy.reads_only();
+        return spawn_read(
+            proxy,
+            owned,
+            peer,
+            started,
+            &guard,
+            &GET_EMAIL_ANSWERS,
+            request,
+            move |owned| async move {
+                emails::get_email(
+                    &owned.db,
+                    &owned.settings,
+                    &target.key_hash,
+                    &target.id,
+                    reads_only,
+                )
+                .await
+            },
+        )
+        .await;
+    }
+    // Dedicated read-slot mode (NIGHTMAIL_ORIGIN_MODE=reads) uses a restricted database role whose
+    // grants (api/scripts/grant-origin-reads.ts) currently cover only GET /v1/emails/{id} and
+    // GET /v1/emails (listEmails). The other 17 R1 reads stay gated to reverse-proxy mode until
+    // their column grants land and `Target::reads_slot_eligible` expands.
+    if let Some((target, key_hash)) = read_target(&request)
+        && (!proxy.reads_only() || target.reads_slot_eligible())
+    {
+        let answering = target.answering();
+        return spawn_read(
+            proxy,
+            owned,
+            peer,
+            started,
+            &guard,
+            answering,
+            request,
+            move |owned| async move {
+                reads::execute(&owned.db, &owned.settings, &key_hash, target).await
+            },
+        )
+        .await;
+    }
+    pass_through(proxy, owned, peer, &guard, request).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_read<F, Fut>(
+    proxy: &Proxy,
+    owned: &Arc<Owned>,
+    peer: SocketAddr,
+    started: Instant,
+    guard: &Guard,
+    answering: &'static Answering,
+    request: Request,
+    run: F,
+) -> Response
+where
+    F: FnOnce(Arc<Owned>) -> Fut + std::marker::Send + 'static,
+    Fut: Future<Output = emails::Read> + std::marker::Send + 'static,
+{
     let verdict = match guard.verdict(owned) {
         Ok(verdict) => verdict,
         Err(refused) => return *refused,
@@ -272,10 +334,8 @@ async fn guarded(
     // A task of its own: a client that goes away neither takes back the charge nor leaves its request unlogged.
     let answer = {
         let (owned, peer_hash) = (owned.clone(), guard.peer_hash.clone());
-        let reads_only = proxy.reads_only();
         async move {
-            let Target { id, key_hash } = target;
-            match emails::get_email(&owned.db, &owned.settings, &key_hash, &id, reads_only).await {
+            match run(owned.clone()).await {
                 emails::Read::Unowned => None,
                 emails::Read::Answered(outcome) => {
                     let unauthorized = matches!(&outcome.result, Err(failure) if failure.status == StatusCode::UNAUTHORIZED);
@@ -283,7 +343,7 @@ async fn guarded(
                         owned.failures.failed((owned.clock)(), &peer_hash);
                     }
                     Some(finish(
-                        &GET_EMAIL_ANSWERS,
+                        answering,
                         &request_id,
                         started,
                         Some(outcome),
@@ -295,14 +355,8 @@ async fn guarded(
     };
     match tokio::spawn(answer).await {
         Ok(Some(response)) => response,
-        Ok(None) => pass_through(proxy, owned, peer, &guard, request).await,
-        Err(_) => finish(
-            &GET_EMAIL_ANSWERS,
-            &request_id,
-            started,
-            None,
-            &owned.health,
-        ),
+        Ok(None) => pass_through(proxy, owned, peer, guard, request).await,
+        Err(_) => finish(answering, &request_id, started, None, &owned.health),
     }
 }
 
@@ -554,18 +608,30 @@ fn get_email_target(request: &Request) -> Option<Target> {
     if !(1..=120).contains(&id.len()) || !id.bytes().all(plain) {
         return None;
     }
-    let bodiless = request
-        .headers()
-        .get_all(CONTENT_LENGTH)
-        .iter()
-        .all(|length| length == "0");
-    if !bodiless {
+    if !bodiless(request) {
         return None;
     }
     Some(Target {
         id: id.to_owned(),
         key_hash: credential(request)?,
     })
+}
+
+fn bodiless(request: &Request) -> bool {
+    request
+        .headers()
+        .get_all(CONTENT_LENGTH)
+        .iter()
+        .all(|length| length == "0")
+}
+
+fn read_target(request: &Request) -> Option<(reads::Target, String)> {
+    if request.method() != Method::GET || !bodiless(request) {
+        return None;
+    }
+    let uri = request.uri();
+    let target = reads::match_route(uri.path(), uri.query())?;
+    Some((target, credential(request)?))
 }
 
 /// The one value of a header sent once.
@@ -724,17 +790,33 @@ fn operations(openapi: &Value) -> Vec<(&str, String, &str)> {
 
 /// gateway/api/PARITY.md.
 pub fn ledger(openapi: &Value) -> String {
-    let mut text = String::from(LEDGER_HEAD);
-    for (path, method, id) in operations(openapi) {
-        let owned = OWNED
-            .iter()
-            .find(|route| (route.path, route.method, route.operation_id) == (path, &method, id));
-        let owner = owned.map_or("typescript".to_owned(), |route| {
-            format!("rust: {}", route.shape)
+    let ops = operations(openapi);
+    let mut owned_count = 0usize;
+    let mut read_count = 0usize;
+    let mut rows = String::new();
+    for (path, method, id) in &ops {
+        let owned = OWNED.iter().chain(&reads::ROUTES).find(|route| {
+            (route.path, route.method, route.operation_id) == (*path, method.as_str(), *id)
         });
-        text.push_str(&format!("| {id} | {method} | {path} | {owner} |\n"));
+        let owner = match owned {
+            Some(route) => {
+                owned_count += 1;
+                if route.method == "GET" {
+                    read_count += 1;
+                }
+                format!("rust: {}", route.shape)
+            }
+            None => "typescript".to_owned(),
+        };
+        rows.push_str(&format!("| {id} | {method} | {path} | {owner} |\n"));
     }
-    text
+    let send_count = owned_count - read_count;
+    let ts_count = ops.len() - owned_count;
+    let total = ops.len();
+    format!(
+        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1 reads, of which 2 — `getEmail` and `listEmails` — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
+        reads::ROUTES.len(),
+    )
 }
 
 const LEDGER_HEAD: &str = "\
@@ -784,15 +866,15 @@ self-hosted simulated mode only:
 - The pass-throughs after a database call: a key an approval (an MCP grant) made, or one made for a child sender. On
   the send routes the one statement charges, claims and writes nothing for such a key, and the request then passes
   through with the body already read; on getEmail a key made for a child sender is neither charged nor read for, and the
-  request passes through. Never on an error, a timeout or a lost connection, which are answered here.
+  request passes through; on the 18 R1 read routes (`reads/`) both approval-backed and child-sender keys are left
+  uncharged, untouched and unread and pass through (or answer 204 `x-nightmail-origin-unowned: 1` in `reads` mode).
+  Never on an error, a timeout or a lost connection, which are answered here.
 - `server-timing` is `admit-db` alone, where the general path has `budget-db, admit-db`: one statement does both.
 - `warnings` come from the typo and role rules and the built-in 60-domain disposable list, which is what a TypeScript
   process answers before it has loaded the large hygiene lists.
 - The statement's lock waits end after 5 seconds with 503 DATABASE_UNAVAILABLE, where TypeScript waits for as long as
   the lock is held.
 
-| Operation | Method | Path | Owner |
-| --- | --- | --- | --- |
 ";
 
 #[cfg(test)]
@@ -1092,7 +1174,7 @@ pub(crate) mod tests {
     fn owned_routes_are_the_contracts() {
         let openapi = openapi();
         let operations = operations(&openapi);
-        for route in OWNED {
+        for route in OWNED.iter().chain(&reads::ROUTES) {
             let found: Vec<_> = operations
                 .iter()
                 .filter(|(_, _, id)| *id == route.operation_id)
@@ -1740,6 +1822,27 @@ pub(crate) mod tests {
             assert_eq!(values(head, "cache-control"), ["no-store"]);
             assert_eq!(values(head, "content-length"), [body.len().to_string()]);
             assert!(body.contains("\"code\":\"ORIGIN_REFUSED\""), "{body}");
+        }
+        let ok_list = format!(
+            "GET /v1/emails?limit=10 HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nx-nightmail-origin-token: {token}\r\nx-nightmail-client-ip: 198.51.100.1\r\nx-nightmail-origin-live: true\r\n\r\n"
+        );
+        let answer = exchange(address, &ok_list).await;
+        let (head, _) = answer.split_once("\r\n\r\n").unwrap();
+        assert_eq!(&head[9..12], "204", "{head}");
+        assert_eq!(values(head, "x-nightmail-origin-unowned"), ["1"]);
+        for blocked in [
+            "/v1/emails?region=us-east-1",
+            "/v1/emails?limit=0",
+            "/v1/contacts",
+            "/v1/settings/workspace",
+        ] {
+            let req = format!(
+                "GET {blocked} HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nx-nightmail-origin-token: {token}\r\nx-nightmail-client-ip: 198.51.100.1\r\nx-nightmail-origin-live: true\r\n\r\n"
+            );
+            let answer = exchange(address, &req).await;
+            let (head, _) = answer.split_once("\r\n\r\n").unwrap();
+            assert_eq!(&head[9..12], "403", "{blocked}: {head}");
+            assert!(values(head, "x-request-id").is_empty(), "{blocked}: {head}");
         }
     }
 }

@@ -5,7 +5,10 @@ use sha2::{Digest, Sha256};
 
 use crate::clock;
 use crate::emails::Found;
-use crate::respond::{Details, Failure, SEND_EMAIL_ON, SENT_MAIL_READ};
+use crate::respond::{
+    CONFIGURATION_WRITE, CONFIGURATION_WRITE_ADMIN, CONFIGURATION_WRITE_WORKSPACE, Details,
+    Failure, Required, SEND_EMAIL_ON, SENT_MAIL_READ,
+};
 
 /// The key in an Authorization header, exactly as sent: `^Bearer (.+)$` and API_KEY of api/src/auth/keys.ts. Anything else
 /// is not this server's to answer.
@@ -141,18 +144,86 @@ pub fn approval_ended() -> Failure {
     Failure::unauthorized("The originating management approval is no longer active.")
 }
 
+const FULL_ACCESS_KEY: &str = "create one in the dashboard under API keys → Create key → Full access, or with a full-access key via POST /v1/api-keys";
+
+fn permission_label(permission: &str) -> &'static str {
+    match permission {
+        "sentMail" => "Sent mail",
+        "audience" => "Audience & content",
+        "configuration" => "Configuration",
+        "sendEmail" => "Send email",
+        "receivedMail" => "Received mail",
+        "inboxes" => "Inboxes",
+        "receivingRules" => "Receiving rules",
+        _ => "Configuration",
+    }
+}
+
 /// Refuses a key that may not read sent mail (api/src/core/access.ts missingPermission).
 pub fn may_read(key: &KeyRow) -> Result<(), Failure> {
+    require_read(key, &SENT_MAIL_READ)
+}
+
+/// Refuses a key that lacks `read` (or `manage`) for `required` (api/src/core/access.ts actor + missingPermission).
+pub fn require_read(key: &KeyRow, required: &'static Required) -> Result<(), Failure> {
     if key.manages() || key.may("read") {
         return Ok(());
     }
+    let label = permission_label(required.permission);
     let message = format!(
-        "{} Add Read to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: create one in the dashboard under API keys → Create key → Full access, or with a full-access key via POST /v1/api-keys. Needs Sent mail: read.",
+        "{} Add Read to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: {FULL_ACCESS_KEY}. Needs {label}: read.",
         limits(key)
     );
     let mut failure = Failure::new(StatusCode::FORBIDDEN, "PERMISSION_DENIED", message);
-    failure.required = Some(&SENT_MAIL_READ);
+    failure.required = Some(required);
     Err(failure)
+}
+
+/// Refuses a sender-domain-restricted key on a workspace-wide route (api/src/app.ts unrestrictedRoute middleware).
+/// Call BEFORE `require_read`, matching the middleware ordering in api/src/app.ts:465-469.
+pub fn require_unrestricted(
+    key: &KeyRow,
+    area: &str,
+    required: &'static Required,
+) -> Result<(), Failure> {
+    if key.domains.is_empty() {
+        return Ok(());
+    }
+    let label = permission_label(required.permission);
+    let message = format!(
+        "{} {area} a full-access key: {FULL_ACCESS_KEY}. Needs {label}: {} on the whole workspace.",
+        limits(key),
+        required.level
+    );
+    let mut failure = Failure::new(StatusCode::FORBIDDEN, "UNRESTRICTED_KEY_REQUIRED", message);
+    failure.required = Some(required);
+    Err(failure)
+}
+
+/// Refuses an API key that cannot administer keys or agent tokens (api/src/core/access.ts keyAdminRefusal + manageKeys).
+pub fn require_key_admin(key: &KeyRow) -> Result<(), Failure> {
+    if !key.manages() || !key.domains.is_empty() {
+        let sentence = limits(key);
+        let base = sentence.strip_suffix('.').unwrap_or(&sentence);
+        let (required, where_clause) = if key.manages() {
+            (&CONFIGURATION_WRITE_WORKSPACE, " on the whole workspace")
+        } else {
+            (&CONFIGURATION_WRITE, "")
+        };
+        let message = format!(
+            "{base}, so it can't create, list or revoke API keys. Create keys in the dashboard under API keys → Create key, or with a full-access key via POST /v1/api-keys. Needs Configuration: write{where_clause}."
+        );
+        let mut failure = Failure::new(StatusCode::FORBIDDEN, "PERMISSION_DENIED", message);
+        failure.required = Some(required);
+        return Err(failure);
+    }
+    if key.agent_setup {
+        let message = "A key an agent received at setup can't create, list or revoke API keys. An owner or admin does that in the dashboard (API keys). Needs Configuration: write.";
+        let mut failure = Failure::new(StatusCode::FORBIDDEN, "PERMISSION_DENIED", message);
+        failure.required = Some(&CONFIGURATION_WRITE_ADMIN);
+        return Err(failure);
+    }
+    Ok(())
 }
 
 /// Refuses a key that may not send (api/src/core/access.ts actor(c, 'send') and missingPermission): an ApiError of
@@ -162,7 +233,7 @@ pub fn may_send(key: &KeyRow) -> Result<(), Failure> {
         return Ok(());
     }
     let message = format!(
-        "{} Add Send to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: create one in the dashboard under API keys → Create key → Full access, or with a full-access key via POST /v1/api-keys. Needs Send email.",
+        "{} Add Send to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: {FULL_ACCESS_KEY}. Needs Send email.",
         limits(key)
     );
     let mut failure = Failure::known(StatusCode::FORBIDDEN, "PERMISSION_DENIED", message);
@@ -170,7 +241,7 @@ pub fn may_send(key: &KeyRow) -> Result<(), Failure> {
     Err(failure)
 }
 
-/// api/src/core/errors.ts credentialLimits, for a key without manage that lacks read or send (so never both).
+/// api/src/core/errors.ts credentialLimits, for an API key.
 fn limits(key: &KeyRow) -> String {
     let domains = match key.domains.as_slice() {
         [] => String::new(),
@@ -178,11 +249,19 @@ fn limits(key: &KeyRow) -> String {
         [one, two] => format!("{one} and {two}"),
         [one, two, more @ ..] => format!("{one}, {two} and {} more", more.len()),
     };
-    match (key.may("send"), domains.is_empty()) {
-        (true, true) => "This key can only send.".to_owned(),
-        (true, false) => format!("This key can only send from {domains}."),
-        (false, true) => "This key can only read.".to_owned(),
-        (false, false) => format!("This key can only read mail sent from {domains}."),
+    let plural = if key.domains.len() > 1 { "s" } else { "" };
+    if key.manages() {
+        return format!("This key is limited to the sender domain{plural} {domains}.");
+    }
+    match (key.may("send"), key.may("read"), domains.is_empty()) {
+        (true, true, true) => "This key can only send and read what was sent.".to_owned(),
+        (true, true, false) => {
+            format!("This key can only send from {domains} and read what was sent from there.")
+        }
+        (true, false, true) => "This key can only send.".to_owned(),
+        (true, false, false) => format!("This key can only send from {domains}."),
+        (false, _, true) => "This key can only read.".to_owned(),
+        (false, _, false) => format!("This key can only read mail sent from {domains}."),
     }
 }
 

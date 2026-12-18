@@ -5,7 +5,7 @@
 //! and its general path answers in one way (pr3-send-contract.md section 1). Anything else, including anything the
 //! schema refuses, passes through to TypeScript untouched, so a refusal is always TypeScript's own.
 
-mod hygiene;
+pub(crate) mod hygiene;
 mod json;
 
 use json::Json;

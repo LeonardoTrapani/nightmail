@@ -13,6 +13,7 @@ mod log;
 mod origin;
 mod proxy;
 mod readiness;
+mod reads;
 mod respond;
 mod routes;
 mod send;

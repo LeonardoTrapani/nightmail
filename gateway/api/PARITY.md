@@ -44,19 +44,23 @@ self-hosted simulated mode only:
 - The pass-throughs after a database call: a key an approval (an MCP grant) made, or one made for a child sender. On
   the send routes the one statement charges, claims and writes nothing for such a key, and the request then passes
   through with the body already read; on getEmail a key made for a child sender is neither charged nor read for, and the
-  request passes through. Never on an error, a timeout or a lost connection, which are answered here.
+  request passes through; on the 18 R1 read routes (`reads/`) both approval-backed and child-sender keys are left
+  uncharged, untouched and unread and pass through (or answer 204 `x-nightmail-origin-unowned: 1` in `reads` mode).
+  Never on an error, a timeout or a lost connection, which are answered here.
 - `server-timing` is `admit-db` alone, where the general path has `budget-db, admit-db`: one statement does both.
 - `warnings` come from the typo and role rules and the built-in 60-domain disposable list, which is what a TypeScript
   process answers before it has loaded the large hygiene lists.
 - The statement's lock waits end after 5 seconds with 503 DATABASE_UNAVAILABLE, where TypeScript waits for as long as
   the lock is held.
 
+Coverage: 21/258 public OpenAPI operations owned in Rust on their stated request shapes (19 GET reads: 1 existing `getEmail` + 18 R1 reads, of which 2 — `getEmail` and `listEmails` — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; 2 POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). 237/258 pass through to TypeScript.
+
 | Operation | Method | Path | Owner |
 | --- | --- | --- | --- |
 | unsubscribeByLink | GET | /unsubscribe/{token} | typescript |
 | unsubscribeOneClick | POST | /unsubscribe/{token} | typescript |
 | listActivity | GET | /v1/activity | typescript |
-| listAgentTokens | GET | /v1/agent-tokens | typescript |
+| listAgentTokens | GET | /v1/agent-tokens | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100 and includeInactive, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | createAgentToken | POST | /v1/agent-tokens | typescript |
 | revokeAgentToken | POST | /v1/agent-tokens/{id}/revoke | typescript |
 | startAgentDeviceAuthorization | POST | /v1/agent/device | typescript |
@@ -65,12 +69,12 @@ self-hosted simulated mode only:
 | listApiKeys | GET | /v1/api-keys | typescript |
 | createApiKey | POST | /v1/api-keys | typescript |
 | updateApiKey | PATCH | /v1/api-keys/{id} | typescript |
-| listApiKeyChanges | GET | /v1/api-keys/{id}/changes | typescript |
+| listApiKeyChanges | GET | /v1/api-keys/{id}/changes | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional valid audit cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | revokeApiKey | POST | /v1/api-keys/{id}/revoke | typescript |
 | listAppPasswords | GET | /v1/app-passwords | typescript |
 | uploadAttachment | POST | /v1/attachments | typescript |
 | deleteAttachment | DELETE | /v1/attachments/{id} | typescript |
-| getAttachment | GET | /v1/attachments/{id} | typescript |
+| getAttachment | GET | /v1/attachments/{id} | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | getAttachmentContent | GET | /v1/attachments/{id}/content | typescript |
 | applyAudiencePlan | POST | /v1/audience-query/apply | typescript |
 | planAudienceMutation | POST | /v1/audience-query/plan | typescript |
@@ -98,7 +102,7 @@ self-hosted simulated mode only:
 | resumeCampaign | POST | /v1/campaigns/{id}/resume | typescript |
 | scheduleCampaign | POST | /v1/campaigns/{id}/schedule | typescript |
 | sendCampaign | POST | /v1/campaigns/{id}/send | typescript |
-| getCampaignState | GET | /v1/campaigns/{id}/state | typescript |
+| getCampaignState | GET | /v1/campaigns/{id}/state | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | getCampaignStats | GET | /v1/campaigns/{id}/stats | typescript |
 | testCampaign | POST | /v1/campaigns/{id}/test | typescript |
 | unscheduleCampaign | POST | /v1/campaigns/{id}/unschedule | typescript |
@@ -106,12 +110,12 @@ self-hosted simulated mode only:
 | previewContactImport | POST | /v1/contact-imports | typescript |
 | getContactImport | GET | /v1/contact-imports/{id} | typescript |
 | commitContactImport | POST | /v1/contact-imports/{id}/commit | typescript |
-| listContacts | GET | /v1/contacts | typescript |
+| listContacts | GET | /v1/contacts | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100, consent, suppressed and risky=true (no search, email or listId), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | createContact | POST | /v1/contacts | typescript |
 | deleteContact | DELETE | /v1/contacts/{id} | typescript |
-| getContact | GET | /v1/contacts/{id} | typescript |
+| getContact | GET | /v1/contacts/{id} | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | updateContact | PATCH | /v1/contacts/{id} | typescript |
-| listContactConsentEvents | GET | /v1/contacts/{id}/consent | typescript |
+| listContactConsentEvents | GET | /v1/contacts/{id}/consent | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional canonical cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | updateContactConsent | POST | /v1/contacts/{id}/consent | typescript |
 | listDomains | GET | /v1/domains | typescript |
 | createDomain | POST | /v1/domains | typescript |
@@ -122,7 +126,7 @@ self-hosted simulated mode only:
 | configureDomainMailFrom | POST | /v1/domains/{id}/mail-from | typescript |
 | chooseReceivingHost | POST | /v1/domains/{id}/receiving-host | typescript |
 | verifyDomain | POST | /v1/domains/{id}/verify | typescript |
-| listEmails | GET | /v1/emails | typescript |
+| listEmails | GET | /v1/emails | rust: reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed; those pass through uncharged), optional canonical cursor/limit/campaignId/status/kind query params (no region, search, from, to, since, until, duplicate, empty or percent-encoded params), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | sendEmailBatch | POST | /v1/emails/batch | rust: only with NIGHTMAIL_RS_SENDS=self-hosted-simulated: the head sendEmail owns, and a body of exactly {"emails": [1 to 100 items]} whose every item is the single send sendEmail owns; admitted all or nothing by one statement (a body over 65,536 bytes passes through) |
 | checkEmail | POST | /v1/emails/check | typescript |
 | previewEmail | POST | /v1/emails/preview | typescript |
@@ -131,7 +135,7 @@ self-hosted simulated mode only:
 | cancelEmail | POST | /v1/emails/{id}/cancel | typescript |
 | getEmailContent | GET | /v1/emails/{id}/content | typescript |
 | getEmailDetail | GET | /v1/emails/{id}/detail | typescript |
-| listEmailEvents | GET | /v1/emails/{id}/events | typescript |
+| listEmailEvents | GET | /v1/emails/{id}/events | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional valid bound cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | rescheduleEmail | POST | /v1/emails/{id}/reschedule | typescript |
 | listEndpoints | GET | /v1/endpoints | typescript |
 | createEndpoint | POST | /v1/endpoints | typescript |
@@ -214,10 +218,10 @@ self-hosted simulated mode only:
 | copyInboxMessage | POST | /v1/inboxes/{id}/messages/{messageId}/copy | typescript |
 | moveInboxMessage | POST | /v1/inboxes/{id}/messages/{messageId}/move | typescript |
 | simulateInboxMessage | POST | /v1/inboxes/{id}/simulate | typescript |
-| listContactLists | GET | /v1/lists | typescript |
+| listContactLists | GET | /v1/lists | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100 and counts (no search), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | createContactList | POST | /v1/lists | typescript |
 | deleteContactList | DELETE | /v1/lists/{id} | typescript |
-| getContactList | GET | /v1/lists/{id} | typescript |
+| getContactList | GET | /v1/lists/{id} | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | updateContactList | PATCH | /v1/lists/{id} | typescript |
 | listListMembers | GET | /v1/lists/{id}/members | typescript |
 | addListMembers | POST | /v1/lists/{id}/members | typescript |
@@ -267,20 +271,20 @@ self-hosted simulated mode only:
 | testRules | POST | /v1/rules/test | typescript |
 | getRuleTypings | GET | /v1/rules/typings | typescript |
 | getRuleVersion | GET | /v1/rules/version | typescript |
-| listSegments | GET | /v1/segments | typescript |
+| listSegments | GET | /v1/segments | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor and limit 1..=100 (no search), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | createSegment | POST | /v1/segments | typescript |
 | deleteSegment | DELETE | /v1/segments/{id} | typescript |
-| getSegment | GET | /v1/segments/{id} | typescript |
+| getSegment | GET | /v1/segments/{id} | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | updateSegment | PATCH | /v1/segments/{id} | typescript |
 | previewSegment | POST | /v1/segments/{id}/preview | typescript |
 | getSenderScore | GET | /v1/sender-score | typescript |
 | getSesSettings | GET | /v1/settings/ses | typescript |
-| getWorkspaceSettings | GET | /v1/settings/workspace | typescript |
+| getWorkspaceSettings | GET | /v1/settings/workspace | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | updateWorkspaceSettings | PATCH | /v1/settings/workspace | typescript |
 | uploadTemplateAsset | POST | /v1/template-assets | typescript |
 | importTemplateImage | POST | /v1/template-assets/import | typescript |
 | deleteTemplateAsset | DELETE | /v1/template-assets/{id} | typescript |
-| getTemplateAsset | GET | /v1/template-assets/{id} | typescript |
+| getTemplateAsset | GET | /v1/template-assets/{id} | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | getTemplateAssetContent | GET | /v1/template-assets/{id}/content | typescript |
 | listCampaignTemplates | GET | /v1/templates | typescript |
 | createCampaignTemplate | POST | /v1/templates | typescript |
@@ -291,7 +295,7 @@ self-hosted simulated mode only:
 | previewCampaignTemplate | GET | /v1/templates/{id}/preview | typescript |
 | renderCampaignTemplatePreviewImage | GET | /v1/templates/{id}/preview-image | typescript |
 | publishCampaignTemplate | POST | /v1/templates/{id}/publish | typescript |
-| listTopics | GET | /v1/topics | typescript |
+| listTopics | GET | /v1/topics | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100, archived and counts=false (counts=true passes through), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | createTopic | POST | /v1/topics | typescript |
 | updateTopic | PATCH | /v1/topics/{id} | typescript |
 | getUsage | GET | /v1/usage | typescript |
@@ -300,8 +304,8 @@ self-hosted simulated mode only:
 | deleteWebhook | DELETE | /v1/webhooks/{id} | typescript |
 | getWebhook | GET | /v1/webhooks/{id} | typescript |
 | updateWebhook | PATCH | /v1/webhooks/{id} | typescript |
-| listWebhookDeliveries | GET | /v1/webhooks/{id}/deliveries | typescript |
-| getWebhookDelivery | GET | /v1/webhooks/{id}/deliveries/{deliveryId} | typescript |
+| listWebhookDeliveries | GET | /v1/webhooks/{id}/deliveries | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional valid bound cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
+| getWebhookDelivery | GET | /v1/webhooks/{id}/deliveries/{deliveryId} | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), IDs of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | retryWebhookDelivery | POST | /v1/webhooks/{id}/deliveries/{deliveryId}/retry | typescript |
 | rotateWebhookSecret | POST | /v1/webhooks/{id}/rotate-secret | typescript |
 | revealWebhookSecret | GET | /v1/webhooks/{id}/secret | typescript |

@@ -136,11 +136,12 @@ impl Origin {
             let allowed = if probe {
                 uri == "/readyz"
             } else {
-                email_detail(uri.path())
+                (email_detail(uri.path()) && uri.query().is_none())
+                    || crate::reads::is_reads_slot_target(uri.path(), uri.query())
             };
             if !allowed
                 || request.method() != Method::GET
-                || uri.query().is_some()
+                || uri.scheme().is_some()
                 || uri.authority().is_some()
                 || !request.body().is_end_stream()
             {

@@ -49,6 +49,18 @@ pub struct Statement {
     admits_send: bool,
 }
 
+impl Statement {
+    /// A non-send statement (bounded by READ_STATEMENT_DEADLINE).
+    pub const fn read(name: &'static str, params: &'static [Type], sql: &'static str) -> Self {
+        Self {
+            name,
+            sql,
+            params,
+            admits_send: false,
+        }
+    }
+}
+
 /// The one email of an ID that a key may see: api/src/sending/schemas.ts mailWhere over api/src/campaigns/views.ts emailColumns.
 macro_rules! visible_email {
     ($gate:literal, $workspace:literal, $id:literal, $permissions:literal, $domains:literal) => {
@@ -371,8 +383,8 @@ pub static JIT_SETTING: Statement = Statement {
 };
 
 /// Everything this server sends, for `--check-statements`.
-pub fn statements() -> [&'static Statement; 8] {
-    [
+pub fn statements() -> Vec<&'static Statement> {
+    let mut all = vec![
         &KEY_GET_EMAIL,
         &GRANT_GET_EMAIL,
         LazyLock::force(&SEND_KEY),
@@ -381,7 +393,9 @@ pub fn statements() -> [&'static Statement; 8] {
         &HEALTH_LIMITS,
         &HEALTH_MINUTES,
         &JIT_SETTING,
-    ]
+    ];
+    all.extend(crate::reads::statements());
+    all
 }
 
 /// What S1's one row says: the key, the decision (state.s) and the recipients the send can't go to.
@@ -570,7 +584,7 @@ impl Database {
 
     /// Unnamed: parse, bind and execute in one round trip, safe behind a transaction pooler. Prepared: prepared once on this
     /// connection with the declared types, then executed by name. Sent once, never again, whatever the outcome.
-    async fn query(
+    pub(crate) async fn query(
         &self,
         statement: &Statement,
         values: &[&(dyn ToSql + Sync)],
@@ -831,11 +845,11 @@ fn tls(roots: RootCertStore) -> Option<ClientConfig> {
     Some(config)
 }
 
-fn column<'a, T: FromSql<'a>>(row: &'a Row, name: &str) -> Result<T, Failure> {
+pub(crate) fn column<'a, T: FromSql<'a>>(row: &'a Row, name: &str) -> Result<T, Failure> {
     row.try_get(name).map_err(|_| Failure::internal())
 }
 
-fn list(row: &Row, name: &str) -> Result<Vec<String>, Failure> {
+pub(crate) fn list(row: &Row, name: &str) -> Result<Vec<String>, Failure> {
     let value: Value = column(row, name)?;
     let list = strings(&value).ok_or_else(Failure::internal)?;
     Ok(list.into_iter().map(str::to_owned).collect())
@@ -853,7 +867,7 @@ fn send_row(row: &Row) -> Result<SendRow, Failure> {
     })
 }
 
-fn key_columns(row: &Row, mail: Found) -> Result<KeyRow, Failure> {
+pub(crate) fn key_columns(row: &Row, mail: Found) -> Result<KeyRow, Failure> {
     Ok(KeyRow {
         workspace_id: column(row, "workspace_id")?,
         permissions: list(row, "permissions")?,
@@ -1500,7 +1514,7 @@ pub(crate) mod tests {
     async fn the_check_names_the_statement_that_failed() {
         let empty = || Reply::Rows(vec![], None);
         for (replies, expected) in [
-            ((0..8).map(|_| empty()).collect(), Ok(())),
+            ((0..statements().len()).map(|_| empty()).collect(), Ok(())),
             (
                 vec![Reply::Error("42P01", "x")],
                 Err("key_get_email 42P01".to_owned()),
@@ -1615,7 +1629,7 @@ pub(crate) mod tests {
         let empty = || Reply::Rows(vec![], None);
         let (issuer, roots) = authority("test CA");
         let (chain, key) = server("localhost", &issuer);
-        let replies = (0..8).map(|_| empty()).collect();
+        let replies = (0..statements().len()).map(|_| empty()).collect();
         let (address, mut seen) = stand_in_tls(replies, chain, key).await;
         let trusted = |address| {
             let connection = connection(&tls_url(address, ""), "unnamed");

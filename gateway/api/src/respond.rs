@@ -63,20 +63,82 @@ impl fmt::Display for RequestId {
 pub struct Required {
     pub permission: &'static str,
     pub level: &'static str,
+    pub scope: Option<&'static str>,
+    pub person: Option<&'static str>,
     pub header: &'static str,
 }
 
-/// Reading sent mail (getEmail).
+/// Reading sent mail (getEmail, listEmails, listEmailEvents, getAttachment).
 pub const SENT_MAIL_READ: Required = Required {
     permission: "sentMail",
     level: "read",
+    scope: None,
+    person: None,
     header: "sent_mail=read",
 };
 /// Sending (sendEmail).
 pub const SEND_EMAIL_ON: Required = Required {
     permission: "sendEmail",
     level: "on",
+    scope: None,
+    person: None,
     header: "send_email=on",
+};
+/// Reading audience, templates and campaigns.
+pub const AUDIENCE_READ: Required = Required {
+    permission: "audience",
+    level: "read",
+    scope: None,
+    person: None,
+    header: "audience=read",
+};
+/// Reading workspace-wide audience resources (unrestricted key required).
+pub const AUDIENCE_READ_WORKSPACE: Required = Required {
+    permission: "audience",
+    level: "read",
+    scope: Some("workspace"),
+    person: None,
+    header: "audience=read; scope=\"workspace\"",
+};
+/// Reading workspace configuration and sending webhook deliveries.
+pub const CONFIGURATION_READ: Required = Required {
+    permission: "configuration",
+    level: "read",
+    scope: None,
+    person: None,
+    header: "configuration=read",
+};
+/// Reading workspace-wide configuration or webhooks (unrestricted key required).
+pub const CONFIGURATION_READ_WORKSPACE: Required = Required {
+    permission: "configuration",
+    level: "read",
+    scope: Some("workspace"),
+    person: None,
+    header: "configuration=read; scope=\"workspace\"",
+};
+/// Administering API keys and agent tokens (manage permission required).
+pub const CONFIGURATION_WRITE: Required = Required {
+    permission: "configuration",
+    level: "write",
+    scope: None,
+    person: None,
+    header: "configuration=write",
+};
+/// Administering API keys and agent tokens (unrestricted manage key required).
+pub const CONFIGURATION_WRITE_WORKSPACE: Required = Required {
+    permission: "configuration",
+    level: "write",
+    scope: Some("workspace"),
+    person: None,
+    header: "configuration=write; scope=\"workspace\"",
+};
+/// Administering API keys and agent tokens (agent-setup keys are refused).
+pub const CONFIGURATION_WRITE_ADMIN: Required = Required {
+    permission: "configuration",
+    level: "write",
+    scope: None,
+    person: Some("admin"),
+    header: "configuration=write; person=admin",
 };
 
 /// One refusal or failure (api/src/core/errors.ts ApiError).
@@ -158,6 +220,8 @@ impl Failure {
                 required: self.required.map(|required| Needs {
                     permission: required.permission,
                     level: required.level,
+                    scope: required.scope,
+                    person: required.person,
                 }),
             },
         };
@@ -238,6 +302,10 @@ pub struct Recipient {
 struct Needs {
     permission: &'static str,
     level: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    person: Option<&'static str>,
 }
 
 /// A JSON answer with the headers every one carries.

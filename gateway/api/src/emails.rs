@@ -156,7 +156,7 @@ const STATUSES: [&str; 14] = [
 ];
 
 /// api/src/campaigns/views.ts emailView: nothing for a stored row outside the published schema.
-fn view(row: &MailRow, manages: bool, senders: bool) -> Option<String> {
+pub(crate) fn view(row: &MailRow, manages: bool, senders: bool) -> Option<String> {
     let scheduled = row.status == "scheduled";
     let status = if scheduled { "queued" } else { &row.status };
     let kind = row.kind.as_deref()?;
@@ -202,7 +202,7 @@ pub fn strings(value: &Value) -> Option<Vec<&str>> {
 
 /// api/src/core/errors.ts redactCapabilityText, whose pattern (api/src/core/capabilities.ts) is
 /// `u_[0-9a-f]{64}|fwd_[0-9a-f]{64}|con_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}|(?<=\blink=)[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{43}`.
-fn redact(subject: &str) -> String {
+pub(crate) fn redact(subject: &str) -> String {
     let mut clean = String::with_capacity(subject.len());
     let (mut kept, mut at) = (0, 0);
     // A match is ASCII from its first byte to its last, so it starts and ends between characters.
