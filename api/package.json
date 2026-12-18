@@ -9,6 +9,7 @@
     "migrate": "node --env-file-if-exists=.env --import tsx src/migrate.ts",
     "iam-policy:personal": "node scripts/create-iam-policy.mjs",
     "check": "tsc --noEmit && tsc --ignoreConfig --noEmit --strict --skipLibCheck --target ES2022 --module NodeNext --lib ES2023,DOM,DOM.Iterable --types node,@cloudflare/workers-types scripts/e2e.ts",
+    "lint:routes": "node --import tsx scripts/lint-api-routes.ts",
     "e2e": "node --import tsx scripts/e2e.ts",
     "test": "node --env-file-if-exists=.env --import tsx --test api.acceptance.test.ts",
     "tear:ci": "bash tear/run.sh",

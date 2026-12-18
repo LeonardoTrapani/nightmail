@@ -824,6 +824,17 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
   if (failed === before) console.log(`Dev-only settings: ${devOnlySettings.join(', ')} limited to top-level dev config (${stages.length} checked).`);
 }
 
+// 18. API route complexity and scalability (scripts/lint-api-routes.ts): semantic AST checks ratcheted against
+// scripts/api-route-budget.json (statement count, cyclomatic complexity, inline DB/ext calls in loops, fetch
+// timeouts, and unbounded Promise.all(.map) I/O). Fails on regressions; warns when a budget entry can be tightened.
+{
+  const { lintApiRoutes } = await import('./lint-api-routes.js');
+  const result = lintApiRoutes();
+  for (const w of result.warnings) warn('API routes', w.message, w.file);
+  for (const f of result.failures) fail('API routes', f.message, f.file, f.line);
+  if (!result.failures.length) console.log(`API routes: ${result.routes.length} routes across ${result.files} files checked in ${(result.ms / 1000).toFixed(2)}s (${result.baselined} baselined, ${result.warnings.length} tighten hint${result.warnings.length === 1 ? '' : 's'}).`);
+}
+
 if (failed) {
   console.log(`\n${failed} pre-merge check${failed === 1 ? '' : 's'} failed. docs/ci.md explains each one and how to fix it.`);
   process.exitCode = 1;
