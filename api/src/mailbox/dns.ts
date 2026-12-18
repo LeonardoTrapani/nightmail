@@ -35,6 +35,8 @@ export const inboundHost = (region: string) => `inbound-smtp.${region}.amazonaws
  */
 export const expectedMx = (domain: string, region: string, mxHost: string | null): MxReport['expected'] => ({ type: 'MX', name: domain, value: mxHost ?? inboundHost(region), priority: 10 });
 const provider = (host: string, mxHost: string | null) => host === mxHost ? productName : PROVIDERS.find(([pattern]) => pattern.test(host))?.[1] ?? null;
+/** Whether a report found exactly one MX record, `host`: a domain moving off Amazon SES (checkMx transitionMxHost) now points at our own MX hostname alone. */
+export const onlyMatchesHost = (report: MxReport, host: string) => report.state === 'active' && report.records.length === 1 && report.records[0]!.host === host;
 /** Who a report's expected record names: Amazon SES, or the product (productName) for our own MX hostname. */
 export const expectedProvider = (report: Pick<MxReport, 'expected'>) => PROVIDERS.find(([pattern]) => pattern.test(report.expected.value))?.[1] ?? productName;
 
@@ -65,9 +67,13 @@ export function countOwnMxCheck(report: MxReport, mxHost: string | null) {
   const reason = mxHost ? OWN_MX_REASONS[report.state] : undefined;
   if (reason) log('info', { code: 'RECEIVING_MX_CHECK', reason });
 }
-/** Reads public MX/CNAME records over DNS-over-HTTPS and classifies who receives the domain's mail. Read-only. */
-export async function checkMx(domain: string, region: string, mxHost: string | null, signal?: AbortSignal): Promise<MxReport> {
-  const expected = expectedMx(domain, region, mxHost);
+/**
+ * Reads public MX/CNAME records over DNS-over-HTTPS and classifies who receives the domain's mail. Read-only.
+ * `transitionMxHost`: for a domain on Amazon SES (no `mxHost`) that may move to our own MX hostname, that hostname is
+ * accepted beside or instead of SES's (active); the expected record stays SES's until the claim adopts it.
+ */
+export async function checkMx(domain: string, region: string, mxHost: string | null, signal?: AbortSignal, transitionMxHost: string | null = null): Promise<MxReport> {
+  const expected = expectedMx(domain, region, mxHost), moving = mxHost ? null : transitionMxHost;
   const base = { expected, checkedAt: new Date().toISOString() };
   let mx: { status: number; answers: DohAnswer[] };
   try { mx = await resolve(domain, 'MX', signal); }
@@ -82,16 +88,18 @@ export async function checkMx(domain: string, region: string, mxHost: string | n
   const records = mx.answers.filter(answer => mx.status===0 && answer.type === 15).map(answer => {
     const [priority, host = ''] = answer.data.trim().split(/\s+/);
     const name = host.replace(/\.$/, '').toLowerCase();
-    return { priority: Number(priority) || 0, host: name, provider: provider(name, mxHost) };
+    return { priority: Number(priority) || 0, host: name, provider: provider(name, mxHost ?? moving) };
   }).sort((a, b) => a.priority - b.priority);
   const providers = [...new Set(records.map(record => record.provider ?? record.host))];
   if (!records.length) return { ...base, state: 'missing', records, providers, message: `No MX record yet. Add ${expected.value} (priority ${expected.priority}) to start receiving.` };
   if (records.length === 1 && !records[0]!.host) return { ...base, state: 'null_mx', records, providers, message: `${domain} publishes a null MX, which tells senders it accepts no mail. Replace it with ${expected.value}.` };
-  const ours = records.filter(record => record.host === expected.value);
+  const ours = records.filter(record => record.host === expected.value || record.host === moving);
   // On our own hostname, setup is complete with the one record it asks for; more of ours still take the mail (live).
   if (ours.length === records.length && mxHost && records.length > 1) return { ...base, state: 'mixed', records, providers, message: `Keep one MX record, ${expected.value} (priority ${expected.priority}), and remove the other ${records.length - 1}.` };
-  if (ours.length === records.length) return { ...base, state: 'active', records, providers, message: mxHost ? `MX matches ${expected.value}.` : 'MX points to Amazon SES in this region. Mail is being received.' };
-  const others = records.filter(record => record.host !== expected.value);
+  if (ours.length === records.length) return { ...base, state: 'active', records, providers, message: mxHost ? `MX matches ${expected.value}.`
+    : records.every(record => record.host === moving) ? `MX points to ${moving}. Mail is being received.`
+    : records.some(record => record.host === moving) ? `MX points to Amazon SES in this region and to ${moving}. Mail is being received.` : 'MX points to Amazon SES in this region. Mail is being received.' };
+  const others = records.filter(record => record.host !== expected.value && record.host !== moving);
   if (ours.length) {
     // Senders try the lowest preference first: another host at the same or a lower value takes part of the mail; a higher one is a backup.
     const best = Math.min(...ours.map(record => record.priority));
