@@ -117,7 +117,13 @@ pub struct Owned {
     /// `NIGHTMAIL_RS_PUBLIC_IMAGE_IMPORT == "on"` opt-in for `POST /v1/template-assets/import`
     /// (matches Worker's `importPublicImage`; Node defaults to unavailable 503).
     pub public_image_import: bool,
-    /// True when an optional R6a external-I/O env var is non-UTF-8 or fails validation.
+    /// `NIGHTMAIL_RS_SNS == "on"` opt-in for AWS-signed public SNS ingress routes
+    /// (`POST /v1/events/cloudformation` and self-hosted `POST /v1/events/ses`).
+    pub sns_ingress: bool,
+    /// `NIGHTMAIL_BYO_V2` (`api/src/config.ts:216,563`): `Some(false)` when self-hosted, absent,
+    /// or `"false"`; `Some(true)` when hosted and `"true"`; `None` when invalid/non-UTF-8.
+    pub byo_v2: Option<bool>,
+    /// True when an optional R6a/R6b external-I/O env var is non-UTF-8 or fails validation.
     pub r6_config_ambiguous: bool,
     /// True when hosted MX inbound / receiving-MX env vars cannot be verified without full ring validation.
     pub r6_mx_config_ambiguous: bool,
@@ -569,6 +575,8 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         receiving_mx_host: r6.receiving_mx_host,
         outbound_webhooks: r6.outbound_webhooks,
         public_image_import: r6.public_image_import,
+        sns_ingress: r6.sns_ingress,
+        byo_v2: r6.byo_v2,
         r6_config_ambiguous: r6.ambiguous,
         r6_mx_config_ambiguous: r6.mx_ambiguous,
     }))
@@ -598,8 +606,8 @@ fn load_webhook_keys(
     env: &impl Fn(&str) -> Option<OsString>,
 ) -> Option<crate::reads::webhook_crypto::WebhookKeys> {
     use crate::reads::webhook_crypto::{
-        WebhookKeys, decode_hex_key, derive_hkdf, derive_mail_object_key,
-        derive_protocol_password_key,
+        WebhookKeys, decode_hex_key, derive_domain_connect_return_key, derive_hkdf,
+        derive_mail_object_key, derive_protocol_password_key,
     };
     let root = first_raw_env(
         env,
@@ -641,9 +649,11 @@ fn load_webhook_keys(
     };
     let proto = derive_protocol_password_key(root.as_bytes())?;
     let mail_obj = derive_mail_object_key(root.as_bytes())?;
+    let dc_return = derive_domain_connect_return_key(root.as_bytes())?;
     WebhookKeys::from_raw(current, previous).map(|keys| {
         keys.with_protocol_password(proto)
             .with_mail_object(mail_obj)
+            .with_domain_connect_return(dc_return)
     })
 }
 
@@ -1052,6 +1062,8 @@ struct R6Config {
     receiving_mx_host: Option<String>,
     outbound_webhooks: bool,
     public_image_import: bool,
+    sns_ingress: bool,
+    byo_v2: Option<bool>,
     ambiguous: bool,
     mx_ambiguous: bool,
 }
@@ -1405,6 +1417,29 @@ fn load_r6_config(
         }
     };
 
+    let sns_ingress = match opt_nonempty_env(env, "NIGHTMAIL_RS_SNS") {
+        Ok(None) => false,
+        Ok(Some(v)) if v == "off" => false,
+        Ok(Some(v)) if v == "on" => true,
+        _ => {
+            ambiguous = true;
+            false
+        }
+    };
+    let byo_v2 = if multi_tenant {
+        match opt_nonempty_env(env, "NIGHTMAIL_BYO_V2") {
+            Ok(None) => Some(false),
+            Ok(Some(v)) if v == "false" => Some(false),
+            Ok(Some(v)) if v == "true" => Some(true),
+            _ => {
+                ambiguous = true;
+                None
+            }
+        }
+    } else {
+        Some(false)
+    };
+
     R6Config {
         stripe,
         platform_aws_account,
@@ -1417,6 +1452,8 @@ fn load_r6_config(
         receiving_mx_host,
         outbound_webhooks,
         public_image_import,
+        sns_ingress,
+        byo_v2,
         ambiguous,
         mx_ambiguous,
     }
@@ -2479,5 +2516,57 @@ mod tests {
         .unwrap();
         assert!(retired.r6_config_ambiguous);
         assert!(retired.platform_aws_account.is_none());
+
+        // R6b settings: NIGHTMAIL_RS_SNS (default off) and NIGHTMAIL_BYO_V2 (hosted only).
+        assert!(!empty.sns_ingress);
+        assert_eq!(empty.byo_v2, Some(false));
+        assert!(!full.sns_ingress);
+        assert_eq!(full.byo_v2, Some(false));
+        let r6b = load(&[
+            UPSTREAM,
+            LOCAL,
+            ("MULTI_TENANT", "true"),
+            ("PUBLIC_URL", "https://nightmail.dev"),
+            (
+                "NIGHTMAIL_ROOT_SECRET",
+                "0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+            ("NIGHTMAIL_RS_SNS", "on"),
+            ("NIGHTMAIL_BYO_V2", "true"),
+        ])
+        .unwrap()
+        .owned
+        .unwrap();
+        assert!(!r6b.r6_config_ambiguous);
+        assert!(r6b.sns_ingress);
+        assert_eq!(r6b.byo_v2, Some(true));
+        let wk = r6b.webhook_keys.as_ref().unwrap();
+        assert!(wk.has_domain_connect_return());
+        assert!(wk.verify_domain_connect_return(
+            "eyJ3b3Jrc3BhY2VJZCI6IndzXzEiLCJ1c2VySWQiOiJ1c3JfMSIsImRvbWFpbklkIjoiZG9tXzEiLCJleHAiOjQxMDI0NDQ4MDAwMDB9",
+            "AzPyx2i__YvWeZSRBH4bE2O_8yJT2Upp-cIARF1jcQo",
+        ));
+        assert!(!wk.verify_domain_connect_return(
+            "eyJ3b3Jrc3BhY2VJZCI6IndzXzEiLCJ1c2VySWQiOiJ1c3JfMSIsImRvbWFpbklkIjoiZG9tXzEiLCJleHAiOjQxMDI0NDQ4MDAwMDB9",
+            &"A".repeat(43),
+        ));
+        assert!(!wk.verify_domain_connect_return("eyJ3b3Jrc3BhY2VJZCI6IndzXzEiLCJ1c2VySWQiOiJ1c3JfMSIsImRvbWFpbklkIjoiZG9tXzEiLCJleHAiOjQxMDI0NDQ4MDAwMDB9", "short"));
+        let bad_byo = load(&[
+            UPSTREAM,
+            LOCAL,
+            ("MULTI_TENANT", "true"),
+            ("NIGHTMAIL_BYO_V2", "maybe"),
+        ])
+        .unwrap()
+        .owned
+        .unwrap();
+        assert!(bad_byo.r6_config_ambiguous);
+        assert_eq!(bad_byo.byo_v2, None);
+        let bad_sns = load(&[UPSTREAM, LOCAL, ("NIGHTMAIL_RS_SNS", "true")])
+            .unwrap()
+            .owned
+            .unwrap();
+        assert!(bad_sns.r6_config_ambiguous);
+        assert!(!bad_sns.sns_ingress);
     }
 }

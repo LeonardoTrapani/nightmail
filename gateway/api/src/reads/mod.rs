@@ -623,6 +623,7 @@ pub(crate) mod domains_infra;
 pub(crate) mod emails;
 pub(crate) mod inbound_domains;
 pub(crate) mod inboxes_messages;
+pub(crate) mod previews_r6b;
 pub(crate) mod public_polling;
 pub(crate) mod remaining_pg;
 pub(crate) mod remaining_r5d;
@@ -1232,11 +1233,12 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
     all.extend(remaining_pg::statements());
     all.extend(remaining_r5d::statements());
     all.extend(storage_r6a::statements());
+    all.extend(previews_r6b::statements());
     all
 }
 
 /// Parity-ledger entries for all 93 R1 (18) + R2 (21) + R3 (27) + R4 (19) + R5c (8) read routes (none may contain `|`).
-pub(crate) const ROUTES: [Route; 103] = [
+pub(crate) const ROUTES: [Route; 107] = [
     Route {
         operation_id: "listEmails",
         method: "GET",
@@ -1862,6 +1864,31 @@ pub(crate) const ROUTES: [Route; 103] = [
         path: "/v1/inboxes/{id}/messages/{messageId}/attachments/{attachmentId}",
         shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, static AWS credentials (for S3 buckets) or hosted NIGHTMAIL_MAIL_BUCKET with NIGHTMAIL_ROOT_SECRET (for r2: mail-object links without inline preview), ordinary unrestricted bearer API key (not nm_mbx_ inbox key, domain-restricted, sender-bound or approval-backed), inbox/message/attachment IDs 1..=120, no query, source_attachment_id NULL and canonical S3 key (r2: inline text/image previews, legacy keys, local: sandbox, and hosted BYO buckets pass through uncharged), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
+    // R6b reads (4; all reads_slot_eligible() == false, gated by config credentials).
+    Route {
+        operation_id: "previewCampaignTemplate",
+        method: "GET",
+        path: "/v1/templates/{id}/preview",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, optional published=true or false query param, canonical block HTML (<= 256 KiB, no comments/doctypes/control chars/non-core HTML entities/rawtext or foreign tags; other HTML passes through uncharged), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "previewCampaign",
+        method: "GET",
+        path: "/v1/campaigns/{id}/preview",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set with canonical link/built-in settings, ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, canonical block HTML (<= 256 KiB, no comments/doctypes/control chars/non-core HTML entities/rawtext or foreign tags; campaigns requiring live linkChoice lookup or non-plain unsubscribePageUrl pass through uncharged), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "completeDomainDnsSetup",
+        method: "GET",
+        path: "/v1/domains/{id}/dns-setup/return/{token}",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), hosted only (MULTI_TENANT=true), PUBLIC_URL and NIGHTMAIL_ROOT_SECRET set with canonical link/built-in settings, dashboard session cookie verification against nightmail_sessions (or 303 redirect back on invalid/expired token, missing session, or Authorization header), ID 1..=120, token 1..=1600 ASCII [A-Za-z0-9._-], optional plain state (<= 1600) and error (<= 128) query params, valid UTF-8 Cookie headers, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "discoverRegion",
+        method: "GET",
+        path: "/v1/regions/{region}/discovery",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL, valid SES_FEEDBACK_URL (if set), ENABLE_LIVE_SES=true and static AWS credentials (no AWS_RUNTIME_CREDENTIALS, no FIPS/dual-stack endpoint variant) set, ordinary unrestricted bearer API key (not sender-bound or approval-backed), canonical AWS region, optional refresh=true or false query param, self-hosted 15-minute cache or live STS/SESv2/SNS/CloudWatch discovery (hosted shared-pool returns 409 CONNECTION_MANAGED_REGION; hosted BYO passes through uncharged), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
 ];
 
 const fn get_answers(route: &'static str, health: &'static str) -> Answering {
@@ -2076,6 +2103,18 @@ const ANS_DOWNLOAD_INBOUND_ATTACHMENT: Answering = get_answers(
 const ANS_GET_INBOX_ATTACHMENT: Answering = get_answers(
     "/v1/inboxes/:id/messages/:messageId/attachments/:attachmentId",
     "GET /v1/inboxes/:id/messages/:messageId/attachments/:attachmentId",
+);
+const ANS_PREVIEW_CAMPAIGN_TEMPLATE: Answering =
+    get_answers("/v1/templates/:id/preview", "GET /v1/templates/:id/preview");
+const ANS_PREVIEW_CAMPAIGN: Answering =
+    get_answers("/v1/campaigns/:id/preview", "GET /v1/campaigns/:id/preview");
+const ANS_COMPLETE_DOMAIN_DNS_SETUP: Answering = get_answers(
+    "/v1/domains/:id/dns-setup/return/:token",
+    "GET /v1/domains/:id/dns-setup/return/:token",
+);
+const ANS_DISCOVER_REGION: Answering = get_answers(
+    "/v1/regions/:region/discovery",
+    "GET /v1/regions/:region/discovery",
 );
 
 /// Decoded `(created_at, id, binding)` cursor (`api/src/core/http.ts readCursor`).
@@ -2587,6 +2626,16 @@ pub(crate) enum Target {
         message_id: String,
         attachment_id: String,
     },
+    // R6b reads (all reads_slot_eligible() == false)
+    PreviewCampaignTemplate {
+        id: String,
+        published: bool,
+    },
+    PreviewCampaign(String),
+    DiscoverRegion {
+        region: String,
+        refresh: bool,
+    },
 }
 
 /// A matched unauthenticated (`security: []`) canonical R4 read request.
@@ -2598,15 +2647,24 @@ pub(crate) enum PublicTarget {
         host: String,
         wants_html: bool,
     },
+    CompleteDomainDnsSetup {
+        id: String,
+        token: String,
+        state: Option<String>,
+        error: Option<String>,
+        cookie: Option<String>,
+        has_authorization: bool,
+    },
 }
 
 impl PublicTarget {
-    /// `getPublicStats` reads only the granted `public_stats` columns; `unsubscribeByLink` reads
-    /// `token_hash` and writes, so it stays in reverse-proxy mode.
+    /// `getPublicStats` reads only the granted `public_stats` columns; `unsubscribeByLink` and
+    /// `completeDomainDnsSetup` read private session/token rows and mutate state, so they stay
+    /// off `NIGHTMAIL_ORIGIN_MODE=reads`.
     pub(crate) fn reads_slot_eligible(&self) -> bool {
         match self {
             Self::GetPublicStats => true,
-            Self::UnsubscribeByLink { .. } => false,
+            Self::UnsubscribeByLink { .. } | Self::CompleteDomainDnsSetup { .. } => false,
         }
     }
 
@@ -2616,6 +2674,16 @@ impl PublicTarget {
             Self::UnsubscribeByLink { .. } => {
                 settings.public_url.is_some() && !settings.r4_config_ambiguous
             }
+            Self::CompleteDomainDnsSetup { .. } => {
+                settings.multi_tenant
+                    && settings.public_url.is_some()
+                    && !settings.r4_config_ambiguous
+                    && !settings.r6_config_ambiguous
+                    && settings
+                        .webhook_keys
+                        .as_ref()
+                        .is_some_and(webhook_crypto::WebhookKeys::has_domain_connect_return)
+            }
         }
     }
 
@@ -2623,6 +2691,7 @@ impl PublicTarget {
         match self {
             Self::GetPublicStats => &ANS_GET_PUBLIC_STATS,
             Self::UnsubscribeByLink { .. } => &ANS_UNSUBSCRIBE_BY_LINK,
+            Self::CompleteDomainDnsSetup { .. } => &ANS_COMPLETE_DOMAIN_DNS_SETUP,
         }
     }
 }
@@ -2639,7 +2708,7 @@ pub(crate) fn is_reads_slot_target(path: &str, query: Option<&str>) -> bool {
 /// The routes deferred from the read slot because `api/scripts/grant-origin-reads.ts` does not grant
 /// every column they read (all but `getAttachment` are named in its comment).
 #[cfg(test)]
-pub(crate) const READS_SLOT_DEFERRED: [&str; 34] = [
+pub(crate) const READS_SLOT_DEFERRED: [&str; 38] = [
     "listApiKeys",
     "listApiKeyChanges",
     "getRuleVersion",
@@ -2677,11 +2746,16 @@ pub(crate) const READS_SLOT_DEFERRED: [&str; 34] = [
     "getInboundAttachment",
     "downloadInboundAttachment",
     "getInboxAttachment",
+    // R6b reads (stay off NIGHTMAIL_ORIGIN_MODE=reads; #1396 surface untouched).
+    "previewCampaignTemplate",
+    "previewCampaign",
+    "completeDomainDnsSetup",
+    "discoverRegion",
 ];
 
 /// One canonical request per `ROUTES` entry, in the same order.
 #[cfg(test)]
-pub(crate) const READ_SAMPLES: [(&str, &str, Option<&str>); 103] = [
+pub(crate) const READ_SAMPLES: [(&str, &str, Option<&str>); 107] = [
     ("listEmails", "/v1/emails", None),
     ("listEmailEvents", "/v1/emails/em_1/events", None),
     ("getAttachment", "/v1/attachments/att_1", None),
@@ -2865,6 +2939,18 @@ pub(crate) const READ_SAMPLES: [(&str, &str, Option<&str>); 103] = [
         "/v1/inboxes/mbx_1/messages/msg_1/attachments/matt_1",
         None,
     ),
+    (
+        "previewCampaignTemplate",
+        "/v1/templates/tpl_1/preview",
+        None,
+    ),
+    ("previewCampaign", "/v1/campaigns/cmp_1/preview", None),
+    (
+        "completeDomainDnsSetup",
+        "/v1/domains/dom_1/dns-setup/return/abc.def",
+        None,
+    ),
+    ("discoverRegion", "/v1/regions/us-east-1/discovery", None),
 ];
 
 impl Target {
@@ -2980,7 +3066,11 @@ impl Target {
             | Self::GetTemplateAssetContent(_)
             | Self::GetInboundAttachment { .. }
             | Self::DownloadInboundAttachment { .. }
-            | Self::GetInboxAttachment { .. } => false,
+            | Self::GetInboxAttachment { .. }
+            // R6b reads stay off NIGHTMAIL_ORIGIN_MODE=reads (#1396 surface untouched).
+            | Self::PreviewCampaignTemplate { .. }
+            | Self::PreviewCampaign(_)
+            | Self::DiscoverRegion { .. } => false,
         }
     }
 
@@ -3082,6 +3172,25 @@ impl Target {
                                 .webhook_keys
                                 .as_ref()
                                 .is_some_and(webhook_crypto::WebhookKeys::has_mail_object)))
+            }
+            // R6b reads
+            Self::PreviewCampaignTemplate { .. } => {
+                settings.public_url.is_some() && !settings.r6_config_ambiguous
+            }
+            Self::PreviewCampaign(_) => {
+                settings.public_url.is_some()
+                    && !settings.r4_config_ambiguous
+                    && !settings.r6_config_ambiguous
+            }
+            Self::DiscoverRegion { .. } => {
+                settings.public_url.is_some()
+                    && !settings.ses_feedback_url_invalid
+                    && !settings.r4_config_ambiguous
+                    && !settings.r6_config_ambiguous
+                    && settings.live_enabled == Some(true)
+                    && settings.aws_credentials.is_some()
+                    && settings.aws_fingerprint.is_some()
+                    && !crate::writes::aws_ses_domains::endpoints().variant
             }
             _ => true,
         }
@@ -3190,6 +3299,9 @@ impl Target {
             Self::GetInboundAttachment { .. } => &ANS_GET_INBOUND_ATTACHMENT,
             Self::DownloadInboundAttachment { .. } => &ANS_DOWNLOAD_INBOUND_ATTACHMENT,
             Self::GetInboxAttachment { .. } => &ANS_GET_INBOX_ATTACHMENT,
+            Self::PreviewCampaignTemplate { .. } => &ANS_PREVIEW_CAMPAIGN_TEMPLATE,
+            Self::PreviewCampaign(_) => &ANS_PREVIEW_CAMPAIGN,
+            Self::DiscoverRegion { .. } => &ANS_DISCOVER_REGION,
         }
     }
 }
@@ -4602,24 +4714,88 @@ pub(crate) fn match_route(path: &str, query: Option<&str>) -> Option<Target> {
                 attachment_id: (*attachment_id).to_owned(),
             })
         }
+        ["", "v1", "templates", id, "preview"] if plain_id(id, 120) => {
+            let mut params = parse_query(query)?;
+            let published = match take_param(&mut params, "published") {
+                None | Some("false") => false,
+                Some("true") => true,
+                Some(_) => return None,
+            };
+            params
+                .is_empty()
+                .then_some(Target::PreviewCampaignTemplate {
+                    id: (*id).to_owned(),
+                    published,
+                })
+        }
+        ["", "v1", "campaigns", id, "preview"] if query.is_none() && plain_id(id, 120) => {
+            Some(Target::PreviewCampaign((*id).to_owned()))
+        }
+        ["", "v1", "regions", region, "discovery"] if crate::writes::is_region_name(region) => {
+            let mut params = parse_query(query)?;
+            let refresh = match take_param(&mut params, "refresh") {
+                None | Some("false") => false,
+                Some("true") => true,
+                Some(_) => return None,
+            };
+            params.is_empty().then_some(Target::DiscoverRegion {
+                region: (*region).to_owned(),
+                refresh,
+            })
+        }
         _ => None,
     }
 }
 
-/// Positive grammar for unauthenticated (`security: []`) canonical R4 read routes.
+fn plain_return_token(value: &str, max_len: usize) -> bool {
+    (1..=max_len).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn plain_return_error(value: &str) -> bool {
+    value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'%' | b'+' | b'&' | b'='))
+}
+
+fn parse_return_query(query: Option<&str>) -> Option<(Option<String>, Option<String>)> {
+    let Some(raw) = query else {
+        return Some((None, None));
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    let mut state: Option<String> = None;
+    let mut error: Option<String> = None;
+    for part in raw.split('&') {
+        let (key, value) = part.split_once('=')?;
+        match key {
+            "state" if state.is_none() && (value.is_empty() || plain_return_token(value, 1600)) => {
+                state = Some(value.to_owned());
+            }
+            "error" if error.is_none() && plain_return_error(value) => {
+                error = Some(value.to_owned());
+            }
+            _ => return None,
+        }
+    }
+    Some((state, error))
+}
+
+/// Positive grammar for unauthenticated / cookie-authenticated canonical GET read routes.
 pub(crate) fn match_public_route(
     path: &str,
     query: Option<&str>,
     host: &str,
     accept: Option<&str>,
 ) -> Option<PublicTarget> {
-    if query.is_some() {
-        return None;
-    }
     let segments: Vec<&str> = path.split('/').collect();
     match segments.as_slice() {
-        ["", "v1", "public", "stats"] => Some(PublicTarget::GetPublicStats),
-        ["", "unsubscribe", token] => {
+        ["", "v1", "public", "stats"] if query.is_none() => Some(PublicTarget::GetPublicStats),
+        ["", "unsubscribe", token] if query.is_none() => {
             let hex = token.strip_prefix("u_")?;
             if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
                 return None;
@@ -4630,6 +4806,19 @@ pub(crate) fn match_public_route(
                 token: (*token).to_owned(),
                 host: hostname,
                 wants_html: accept.is_some_and(accepts_html),
+            })
+        }
+        ["", "v1", "domains", id, "dns-setup", "return", token]
+            if plain_id(id, 120) && plain_return_token(token, 1600) =>
+        {
+            let (state, error) = parse_return_query(query)?;
+            Some(PublicTarget::CompleteDomainDnsSetup {
+                id: (*id).to_owned(),
+                token: (*token).to_owned(),
+                state,
+                error,
+                cookie: None,
+                has_authorization: false,
             })
         }
         _ => None,
@@ -4970,6 +5159,16 @@ pub(crate) async fn execute(
             )
             .await
         }
+        Target::PreviewCampaignTemplate { id, published } => {
+            previews_r6b::preview_campaign_template(db, settings, key_hash, &id, published).await
+        }
+        Target::PreviewCampaign(id) => {
+            previews_r6b::preview_campaign(db, settings, key_hash, &id).await
+        }
+        Target::DiscoverRegion { region, refresh } => {
+            crate::writes::sns_aws_r6b::discover_region(db, settings, key_hash, &region, refresh)
+                .await
+        }
     }
 }
 
@@ -4988,6 +5187,26 @@ pub(crate) async fn execute_public(
             host,
             wants_html,
         } => public_polling::unsubscribe_by_link(db, settings, &token, &host, wants_html).await,
+        PublicTarget::CompleteDomainDnsSetup {
+            id,
+            token,
+            state,
+            error,
+            cookie,
+            has_authorization,
+        } => {
+            crate::writes::sns_aws_r6b::complete_domain_dns_setup(
+                db,
+                settings,
+                &id,
+                &token,
+                state.as_deref(),
+                error.as_deref(),
+                cookie.as_deref(),
+                has_authorization,
+            )
+            .await
+        }
     }
 }
 
@@ -6603,7 +6822,7 @@ mod tests {
 
     #[test]
     fn route_shapes_have_no_pipes() {
-        assert_eq!(ROUTES.len(), 103);
+        assert_eq!(ROUTES.len(), 107);
         assert!(
             match_route(
                 "/v1/inbound/overview",
@@ -7236,5 +7455,73 @@ mod tests {
             );
         }
         assert!(match_route("/v1/settings/ses", Some("region=BAD")).is_none());
+    }
+
+    #[test]
+    fn r6b_reads_require_explicit_config_and_stay_off_reads_slot() {
+        use std::ffi::OsString;
+        let load = |vars: &[(&str, &str)]| {
+            crate::config::Config::load(|name| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| OsString::from(v))
+            })
+            .unwrap()
+            .owned
+            .unwrap()
+        };
+        let unconfigured = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+        ]);
+        let hosted_minimal = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+            ("MULTI_TENANT", "true"),
+            ("PUBLIC_URL", "https://nightmail.dev"),
+            (
+                "NIGHTMAIL_ROOT_SECRET",
+                "0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+            ("ENABLE_LIVE_SES", "true"),
+        ]);
+        for (path, query) in [
+            ("/v1/templates/tpl_1/preview", None),
+            ("/v1/templates/tpl_1/preview", Some("published=true")),
+            ("/v1/campaigns/cmp_1/preview", None),
+            ("/v1/regions/us-east-1/discovery", None),
+            ("/v1/regions/us-east-1/discovery", Some("refresh=true")),
+        ] {
+            let target = match_route(path, query).expect(path);
+            assert!(!target.reads_slot_eligible(), "{path}");
+            assert!(!target.supported_by(&unconfigured), "unconfigured {path}");
+        }
+        assert!(
+            !match_route("/v1/regions/us-east-1/discovery", None)
+                .unwrap()
+                .supported_by(&hosted_minimal)
+        );
+        assert!(match_route("/v1/templates/tpl_1/preview", Some("published=1")).is_none());
+        assert!(match_route("/v1/regions/BAD/discovery", None).is_none());
+        assert!(match_route("/v1/regions/us-east-1/discovery", Some("refresh=1")).is_none());
+        let dc = match_public_route(
+            "/v1/domains/dom_1/dns-setup/return/abc.def",
+            Some("state=abc.def"),
+            "nightmail.dev",
+            None,
+        )
+        .expect("completeDomainDnsSetup");
+        assert!(!dc.reads_slot_eligible());
+        assert!(!dc.supported_by(&unconfigured));
+        assert!(dc.supported_by(&hosted_minimal));
+        assert!(
+            match_public_route(
+                "/v1/domains/dom_1/dns-setup/return/bad%20tok",
+                None,
+                "nightmail.dev",
+                None,
+            )
+            .is_none()
+        );
     }
 }

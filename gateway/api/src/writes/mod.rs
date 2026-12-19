@@ -24,6 +24,7 @@ pub(crate) mod audience;
 pub(crate) mod audience_query;
 pub(crate) mod aws_ses_domains;
 pub(crate) mod campaigns_lifecycle;
+pub(crate) mod campaigns_sends_r6b;
 pub(crate) mod contacts_audience;
 pub(crate) mod dns_hosts;
 pub(crate) mod domains_org;
@@ -36,6 +37,8 @@ pub(crate) mod mailbox_extra;
 pub(crate) mod outbound_http;
 pub(crate) mod routing;
 pub(crate) mod rules;
+pub(crate) mod rules_domain_r6b;
+pub(crate) mod sns_aws_r6b;
 pub(crate) mod webhooks_endpoints;
 
 use std::net::IpAddr;
@@ -68,6 +71,10 @@ use crate::routes::{Answering, Route};
 pub(crate) const MAX_BODY: usize = 65_536;
 /// `api/src/core/request-body.ts boundRequestBody` default (12 MiB) for base64 JSON attachment/asset uploads.
 pub(crate) const MAX_ATTACHMENT_JSON_BODY: usize = 12 * 1024 * 1024;
+/// `api/src/ses/sns-ingress.ts:212` / SNS JSON envelope cap.
+pub(crate) const MAX_SNS_BODY: usize = 512 * 1024;
+/// `POST /v1/inboxes/{id}/simulate` JSON body cap (text + html <= 65,536 chars each plus JSON escaping).
+pub(crate) const MAX_SIMULATE_BODY: usize = 512 * 1024;
 
 /// Maximum UTF-8 serialized byte length stored in `sending_idempotency.result`
 /// (`api/src/core/idempotency.ts MAX_IDEMPOTENT_RESULT_BYTES`).
@@ -198,6 +205,9 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
     all.extend(dns_hosts::statements());
     all.extend(outbound_http::statements());
     all.extend(aws_ses_domains::statements());
+    all.extend(sns_aws_r6b::statements());
+    all.extend(rules_domain_r6b::statements());
+    all.extend(campaigns_sends_r6b::statements());
     // Note: crate::reads::storage_r6a::statements() (including its 3 writes) is registered once via reads::statements().
     all
 }
@@ -211,6 +221,9 @@ pub(crate) enum BodyMode {
     OptionalJson,
     /// Accepts either no body or `application/x-www-form-urlencoded` (used by `unsubscribeOneClick`).
     OptionalForm,
+    /// Accepts `application/json` or `text/plain` (with optional `; charset=utf-8`), up to `max_body()`
+    /// (used by AWS SNS ingress, matching `api/src/ses/sns-ingress.ts:195-204`).
+    SnsJson,
 }
 
 /// Per-request metadata carried into `audit_events` (`api/src/auth/audit.ts auditContext`).
@@ -219,6 +232,8 @@ pub(crate) struct AuditMeta {
     pub(crate) request_id: RequestId,
     pub(crate) ip_network: Option<String>,
     pub(crate) user_agent: Option<String>,
+    /// Canonical peer key (`admission_peer`: IPv4 or IPv6 /64, matching `x-nightmail-client-ip`).
+    pub(crate) peer_key: String,
 }
 
 /// Authenticated, within-budget, non-sender, non-grant bearer API key.
@@ -2074,6 +2089,24 @@ pub(crate) enum StorageWriteTarget {
 }
 
 #[derive(Debug, PartialEq)]
+pub(crate) enum SnsAwsR6bTarget {
+    ReceiveCloudFormationSnsEvent,
+    ReceiveSesSnsEvent,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum RulesDomainR6bTarget {
+    VerifyDomain(String),
+    CreateRuleFromRecipe,
+    UpdateRuleFromRecipe(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum CampaignsSendsR6bTarget {
+    SimulateInboxMessage(String),
+}
+
+#[derive(Debug, PartialEq)]
 pub(crate) enum Target {
     Audience(AudienceTarget),
     KeysSettings(KeysSettingsTarget),
@@ -2093,6 +2126,9 @@ pub(crate) enum Target {
     OutboundHttp(OutboundHttpTarget),
     AwsSesDomains(AwsSesDomainsTarget),
     StorageR6a(StorageWriteTarget),
+    SnsAwsR6b(SnsAwsR6bTarget),
+    RulesDomainR6b(RulesDomainR6bTarget),
+    CampaignsSendsR6b(CampaignsSendsR6bTarget),
 }
 
 pub(crate) enum Prepared {
@@ -2117,6 +2153,9 @@ pub(crate) enum Prepared {
     OutboundHttp(outbound_http::Command),
     AwsSesDomains(aws_ses_domains::Command),
     StorageR6a(crate::reads::storage_r6a::Command),
+    SnsAwsR6b(sns_aws_r6b::Command),
+    RulesDomainR6b(rules_domain_r6b::Command),
+    CampaignsSendsR6b(campaigns_sends_r6b::Command),
 }
 
 macro_rules! ans {
@@ -3063,6 +3102,48 @@ ans!(
     "POST /v1/template-assets/import",
     StatusCode::CREATED
 );
+ans!(
+    ANS_RECEIVE_CLOUDFORMATION_SNS_EVENT,
+    "/v1/events/cloudformation",
+    "POST",
+    "POST /v1/events/cloudformation",
+    StatusCode::ACCEPTED
+);
+ans!(
+    ANS_RECEIVE_SES_SNS_EVENT,
+    "/v1/events/ses",
+    "POST",
+    "POST /v1/events/ses",
+    StatusCode::ACCEPTED
+);
+ans!(
+    ANS_VERIFY_DOMAIN,
+    "/v1/domains/:id/verify",
+    "POST",
+    "POST /v1/domains/:id/verify",
+    StatusCode::OK
+);
+ans!(
+    ANS_CREATE_RULE_FROM_RECIPE,
+    "/v1/rules/recipes",
+    "POST",
+    "POST /v1/rules/recipes",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_UPDATE_RULE_FROM_RECIPE,
+    "/v1/rules/scripts/:key/recipe",
+    "PUT",
+    "PUT /v1/rules/scripts/:key/recipe",
+    StatusCode::OK
+);
+ans!(
+    ANS_SIMULATE_INBOX_MESSAGE,
+    "/v1/inboxes/:id/simulate",
+    "POST",
+    "POST /v1/inboxes/:id/simulate",
+    StatusCode::ACCEPTED
+);
 
 fn has_dns_hosts_config(settings: &Owned) -> bool {
     settings.doh_url.is_some()
@@ -3284,6 +3365,43 @@ impl Target {
                     && settings.public_url.is_some()
                     && !settings.r6_config_ambiguous
             }
+            // R6b w2: AWS-signed public SNS ingress (default-off NIGHTMAIL_RS_SNS=on).
+            Self::SnsAwsR6b(SnsAwsR6bTarget::ReceiveCloudFormationSnsEvent) => {
+                settings.sns_ingress
+                    && settings.multi_tenant
+                    && settings.platform_aws_account.is_some()
+                    && settings.public_url.is_some()
+                    && settings.byo_v2.is_some()
+                    && !settings.r6_config_ambiguous
+            }
+            Self::SnsAwsR6b(SnsAwsR6bTarget::ReceiveSesSnsEvent) => {
+                settings.sns_ingress
+                    && !settings.multi_tenant
+                    && settings.public_url.is_some()
+                    && !settings.ses_feedback_url_invalid
+                    && !settings.r6_config_ambiguous
+            }
+            // R6b w3: domain verification (hosted-only; self-hosted SES/DMARC stays on TypeScript)
+            // and recipe-based rule writes.
+            Self::RulesDomainR6b(RulesDomainR6bTarget::VerifyDomain(_)) => {
+                settings.multi_tenant
+                    && has_dns_hosts_config(settings)
+                    && settings
+                        .link_hosts
+                        .as_ref()
+                        .is_none_or(|hosts| hosts.workspaces.is_some())
+            }
+            Self::RulesDomainR6b(
+                RulesDomainR6bTarget::CreateRuleFromRecipe
+                | RulesDomainR6bTarget::UpdateRuleFromRecipe(_),
+            ) => settings.public_url.is_some() && !settings.r6_config_ambiguous,
+            // R6b w4: sandbox inbox simulation (self-hosted local: store backed by S3_BUCKET only).
+            Self::CampaignsSendsR6b(CampaignsSendsR6bTarget::SimulateInboxMessage(_)) => {
+                !settings.multi_tenant
+                    && settings.s3.is_some()
+                    && settings.mail_bucket.is_none()
+                    && !settings.r6_config_ambiguous
+            }
             _ => true,
         }
     }
@@ -3293,6 +3411,10 @@ impl Target {
             Self::StorageR6a(
                 StorageWriteTarget::UploadAttachment | StorageWriteTarget::UploadTemplateAsset,
             ) => MAX_ATTACHMENT_JSON_BODY,
+            Self::SnsAwsR6b(_) => MAX_SNS_BODY,
+            Self::CampaignsSendsR6b(CampaignsSendsR6bTarget::SimulateInboxMessage(_)) => {
+                MAX_SIMULATE_BODY
+            }
             _ => MAX_BODY,
         }
     }
@@ -3353,7 +3475,8 @@ impl Target {
             | Self::OutboundHttp(OutboundHttpTarget::TestEndpoint(_))
             | Self::AwsSesDomains(
                 AwsSesDomainsTarget::DeleteDomain(_) | AwsSesDomainsTarget::RemoveDomainMailFrom(_),
-            ) => BodyMode::None,
+            )
+            | Self::RulesDomainR6b(RulesDomainR6bTarget::VerifyDomain(_)) => BodyMode::None,
             Self::DomainsOrg(DomainsOrgTarget::StartAgentDeviceAuthorization)
             | Self::AudienceQuery(AudienceQueryTarget::CommitContactImport(_)) => {
                 BodyMode::OptionalJson
@@ -3361,6 +3484,7 @@ impl Target {
             Self::ContactsAudience(ContactsAudienceTarget::UnsubscribeOneClick(_)) => {
                 BodyMode::OptionalForm
             }
+            Self::SnsAwsR6b(_) => BodyMode::SnsJson,
             _ => BodyMode::Json,
         }
     }
@@ -3424,6 +3548,7 @@ impl Target {
                     | DomainsOrgTarget::PollAgentDeviceToken
                     | DomainsOrgTarget::ExchangeAgentSetupToken
             ) | Self::ContactsAudience(ContactsAudienceTarget::UnsubscribeOneClick(_))
+                | Self::SnsAwsR6b(_)
         )
     }
 
@@ -3444,6 +3569,10 @@ impl Target {
                     | RulesTarget::DeleteRule(_)
                     | RulesTarget::UpdateRule(_)
             ) | Self::InboundAdmin(InboundAdminTarget::SetInboundAddressFlow(_))
+                | Self::RulesDomainR6b(
+                    RulesDomainR6bTarget::CreateRuleFromRecipe
+                        | RulesDomainR6bTarget::UpdateRuleFromRecipe(_)
+                )
         )
     }
 
@@ -3630,6 +3759,20 @@ impl Target {
                 StorageWriteTarget::UploadAttachment => &ANS_UPLOAD_ATTACHMENT,
                 StorageWriteTarget::UploadTemplateAsset => &ANS_UPLOAD_TEMPLATE_ASSET,
                 StorageWriteTarget::ImportTemplateImage => &ANS_IMPORT_TEMPLATE_IMAGE,
+            },
+            Self::SnsAwsR6b(t) => match t {
+                SnsAwsR6bTarget::ReceiveCloudFormationSnsEvent => {
+                    &ANS_RECEIVE_CLOUDFORMATION_SNS_EVENT
+                }
+                SnsAwsR6bTarget::ReceiveSesSnsEvent => &ANS_RECEIVE_SES_SNS_EVENT,
+            },
+            Self::RulesDomainR6b(t) => match t {
+                RulesDomainR6bTarget::VerifyDomain(_) => &ANS_VERIFY_DOMAIN,
+                RulesDomainR6bTarget::CreateRuleFromRecipe => &ANS_CREATE_RULE_FROM_RECIPE,
+                RulesDomainR6bTarget::UpdateRuleFromRecipe(_) => &ANS_UPDATE_RULE_FROM_RECIPE,
+            },
+            Self::CampaignsSendsR6b(t) => match t {
+                CampaignsSendsR6bTarget::SimulateInboxMessage(_) => &ANS_SIMULATE_INBOX_MESSAGE,
             },
         }
     }
@@ -4302,6 +4445,31 @@ pub(crate) fn match_route(method: &Method, path: &str, query: Option<&str>) -> O
         (&Method::POST, ["template-assets", "import"]) => {
             Some(Target::StorageR6a(StorageWriteTarget::ImportTemplateImage))
         }
+        // R6b w2: SNS ingress
+        (&Method::POST, ["events", "cloudformation"]) => Some(Target::SnsAwsR6b(
+            SnsAwsR6bTarget::ReceiveCloudFormationSnsEvent,
+        )),
+        (&Method::POST, ["events", "ses"]) => {
+            Some(Target::SnsAwsR6b(SnsAwsR6bTarget::ReceiveSesSnsEvent))
+        }
+        // R6b w3: domain verification & recipe rules
+        (&Method::POST, ["domains", id, "verify"]) if plain_id(id, 120) => Some(
+            Target::RulesDomainR6b(RulesDomainR6bTarget::VerifyDomain((*id).to_owned())),
+        ),
+        (&Method::POST, ["rules", "recipes"]) => Some(Target::RulesDomainR6b(
+            RulesDomainR6bTarget::CreateRuleFromRecipe,
+        )),
+        (&Method::PUT, ["rules", "scripts", key, "recipe"]) if is_routing_key(key) => {
+            Some(Target::RulesDomainR6b(
+                RulesDomainR6bTarget::UpdateRuleFromRecipe((*key).to_owned()),
+            ))
+        }
+        // R6b w4: sandbox inbox simulation
+        (&Method::POST, ["inboxes", id, "simulate"]) if plain_id(id, 120) => {
+            Some(Target::CampaignsSendsR6b(
+                CampaignsSendsR6bTarget::SimulateInboxMessage((*id).to_owned()),
+            ))
+        }
         _ => None,
     }
 }
@@ -4370,6 +4538,13 @@ pub(crate) fn prepare(
         Target::StorageR6a(t) => {
             crate::reads::storage_r6a::prepare(t, body, idempotency_key, settings)
                 .map(Prepared::StorageR6a)
+        }
+        Target::SnsAwsR6b(t) => sns_aws_r6b::prepare(t, body, settings).map(Prepared::SnsAwsR6b),
+        Target::RulesDomainR6b(t) => {
+            rules_domain_r6b::prepare(t, body, if_match, settings).map(Prepared::RulesDomainR6b)
+        }
+        Target::CampaignsSendsR6b(t) => {
+            campaigns_sends_r6b::prepare(t, body, settings).map(Prepared::CampaignsSendsR6b)
         }
     }
 }
@@ -4443,6 +4618,21 @@ pub(crate) async fn execute(
                 return Read::Unowned;
             };
             return crate::reads::storage_r6a::execute(db, settings, hash, path, cmd, &audit).await;
+        }
+        Prepared::SnsAwsR6b(cmd) => {
+            return sns_aws_r6b::execute(db, settings, cmd, &audit).await;
+        }
+        Prepared::RulesDomainR6b(cmd) => {
+            let Some(hash) = key_hash else {
+                return Read::Unowned;
+            };
+            return rules_domain_r6b::execute(db, settings, hash, cmd, &audit).await;
+        }
+        Prepared::CampaignsSendsR6b(cmd) => {
+            let Some(hash) = key_hash else {
+                return Read::Unowned;
+            };
+            return campaigns_sends_r6b::execute(db, settings, hash, cmd, &audit).await;
         }
         _ => {}
     }
@@ -4523,7 +4713,7 @@ pub(crate) async fn execute(
 }
 
 /// Parity ledger entries for the 71 R5a+R5b write routes (35 R5a + 36 R5b).
-pub(crate) const ROUTES: [Route; 130] = [
+pub(crate) const ROUTES: [Route; 136] = [
     // w1: audience (11)
     Route {
         operation_id: "createTopic",
@@ -5318,6 +5508,45 @@ pub(crate) const ROUTES: [Route; 130] = [
         path: "/v1/template-assets/import",
         shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), NIGHTMAIL_RS_PUBLIC_IMAGE_IMPORT=on, S3_BUCKET/S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY and PUBLIC_URL set, ordinary unrestricted send/manage bearer API key (not sender-bound or approval-backed), no query, optional Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, strict TemplateImageImport JSON (public HTTPS PNG/JPEG/GIF/WebP up to 8 MiB; own PUBLIC_URL /v1/objects links pass through), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
     },
+    // R6b w2: sns_aws_r6b writes (2)
+    Route {
+        operation_id: "receiveCloudFormationSnsEvent",
+        method: "POST",
+        path: "/v1/events/cloudformation",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), NIGHTMAIL_RS_SNS=on, hosted only (MULTI_TENANT=true), NIGHTMAIL_PLATFORM_AWS_ACCOUNT, PUBLIC_URL and valid NIGHTMAIL_BYO_V2 set, unauthenticated (no Authorization, Cookie or x-nightmail-key-hash header), no query, Content-Type application/json or text/plain (with optional charset=utf-8), Content-Length 1..=524288, valid JSON body (invalid/non-envelope JSON passes through), exact platform topic and strict AWS SNS X.509 RSA signature verification over SSRF-guarded HTTPS, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "receiveSesSnsEvent",
+        method: "POST",
+        path: "/v1/events/ses",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), NIGHTMAIL_RS_SNS=on, self-hosted only (MULTI_TENANT=false; hosted stays on TypeScript for Cloudflare FEEDBACK_QUEUE and edge limiters), PUBLIC_URL and valid SES_FEEDBACK_URL (if set) configured, unauthenticated (no Authorization, Cookie or x-nightmail-key-hash header), no query, Content-Type application/json or text/plain (with optional charset=utf-8), Content-Length 1..=524288, valid JSON body (invalid/non-envelope JSON passes through), strict AWS SNS X.509 RSA signature verification over SSRF-guarded HTTPS, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    // R6b w3: rules_domain_r6b writes (3)
+    Route {
+        operation_id: "verifyDomain",
+        method: "POST",
+        path: "/v1/domains/{id}/verify",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), hosted only (MULTI_TENANT=true; self-hosted passes through for SES GetEmailIdentity and DMARC), NIGHTMAIL_DOH_URL, canonical NIGHTMAIL_REGIONAL_SENDING and PUBLIC_URL set with canonical link/built-in settings and no installation-wide NIGHTMAIL_LINK_HOST (without NIGHTMAIL_LINK_HOST_WORKSPACES), ordinary manage bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, no body, workspaces with their own Cloudflare-for-SaaS link hosts pass through uncharged, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "createRuleFromRecipe",
+        method: "POST",
+        path: "/v1/rules/recipes",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary unrestricted receiving-admin bearer API key (not sender-bound or approval-backed), no query, optional If-Match (<= 32 bytes), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, strict CreateRuleFromRecipe JSON (all 12 built-in recipes with deterministic RitualIR compilation; workspaces with uncompiled saved rules pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "updateRuleFromRecipe",
+        method: "PUT",
+        path: "/v1/rules/scripts/{key}/recipe",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary unrestricted receiving-admin bearer API key (not sender-bound or approval-backed), rule key 1..=63 [a-z0-9][a-z0-9-]*, no query, optional If-Match (<= 32 bytes), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, strict UpdateRuleFromRecipe JSON (all 12 built-in recipes with deterministic RitualIR compilation; workspaces with uncompiled other saved rules pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    // R6b w4: campaigns_sends_r6b writes (1)
+    Route {
+        operation_id: "simulateInboxMessage",
+        method: "POST",
+        path: "/v1/inboxes/{id}/simulate",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), self-hosted only (MULTI_TENANT=false), S3_BUCKET/S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY set and NIGHTMAIL_MAIL_BUCKET unset (R2-bound hosted sandboxes pass through), ordinary unrestricted mailbox-admin bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID 1..=120, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=524288, strict SimulateInboxMessage JSON (local: bucket backed by S3 plus mail_store_incoming and pg_notify nightmail_inbox; never sends external mail), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
 ];
 
 #[cfg(test)]
@@ -5477,7 +5706,7 @@ mod tests {
 
     #[test]
     fn route_matching_covers_all_35_and_rejects_unowned() {
-        assert_eq!(ROUTES.len(), 130);
+        assert_eq!(ROUTES.len(), 136);
         for route in ROUTES {
             assert!(!route.shape.contains('|'), "{}", route.operation_id);
         }
@@ -5772,5 +6001,108 @@ mod tests {
         ));
         assert!(match_route(&Method::POST, "/v1/endpoints/Bad/test", None).is_none());
         assert!(match_route(&Method::PUT, "/v1/regions/BAD/auto-validation", None).is_none());
+    }
+
+    #[test]
+    fn r6b_writes_require_explicit_config_and_defer_unconfigured() {
+        use std::ffi::OsString;
+        let load = |vars: &[(&str, &str)]| {
+            crate::config::Config::load(|name| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| OsString::from(v))
+            })
+            .unwrap()
+            .owned
+            .unwrap()
+        };
+        let unconfigured = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+        ]);
+        let hosted_minimal = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+            ("MULTI_TENANT", "true"),
+            ("PUBLIC_URL", "https://nightmail.dev"),
+            (
+                "NIGHTMAIL_ROOT_SECRET",
+                "0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+            ("ENABLE_LIVE_SES", "true"),
+        ]);
+        let all_cases = [
+            (Method::POST, "/v1/events/cloudformation", true),
+            (Method::POST, "/v1/events/ses", true),
+            (Method::POST, "/v1/domains/dom_1/verify", true),
+            (Method::POST, "/v1/rules/recipes", false),
+            (Method::PUT, "/v1/rules/scripts/my-rule/recipe", false),
+            (Method::POST, "/v1/inboxes/mbx_1/simulate", true),
+        ];
+        for (method, path, external_io) in all_cases {
+            let target = match_route(&method, path, None).expect(path);
+            assert!(
+                !target.supported_by(&unconfigured),
+                "unconfigured {method} {path}"
+            );
+            if external_io {
+                assert!(
+                    !target.supported_by(&hosted_minimal),
+                    "hosted_minimal {method} {path}"
+                );
+            }
+        }
+        assert!(
+            match_route(&Method::POST, "/v1/events/ses", None)
+                .unwrap()
+                .is_public()
+        );
+        assert_eq!(
+            match_route(&Method::POST, "/v1/events/ses", None)
+                .unwrap()
+                .body_mode(),
+            BodyMode::SnsJson
+        );
+        assert_eq!(
+            match_route(&Method::POST, "/v1/events/cloudformation", None)
+                .unwrap()
+                .max_body(),
+            MAX_SNS_BODY
+        );
+        assert_eq!(
+            match_route(&Method::POST, "/v1/inboxes/mbx_1/simulate", None)
+                .unwrap()
+                .max_body(),
+            MAX_SIMULATE_BODY
+        );
+        assert!(match_route(&Method::PUT, "/v1/rules/scripts/Bad/recipe", None).is_none());
+        assert!(
+            match_route(&Method::POST, "/v1/rules/recipes", None)
+                .unwrap()
+                .accepts_if_match()
+        );
+        assert!(
+            match_route(&Method::PUT, "/v1/rules/scripts/r-1/recipe", None)
+                .unwrap()
+                .accepts_if_match()
+        );
+        let self_hosted_dns = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+            ("PUBLIC_URL", "https://mail.example"),
+            ("NIGHTMAIL_DOH_URL", "https://dns.example/dns-query"),
+            ("NIGHTMAIL_REGIONAL_SENDING", "false"),
+            ("ENABLE_LIVE_SES", "true"),
+            ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+            (
+                "AWS_SECRET_ACCESS_KEY",
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            ),
+        ]);
+        assert!(
+            !match_route(&Method::POST, "/v1/domains/dom_1/verify", None)
+                .unwrap()
+                .supported_by(&self_hosted_dns)
+        );
     }
 }

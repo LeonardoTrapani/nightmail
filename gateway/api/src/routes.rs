@@ -621,16 +621,18 @@ fn build_audit_meta(
     headers: &axum::http::HeaderMap,
     request_id: RequestId,
 ) -> AuditMeta {
+    let peer_key = admission_peer(peer);
     let client_ip = if proxy.has_origin() {
         peer.ip().to_string()
     } else {
-        admission_peer(peer)
+        peer_key.clone()
     };
     let ua_raw = joined_header(headers, USER_AGENT);
     AuditMeta {
         request_id,
         ip_network: writes::ip_network(&client_ip),
         user_agent: ua_raw.as_deref().and_then(writes::user_agent_family),
+        peer_key,
     }
 }
 
@@ -942,7 +944,26 @@ fn public_read_target(request: &Request) -> Option<reads::PublicTarget> {
         (Some(_), Some(_)) => return None,
     };
     let uri = request.uri();
-    reads::match_public_route(uri.path(), uri.query(), host, accept)
+    let mut target = reads::match_public_route(uri.path(), uri.query(), host, accept)?;
+    if let reads::PublicTarget::CompleteDomainDnsSetup {
+        cookie,
+        has_authorization,
+        ..
+    } = &mut target
+    {
+        let mut cookies = Vec::new();
+        for value in request.headers().get_all(COOKIE) {
+            cookies.push(value.to_str().ok()?);
+        }
+        if crate::origin::key_hash(request).is_some() {
+            return None;
+        }
+        if !cookies.is_empty() {
+            *cookie = Some(cookies.join("; "));
+        }
+        *has_authorization = request.headers().contains_key(AUTHORIZATION);
+    }
+    Some(target)
 }
 
 fn read_target(request: &Request) -> Option<(reads::Target, String)> {
@@ -1067,6 +1088,31 @@ fn json_body_length(request: &Request, max_bytes: usize) -> Option<usize> {
     (length <= max_bytes).then_some(length)
 }
 
+fn sns_body_length(request: &Request, max_bytes: usize) -> Option<usize> {
+    let content_type = only(request, CONTENT_TYPE)?;
+    let mut parts = content_type.split(|&b| b == b';');
+    let media = parts.next()?.trim_ascii();
+    if !media.eq_ignore_ascii_case(b"application/json")
+        && !media.eq_ignore_ascii_case(b"text/plain")
+    {
+        return None;
+    }
+    if let Some(param) = parts.next() {
+        let param = param.trim_ascii();
+        if !param.eq_ignore_ascii_case(b"charset=utf-8") || parts.next().is_some() {
+            return None;
+        }
+    }
+    let raw_len = only(request, CONTENT_LENGTH)?;
+    let digits = raw_len.iter().all(u8::is_ascii_digit) && !raw_len.starts_with(b"0");
+    let length: usize = str::from_utf8(raw_len)
+        .ok()
+        .filter(|_| digits)?
+        .parse()
+        .ok()?;
+    (length <= max_bytes).then_some(length)
+}
+
 fn write_head(request: &Request, settings: &config::Owned) -> Option<WriteHead> {
     let method = request.method();
     if method == Method::GET || method == Method::HEAD || method == Method::OPTIONS {
@@ -1100,6 +1146,7 @@ fn write_head(request: &Request, settings: &config::Owned) -> Option<WriteHead> 
                 (len > 0).then_some(len)
             }
         }
+        BodyMode::SnsJson => Some(sns_body_length(request, target.max_body())?),
     };
     let idempotency_key = if target.supports_idempotency() {
         let mut keys = request.headers().get_all("idempotency-key").iter();
@@ -1298,7 +1345,7 @@ pub fn ledger(openapi: &Value) -> String {
         })
         .count();
     format!(
-        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1–R6a reads [18 R1 + 21 R2 + 27 R3 + 19 R4 + 8 R5c + 4 R5d + 6 R6a], of which {} — `getEmail` and {} R1–R4 reads whose columns `api/scripts/grant-origin-reads.ts` grants — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a–R6a writes behind `!proxy.reads_only()` [35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a: 5 dns_hosts + 3 outbound_http + 5 aws_ses_domains + 3 storage_r6a]; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
+        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1–R6b reads [18 R1 + 21 R2 + 27 R3 + 19 R4 + 8 R5c + 4 R5d + 6 R6a + 4 R6b], of which {} — `getEmail` and {} R1–R4 reads whose columns `api/scripts/grant-origin-reads.ts` grants — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a–R6b writes behind `!proxy.reads_only()` [35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b: 2 sns_aws_r6b + 3 rules_domain_r6b + 1 campaigns_sends_r6b]; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
         reads::ROUTES.len(),
         reads_slot + 1,
         reads_slot,
@@ -1352,16 +1399,18 @@ self-hosted simulated mode only:
 - The pass-throughs after a database call: a key an approval (an MCP grant) made, or one made for a child sender. On
   the send routes the one statement charges, claims and writes nothing for such a key, and the request then passes
   through with the body already read; on getEmail a key made for a child sender is neither charged nor read for, and the
-  request passes through; on the 103 R1–R6a read routes (`reads/`) both approval-backed and child-sender keys (plus
-  R5c–R6a rows failing their gated ownership predicate) are left uncharged, untouched and unread and pass through (or
+  request passes through; on the 107 R1–R6b read routes (`reads/`) both approval-backed and child-sender keys (plus
+  R5c–R6b rows failing their gated ownership predicate) are left uncharged, untouched and unread and pass through (or
   answer 204 `x-nightmail-origin-unowned: 1` in `reads`/`owned` mode); `nm_mbx_` inbox keys also pass through on
   inbound/inbox routes without touching the database.
-  On the 130 R5a–R6a write routes (`writes/`), the same ordinary-key rule applies whenever
-  `!proxy.reads_only()` (plus 4 unauthenticated routes: `/v1/agent/{setup,device,device/token}` and
-  `POST /unsubscribe/{token}`, requiring no `Authorization`, `Cookie`, or `x-nightmail-key-hash` header): bodies
-  outside the stated canonical shape (or exceeding 65,536 bytes, or 12,582,912 bytes for attachment and template-asset
-  JSON uploads, or carrying non-safe JSON numbers under `Idempotency-Key`) pass through with the buffered bytes
-  untouched before touching the database; sender-bound, approval-backed, and R5c–R6a gated-out keys (and unconfigured
+  On the 136 R5a–R6b write routes (`writes/`), the same ordinary-key rule applies whenever
+  `!proxy.reads_only()` (plus 6 unauthenticated routes: `/v1/agent/{setup,device,device/token}`,
+  `POST /unsubscribe/{token}`, and AWS-signed `POST /v1/events/{cloudformation,ses}`, requiring no
+  `Authorization`, `Cookie`, or `x-nightmail-key-hash` header): bodies
+  outside the stated canonical shape (or exceeding 65,536 bytes, 524,288 bytes for SNS envelopes and sandbox inbox
+  simulation, or 12,582,912 bytes for attachment and template-asset JSON uploads, or carrying non-safe JSON numbers
+  under `Idempotency-Key`) pass through with the buffered bytes
+  untouched before touching the database; sender-bound, approval-backed, and R5c–R6b gated-out keys (and unconfigured
   external-I/O routes) pass through uncharged and untouched.
   Never on an error, a timeout or a lost connection, which are answered here.
 - `server-timing` is `admit-db` alone, where the general path has `budget-db, admit-db`: one statement does both.
@@ -1370,11 +1419,8 @@ self-hosted simulated mode only:
 - The statement's lock waits end after 5 seconds with 503 DATABASE_UNAVAILABLE, where TypeScript waits for as long as
   the lock is held.
 
-Remaining public GET operations intentionally proxied to TypeScript after Milestone R6a (6 of 110 public GETs):
+Remaining public GET operations intentionally proxied to TypeScript after Milestone R6b (2 of 110 public GETs):
 - Headless browser preview rendering (2): `renderCampaignPreviewImage` (`GET /v1/campaigns/{id}/preview-image`), `renderCampaignTemplatePreviewImage` (`GET /v1/templates/{id}/preview-image`).
-- Live AWS SES / STS external reads (1): `discoverRegion` (`GET /v1/regions/{region}/discovery`).
-- Domain Connect browser OIDC return (1): `completeDomainDnsSetup` (`GET /v1/domains/{id}/dns-setup/return/{token}`).
-- Block-HTML (`parse5`) rendering (2): `previewCampaign` (`GET /v1/campaigns/{id}/preview`), `previewCampaignTemplate` (`GET /v1/templates/{id}/preview`).
 
 ";
 
@@ -1824,6 +1870,8 @@ pub(crate) mod tests {
             receiving_mx_host: None,
             outbound_webhooks: false,
             public_image_import: false,
+            sns_ingress: false,
+            byo_v2: Some(false),
             r6_config_ambiguous: false,
             r6_mx_config_ambiguous: false,
         };
@@ -2402,13 +2450,13 @@ pub(crate) mod tests {
             assert_eq!(&head[9..12], "403", "{blocked}: {head}");
             assert!(values(head, "x-request-id").is_empty(), "{blocked}: {head}");
         }
-        // No write (35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 2 sends) ever executes in NIGHTMAIL_ORIGIN_MODE=reads.
+        // No write (35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b + 2 sends) ever executes in NIGHTMAIL_ORIGIN_MODE=reads.
         let writes: Vec<_> = OWNED
             .iter()
             .chain(&crate::writes::ROUTES)
             .filter(|route| route.method != "GET")
             .collect();
-        assert_eq!(writes.len(), 132);
+        assert_eq!(writes.len(), 138);
         for route in writes {
             let path = route
                 .path
@@ -2997,5 +3045,154 @@ pub(crate) mod tests {
             assert_eq!(values(head, "x-nightmail-origin-unowned"), ["1"]);
         }
         assert!(backend.statements.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn r6b_unconfigured_routes_return_204_unowned_without_db_in_owned_mode() {
+        let (postgres, mut statements) = stand_in(vec![]).await;
+        let token = "b".repeat(64);
+        let hash = "c".repeat(64);
+        let origin = crate::origin::Origin::load_from(|name| match name {
+            "NIGHTMAIL_ORIGIN_MODE" => Some("owned".into()),
+            "NIGHTMAIL_ORIGIN_TOKEN" => Some(token.clone().into()),
+            "ENABLE_LIVE_SES" => Some("true".into()),
+            _ => None,
+        })
+        .unwrap();
+        let config = config::Config::load(|name| match name {
+            "NIGHTMAIL_TS_UPSTREAM" => Some("http://127.0.0.1:9".into()),
+            "DATABASE_URL" => Some(format!("postgres://api@{postgres}").into()),
+            _ => None,
+        })
+        .unwrap();
+        let unconfigured = Arc::new(Owned::new(config.owned.clone().unwrap()).unwrap());
+        let router = router(Proxy::new(&config).with_origin(origin), Some(unconfigured));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let limits = crate::server::Limits::new(32);
+            crate::server::serve(
+                listener,
+                router,
+                std::future::pending(),
+                Duration::ZERO,
+                limits,
+            )
+            .await;
+        });
+        let cases = [
+            ("GET", "/v1/templates/tpl_1/preview", None, true),
+            ("GET", "/v1/campaigns/cmp_1/preview", None, true),
+            (
+                "GET",
+                "/v1/domains/dom_1/dns-setup/return/abc.def",
+                None,
+                false,
+            ),
+            ("GET", "/v1/regions/us-east-1/discovery", None, true),
+            (
+                "POST",
+                "/v1/events/cloudformation",
+                Some("text/plain"),
+                false,
+            ),
+            ("POST", "/v1/events/ses", Some("text/plain"), false),
+            ("POST", "/v1/domains/dom_1/verify", None, true),
+            ("POST", "/v1/rules/recipes", Some("application/json"), true),
+            (
+                "PUT",
+                "/v1/rules/scripts/my-rule/recipe",
+                Some("application/json"),
+                true,
+            ),
+            (
+                "POST",
+                "/v1/inboxes/mbx_1/simulate",
+                Some("application/json"),
+                true,
+            ),
+        ];
+        for (method, path, ct, with_hash) in cases {
+            let (body_hdr, body) = match ct {
+                Some(ct) => (format!("Content-Type: {ct}\r\nContent-Length: 2\r\n"), "{}"),
+                None => (String::new(), ""),
+            };
+            let auth_hdr = if with_hash {
+                format!("x-nightmail-key-hash: {hash}\r\n")
+            } else {
+                String::new()
+            };
+            let raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\n{body_hdr}x-nightmail-origin-token: {token}\r\nx-nightmail-origin-live: true\r\nx-nightmail-client-ip: 198.51.100.9\r\n{auth_hdr}\r\n{body}"
+            );
+            let answer = exchange(address, &raw).await;
+            let (head, _) = answer.split_once("\r\n\r\n").unwrap();
+            assert_eq!(&head[9..12], "204", "{method} {path}: {head}");
+            assert_eq!(values(head, "x-nightmail-origin-unowned"), ["1"]);
+        }
+        assert!(statements.try_recv().is_err());
+        // Verify public R6b routes reject x-nightmail-key-hash even when fully configured.
+        let origin_raw = crate::origin::Origin::load_from(|name| match name {
+            "NIGHTMAIL_ORIGIN_MODE" => Some("owned".into()),
+            "NIGHTMAIL_ORIGIN_TOKEN" => Some(token.clone().into()),
+            "ENABLE_LIVE_SES" => Some("true".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let loopback: SocketAddr = "127.0.0.1:43211".parse().unwrap();
+        let sns_hosted = config::Config::load(|name| match name {
+            "NIGHTMAIL_TS_UPSTREAM" => Some("http://127.0.0.1:9".into()),
+            "DATABASE_URL" => Some(format!("postgres://api@{postgres}").into()),
+            "MULTI_TENANT" => Some("true".into()),
+            "PUBLIC_URL" => Some("https://nightmail.dev".into()),
+            "NIGHTMAIL_PLATFORM_AWS_ACCOUNT" => Some("123456789012".into()),
+            "NIGHTMAIL_RS_SNS" => Some("on".into()),
+            "NIGHTMAIL_ROOT_SECRET" => {
+                Some("0123456789abcdef0123456789abcdef0123456789abcdef".into())
+            }
+            _ => None,
+        })
+        .unwrap()
+        .owned
+        .unwrap();
+        let mut dc_req = request(
+            "GET",
+            "/v1/domains/dom_1/dns-setup/return/abc.def",
+            &[
+                ("host", "api.example"),
+                ("x-nightmail-origin-token", token.as_str()),
+                ("x-nightmail-origin-live", "true"),
+                ("x-nightmail-client-ip", "198.51.100.9"),
+                ("x-nightmail-key-hash", hash.as_str()),
+            ],
+        );
+        origin_raw.authorize(loopback, &mut dc_req).unwrap();
+        assert!(public_read_target(&dc_req).is_none());
+        let mut cfn_req = request(
+            "POST",
+            "/v1/events/cloudformation",
+            &[
+                ("host", "api.example"),
+                ("content-type", "text/plain"),
+                ("content-length", "2"),
+                ("x-nightmail-origin-token", token.as_str()),
+                ("x-nightmail-origin-live", "true"),
+                ("x-nightmail-client-ip", "198.51.100.9"),
+                ("x-nightmail-key-hash", hash.as_str()),
+            ],
+        );
+        origin_raw.authorize(loopback, &mut cfn_req).unwrap();
+        assert!(write_head(&cfn_req, &sns_hosted).is_none());
+        let cfn_empty = request(
+            "POST",
+            "/v1/events/cloudformation",
+            &[
+                ("host", "api.example"),
+                ("content-type", "text/plain"),
+                ("content-length", "0"),
+            ],
+        );
+        assert!(write_head(&cfn_empty, &sns_hosted).is_none());
     }
 }

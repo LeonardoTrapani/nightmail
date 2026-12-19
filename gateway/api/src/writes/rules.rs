@@ -185,7 +185,7 @@ macro_rules! saved_listed {
 }
 
 /// attachRules', setDecisionOptIns' and updateRule's key: owned when every saved rule can be saved again here.
-static GATE_SAVED: Statement = crate::reads::read_statement_gated!(
+pub(crate) static GATE_SAVED: Statement = crate::reads::read_statement_gated!(
     "write_w1d_gate_saved",
     crate::reads::auth_params!(),
     saved_gate!(""),
@@ -193,7 +193,7 @@ static GATE_SAVED: Statement = crate::reads::read_statement_gated!(
 );
 
 /// deleteRule's key. `$4` the rule: owned when every other saved rule can be saved again here.
-static GATE_DELETE: Statement = crate::reads::read_statement_gated!(
+pub(crate) static GATE_DELETE: Statement = crate::reads::read_statement_gated!(
     "write_w1d_gate_delete",
     crate::reads::auth_params!(Type::TEXT),
     saved_gate!("r.item->>'key' IS DISTINCT FROM $4::text AND "),
@@ -327,6 +327,12 @@ static ENDPOINT_NAMES: Statement = Statement::write(
     "SELECT key AS name FROM mailbox_webhooks WHERE workspace_id = $1 AND key IS NOT NULL LIMIT 1000",
 );
 
+static INBOX_NAMES: Statement = Statement::write(
+    "write_w1d_inbox_names",
+    &[Type::TEXT],
+    "SELECT key FROM mailboxes WHERE workspace_id = $1 AND key IS NOT NULL LIMIT 1000",
+);
+
 /// `save`'s next routing version (the first one runs `mail_first_routing_state`, migration 120).
 static STATE_UPSERT: Statement = Statement::write(
     "write_w1d_state_upsert",
@@ -389,6 +395,7 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
         &TARGETS_LISTED,
         &REFS_RESOLVE,
         &ENDPOINT_NAMES,
+        &INBOX_NAMES,
         &STATE_UPSERT,
         &CONFIG_UPSERT,
         &ROUTING_VERSION_INSERT,
@@ -410,35 +417,35 @@ pub(crate) enum Param {
 /// `pipeline.ts RecipeRef`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RecipeRef {
-    id: String,
-    params: Vec<(String, Param)>,
+    pub(crate) id: String,
+    pub(crate) params: Vec<(String, Param)>,
 }
 
 /// `pipeline.ts Ritual`: one rule as stored.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Ritual {
-    key: String,
-    source: String,
-    recipe: Option<RecipeRef>,
-    enabled: Option<bool>,
+    pub(crate) key: String,
+    pub(crate) source: String,
+    pub(crate) recipe: Option<RecipeRef>,
+    pub(crate) enabled: Option<bool>,
 }
 
 /// `pipeline.ts Binding`: one attachment as stored.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Binding {
-    ritual: String,
-    target: String,
-    next: bool,
+    pub(crate) ritual: String,
+    pub(crate) target: String,
+    pub(crate) next: bool,
 }
 
 /// `pipeline.ts RitualConfig`. Sender lists are in the order JavaScript lists the object's members.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Config {
-    rituals: Vec<Ritual>,
-    attachments: Vec<Binding>,
-    sender_lists: Vec<(String, Vec<String>)>,
-    evaluate_domains: Vec<String>,
-    evaluate_routes: Vec<String>,
+    pub(crate) rituals: Vec<Ritual>,
+    pub(crate) attachments: Vec<Binding>,
+    pub(crate) sender_lists: Vec<(String, Vec<String>)>,
+    pub(crate) evaluate_domains: Vec<String>,
+    pub(crate) evaluate_routes: Vec<String>,
 }
 
 /// Where a config was read: a request body (ASCII but for a rule's source) or the database.
@@ -873,7 +880,7 @@ fn command(target: RulesTarget, body: &[u8], if_match: Option<&str>) -> Option<C
 
 /// What the key's gate left to TypeScript and a concurrent change brought back after the key was charged: the
 /// write is rolled back and the caller retries, as after any conflicting change (core/errors.ts DATABASE_CONFLICT).
-fn raced() -> Failure {
+pub(crate) fn raced() -> Failure {
     Failure::known(
         StatusCode::SERVICE_UNAVAILABLE,
         "DATABASE_CONFLICT",
@@ -882,7 +889,7 @@ fn raced() -> Failure {
     .retry("1")
 }
 
-fn refusal(
+pub(crate) fn refusal(
     status: StatusCode,
     code: &'static str,
     message: impl Into<String>,
@@ -895,7 +902,7 @@ fn refusal(
 
 /// `api/src/core/errors.ts describeApiFailure` for a rules statement: `BR001` is `mail_first_routing_state`'s
 /// oversize plan (migration 120).
-fn db_error(error: DbError) -> Failure {
+pub(crate) fn db_error(error: DbError) -> Failure {
     if error.code() == Some("BR001") {
         let mut failure = Failure::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -909,7 +916,7 @@ fn db_error(error: DbError) -> Failure {
 }
 
 /// `edit`'s `If-Match` (`routes.ts:324-326`): the version with at most one quote taken from each end.
-fn check_version(if_match: Option<&str>, version: i32) -> Result<(), Failure> {
+pub(crate) fn check_version(if_match: Option<&str>, version: i32) -> Result<(), Failure> {
     let Some(header) = if_match else {
         return Ok(());
     };
@@ -1079,7 +1086,7 @@ fn endpoint_call(name: &str) -> String {
 
 /// `ritual-schema.ts EndpointType`, or whatever else a named endpoint is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Slack,
     Discord,
     Webhook,
@@ -1450,13 +1457,13 @@ fn recipe_source(
 }
 
 /// What `buildRecipe` returns of a recipe it accepts: its fields normalized, and the script it writes.
-struct Built {
-    params: Vec<(String, Param)>,
-    source: String,
+pub(crate) struct Built {
+    pub(crate) params: Vec<(String, Param)>,
+    pub(crate) source: String,
 }
 
 /// `ritual-schema.ts buildRecipe`: `None` where it answers `ok: false`.
-fn build_recipe(
+pub(crate) fn build_recipe(
     id: &str,
     params: &[(String, Param)],
     kinds: &HashMap<String, Kind>,
@@ -1657,48 +1664,48 @@ fn normalize(mut config: Config, kinds: Option<&HashMap<String, Kind>>) -> Confi
 
 /// `api/src/rituals/engine.ts CallSite`.
 #[derive(Debug, Deserialize)]
-struct Site {
+pub(crate) struct Site {
     #[serde(rename = "ref")]
-    reference: String,
+    pub(crate) reference: String,
     #[serde(default)]
-    line: u64,
+    pub(crate) line: u64,
     #[serde(default)]
-    column: u64,
-    args: Option<u64>,
-    fields: Option<Vec<String>>,
+    pub(crate) column: u64,
+    pub(crate) args: Option<u64>,
+    pub(crate) fields: Option<Vec<String>>,
 }
 
 /// `api/src/rituals/engine.ts ListSite`.
 #[derive(Debug, Deserialize)]
-struct ListSite {
-    name: String,
+pub(crate) struct ListSite {
+    pub(crate) name: String,
     #[serde(default)]
-    line: u64,
+    pub(crate) line: u64,
     #[serde(default)]
-    column: u64,
+    pub(crate) column: u64,
 }
 
 /// `api/src/rituals/engine.ts Omen`: what `save` reads of one.
 #[derive(Debug, Deserialize)]
-struct Omen {
-    prompt: Option<String>,
+pub(crate) struct Omen {
+    pub(crate) prompt: Option<String>,
 }
 
 /// `api/src/rituals/engine.ts RitualIR` without its instruction tree.
 #[derive(Debug, Deserialize)]
-struct IrMeta {
-    refs: Vec<String>,
-    omens: BTreeMap<String, Omen>,
-    sites: Vec<Site>,
-    lists: Vec<ListSite>,
+pub(crate) struct IrMeta {
+    pub(crate) refs: Vec<String>,
+    pub(crate) omens: BTreeMap<String, Omen>,
+    pub(crate) sites: Vec<Site>,
+    pub(crate) lists: Vec<ListSite>,
 }
 
 /// A rule's compiled form as the saved plan holds it.
 #[derive(Debug)]
-struct Ir {
-    meta: IrMeta,
+pub(crate) struct Ir {
+    pub(crate) meta: IrMeta,
     /// `JSON.stringify` of it, but for the order of an object's members.
-    json: String,
+    pub(crate) json: String,
 }
 
 /// `JSON.stringify(JSON.parse(text))` of the text Postgres writes jsonb as, members in Postgres's order: nothing
@@ -1831,7 +1838,7 @@ fn ritual_json(ritual: &Ritual) -> Result<String, Failure> {
 
 /// `JSON.stringify` of a config: as stored (`rituals`, and attachments that name their `ritual`), or under the
 /// public names (`pipeline.ts asRules`).
-fn config_json(config: &Config, public: bool) -> Result<String, Failure> {
+pub(crate) fn config_json(config: &Config, public: bool) -> Result<String, Failure> {
     let rules = config
         .rituals
         .iter()
@@ -1901,10 +1908,20 @@ fn plan_json(
 /// `pipeline.ts compileConfig`, with each rule's compiled form taken from the saved plan: a rule that isn't saved
 /// with this source, or that the plan has no compiled form of, was TypeScript's when the key was charged, so a
 /// concurrent change brought it here (`raced`).
+#[cfg(test)]
 fn compile<'a>(
     config: &'a Config,
     prior: Option<&Config>,
     plans: &'a HashMap<String, Ir>,
+) -> Result<Compiled<'a>, Failure> {
+    compile_with_extra(config, prior, plans, None)
+}
+
+fn compile_with_extra<'a>(
+    config: &'a Config,
+    prior: Option<&Config>,
+    plans: &'a HashMap<String, Ir>,
+    extra: Option<&'a HashMap<String, Ir>>,
 ) -> Result<Compiled<'a>, Failure> {
     let bytes: usize = config
         .rituals
@@ -1934,11 +1951,16 @@ fn compile<'a>(
             ));
             continue;
         }
-        let unchanged = prior
-            .and_then(|saved| saved.rituals.iter().find(|other| other.key == ritual.key))
-            .is_some_and(|saved| saved.source == ritual.source);
-        let Some(ir) = plans.get(&ritual.key).filter(|_| unchanged) else {
-            return Err(raced());
+        let ir = if let Some(fresh) = extra.and_then(|map| map.get(&ritual.key)) {
+            fresh
+        } else {
+            let unchanged = prior
+                .and_then(|saved| saved.rituals.iter().find(|other| other.key == ritual.key))
+                .is_some_and(|saved| saved.source == ritual.source);
+            let Some(ir) = plans.get(&ritual.key).filter(|_| unchanged) else {
+                return Err(raced());
+            };
+            ir
         };
         compiled.push((ritual.key.as_str(), ir));
     }
@@ -2172,7 +2194,7 @@ async fn load_plans(tx: &mut WriteTx<'_>, workspace: &str) -> Result<HashMap<Str
 }
 
 /// `routes.ts endpointKinds`: endpoint name to type in this workspace.
-async fn endpoint_kinds(
+pub(crate) async fn endpoint_kinds(
     tx: &mut WriteTx<'_>,
     workspace: &str,
 ) -> Result<HashMap<String, Kind>, Failure> {
@@ -2242,10 +2264,19 @@ async fn own_opt_ins(
 }
 
 /// `routes.ts unknownTarget`: a rule target this workspace doesn't have, refused with the ones it can use.
-async fn unknown_target(
+pub(crate) async fn unknown_target(
     tx: &mut WriteTx<'_>,
     workspace: &str,
     target: &str,
+) -> Result<Failure, Failure> {
+    unknown_target_field(tx, workspace, target, "attachments").await
+}
+
+pub(crate) async fn unknown_target_field(
+    tx: &mut WriteTx<'_>,
+    workspace: &str,
+    target: &str,
+    field: &'static str,
 ) -> Result<Failure, Failure> {
     let rows = tx
         .query(&TARGETS_LISTED, &[&workspace])
@@ -2283,7 +2314,7 @@ async fn unknown_target(
         StatusCode::UNPROCESSABLE_ENTITY,
         "UNKNOWN_TARGET",
         message,
-        Some("attachments"),
+        Some(field),
     );
     failure.details = Some(Box::new(Details::Json(Value::Array(details))));
     Ok(failure)
@@ -2334,6 +2365,7 @@ async fn analyze(
     tx: &mut WriteTx<'_>,
     workspace: &str,
     compiled: &Compiled<'_>,
+    changed: &HashSet<&str>,
 ) -> Result<(String, String), Failure> {
     let mut refs: Vec<&str> = Vec::new();
     for (_, ir) in &compiled.rituals {
@@ -2364,7 +2396,9 @@ async fn analyze(
     }
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut endpoints: Option<Vec<String>> = None;
+    let mut inboxes: Option<Vec<String>> = None;
     for (ritual, ir) in &compiled.rituals {
+        let is_changed = changed.contains(ritual);
         for site in &ir.meta.sites {
             let name = site
                 .reference
@@ -2372,6 +2406,36 @@ async fn analyze(
                 .map_or(site.reference.as_str(), |(_, name)| name);
             let Some(found) = by_ref.get(&site.reference) else {
                 if site.reference.starts_with("inbox:") {
+                    if !is_changed {
+                        continue;
+                    }
+                    let names = match inboxes.take() {
+                        Some(names) => names,
+                        None => {
+                            let rows = tx
+                                .query(&INBOX_NAMES, &[&workspace])
+                                .await
+                                .map_err(db_error)?;
+                            rows.iter()
+                                .map(|row| column::<String>(row, "key"))
+                                .collect::<Result<Vec<String>, Failure>>()?
+                        }
+                    };
+                    let options: Vec<&str> = names.iter().map(String::as_str).collect();
+                    let hint = match closest(name, &options) {
+                        Some(guess) => format!("Did you mean inbox.deliver(\"{guess}\")?"),
+                        None => String::from(
+                            "Give the inbox a key with updateInboundAddress, or use one listed by listInboundAddresses.",
+                        ),
+                    };
+                    diagnostics.push(at(
+                        ritual,
+                        format!("No inbox has the key {name}."),
+                        Some(hint),
+                        site.line,
+                        site.column,
+                    ));
+                    inboxes = Some(names);
                     continue;
                 }
                 let names = match endpoints.take() {
@@ -2404,6 +2468,20 @@ async fn analyze(
                 continue;
             };
             if !found.ready {
+                if is_changed {
+                    diagnostics.push(at(
+                        ritual,
+                        format!(
+                            "{} is a forward its recipient declined or stopped.",
+                            endpoint_call(name)
+                        ),
+                        Some(String::from(
+                            "A new request is possible 30 days after; getEndpoint shows its status.",
+                        )),
+                        site.line,
+                        site.column,
+                    ));
+                }
                 continue;
             }
             if let Some((message, hint)) = call_problem(site, name, &found.kind) {
@@ -2420,9 +2498,9 @@ async fn analyze(
 }
 
 /// What `save` saved: the version and the config as stored.
-struct Saved {
-    version: i32,
-    config: Config,
+pub(crate) struct Saved {
+    pub(crate) version: i32,
+    pub(crate) config: Config,
 }
 
 /// `routes.ts save` for an API key: the rule config as the next version.
@@ -2431,6 +2509,18 @@ async fn save(
     key: &AuthenticatedKey,
     input: Config,
     version: i32,
+) -> Result<Saved, Failure> {
+    save_with_extra(tx, key, input, version, HashMap::new()).await
+}
+
+/// `routes.ts save` with caller-supplied compiled `Ir` entries for newly created or rewritten rules
+/// (used by R6b `createRuleFromRecipe` / `updateRuleFromRecipe`).
+pub(crate) async fn save_with_extra(
+    tx: &mut WriteTx<'_>,
+    key: &AuthenticatedKey,
+    input: Config,
+    version: i32,
+    extra: HashMap<String, Ir>,
 ) -> Result<Saved, Failure> {
     let workspace = key.row.workspace_id.as_str();
     let prior = load_prior(tx, workspace).await?;
@@ -2476,8 +2566,30 @@ async fn save(
         });
     }
     let plans = load_plans(tx, workspace).await?;
-    let compiled = compile(&config, prior.as_ref().map(|prior| &prior.config), &plans)?;
-    let (refs, types) = analyze(tx, workspace, &compiled).await?;
+    let compiled = compile_with_extra(
+        &config,
+        prior.as_ref().map(|prior| &prior.config),
+        &plans,
+        Some(&extra),
+    )?;
+    let changed: HashSet<&str> = config
+        .rituals
+        .iter()
+        .filter(|ritual| {
+            !prior
+                .as_ref()
+                .and_then(|saved| {
+                    saved
+                        .config
+                        .rituals
+                        .iter()
+                        .find(|other| other.key == ritual.key)
+                })
+                .is_some_and(|saved| saved.source == ritual.source)
+        })
+        .map(|ritual| ritual.key.as_str())
+        .collect();
+    let (refs, types) = analyze(tx, workspace, &compiled, &changed).await?;
     let targets: Vec<&str> = config
         .attachments
         .iter()
@@ -2547,7 +2659,10 @@ async fn save(
 // ---------- the six writes ----------
 
 /// `routes.ts current`: the routing version, and the saved config as Postgres writes it.
-async fn current(tx: &mut WriteTx<'_>, workspace: &str) -> Result<(i32, Option<String>), Failure> {
+pub(crate) async fn current(
+    tx: &mut WriteTx<'_>,
+    workspace: &str,
+) -> Result<(i32, Option<String>), Failure> {
     let rows = tx.query(&CURRENT, &[&workspace]).await.map_err(db_error)?;
     let row = rows.first().ok_or_else(Failure::internal)?;
     Ok((column(row, "version")?, column(row, "config")?))
@@ -2555,7 +2670,7 @@ async fn current(tx: &mut WriteTx<'_>, workspace: &str) -> Result<(i32, Option<S
 
 /// `RitualConfig.parse` of the saved config, or of `{}` for a workspace with none. One it refuses is not this
 /// server's to change.
-fn saved_config(text: Option<&str>) -> Result<Config, Failure> {
+pub(crate) fn saved_config(text: Option<&str>) -> Result<Config, Failure> {
     match text {
         None => Ok(Config::default()),
         Some(text) => stored_config(text).ok_or_else(raced),
@@ -2700,7 +2815,7 @@ fn audited<'a>(
 }
 
 /// `stateOf`: the version and the config under the public names.
-fn state_json(saved: &Saved) -> Result<String, Failure> {
+pub(crate) fn state_json(saved: &Saved) -> Result<String, Failure> {
     Ok(format!(
         "{{\"version\":{},\"config\":{}}}",
         saved.version,

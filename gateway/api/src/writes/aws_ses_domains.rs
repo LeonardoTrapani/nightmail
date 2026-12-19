@@ -1980,7 +1980,7 @@ async fn set_auto_validation(
 }
 
 /// api/src/ses/regions.ts saveDiscovery for the installation's own account.
-async fn save_discovery(
+pub(crate) async fn save_discovery(
     tx: &mut WriteTx<'_>,
     settings: &Owned,
     workspace: &str,

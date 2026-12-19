@@ -21,6 +21,7 @@ const HKDF_SALT: &[u8] = b"opensend:keys:v1";
 const HKDF_INFO: &[u8] = b"webhook-encryption";
 const PROTOCOL_PASSWORD_INFO: &[u8] = b"bane:protocol-password:v1";
 const MAIL_OBJECT_INFO: &[u8] = b"bane:mail-object:v1";
+const DOMAIN_CONNECT_RETURN_INFO: &[u8] = b"domain-connect-return:v1";
 const KEY_ROTATION_MESSAGE: &str = "The webhook secret cannot be decrypted with configured keys. Restore its encryption key or rotate the webhook secret.";
 
 struct KeyEntry {
@@ -242,6 +243,17 @@ pub(crate) fn derive_mail_object_key(secret: &[u8]) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// `api/src/domains/connect.ts mac` key derivation:
+/// `hkdfSync('sha256', authSecret, 'opensend:keys:v1', 'domain-connect-return:v1', 32)`.
+pub(crate) fn derive_domain_connect_return_key(secret: &[u8]) -> Option<[u8; 32]> {
+    let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, HKDF_SALT);
+    let prk = salt.extract(secret);
+    let okm = prk.expand(&[DOMAIN_CONNECT_RETURN_INFO], KeyLen32).ok()?;
+    let mut out = [0u8; 32];
+    okm.fill(&mut out).ok()?;
+    Some(out)
+}
+
 /// Active and optional previous AES-256-GCM keys for decrypting stored webhook headers and
 /// endpoint targets (`operation_webhooks.encrypted_headers`, `mailbox_webhooks.encrypted_headers`,
 /// `mailbox_webhooks.encrypted_target`), plus HKDF-derived IMAP/SMTP app-password and
@@ -252,6 +264,7 @@ pub struct WebhookKeys {
     previous: Option<Arc<KeyEntry>>,
     protocol_password: Option<Arc<ProtocolKey>>,
     mail_object: Option<Arc<ProtocolKey>>,
+    domain_connect_return: Option<Arc<ProtocolKey>>,
 }
 
 impl fmt::Debug for WebhookKeys {
@@ -261,6 +274,10 @@ impl fmt::Debug for WebhookKeys {
             .field("has_previous", &self.previous.is_some())
             .field("has_protocol_password", &self.protocol_password.is_some())
             .field("has_mail_object", &self.mail_object.is_some())
+            .field(
+                "has_domain_connect_return",
+                &self.domain_connect_return.is_some(),
+            )
             .finish()
     }
 }
@@ -274,6 +291,8 @@ impl PartialEq for WebhookKeys {
                 == other.protocol_password.as_ref().map(|k| k.fingerprint)
             && self.mail_object.as_ref().map(|k| k.fingerprint)
                 == other.mail_object.as_ref().map(|k| k.fingerprint)
+            && self.domain_connect_return.as_ref().map(|k| k.fingerprint)
+                == other.domain_connect_return.as_ref().map(|k| k.fingerprint)
     }
 }
 
@@ -316,6 +335,7 @@ impl WebhookKeys {
             previous,
             protocol_password: None,
             mail_object: None,
+            domain_connect_return: None,
         })
     }
 
@@ -335,6 +355,30 @@ impl WebhookKeys {
 
     pub(crate) fn has_mail_object(&self) -> bool {
         self.mail_object.is_some()
+    }
+
+    pub(crate) fn with_domain_connect_return(mut self, raw: [u8; 32]) -> Self {
+        self.domain_connect_return = Some(Arc::new(ProtocolKey::from_raw(raw)));
+        self
+    }
+
+    pub(crate) fn has_domain_connect_return(&self) -> bool {
+        self.domain_connect_return.is_some()
+    }
+
+    /// Mirrors `api/src/domains/connect.ts verifyReturn` HMAC-SHA256 constant-time check
+    /// against a 43-char unpadded base64url tag.
+    pub(crate) fn verify_domain_connect_return(&self, encoded: &str, sig_b64url: &str) -> bool {
+        let Some(key) = self.domain_connect_return.as_deref() else {
+            return false;
+        };
+        if sig_b64url.len() != 43 {
+            return false;
+        }
+        let Some(sig) = crate::reads::base64url_decode_strict(sig_b64url) else {
+            return false;
+        };
+        hmac::verify(&key.hmac, encoded.as_bytes(), &sig).is_ok()
     }
 
     /// Mirrors `api/src/mailbox/object-route.ts tag`: 43-char base64url HMAC-SHA256.
