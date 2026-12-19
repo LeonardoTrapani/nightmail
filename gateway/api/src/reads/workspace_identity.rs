@@ -65,7 +65,7 @@ const IDENTITY_PARAMS: &[Type] = auth_params!(Type::BOOL, Type::TEXT);
 
 /// The key, its minute budget and its last use, and nothing else: Activity, members and invitations are never an API
 /// key's to read (core/access.ts memberAdminRefusal), so no table of theirs is named.
-static READ_AUTH_ONLY: Statement = read_statement!(
+pub(crate) static READ_AUTH_ONLY: Statement = read_statement!(
     "read_auth_only",
     AUTH_ONLY_PARAMS,
     "SELECT true AS ok WHERE false"
@@ -316,15 +316,15 @@ struct StoredKey {
 /// api/src/mcp/approval-ties.ts ApprovalTie. Read with its times as jsonb writes them, answered with them in ISO 8601 UTC.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Approval {
-    active: bool,
-    ends_at: Option<String>,
-    owners: Vec<ApprovalOwner>,
+pub(crate) struct Approval {
+    pub active: bool,
+    pub ends_at: Option<String>,
+    pub owners: Vec<ApprovalOwner>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ApprovalOwner {
+pub(crate) struct ApprovalOwner {
     id: String,
     ends_at: Option<String>,
     active: bool,
@@ -392,7 +392,7 @@ struct Actor {
 }
 
 /// api/src/mcp/approval-ties.ts approvalTies, for one tie: each end through isoTime.
-fn approval(tie: Approval) -> Result<Approval, Failure> {
+pub(crate) fn approval(tie: Approval) -> Result<Approval, Failure> {
     let mut owners = Vec::with_capacity(tie.owners.len());
     for owner in tie.owners {
         owners.push(ApprovalOwner {
@@ -480,7 +480,7 @@ fn api_keys_page(items: Value, more: bool, senders: bool) -> Result<String, Fail
 
 /// api/src/mailbox/ingest/input.ts receivingPolicy: what mail_key_grant_allows and mail_management_grant judge an
 /// approval by. Read as jsonb, so its text need not be JavaScript's.
-fn receiving_policy(settings: &Owned, public_url: &str) -> String {
+pub(crate) fn receiving_policy(settings: &Owned, public_url: &str) -> String {
     serde_json::json!({
         "resource": format!("{public_url}/mcp"),
         "issuer": settings.account_issuer,

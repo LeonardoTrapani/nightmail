@@ -1617,7 +1617,7 @@ fn newsletters_page(
 /// `api/src/audience/schemas.ts importMetaColumns` of one import, the two scrub times as whether they are unset.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StoredImport {
+pub(crate) struct StoredImport {
     id: String,
     workspace_id: String,
     list_id: Option<String>,
@@ -1646,6 +1646,24 @@ impl StoredImport {
         object.raw("risky", &receipt_risk(&self.risk_summary)?);
         Some(object.close())
     }
+
+    /// `api/src/audience/imports.ts streamImportResponse` JSON layout (200, no `subscribed` field).
+    pub(crate) fn detail_json(&self, rows_json: &str, errors_json: &str) -> Option<String> {
+        let mut object = Object::open();
+        object.member("id", &self.id)?;
+        object.member("workspaceId", &self.workspace_id)?;
+        object.member("listId", &self.list_id)?;
+        object.member("status", &self.status)?;
+        object.raw("rows", rows_json);
+        object.raw("errors", errors_json);
+        object.member("imported", &self.imported)?;
+        object.member("rowsRetained", &self.rows_retained)?;
+        object.member("errorsRetained", &self.errors_retained)?;
+        object.raw("risky", &receipt_risk(&self.risk_summary)?);
+        object.member("createdAt", &self.created_at)?;
+        object.member("updatedAt", &self.updated_at)?;
+        Some(object.close())
+    }
 }
 
 /// `api/src/audience/hygiene/lists.ts RISKS`, the order `noRisks` lists them in.
@@ -1660,7 +1678,7 @@ const RISKS: [&str; 6] = [
 
 /// `api/src/audience/schemas.ts receiptRisk`: the stored total, and every reason's count, zero for the ones the
 /// receipt did not know. Null for a receipt without a summary.
-fn receipt_risk(stored: &Value) -> Option<String> {
+pub(crate) fn receipt_risk(stored: &Value) -> Option<String> {
     let truthy = match stored {
         Value::Null | Value::Bool(false) => false,
         Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),

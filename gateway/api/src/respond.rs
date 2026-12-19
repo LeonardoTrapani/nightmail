@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::time::Duration;
 
+use axum::body::Body;
 use axum::http::header::{HeaderName, RETRY_AFTER};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -131,6 +132,15 @@ pub const AUDIENCE_READ_WORKSPACE: Required = Required {
     credential: None,
     person: None,
     header: "audience=read; scope=\"workspace\"",
+};
+/// Domain-scoped configuration refusal without a level (`api/src/domains/hosted.ts allowedDomain`).
+pub const CONFIGURATION_ONLY: Required = Required {
+    permission: Some("configuration"),
+    level: None,
+    scope: None,
+    credential: None,
+    person: None,
+    header: "configuration",
 };
 /// Reading workspace configuration and sending webhook deliveries.
 pub const CONFIGURATION_READ: Required = Required {
@@ -415,6 +425,11 @@ struct Needs {
 
 /// A JSON answer with the headers every one carries.
 pub fn respond(status: StatusCode, request_id: &RequestId, body: String) -> Response {
+    respond_body(status, request_id, Body::from(body))
+}
+
+/// Like `respond`, keeping a caller-supplied body (e.g. a leased stream holding an `ImportGuard`).
+pub fn respond_body(status: StatusCode, request_id: &RequestId, body: Body) -> Response {
     let headers = [
         ("content-type", "application/json"),
         ("cache-control", "no-store"),

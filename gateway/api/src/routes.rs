@@ -1,33 +1,37 @@
 //! Which requests this server answers itself, and the ledger that says so. Everything else passes through.
 
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
-
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::{Body, Bytes};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Extension, Request, State};
 use axum::http::header::{
-    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, EXPECT, HOST, HeaderValue,
-    TRANSFER_ENCODING, UPGRADE,
+    ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, EXPECT, HOST,
+    HeaderValue, LINK, TRANSFER_ENCODING, UPGRADE,
 };
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode, Version};
 use axum::response::Response;
+use hyper::body::{Frame, SizeHint};
 use serde_json::Value;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::admit::{self, Sent};
 use crate::auth::{bearer_key, digest};
 use crate::db::Database;
 use crate::emails::{self, Outcome};
-use crate::guard::{Admission, Failures, Verdict, counts_failures};
+use crate::guard::{Admission, Failures, Lane, Verdict, failure_lane};
 use crate::health::Counters;
 use crate::log::{self, RequestLine};
 use crate::proxy::{Proxy, admission_peer, forward, read_whole};
 use crate::reads;
-use crate::respond::{Failure, RequestId, add_timing, respond};
+use crate::respond::{Failure, RequestId, add_timing, respond, respond_body};
 use crate::send::{self, Batch, Send, Submission};
 use crate::server::Peer;
 use crate::{clock, config};
@@ -171,6 +175,8 @@ pub struct Owned {
     pub clock: fn() -> u64,
     /// How long an owned send's body may take to arrive.
     pub body_deadline: Duration,
+    /// Process-local shared state for R4 reads (`getPublicStats` cache and `getContactImport` cap).
+    pub(crate) shared: Arc<reads::SharedState>,
 }
 
 impl Owned {
@@ -183,6 +189,7 @@ impl Owned {
             health: Counters::default(),
             clock: clock::minute,
             body_deadline: BODY_DEADLINE,
+            shared: Arc::new(reads::SharedState::default()),
         })
     }
 }
@@ -273,7 +280,7 @@ async fn guarded(
             &guard,
             &GET_EMAIL_ANSWERS,
             request,
-            move |owned| async move {
+            move |owned, _cancelled| async move {
                 emails::get_email(
                     &owned.db,
                     &owned.settings,
@@ -290,6 +297,25 @@ async fn guarded(
     // grants (api/scripts/grant-origin-reads.ts) currently cover only GET /v1/emails/{id} and
     // GET /v1/emails (listEmails). The other 17 R1 reads stay gated to reverse-proxy mode until
     // their column grants land and `Target::reads_slot_eligible` expands.
+    if !proxy.reads_only()
+        && let Some(target) = public_read_target(&request)
+        && target.supported_by(&owned.settings)
+    {
+        let answering = target.answering();
+        return spawn_read(
+            proxy,
+            owned,
+            peer,
+            started,
+            &guard,
+            answering,
+            request,
+            move |owned, _cancelled| async move {
+                reads::execute_public(&owned.db, &owned.settings, &owned.shared, target).await
+            },
+        )
+        .await;
+    }
     if let Some((target, key_hash)) = read_target(&request)
         && (!proxy.reads_only() || target.reads_slot_eligible())
         && target.supported_by(&owned.settings)
@@ -303,8 +329,16 @@ async fn guarded(
             &guard,
             answering,
             request,
-            move |owned| async move {
-                reads::execute(&owned.db, &owned.settings, &key_hash, target).await
+            move |owned, cancelled| async move {
+                reads::execute(
+                    &owned.db,
+                    &owned.settings,
+                    &owned.shared,
+                    &key_hash,
+                    target,
+                    cancelled,
+                )
+                .await
             },
         )
         .await;
@@ -324,37 +358,45 @@ async fn spawn_read<F, Fut>(
     run: F,
 ) -> Response
 where
-    F: FnOnce(Arc<Owned>) -> Fut + std::marker::Send + 'static,
+    F: FnOnce(Arc<Owned>, oneshot::Receiver<()>) -> Fut + std::marker::Send + 'static,
     Fut: Future<Output = emails::Read> + std::marker::Send + 'static,
 {
-    let verdict = match guard.verdict(owned) {
+    let lane = failure_lane(request.uri().path(), request.headers());
+    let verdict = match guard.verdict(owned, lane) {
         Ok(verdict) => verdict,
         Err(refused) => return *refused,
     };
     let request_id = RequestId::new();
+    let (cancel, cancelled) = oneshot::channel();
     // A task of its own: a client that goes away neither takes back the charge nor leaves its request unlogged.
+    // Dropping `cancel` on disconnect lets queued import reads leave the wait queue immediately.
     let answer = {
         let (owned, peer_hash) = (owned.clone(), guard.peer_hash.clone());
         async move {
-            match run(owned.clone()).await {
+            match run(owned.clone(), cancelled).await {
                 emails::Read::Unowned => None,
                 emails::Read::Answered(outcome) => {
-                    let unauthorized = matches!(&outcome.result, Err(failure) if failure.status == StatusCode::UNAUTHORIZED);
-                    if unauthorized && verdict == Verdict::Counted {
-                        owned.failures.failed((owned.clock)(), &peer_hash);
-                    }
-                    Some(finish(
+                    let response = finish(
                         answering,
                         &request_id,
                         started,
-                        Some(outcome),
+                        Some(*outcome),
                         &owned.health,
-                    ))
+                    );
+                    if let Some(lane) = lane
+                        && lane.counts(response.status())
+                        && verdict == Verdict::Counted
+                    {
+                        owned.failures.failed((owned.clock)(), lane, &peer_hash);
+                    }
+                    Some(response)
                 }
             }
         }
     };
-    match tokio::spawn(answer).await {
+    let joined = tokio::spawn(answer).await;
+    drop(cancel);
+    match joined {
         Ok(Some(response)) => response,
         Ok(None) => pass_through(proxy, owned, peer, guard, request).await,
         Err(_) => finish(answering, &request_id, started, None, &owned.health),
@@ -363,7 +405,7 @@ where
 
 /// The per-address guards of a request: whether admission let it in (counted at its start), and the hash of the address
 /// the failed-request budget counts. That budget is always checked and charged in the minute read then, never one read
-/// before an await (api/src/core/http.ts guardPublicRequest reads it right before its check).
+/// before an await (api/src/core/admission.ts guardPublicRequest reads it right before its check).
 #[derive(Clone)]
 struct Guard {
     admitted: bool,
@@ -372,7 +414,7 @@ struct Guard {
 
 impl Guard {
     /// For a request this server answers: its 429 when a guard refuses it, else how its failures count.
-    fn verdict(&self, owned: &Owned) -> Result<Verdict, Box<Response>> {
+    fn verdict(&self, owned: &Owned, lane: Option<Lane>) -> Result<Verdict, Box<Response>> {
         if !self.admitted {
             return Err(Box::new(refuse(
                 "admission",
@@ -380,7 +422,10 @@ impl Guard {
                 "Too many requests from this connection. Retry after one minute.",
             )));
         }
-        let verdict = owned.failures.check((owned.clock)(), &self.peer_hash);
+        let Some(lane) = lane else {
+            return Ok(Verdict::Uncounted);
+        };
+        let verdict = owned.failures.check((owned.clock)(), lane, &self.peer_hash);
         if verdict == Verdict::Refused {
             return Err(Box::new(refuse(
                 "public-failure",
@@ -392,7 +437,7 @@ impl Guard {
     }
 }
 
-/// A request this server does not answer: to TypeScript as it came, its 401 counted as a failed request.
+/// A request this server does not answer: to TypeScript as it came, its counted failure recorded in its lane.
 async fn pass_through(
     proxy: &Proxy,
     owned: &Owned,
@@ -400,11 +445,21 @@ async fn pass_through(
     guard: &Guard,
     request: Request,
 ) -> Response {
-    let counted = counts_failures(request.uri().path(), request.headers())
-        && owned.failures.check((owned.clock)(), &guard.peer_hash) != Verdict::Uncounted;
+    let lane = failure_lane(request.uri().path(), request.headers());
+    let counted = lane.is_some_and(|lane| {
+        owned
+            .failures
+            .check((owned.clock)(), lane, &guard.peer_hash)
+            != Verdict::Uncounted
+    });
     let response = forward(proxy, peer, request).await;
-    if counted && response.status() == StatusCode::UNAUTHORIZED {
-        owned.failures.failed((owned.clock)(), &guard.peer_hash);
+    if let Some(lane) = lane
+        && counted
+        && lane.counts(response.status())
+    {
+        owned
+            .failures
+            .failed((owned.clock)(), lane, &guard.peer_hash);
     }
     response
 }
@@ -433,7 +488,7 @@ async fn send_email(
     let Some(mails) = head.sending.owned(&bytes, head.idempotency_key.as_deref()) else {
         return pass_through(proxy, owned, peer, &guard, buffered(parts, bytes)).await;
     };
-    let verdict = match guard.verdict(owned) {
+    let verdict = match guard.verdict(owned, Some(Lane::Auth)) {
         Ok(verdict) => verdict,
         Err(refused) => return *refused,
     };
@@ -489,7 +544,9 @@ async fn admitted(
     let unauthorized =
         matches!(&outcome.result, Err(failure) if failure.status == StatusCode::UNAUTHORIZED);
     if unauthorized && verdict == Verdict::Counted {
-        owned.failures.failed((owned.clock)(), &guard.peer_hash);
+        owned
+            .failures
+            .failed((owned.clock)(), Lane::Auth, &guard.peer_hash);
     }
     let answers = match mails {
         Mails::One(_) => Sending::One.answers(),
@@ -533,6 +590,67 @@ fn notifiable(keys: Vec<String>) -> (Vec<String>, bool) {
     (kept, dropped)
 }
 
+/// `api/src/core/read-bounds.ts streamTextPartsResponse` chunk size and
+/// `api/src/core/isolate-memory.ts` `streamIdleMs` / `streamMaxMs`.
+const LEASED_CHUNK_BYTES: usize = 64 * 1024;
+const LEASED_STREAM_IDLE: Duration = Duration::from_secs(6);
+const LEASED_STREAM_MAX: Duration = Duration::from_secs(60);
+
+/// Streams a response body in 64 KiB chunks while keeping its `ImportGuard` alive until the body
+/// finishes draining or is dropped (disconnect or `server.rs` write-stall), enforcing the idle and
+/// hard stream deadlines from `api/src/audience/imports.ts importStream`.
+struct LeasedBody {
+    remaining: Bytes,
+    idle_deadline: Instant,
+    hard_deadline: Instant,
+    _lease: reads::ImportGuard,
+}
+
+impl LeasedBody {
+    fn new(remaining: Bytes, lease: reads::ImportGuard) -> Self {
+        let now = Instant::now();
+        Self {
+            remaining,
+            idle_deadline: now + LEASED_STREAM_IDLE,
+            hard_deadline: now + LEASED_STREAM_MAX,
+            _lease: lease,
+        }
+    }
+}
+
+impl HttpBody for LeasedBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        if self.remaining.is_empty() {
+            return Poll::Ready(None);
+        }
+        let now = Instant::now();
+        if now >= self.hard_deadline || now >= self.idle_deadline {
+            return Poll::Ready(Some(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Stream response read timed out.",
+            ))));
+        }
+        let take = self.remaining.len().min(LEASED_CHUNK_BYTES);
+        let chunk = self.remaining.split_to(take);
+        self.idle_deadline = (now + LEASED_STREAM_IDLE).min(self.hard_deadline);
+        Poll::Ready(Some(Ok(Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.remaining.is_empty()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(u64::try_from(self.remaining.len()).unwrap_or(u64::MAX))
+    }
+}
+
 /// The response, its line and its count; without an outcome the request's task died.
 fn finish(
     answering: &Answering,
@@ -541,29 +659,70 @@ fn finish(
     outcome: Option<Outcome>,
     health: &Counters,
 ) -> Response {
-    let died = Err(Failure::internal());
-    let (result, workspace, timing) = match &outcome {
-        Some(outcome) => (
-            &outcome.result,
-            outcome.workspace.as_deref(),
-            Some(outcome.timing),
-        ),
-        None => (&died, None, None),
-    };
-    let mut response = match result {
+    let (workspace, timing, etag, status_override, content_type, headers, lease, result) =
+        match outcome {
+            Some(outcome) => (
+                outcome.workspace,
+                Some(outcome.timing),
+                outcome.etag,
+                outcome.status,
+                outcome.content_type,
+                outcome.headers,
+                outcome.lease,
+                outcome.result,
+            ),
+            None => (
+                None,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                None,
+                Err(Failure::internal()),
+            ),
+        };
+    let (mut response, failure) = match result {
         Ok(body) => {
-            let mut res = respond(answering.success, request_id, body.clone());
-            if let Some(tag) = outcome
-                .as_ref()
-                .and_then(|o| o.etag.as_deref())
+            let (status, synthetic) = match status_override {
+                Some((code, reason)) => (code, Some(Failure::known(code, reason, ""))),
+                None => (answering.success, None),
+            };
+            let mut res = match lease {
+                Some(lease) => respond_body(
+                    status,
+                    request_id,
+                    Body::new(LeasedBody::new(Bytes::from(body), lease)),
+                ),
+                None => respond(status, request_id, body),
+            };
+            if let Some(ct) = content_type {
+                res.headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static(ct));
+            }
+            if let Some(tag) = etag
+                .as_deref()
                 .and_then(|tag| HeaderValue::from_str(tag).ok())
             {
                 res.headers_mut().insert(ETAG, tag);
             }
-            res
+            (res, synthetic)
         }
-        Err(failure) => failure.response(request_id),
+        Err(failure) => {
+            drop(lease);
+            let res = failure.response(request_id);
+            (res, Some(failure))
+        }
     };
+    let map = response.headers_mut();
+    for (name, value) in headers {
+        if name == LINK {
+            map.append(name, value);
+        } else {
+            map.insert(name, value);
+        }
+    }
+    let workspace = workspace.as_deref();
     if let (Some(_), Some(took)) = (workspace, timing) {
         add_timing(&mut response, answering.timing, took);
     }
@@ -573,7 +732,7 @@ fn finish(
         method: answering.method,
         status: response.status().as_u16(),
         took: started.elapsed(),
-        failure: result.as_ref().err(),
+        failure: failure.as_ref(),
         workspace,
         timing: timing.map(|took| (answering.timing, took)),
     };
@@ -636,6 +795,21 @@ fn bodiless(request: &Request) -> bool {
         .all(|length| length == "0")
 }
 
+fn public_read_target(request: &Request) -> Option<reads::PublicTarget> {
+    if request.method() != Method::GET || !bodiless(request) {
+        return None;
+    }
+    let host = plain_head(request)?;
+    let mut accepts = request.headers().get_all(ACCEPT).iter();
+    let accept = match (accepts.next(), accepts.next()) {
+        (None, _) => None,
+        (Some(val), None) => Some(val.to_str().ok()?),
+        (Some(_), Some(_)) => return None,
+    };
+    let uri = request.uri();
+    reads::match_public_route(uri.path(), uri.query(), host, accept)
+}
+
 fn read_target(request: &Request) -> Option<(reads::Target, String)> {
     if request.method() != Method::GET || !bodiless(request) {
         return None;
@@ -652,16 +826,16 @@ fn only(request: &Request, name: axum::http::HeaderName) -> Option<&[u8]> {
     values.next().is_none().then(|| first.as_bytes())
 }
 
-/// The hash of the bearer key of a request whose head this server may answer: HTTP/1.1, an origin-form target, one
-/// Host Node takes as it is, no environment header, a head of at most 15,000 bytes, no Transfer-Encoding, Expect or
-/// Upgrade, Connection naming nothing but close or keep-alive, and one well-formed key.
-fn credential(request: &Request) -> Option<String> {
+/// Validates an HTTP/1.1 origin-form request head (one plain Host, no hop-by-hop framing or
+/// environment header, head of at most 15,000 bytes) and returns the raw `Host` header value.
+fn plain_head(request: &Request) -> Option<&str> {
     let (uri, headers) = (request.uri(), request.headers());
     if request.version() != Version::HTTP_11 || uri.scheme().is_some() || uri.authority().is_some()
     {
         return None;
     }
-    if !plain_host(str::from_utf8(only(request, HOST)?).ok()?) {
+    let host = str::from_utf8(only(request, HOST)?).ok()?;
+    if !plain_host(host) {
         return None;
     }
     let framed = [TRANSFER_ENCODING, EXPECT, UPGRADE]
@@ -692,6 +866,12 @@ fn credential(request: &Request) -> Option<String> {
     if framed || hop_named || environment || head > HEAD_BYTES {
         return None;
     }
+    Some(host)
+}
+
+/// The hash of the bearer key of a request whose head this server may answer.
+fn credential(request: &Request) -> Option<String> {
+    let _host = plain_head(request)?;
     Some(digest(bearer_key(only(request, AUTHORIZATION)?)?))
 }
 
@@ -825,7 +1005,7 @@ pub fn ledger(openapi: &Value) -> String {
     let ts_count = ops.len() - owned_count;
     let total = ops.len();
     format!(
-        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1/R2/R3 reads [18 R1 + 21 R2 + 27 R3], of which 2 — `getEmail` and `listEmails` — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
+        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1–R4 reads [18 R1 + 21 R2 + 27 R3 + 19 R4], of which 2 — `getEmail` and `listEmails` — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
         reads::ROUTES.len(),
     )
 }
@@ -877,7 +1057,7 @@ self-hosted simulated mode only:
 - The pass-throughs after a database call: a key an approval (an MCP grant) made, or one made for a child sender. On
   the send routes the one statement charges, claims and writes nothing for such a key, and the request then passes
   through with the body already read; on getEmail a key made for a child sender is neither charged nor read for, and the
-  request passes through; on the 66 R1/R2/R3 read routes (`reads/`) both approval-backed and child-sender keys are left
+  request passes through; on the 85 R1–R4 read routes (`reads/`) both approval-backed and child-sender keys are left
   uncharged, untouched and unread and pass through (or answer 204 `x-nightmail-origin-unowned: 1` in `reads` mode);
   `nm_mbx_` inbox keys also pass through on inbound/inbox routes without touching the database.
   Never on an error, a timeout or a lost connection, which are answered here.
@@ -887,24 +1067,15 @@ self-hosted simulated mode only:
 - The statement's lock waits end after 5 seconds with 503 DATABASE_UNAVAILABLE, where TypeScript waits for as long as
   the lock is held.
 
-Deferred from Milestone R2 to R4 (12 of the 33 planned R2 operations remain proxied to TypeScript):
-- `getPublicStats` (`GET /v1/public/stats`): unauthenticated (`security: []`, outside `api_keys` auth) with a 60 s `cachedDashboardRead` returning `x-nightmail-stats-cache: hit|miss`.
-- `listInboxAppPasswords` (`GET /v1/inboxes/{id}/app-passwords`): retiring/deprecated (`Deprecation`/`Sunset`/`Link` headers and background write to `deprecated_call_days`) behind `mailboxAuth`.
-- `listDomains` (`GET /v1/domains`), `getDomain` (`GET /v1/domains/{id}`), `getOverviewSetup` (`GET /v1/overview/setup`): complex TS-only `derivedReadiness` + `withLinkRecords` + `domainHosts`; self-hosted paths call AWS SES and DNS (`localDmarc`).
-- `getSesSettings` (`GET /v1/settings/ses`): calls external AWS SES `GetAccountCommand`.
-- `getSenderScore` (`GET /v1/sender-score`): complex TS-only standing/scoring model (30-day decay, factor re-weighting, hysteresis, ladder/self-service).
-- `listCampaigns` (`GET /v1/campaigns`), `getCampaign` (`GET /v1/campaigns/{id}`), `getCampaignStats` (`GET /v1/campaigns/{id}/stats`): read-side background `campaignStats` job enqueues (`listId` / `statsDue`), Durable Object `agentVisit` presence, and `campaignViews`/`sendEstimates`/`deliveryView`.
-- `getNewsletter` (`GET /v1/newsletters/{id}`): read-side background `audience.newsletterReaders` job enqueue for stale large lists (`> 10,000` members).
-- `getContactImport` (`GET /v1/contact-imports/{id}`): streams up to 50,000-row JSON payloads under `IMPORT_GET_RESERVATION_BYTES` concurrency lease (`429`/`503 IMPORT_CONCURRENCY_LIMIT`).
-
-Deferred from Milestone R3 to R4 (11 of the 38 planned R3 operations remain proxied to TypeScript):
-- `listEndpoints` (`GET /v1/endpoints`), `getEndpoint` (`GET /v1/endpoints/{name}`), `getEndpointReplyForwarding` (`GET /v1/endpoints/{name}/reply-forwarding`), `listInboundEndpoints` (`GET /v1/inbound/endpoints`), `getInboundOverview` (`GET /v1/inbound/overview`): decrypt `mailbox_webhooks.encrypted_target` via AES-256-GCM (`endpointTarget`/`endpointView`, plus `compileConfig` fallback in `getInboundOverview`).
-- `listInboundEvents` (`GET /v1/inbound/events`): optional long-poll `wait` (0–30 s) with `reservePolls` budget reservation and `longPoll` waiting.
-- `listInboxMessages` (`GET /v1/inboxes/{id}/messages`): optional Durable-Object-backed long-poll `wait` (0–30 s) with `reservePolls`, plus `visibleMail` (`parse5` HTML/CSS parsing and OTP/link extraction).
-- `getRuleVersion` (`GET /v1/rules/version`): long-poll (`wait` defaults to 25 s) with mandatory `reservePolls` extra budget charge and `waitForPollTick`.
-- `getInboundMessage` (`GET /v1/inbound/messages/{messageId}`): `includeDelivery=true` performs S3/R2 URL signing (`mailboxS3`/`signedUrl`) and `archiveMailboxFiles`; `includeHtml=true` parses HTML via `parse5` (`boundedHtmlFragment`); default calls `safeMailText`/`visibleMail` (`parse5`) when `text IS NULL`.
-- `getInboundThread` (`GET /v1/inbound/threads/{threadId}`): calls `messageView` -> `safeMailText`/`visibleMail` (`parse5`) when `text IS NULL`, plus `htmlToPlain` and `replyText`.
-- `getInboxMessage` (`GET /v1/inboxes/{id}/messages/{messageId}`): performs S3/R2 attachment URL signing (`mailboxS3`/`signedUrl`), `safeForwardHtml` sanitization, and `visibleMail` (`parse5`).
+Remaining public GET operations intentionally proxied to TypeScript after Milestone R4 (24 of 110 public GETs):
+- S3/R2 object reads, presigning, and attachment downloads (5): `getAttachmentContent` (`GET /v1/attachments/{id}/content`), `getTemplateAssetContent` (`GET /v1/template-assets/{id}/content`), `getInboundAttachment` (`GET /v1/inbound/messages/{messageId}/attachments/{attachmentId}`), `downloadInboundAttachment` (`GET /v1/inbound/messages/{messageId}/parts/{attachmentId}`), `getInboxAttachment` (`GET /v1/inboxes/{id}/messages/{messageId}/attachments/{attachmentId}`) — `gateway/api` has no S3/R2 client or `MAIL` binding.
+- S3/R2 presigning + `parse5` HTML/CSS parsing or email-body projection (4): `getInboxMessage` (`GET /v1/inboxes/{id}/messages/{messageId}`), `getInboundMessage` (`GET /v1/inbound/messages/{messageId}`), `getInboundThread` (`GET /v1/inbound/threads/{threadId}`), `listInboxMessages` (`GET /v1/inboxes/{id}/messages`, also DO-backed long-poll `wait` + `reservePolls`).
+- Headless browser preview rendering (2): `renderCampaignPreviewImage` (`GET /v1/campaigns/{id}/preview-image`), `renderCampaignTemplatePreviewImage` (`GET /v1/templates/{id}/preview-image`) — requires `renderHtmlImage`, render budget, S3/R2 inline asset fetch and upload, and 303 redirect.
+- Live AWS SES / STS external reads (2): `getSesSettings` (`GET /v1/settings/ses`), `discoverRegion` (`GET /v1/regions/{region}/discovery`).
+- Domain Connect browser OIDC return (1): `completeDomainDnsSetup` (`GET /v1/domains/{id}/dns-setup/return/{token}`) — verifies dashboard session cookie, mutates `nightmail_users.selected_workspace_id`, enqueues `domain.verify`, and returns 303.
+- Block-HTML (`parse5`) rendering, SegmentQL, and campaign review rebuild (5): `previewCampaign` (`GET /v1/campaigns/{id}/preview`), `previewCampaignTemplate` (`GET /v1/templates/{id}/preview`), `previewCampaignAudience` (`GET /v1/campaigns/{id}/audience`), `getEmailContent` (`GET /v1/emails/{id}/content`), `getEmailDetail` (`GET /v1/emails/{id}/detail`).
+- `compileRitual` TypeScript fallback (2): `listInboundEndpoints` (`GET /v1/inbound/endpoints`), `getInboundOverview` (`GET /v1/inbound/overview`) — fall back to `compileRitual(source)` whenever a rule is missing from `mail_ritual_configs.programs`.
+- Durable Object presence / `sendEstimates` / planner-hint transaction / post-decrypt audit writes (3): `getCampaign` (`GET /v1/campaigns/{id}`, `agentVisit` DO presence + `sendEstimates`), `getNewsletter` (`GET /v1/newsletters/{id}`, requires multi-statement `walkingTheKey` `SET LOCAL enable_bitmapscan/seqscan/hashjoin/mergejoin = off` before planning), `revealWebhookSecret` (`GET /v1/webhooks/{id}/secret`, reveals raw signing secret and writes `webhook_secret_audit` + `audit_events` only after decrypt succeeds, plus per-workspace `chargeBudget`).
 
 ";
 
@@ -1332,6 +1503,14 @@ pub(crate) mod tests {
             has_builtin_domain: false,
             regional_sending: Some(false),
             has_mx_inbound_region: false,
+            webhook_keys: None,
+            link_host: None,
+            link_warmup: None,
+            link_hosts: None,
+            r4_config_ambiguous: false,
+            previous_public_hosts: Vec::new(),
+            builtin_domain: None,
+            builtin_scope: "anyone",
         };
         let config = config::Config {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -1349,6 +1528,7 @@ pub(crate) mod tests {
             health: Counters::default(),
             clock: options.clock,
             body_deadline: options.body_deadline,
+            shared: Arc::new(reads::SharedState::default()),
         });
         let app = App {
             proxy: Proxy::new(&config),
@@ -1732,9 +1912,9 @@ pub(crate) mod tests {
         let mut server = server(vec![]).await;
         // 401s relayed for credentialed /v1 requests; the second kind carries no credential.
         for _ in 0..40 {
-            let answer = exchange(server.address, &get("/v1/domains")).await;
+            let answer = exchange(server.address, &get("/v1/settings/ses")).await;
             assert!(answer.ends_with("upstream"));
-            let bare = "GET /v1/domains HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+            let bare = "GET /v1/settings/ses HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
             exchange(server.address, bare).await;
         }
         assert_eq!(server.owned.failures.count(&digest("127.0.0.1")), 40);
@@ -1749,7 +1929,7 @@ pub(crate) mod tests {
         assert!(!timed(head));
         assert!(server.statements.try_recv().is_err(), "uncharged");
         assert!(
-            exchange(server.address, &get("/v1/domains"))
+            exchange(server.address, &get("/v1/settings/ses"))
                 .await
                 .ends_with("upstream")
         );
@@ -1895,6 +2075,20 @@ pub(crate) mod tests {
             "/v1/inbound/messages",
             "/v1/routing",
             "/v1/rules",
+            "/v1/webhooks",
+            "/v1/inbound/webhooks",
+            "/v1/endpoints",
+            "/v1/domains",
+            "/v1/overview/setup",
+            "/v1/campaigns",
+            "/v1/campaigns/cmp_1/stats",
+            "/v1/contact-imports/imp_1",
+            "/v1/public/stats",
+            "/unsubscribe/u_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "/v1/inboxes/mbx_1/app-passwords",
+            "/v1/inbound/events",
+            "/v1/rules/version",
+            "/v1/sender-score",
         ] {
             let req = format!(
                 "GET {blocked} HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nx-nightmail-origin-token: {token}\r\nx-nightmail-client-ip: 198.51.100.1\r\nx-nightmail-origin-live: true\r\n\r\n"
@@ -1904,5 +2098,354 @@ pub(crate) mod tests {
             assert_eq!(&head[9..12], "403", "{blocked}: {head}");
             assert!(values(head, "x-request-id").is_empty(), "{blocked}: {head}");
         }
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_and_public_stats_use_their_own_failure_lanes() {
+        let token = format!("u_{}", "a".repeat(64));
+        let unsub_path = format!("/unsubscribe/{token}");
+        let peer = digest("127.0.0.1");
+        let stats_row = row(vec![vec![(
+            "stats",
+            Type::TEXT,
+            text(r#"{"available":false}"#),
+        )]]);
+        let unsub_ok = row(vec![vec![
+            ("page_url", Type::TEXT, None),
+            ("topic_id", Type::TEXT, None),
+            ("served", Type::BOOL, Some(vec![1])),
+            ("consent", Type::TEXT, text("subscribed")),
+            ("topics", Type::JSONB, jsonb("[]")),
+        ]]);
+        // 1) Auth lane at 40 does NOT block bare getPublicStats, non-session cookie getPublicStats,
+        //    or unsubscribeByLink (even with Authorization), but DOES block credentialed getPublicStats.
+        // 2) unsubscribeByLink 200 and 503 do NOT count; HTML 404, JSON 404 and relayed /unsubscribe/u_short
+        //    and /v1/forwarding/x 4xx DO count in Lane::Unsubscribe, refusing the 41st with 429 without DB.
+        let mut replies = vec![stats_row, unsub_ok, Reply::Error("57014", "timeout")];
+        for _ in 0..38 {
+            replies.push(nothing());
+        }
+        let mut server = server(replies).await;
+        for _ in 0..40 {
+            server.owned.failures.failed(7, Lane::Auth, &peer);
+        }
+
+        let bare_stats =
+            "GET /v1/public/stats HTTP/1.1\r\nHost: mail.example\r\nConnection: close\r\n\r\n";
+        let answer = exchange(server.address, bare_stats).await;
+        let (status, _, body) = read(&answer);
+        assert_eq!(status, 200, "{body}");
+        server.statements.recv().await.unwrap();
+
+        let other_cookie = "GET /v1/public/stats HTTP/1.1\r\nHost: mail.example\r\nCookie: theme=dark\r\nConnection: close\r\n\r\n";
+        let answer = exchange(server.address, other_cookie).await;
+        let (status, _, body) = read(&answer);
+        assert_eq!(status, 200, "{body}");
+
+        for cred_header in [
+            format!("Authorization: Bearer {KEY}"),
+            "Cookie: nightmail.session_token=abc".to_owned(),
+        ] {
+            let req = format!(
+                "GET /v1/public/stats HTTP/1.1\r\nHost: mail.example\r\n{cred_header}\r\nConnection: close\r\n\r\n"
+            );
+            let answer = exchange(server.address, &req).await;
+            let (status, head, body) = read(&answer);
+            assert_eq!(status, 429, "{cred_header}: {body}");
+            assert!(body.contains("\"PUBLIC_RATE_LIMITED\""), "{body}");
+            assert_eq!(values(head, "retry-after"), ["60"]);
+        }
+
+        fn raw_response(answer: &str) -> (u16, &str, &str) {
+            let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+            (head[9..12].parse::<u16>().unwrap(), head, body)
+        }
+        // Unsubscribe 200 (even carrying Authorization) and 503 leave the unsubscribe lane at 0.
+        let unsub_with_auth = format!(
+            "GET {unsub_path} HTTP/1.1\r\nHost: mail.example\r\nAuthorization: Bearer {KEY}\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
+        );
+        let answer = exchange(server.address, &unsub_with_auth).await;
+        let (status, _, body) = raw_response(&answer);
+        assert_eq!(status, 200, "{body}");
+        server.statements.recv().await.unwrap();
+
+        let unsub_json =
+            format!("GET {unsub_path} HTTP/1.1\r\nHost: mail.example\r\nConnection: close\r\n\r\n");
+        let answer = exchange(server.address, &unsub_json).await;
+        let (status, _, body) = read(&answer);
+        assert_eq!(status, 503, "{body}");
+        server.statements.recv().await.unwrap();
+        assert_eq!(server.owned.failures.count_in(Lane::Unsubscribe, &peer), 0);
+
+        // 19 HTML 404s + 19 JSON 404s answered natively + 2 pass-through 4xx = 40.
+        let unsub_html = format!(
+            "GET {unsub_path} HTTP/1.1\r\nHost: mail.example\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
+        );
+        for i in 0..38 {
+            let req = if i % 2 == 0 { &unsub_html } else { &unsub_json };
+            let answer = exchange(server.address, req).await;
+            let (status, _, body) = raw_response(&answer);
+            assert_eq!(status, 404, "{i}: {body}");
+            server.statements.recv().await.unwrap();
+        }
+        assert_eq!(server.owned.failures.count_in(Lane::Unsubscribe, &peer), 38);
+        for relayed in [
+            "GET /unsubscribe/u_short HTTP/1.1\r\nHost: mail.example\r\nConnection: close\r\n\r\n",
+            "GET /v1/forwarding/tok HTTP/1.1\r\nHost: mail.example\r\nConnection: close\r\n\r\n",
+        ] {
+            assert!(
+                exchange(server.address, relayed)
+                    .await
+                    .ends_with("upstream")
+            );
+            server.upstream.recv().await.unwrap();
+        }
+        assert_eq!(server.owned.failures.count_in(Lane::Unsubscribe, &peer), 40);
+
+        // 41st unsubscribe is refused with 429 PUBLIC_RATE_LIMITED without hitting the database.
+        let answer = exchange(server.address, &unsub_html).await;
+        let (status, head, body) = read(&answer);
+        assert_eq!(status, 429, "{body}");
+        assert!(body.contains("\"PUBLIC_RATE_LIMITED\""), "{body}");
+        assert_eq!(values(head, "retry-after"), ["60"]);
+        assert!(server.statements.try_recv().is_err(), "no DB query on 429");
+
+        // Conversely, 40 unsubscribe failures alone do NOT block getEmail (auth lane).
+        let mut s2 = server_with_unsub_full().await;
+        let answer = exchange(s2.address, &get_email()).await;
+        let (status, _, body) = read(&answer);
+        assert_eq!(status, 401, "{body}");
+        s2.statements.recv().await.unwrap();
+    }
+
+    async fn server_with_unsub_full() -> Server {
+        let s = server(vec![nothing()]).await;
+        let peer = digest("127.0.0.1");
+        for _ in 0..40 {
+            s.owned.failures.failed(7, Lane::Unsubscribe, &peer);
+        }
+        s
+    }
+
+    #[tokio::test]
+    async fn contact_import_reserves_after_auth_by_workspace_and_holds_through_body() {
+        let peer = digest("127.0.0.1");
+        let meta = r#"{"id":"imp_1","workspaceId":"ws_1","listId":null,"status":"preview","imported":0,"createdAt":"2026-12-18 12:00:00+00","updatedAt":"2026-12-18 12:00:00+00","rowsRetained":true,"errorsRetained":true,"riskSummary":{"invalid":0,"disposable":0,"typo_domain":0,"role":0,"dead":0,"no_mail_domain":0}}"#;
+        let import_row = row(vec![vec![
+            ("meta", Type::JSONB, jsonb(meta)),
+            ("rows_text", Type::TEXT, text("[]")),
+            ("errors_text", Type::TEXT, text("[]")),
+        ]]);
+        let mut restricted = key_cells("[\"manage\"]", None);
+        restricted[3].2 = jsonb("[\"example.com\"]");
+        let mut sender = key_cells("[\"manage\"]", None);
+        sender[11].2 = None;
+        sender[12].2 = text("snd_1");
+        let mut server = server(vec![
+            // 1) Invalid key -> 401, no import query, counts in auth lane.
+            nothing(),
+            // 2) Domain-restricted key -> 403, no import query, never acquires lease.
+            row(vec![restricted]),
+            // 3) Sender-bound key -> passes through uncharged without touching the import lease.
+            row(vec![sender]),
+            // 4) Valid key (ws_1) when ws_1's 8-waiter queue is full -> 429 IMPORT_CONCURRENCY_LIMIT.
+            row(vec![key_cells("[\"read\"]", None)]),
+            // 5) Valid key (ws_1) while ws_1 already holds a lease -> queues until released, then runs payload query.
+            row(vec![key_cells("[\"read\"]", None)]),
+            import_row,
+            // 6) Valid key (ws_1) whose client disconnects while queued -> leaves queue immediately.
+            row(vec![key_cells("[\"read\"]", None)]),
+        ])
+        .await;
+
+        let req = get("/v1/contact-imports/imp_1");
+        // Hold ws_1's 24 MiB lease AND ws_2's 24 MiB lease and fill ws_1's 8-waiter queue:
+        // junk 401 and forbidden 403 must still get 401/403, not 429/503.
+        let (_c1, r1) = oneshot::channel();
+        let g1 = server
+            .owned
+            .shared
+            .acquire_import_read("ws_1", r1)
+            .await
+            .unwrap();
+        let (_c2, r2) = oneshot::channel();
+        let g2 = server
+            .owned
+            .shared
+            .acquire_import_read("ws_2", r2)
+            .await
+            .unwrap();
+        let mut waiter_cancels = Vec::new();
+        let mut waiter_tasks = Vec::new();
+        for _ in 0..8 {
+            let (tx, rx) = oneshot::channel();
+            waiter_cancels.push(tx);
+            let shared = server.owned.shared.clone();
+            waiter_tasks.push(tokio::spawn(async move {
+                shared.acquire_import_read("ws_1", rx).await
+            }));
+        }
+        while server.owned.shared.import_usage("ws_1").2 < 8 {
+            tokio::task::yield_now().await;
+        }
+
+        let answer = exchange(server.address, &req).await;
+        let (status, _, body) = read(&answer);
+        assert_eq!(status, 401, "{body}");
+        assert_eq!(server.owned.failures.count(&peer), 1);
+        sent_as(
+            &reads::workspace_identity::READ_AUTH_ONLY,
+            &server.statements.recv().await.unwrap(),
+        );
+        assert!(server.statements.try_recv().is_err());
+
+        let answer = exchange(server.address, &req).await;
+        let (status, _, body) = read(&answer);
+        assert_eq!(status, 403, "{body}");
+        sent_as(
+            &reads::workspace_identity::READ_AUTH_ONLY,
+            &server.statements.recv().await.unwrap(),
+        );
+        assert!(server.statements.try_recv().is_err());
+
+        assert!(exchange(server.address, &req).await.ends_with("upstream"));
+        sent_as(
+            &reads::workspace_identity::READ_AUTH_ONLY,
+            &server.statements.recv().await.unwrap(),
+        );
+        server.upstream.recv().await.unwrap();
+        assert!(server.statements.try_recv().is_err());
+
+        let answer = exchange(server.address, &req).await;
+        let (status, head, body) = read(&answer);
+        assert_eq!(status, 429, "{body}");
+        assert!(body.contains("\"IMPORT_CONCURRENCY_LIMIT\""), "{body}");
+        assert_eq!(values(head, "retry-after"), ["1"]);
+        assert!(timed(head));
+        sent_as(
+            &reads::workspace_identity::READ_AUTH_ONLY,
+            &server.statements.recv().await.unwrap(),
+        );
+        assert!(server.statements.try_recv().is_err());
+
+        // Clear the 8 waiters and ws_2; keep ws_1's 24 MiB lease held and send a second ws_1 read with a DIFFERENT key.
+        drop(waiter_cancels);
+        for task in waiter_tasks {
+            assert!(task.await.unwrap().is_err());
+        }
+        drop(g2);
+        let other_key_req = format!(
+            "GET /v1/contact-imports/imp_1 HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nAuthorization: Bearer nm_{}\r\n\r\n",
+            "f".repeat(64)
+        );
+        let addr = server.address;
+        let in_flight = tokio::spawn(async move { exchange(addr, &other_key_req).await });
+        timeout(WAIT, server.statements.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(WAIT, async {
+            while server.owned.shared.import_usage("ws_1").2 < 1 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            server.statements.try_recv().is_err(),
+            "payload query must wait for ws_1's lease"
+        );
+        // Releasing ws_1's lease lets the queued second key proceed and succeed.
+        drop(g1);
+        let answer = timeout(WAIT, in_flight).await.unwrap().unwrap();
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head[9..12].parse().unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert!(timed(head));
+        assert_eq!(
+            values(head, "content-type"),
+            ["application/json; charset=UTF-8"]
+        );
+        assert_eq!(values(head, "content-length"), [body.len().to_string()]);
+        assert!(body.contains("\"id\":\"imp_1\""), "{body}");
+        assert!(body.contains("\"rows\":[]"), "{body}");
+        sent_as(
+            &reads::domains_campaigns::GET_CONTACT_IMPORT,
+            &server.statements.recv().await.unwrap(),
+        );
+        timeout(WAIT, async {
+            while server.owned.shared.import_usage("ws_1").0 != 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Client disconnect while queued releases the waiter immediately without running the payload query.
+        let (_c3, r3) = oneshot::channel();
+        let g3 = server
+            .owned
+            .shared
+            .acquire_import_read("ws_1", r3)
+            .await
+            .unwrap();
+        let mut client = TcpStream::connect(server.address).await.unwrap();
+        client.write_all(req.as_bytes()).await.unwrap();
+        timeout(WAIT, server.statements.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(WAIT, async {
+            while server.owned.shared.import_usage("ws_1").2 < 1 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(client);
+        timeout(WAIT, async {
+            while server.owned.shared.import_usage("ws_1").2 != 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(g3);
+        assert_eq!(server.owned.shared.import_usage("ws_1"), (0, 0, 0));
+        assert!(server.statements.try_recv().is_err());
+
+        // LeasedBody holds the shrunk lease across 64 KiB chunks until finished or dropped.
+        let (_cl, rl) = oneshot::channel();
+        let mut lease = server
+            .owned
+            .shared
+            .acquire_import_read("ws_1", rl)
+            .await
+            .unwrap();
+        let payload = vec![b'x'; LEASED_CHUNK_BYTES + 17];
+        lease.shrink(reads::import_stream_bytes(payload.len()));
+        let mut leased = LeasedBody::new(Bytes::from(payload.clone()), lease);
+        assert_eq!(leased.size_hint().exact(), Some(payload.len() as u64));
+        assert_eq!(server.owned.shared.import_usage("ws_1").1, 256 * 1024);
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let first = match Pin::new(&mut leased).poll_frame(&mut cx) {
+            Poll::Ready(Some(Ok(frame))) => frame.into_data().unwrap(),
+            _ => panic!("expected first chunk"),
+        };
+        assert_eq!(first.len(), LEASED_CHUNK_BYTES);
+        assert_eq!(
+            server.owned.shared.import_usage("ws_1").1,
+            256 * 1024,
+            "lease stays held while remaining chunks have not been drained"
+        );
+        leased.idle_deadline = Instant::now();
+        let err = match Pin::new(&mut leased).poll_frame(&mut cx) {
+            Poll::Ready(Some(Err(err))) => err,
+            _ => panic!("expected idle timeout"),
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        drop(leased);
+        assert_eq!(server.owned.shared.import_usage("ws_1"), (0, 0, 0));
     }
 }

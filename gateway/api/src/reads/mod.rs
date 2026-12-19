@@ -1,10 +1,12 @@
-//! Expanded single-round-trip read routes (R1 + R2 + R3), sharing the same API-key credential, budget-charge and
-//! `last_used_at` CTE semantics as `db.rs` / `api/src/auth/keys.ts`.
+//! Expanded single-round-trip read routes (R1 + R2 + R3 + R4), sharing the same API-key credential,
+//! budget-charge and `last_used_at` CTE semantics as `db.rs` / `api/src/auth/keys.ts` (plus 2
+//! unauthenticated public routes: `getPublicStats` and `unsubscribeByLink`).
 //!
-//! All 66 routes (18 R1 + 21 R2 + 27 R3) run in reverse-proxy mode (`!proxy.reads_only()`). In dedicated read-slot mode
-//! (`NIGHTMAIL_ORIGIN_MODE=reads`), only routes whose columns are already granted to the restricted
-//! reader role in `api/scripts/grant-origin-reads.ts` are enabled (`listEmails`, which shares
-//! `getEmail`'s granted tables); the other 65 stay gated to reverse-proxy mode until their grants land.
+//! All 85 routes (18 R1 + 21 R2 + 27 R3 + 19 R4) run in reverse-proxy mode (`!proxy.reads_only()`).
+//! In dedicated read-slot mode (`NIGHTMAIL_ORIGIN_MODE=reads`), only routes whose columns are already
+//! granted to the restricted reader role in `api/scripts/grant-origin-reads.ts` are enabled
+//! (`listEmails`, which shares `getEmail`'s granted tables); the other 84 stay gated to reverse-proxy
+//! mode until their grants land.
 //!
 //! Sender-bound keys (`sender_id IS NOT NULL`) and MCP-approval-backed keys (`grant_id IS NOT NULL`)
 //! are left uncharged, untouched and unread in SQL, and returned as `Read::Unowned` so the caller
@@ -336,23 +338,245 @@ macro_rules! contact_json {
     };
 }
 
+/// Predicate satisfied for `GET /v1/inbound/webhooks` and `GET /v1/inbound/webhooks/{id}`
+/// (`api/src/core/access.ts workspaceMailAccess`): unrestricted `manage` OR unrestricted `read`.
+macro_rules! inbound_webhook_read_ok {
+    () => {
+        concat!(
+            auth_ok!(),
+            " AND jsonb_array_length(credential.domains) = 0 AND (credential.permissions ? 'manage' OR credential.permissions ? 'read')"
+        )
+    };
+}
+
+/// `api/src/mcp/approval-ties.ts approvalTies` correlated scalar subquery for one resource row.
+macro_rules! approval_tie_sql {
+    ($kind:literal, $resource:expr, $policy_param:literal) => {
+        concat!(
+            "(SELECT jsonb_build_object('active', mail_key_grant_allows(o.workspace_id, o.resource, o.kind, ",
+            $policy_param,
+            "::text::jsonb), 'endsAt', to_jsonb(min(nightmail_approval_ends(g))) #>> '{}', 'owners', jsonb_agg(jsonb_build_object('id', g.id, 'endsAt', nightmail_approval_ends(g), 'active', mail_management_grant(o.workspace_id, o.grant_id, ",
+            $policy_param,
+            "::text::jsonb, false)) ORDER BY g.id)) FROM mail_grant_objects o JOIN nightmail_resource_grants g ON g.grant_key = o.grant_id WHERE o.workspace_id = credential.workspace_id AND o.kind = '",
+            $kind,
+            "' AND o.resource = ",
+            $resource,
+            " GROUP BY o.workspace_id, o.kind, o.resource LIMIT 1)"
+        )
+    };
+}
+
+/// Like `read_statement!`, plus a write CTE recording one call in `deprecated_call_days`
+/// (`api/src/docs/deprecation.ts`) whenever the key is NOT delegated/sender-bound (unowned keys
+/// pass through to TypeScript untouched so TS records them once). Never name `touched` or `deprecated`.
+macro_rules! read_statement_with_deprecation {
+    ($name:literal, $params:expr, $operation:literal, $($lateral:expr),+ $(,)?) => {
+        crate::db::Statement::read(
+            $name,
+            $params,
+            concat!(
+                r#"WITH deadline AS MATERIALIZED (SELECT set_config('lock_timeout','5000',true) AS lock_timeout),
+credential AS MATERIALIZED (
+  SELECT k.id, k.workspace_id, k.id AS key_id, k.permissions, k.domains, g.grant_id, k.agent_setup_id IS NOT NULL AS agent_setup,
+    k.sender_id, k.expires_at::text AS expires_at, k.revoked_at::text AS revoked_at, CASE WHEN k.revoked_at IS NOT NULL THEN (SELECT a.via FROM audit_events a WHERE a.workspace_id = k.workspace_id AND a.target_type = 'api_key'
+  AND a.target_id = k.id AND a.action = 'api_key.revoke' ORDER BY a.at DESC, a.id DESC LIMIT 1) END AS revoked_via,
+      (k.revoked_at IS NOT NULL OR coalesce(k.expires_at <= now(), false)) AS ended, $1::int AS max_requests
+  FROM deadline, api_keys k LEFT JOIN mail_grant_objects g ON g.workspace_id=k.workspace_id AND g.kind='api_key' AND g.resource=k.id
+  WHERE k.hash = $2 ), chargeable AS MATERIALIZED (
+      SELECT workspace_id, key_id, max_requests FROM credential WHERE NOT credential.ended AND credential.sender_id IS NULL AND credential.grant_id IS NULL
+    ), budget_charge AS (
+      INSERT INTO api_request_budgets AS b(workspace_id, key_id, window_start, used)
+      SELECT c.workspace_id, c.key_id, date_trunc('minute', now()), 1 FROM chargeable c
+      WHERE NOT EXISTS (
+        SELECT 1 FROM api_request_budgets e
+        WHERE e.workspace_id = c.workspace_id AND e.key_id = c.key_id
+          AND e.window_start = date_trunc('minute', now()) AND e.used > c.max_requests
+      )
+      ON CONFLICT (workspace_id, key_id) DO UPDATE SET
+        used = CASE WHEN b.window_start = excluded.window_start THEN least(b.used + 1, (SELECT max_requests + 1 FROM credential)) ELSE 1 END,
+        window_start = excluded.window_start
+      WHERE b.window_start <> excluded.window_start OR b.used <= (SELECT max_requests FROM credential)
+      RETURNING used
+    ), budget AS (
+      SELECT used FROM budget_charge
+      UNION ALL
+      SELECT c.max_requests + 1 AS used FROM chargeable c WHERE NOT EXISTS (SELECT 1 FROM budget_charge)
+    ), touched AS (
+      UPDATE "api_keys" k SET last_used_at = $3::timestamptz FROM credential, budget WHERE k.id = credential.id
+        AND (k.last_used_at IS NULL OR k.last_used_at < now() - interval '1 minute')
+    ), deprecated AS (
+      INSERT INTO deprecated_call_days (day, operation, workspace_id, calls)
+      SELECT (now() AT TIME ZONE 'UTC')::date, '"#,
+                $operation,
+                r#"', coalesce((SELECT workspace_id FROM credential WHERE sender_id IS NULL AND grant_id IS NULL LIMIT 1), ''), 1
+      WHERE NOT EXISTS (SELECT 1 FROM credential WHERE sender_id IS NOT NULL OR grant_id IS NOT NULL)
+      ON CONFLICT (day, operation, workspace_id) DO UPDATE SET calls = deprecated_call_days.calls + 1
+    )
+SELECT credential.id AS key_id, credential.workspace_id, credential.permissions, credential.domains, credential.grant_id, credential.sender_id, credential.agent_setup,
+  credential.expires_at, credential.revoked_at, credential.revoked_via, credential.ended, credential.max_requests, budget.used, payload.*
+FROM credential LEFT JOIN budget ON true
+LEFT JOIN LATERAL (
+"#,
+                $($lateral),+,
+                "\n) payload ON true"
+            ),
+        )
+    };
+}
+
+/// Like `read_statement!`, but atomically charges `2` against `api_request_budgets` for an
+/// unrestricted `manage` key (matching `authenticate` + `reservePolls(c, w, keyId, 1)` in
+/// `api/src/rituals/version.ts` when `wait == 0`) and `1` otherwise (so refused keys do not pay
+/// the poll charge). Never name `touched`.
+macro_rules! read_statement_rule_version {
+    ($name:literal, $params:expr, $($lateral:expr),+ $(,)?) => {
+        crate::db::Statement::read(
+            $name,
+            $params,
+            concat!(
+                r#"WITH deadline AS MATERIALIZED (SELECT set_config('lock_timeout','5000',true) AS lock_timeout),
+credential AS MATERIALIZED (
+  SELECT k.id, k.workspace_id, k.id AS key_id, k.permissions, k.domains, g.grant_id, k.agent_setup_id IS NOT NULL AS agent_setup,
+    k.sender_id, k.expires_at::text AS expires_at, k.revoked_at::text AS revoked_at, CASE WHEN k.revoked_at IS NOT NULL THEN (SELECT a.via FROM audit_events a WHERE a.workspace_id = k.workspace_id AND a.target_type = 'api_key'
+  AND a.target_id = k.id AND a.action = 'api_key.revoke' ORDER BY a.at DESC, a.id DESC LIMIT 1) END AS revoked_via,
+      (k.revoked_at IS NOT NULL OR coalesce(k.expires_at <= now(), false)) AS ended, $1::int AS max_requests
+  FROM deadline, api_keys k LEFT JOIN mail_grant_objects g ON g.workspace_id=k.workspace_id AND g.kind='api_key' AND g.resource=k.id
+  WHERE k.hash = $2 ), chargeable AS MATERIALIZED (
+      SELECT workspace_id, key_id, max_requests,
+        CASE WHEN jsonb_array_length(domains) = 0 AND permissions ? 'manage' THEN 2 ELSE 1 END AS cost
+      FROM credential WHERE NOT credential.ended AND credential.sender_id IS NULL AND credential.grant_id IS NULL
+    ), budget_charge AS (
+      INSERT INTO api_request_budgets AS b(workspace_id, key_id, window_start, used)
+      SELECT c.workspace_id, c.key_id, date_trunc('minute', now()), c.cost FROM chargeable c
+      WHERE NOT EXISTS (
+        SELECT 1 FROM api_request_budgets e
+        WHERE e.workspace_id = c.workspace_id AND e.key_id = c.key_id
+          AND e.window_start = date_trunc('minute', now()) AND e.used > c.max_requests
+      )
+      ON CONFLICT (workspace_id, key_id) DO UPDATE SET
+        used = CASE WHEN b.window_start = excluded.window_start THEN least(b.used + excluded.used, (SELECT max_requests + 1 FROM credential)) ELSE excluded.used END,
+        window_start = excluded.window_start
+      WHERE b.window_start <> excluded.window_start OR b.used <= (SELECT max_requests FROM credential)
+      RETURNING used
+    ), budget AS (
+      SELECT used FROM budget_charge
+      UNION ALL
+      SELECT c.max_requests + 1 AS used FROM chargeable c WHERE NOT EXISTS (SELECT 1 FROM budget_charge)
+    ), touched AS (
+      UPDATE "api_keys" k SET last_used_at = $3::timestamptz FROM credential, budget WHERE k.id = credential.id
+        AND (k.last_used_at IS NULL OR k.last_used_at < now() - interval '1 minute')
+    )
+SELECT credential.id AS key_id, credential.workspace_id, credential.permissions, credential.domains, credential.grant_id, credential.sender_id, credential.agent_setup,
+  credential.expires_at, credential.revoked_at, credential.revoked_via, credential.ended, credential.max_requests, budget.used, payload.*
+FROM credential LEFT JOIN budget ON true
+LEFT JOIN LATERAL (
+"#,
+                $($lateral),+,
+                "\n) payload ON true"
+            ),
+        )
+    };
+}
+
+/// Like `read_statement!`, plus top-level `stats_target` and `queued_stats` data-modifying CTEs
+/// (PostgreSQL requires data-modifying CTEs at the top level, never inside `LATERAL`) matching
+/// `api/src/campaigns/stats.ts` `statsDue` + `queueCampaignStats` for `GET /v1/campaigns/{id}/stats`.
+/// `$4` is `campaign_id` (`TEXT`). The `LATERAL` body may read `stats_target` and must never name
+/// `touched` or `queued_stats`.
+macro_rules! read_statement_campaign_stats {
+    ($name:literal, $params:expr, $($lateral:expr),+ $(,)?) => {
+        crate::db::Statement::read(
+            $name,
+            $params,
+            concat!(
+                r#"WITH deadline AS MATERIALIZED (SELECT set_config('lock_timeout','5000',true) AS lock_timeout),
+credential AS MATERIALIZED (
+  SELECT k.id, k.workspace_id, k.id AS key_id, k.permissions, k.domains, g.grant_id, k.agent_setup_id IS NOT NULL AS agent_setup,
+    k.sender_id, k.expires_at::text AS expires_at, k.revoked_at::text AS revoked_at, CASE WHEN k.revoked_at IS NOT NULL THEN (SELECT a.via FROM audit_events a WHERE a.workspace_id = k.workspace_id AND a.target_type = 'api_key'
+  AND a.target_id = k.id AND a.action = 'api_key.revoke' ORDER BY a.at DESC, a.id DESC LIMIT 1) END AS revoked_via,
+      (k.revoked_at IS NOT NULL OR coalesce(k.expires_at <= now(), false)) AS ended, $1::int AS max_requests
+  FROM deadline, api_keys k LEFT JOIN mail_grant_objects g ON g.workspace_id=k.workspace_id AND g.kind='api_key' AND g.resource=k.id
+  WHERE k.hash = $2 ), chargeable AS MATERIALIZED (
+      SELECT workspace_id, key_id, max_requests FROM credential WHERE NOT credential.ended AND credential.sender_id IS NULL AND credential.grant_id IS NULL
+    ), budget_charge AS (
+      INSERT INTO api_request_budgets AS b(workspace_id, key_id, window_start, used)
+      SELECT c.workspace_id, c.key_id, date_trunc('minute', now()), 1 FROM chargeable c
+      WHERE NOT EXISTS (
+        SELECT 1 FROM api_request_budgets e
+        WHERE e.workspace_id = c.workspace_id AND e.key_id = c.key_id
+          AND e.window_start = date_trunc('minute', now()) AND e.used > c.max_requests
+      )
+      ON CONFLICT (workspace_id, key_id) DO UPDATE SET
+        used = CASE WHEN b.window_start = excluded.window_start THEN least(b.used + 1, (SELECT max_requests + 1 FROM credential)) ELSE 1 END,
+        window_start = excluded.window_start
+      WHERE b.window_start <> excluded.window_start OR b.used <= (SELECT max_requests FROM credential)
+      RETURNING used
+    ), budget AS (
+      SELECT used FROM budget_charge
+      UNION ALL
+      SELECT c.max_requests + 1 AS used FROM chargeable c WHERE NOT EXISTS (SELECT 1 FROM budget_charge)
+    ), touched AS (
+      UPDATE "api_keys" k SET last_used_at = $3::timestamptz FROM credential, budget WHERE k.id = credential.id
+        AND (k.last_used_at IS NULL OR k.last_used_at < now() - interval '1 minute')
+    ), stats_target AS MATERIALIZED (
+      SELECT c.* FROM credential, budget, sending_campaigns c
+      WHERE "#,
+                inbound_webhook_read_ok!(),
+                r#" AND c.workspace_id = credential.workspace_id AND c.id = $4::text
+      LIMIT 1
+    ), queued_stats AS (
+      INSERT INTO jobs (id, type, workspace_id, payload, available_at)
+      SELECT 'campaign-stats:' || t.id, 'sending.campaignStats', t.workspace_id,
+        jsonb_build_object('campaignId', t.id), now()
+      FROM stats_target t
+      WHERE t.review_id IS NOT NULL AND (
+        t.stats IS NULL OR t.stats->>'reviewId' IS DISTINCT FROM t.review_id
+        OR (NOT coalesce((t.stats->>'frozen')::boolean, false)
+            AND t.state NOT IN ('preparing','scheduled','sending','paused')
+            AND (t.stats->>'computedAt')::timestamptz <= now() - interval '600 seconds')
+      )
+      ON CONFLICT (id) DO UPDATE SET status='pending', attempts=0, payload=excluded.payload,
+        available_at=excluded.available_at, lease_until=NULL, last_error=NULL
+      WHERE jobs.status IN ('completed','failed')
+    )
+SELECT credential.id AS key_id, credential.workspace_id, credential.permissions, credential.domains, credential.grant_id, credential.sender_id, credential.agent_setup,
+  credential.expires_at, credential.revoked_at, credential.revoked_via, credential.ended, credential.max_requests, budget.used, payload.*
+FROM credential LEFT JOIN budget ON true
+LEFT JOIN LATERAL (
+"#,
+                $($lateral),+,
+                "\n) payload ON true"
+            ),
+        )
+    };
+}
+
 pub(crate) mod audience_campaigns;
 pub(crate) mod billing_usage;
+pub(crate) mod client_label;
 pub(crate) mod content_analytics;
 pub(crate) mod display_text;
+pub(crate) mod domains_campaigns;
 pub(crate) mod domains_infra;
 pub(crate) mod emails;
 pub(crate) mod inbound_domains;
 pub(crate) mod inboxes_messages;
+pub(crate) mod public_polling;
 pub(crate) mod routing_rules;
+pub(crate) mod webhook_crypto;
+pub(crate) mod webhooks_endpoints;
 pub(crate) mod workspace_identity;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use axum::http::StatusCode;
+use axum::http::header::{HeaderName, HeaderValue};
 use serde::Serialize;
 use serde_json::{Map, Value};
-use tokio::time::Instant;
+use tokio::sync::oneshot;
+use tokio::time::{Instant, sleep};
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
@@ -367,7 +591,381 @@ use crate::routes::{Answering, Route};
 /// `api/src/core/read-bounds.ts PAGE_MAX_BYTES`.
 pub(crate) const PAGE_MAX_BYTES: usize = 512 * 1024;
 
-/// Every statement registered by the 9 read submodules (R1 + R2 + R3), appended to `db::statements()`.
+const PUBLIC_STATS_TTL: Duration = Duration::from_secs(60);
+/// `api/src/audience/schemas.ts IMPORT_GET_RESERVATION_BYTES`.
+const IMPORT_GET_RESERVATION_BYTES: usize = 24 * 1024 * 1024;
+/// `api/src/audience/imports.ts getContactImport` (`maxWorkspaceBytes`).
+const IMPORT_MAX_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
+/// `api/src/sending/limits.ts SEND_LIMITS.isolateWorkingBytes` (`api/src/core/isolate-memory.ts`).
+const IMPORT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+/// `api/src/core/isolate-memory.ts MEMORY_LIMITS`.
+const IMPORT_MAX_WAITING_PER_WORKSPACE: usize = 8;
+const IMPORT_MAX_WAITING_TOTAL: usize = 32;
+const IMPORT_MAX_WAIT: Duration = Duration::from_secs(30);
+/// `api/src/audience/imports.ts importStreamBytes` (256 KiB .. 12 MiB).
+const IMPORT_STREAM_MIN_BYTES: usize = 256 * 1024;
+const IMPORT_STREAM_MAX_BYTES: usize = 12 * 1024 * 1024;
+
+/// `api/src/audience/imports.ts importStreamBytes`: shrunk reservation kept while streaming the body.
+pub(crate) fn import_stream_bytes(payload_bytes: usize) -> usize {
+    payload_bytes.clamp(IMPORT_STREAM_MIN_BYTES, IMPORT_STREAM_MAX_BYTES)
+}
+
+/// Why waiting for an import-read memory lease failed.
+#[derive(Debug)]
+pub(crate) enum ImportWaitError {
+    /// A wait queue was full (429/503) or the wait deadline elapsed (503).
+    Busy(Failure),
+    /// The caller disconnected before a lease was granted.
+    Aborted,
+}
+
+fn import_busy_503() -> Failure {
+    Failure::known(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "IMPORT_CONCURRENCY_LIMIT",
+        "The server is busy; retry in a moment.",
+    )
+    .retry("1")
+}
+
+fn dec_count(map: &mut HashMap<String, usize>, key: &str, amount: usize) {
+    if let Some(entry) = map.get_mut(key) {
+        *entry = entry.saturating_sub(amount);
+        if *entry == 0 {
+            map.remove(key);
+        }
+    }
+}
+
+struct ImportWaiter {
+    id: u64,
+    workspace: String,
+    bytes: usize,
+    wake: oneshot::Sender<ImportGuard>,
+}
+
+struct ImportBudget {
+    total: usize,
+    by_workspace: HashMap<String, usize>,
+    waiting_by_workspace: HashMap<String, usize>,
+    waiting: VecDeque<ImportWaiter>,
+    next_id: u64,
+    max_wait: Duration,
+}
+
+impl Default for ImportBudget {
+    fn default() -> Self {
+        Self {
+            total: 0,
+            by_workspace: HashMap::new(),
+            waiting_by_workspace: HashMap::new(),
+            waiting: VecDeque::new(),
+            next_id: 0,
+            max_wait: IMPORT_MAX_WAIT,
+        }
+    }
+}
+
+impl ImportBudget {
+    fn can_fit(&self, bytes: usize, workspace: &str) -> bool {
+        self.total.saturating_add(bytes) <= IMPORT_MAX_TOTAL_BYTES
+            && self
+                .by_workspace
+                .get(workspace)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(bytes)
+                <= IMPORT_MAX_WORKSPACE_BYTES
+    }
+
+    fn grant_now(
+        &mut self,
+        imports: &Arc<Mutex<Self>>,
+        workspace: &str,
+        bytes: usize,
+    ) -> ImportGuard {
+        self.total += bytes;
+        *self.by_workspace.entry(workspace.to_owned()).or_insert(0) += bytes;
+        ImportGuard {
+            imports: imports.clone(),
+            workspace: workspace.to_owned(),
+            bytes,
+        }
+    }
+
+    fn release_inner(&mut self, workspace: &str, bytes: usize) {
+        self.total = self.total.saturating_sub(bytes);
+        dec_count(&mut self.by_workspace, workspace, bytes);
+    }
+
+    fn prune_closed(&mut self) {
+        let mut i = 0;
+        while i < self.waiting.len() {
+            if self.waiting.get(i).is_some_and(|w| w.wake.is_closed()) {
+                if let Some(dead) = self.waiting.remove(i) {
+                    dec_count(&mut self.waiting_by_workspace, &dead.workspace, 1);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Mirrors `api/src/core/isolate-memory.ts admit`: preserve FIFO order globally, bypassing a
+    /// head waiter only when blocked by its own workspace's share cap.
+    fn admit(&mut self, imports: &Arc<Mutex<Self>>) {
+        loop {
+            self.prune_closed();
+            let Some(head) = self.waiting.front() else {
+                return;
+            };
+            if self.can_fit(head.bytes, &head.workspace) {
+                let Some(waiter) = self.waiting.pop_front() else {
+                    return;
+                };
+                dec_count(&mut self.waiting_by_workspace, &waiter.workspace, 1);
+                self.grant_waiter(imports, waiter);
+                continue;
+            }
+            let head_blocked_by_own_ws = self
+                .by_workspace
+                .get(&head.workspace)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(head.bytes)
+                > IMPORT_MAX_WORKSPACE_BYTES;
+            if !head_blocked_by_own_ws {
+                return;
+            }
+            let Some(idx) = self
+                .waiting
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find_map(|(i, w)| self.can_fit(w.bytes, &w.workspace).then_some(i))
+            else {
+                return;
+            };
+            let Some(other) = self.waiting.remove(idx) else {
+                return;
+            };
+            dec_count(&mut self.waiting_by_workspace, &other.workspace, 1);
+            self.grant_waiter(imports, other);
+        }
+    }
+
+    fn grant_waiter(&mut self, imports: &Arc<Mutex<Self>>, waiter: ImportWaiter) {
+        let guard = self.grant_now(imports, &waiter.workspace, waiter.bytes);
+        if let Err(mut returned) = waiter.wake.send(guard) {
+            // Receiver dropped concurrently: undo while holding the lock so Drop will not re-lock.
+            self.release_inner(&returned.workspace, returned.bytes);
+            returned.bytes = 0;
+        }
+    }
+}
+
+/// Removes a waiter from the queue if its future is cancelled or times out before being granted.
+struct WaiterTicket {
+    imports: Arc<Mutex<ImportBudget>>,
+    id: u64,
+    active: bool,
+}
+
+impl Drop for WaiterTicket {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut budget = self.imports.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = budget.waiting.iter().position(|w| w.id == self.id) {
+            if let Some(removed) = budget.waiting.remove(pos) {
+                dec_count(&mut budget.waiting_by_workspace, &removed.workspace, 1);
+            }
+            budget.admit(&self.imports);
+        }
+    }
+}
+
+/// Process-local shared state for R4 read routes: `getPublicStats` 60 s cache and
+/// `getContactImport` concurrency budget (never held across `.await`).
+#[derive(Default)]
+pub(crate) struct SharedState {
+    public_stats: Mutex<Option<(Instant, String)>>,
+    imports: Arc<Mutex<ImportBudget>>,
+}
+
+/// Releases one `getContactImport` reservation on drop (including on cancellation or panic).
+pub(crate) struct ImportGuard {
+    imports: Arc<Mutex<ImportBudget>>,
+    workspace: String,
+    bytes: usize,
+}
+
+impl std::fmt::Debug for ImportGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportGuard")
+            .field("workspace", &self.workspace)
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+
+impl ImportGuard {
+    /// Shrinks the held reservation (e.g. from fetch peak to unread stream bytes) and wakes waiters.
+    pub(crate) fn shrink(&mut self, new_bytes: usize) {
+        if self.bytes <= 1 {
+            return;
+        }
+        let next = new_bytes.clamp(1, self.bytes);
+        if next == self.bytes {
+            return;
+        }
+        let delta = self.bytes - next;
+        self.bytes = next;
+        let mut budget = self.imports.lock().unwrap_or_else(PoisonError::into_inner);
+        budget.release_inner(&self.workspace, delta);
+        budget.admit(&self.imports);
+    }
+}
+
+impl Drop for ImportGuard {
+    fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        let mut budget = self.imports.lock().unwrap_or_else(PoisonError::into_inner);
+        budget.release_inner(&self.workspace, self.bytes);
+        budget.admit(&self.imports);
+    }
+}
+
+impl SharedState {
+    #[cfg(test)]
+    pub(crate) fn with_import_wait(max_wait: Duration) -> Self {
+        Self {
+            public_stats: Mutex::new(None),
+            imports: Arc::new(Mutex::new(ImportBudget {
+                max_wait,
+                ..ImportBudget::default()
+            })),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn import_usage(&self, workspace: &str) -> (usize, usize, usize) {
+        let budget = self.imports.lock().unwrap_or_else(PoisonError::into_inner);
+        (
+            budget.total,
+            budget.by_workspace.get(workspace).copied().unwrap_or(0),
+            budget.waiting.len(),
+        )
+    }
+
+    /// Returns the cached `GET /v1/public/stats` JSON if written within the last 60 seconds.
+    pub(crate) fn cached_public_stats(&self) -> Option<String> {
+        let guard = self
+            .public_stats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (at, body) = guard.as_ref()?;
+        (at.elapsed() < PUBLIC_STATS_TTL).then(|| body.clone())
+    }
+
+    /// Stores a fresh `GET /v1/public/stats` JSON payload (never call on 503 or DB errors).
+    pub(crate) fn store_public_stats(&self, body: String) {
+        let mut guard = self
+            .public_stats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = Some((Instant::now(), body));
+    }
+
+    /// Acquires a 24 MiB reservation for `workspace` on `GET /v1/contact-imports/{id}`, mirroring
+    /// `api/src/audience/imports.ts` and `api/src/core/isolate-memory.ts reserveMemory`: queues up
+    /// to 8 waiters per workspace / 32 total for up to 30 s, bypassing a head waiter only when it
+    /// is blocked by its own workspace share (32 MiB), and cancels immediately when `cancelled`
+    /// fires. Must be called only after the caller is authenticated and authorized.
+    pub(crate) async fn acquire_import_read(
+        &self,
+        workspace: &str,
+        mut cancelled: oneshot::Receiver<()>,
+    ) -> Result<ImportGuard, ImportWaitError> {
+        if matches!(
+            cancelled.try_recv(),
+            Ok(()) | Err(oneshot::error::TryRecvError::Closed)
+        ) {
+            return Err(ImportWaitError::Aborted);
+        }
+        let (id, mut rx, max_wait) = {
+            let mut budget = self.imports.lock().unwrap_or_else(PoisonError::into_inner);
+            budget.prune_closed();
+            if budget.waiting.is_empty() && budget.can_fit(IMPORT_GET_RESERVATION_BYTES, workspace)
+            {
+                return Ok(budget.grant_now(
+                    &self.imports,
+                    workspace,
+                    IMPORT_GET_RESERVATION_BYTES,
+                ));
+            }
+            if budget
+                .waiting_by_workspace
+                .get(workspace)
+                .copied()
+                .unwrap_or(0)
+                >= IMPORT_MAX_WAITING_PER_WORKSPACE
+            {
+                return Err(ImportWaitError::Busy(
+                    Failure::known(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "IMPORT_CONCURRENCY_LIMIT",
+                        "Too many concurrent large requests in this workspace; retry shortly.",
+                    )
+                    .retry("1"),
+                ));
+            }
+            if budget.waiting.len() >= IMPORT_MAX_WAITING_TOTAL {
+                return Err(ImportWaitError::Busy(import_busy_503()));
+            }
+            let id = budget.next_id;
+            budget.next_id = budget.next_id.wrapping_add(1);
+            let (tx, mut rx) = oneshot::channel();
+            *budget
+                .waiting_by_workspace
+                .entry(workspace.to_owned())
+                .or_insert(0) += 1;
+            budget.waiting.push_back(ImportWaiter {
+                id,
+                workspace: workspace.to_owned(),
+                bytes: IMPORT_GET_RESERVATION_BYTES,
+                wake: tx,
+            });
+            budget.admit(&self.imports);
+            if let Ok(guard) = rx.try_recv() {
+                return Ok(guard);
+            }
+            (id, rx, budget.max_wait)
+        };
+        let mut ticket = WaiterTicket {
+            imports: self.imports.clone(),
+            id,
+            active: true,
+        };
+        let deadline = sleep(max_wait);
+        tokio::pin!(deadline);
+        tokio::select! {
+            biased;
+            _ = &mut cancelled => Err(ImportWaitError::Aborted),
+            res = &mut rx => {
+                ticket.active = false;
+                res.map_err(|_| ImportWaitError::Busy(import_busy_503()))
+            }
+            () = &mut deadline => Err(ImportWaitError::Busy(import_busy_503())),
+        }
+    }
+}
+
+/// Every statement registered by the 12 read submodules (R1 + R2 + R3 + R4), appended to `db::statements()`.
 pub(crate) fn statements() -> Vec<&'static Statement> {
     let mut all = Vec::new();
     all.extend(emails::statements());
@@ -379,11 +977,14 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
     all.extend(inbound_domains::statements());
     all.extend(inboxes_messages::statements());
     all.extend(routing_rules::statements());
+    all.extend(webhooks_endpoints::statements());
+    all.extend(domains_campaigns::statements());
+    all.extend(public_polling::statements());
     all
 }
 
-/// Parity-ledger entries for all 66 R1 (18) + R2 (21) + R3 (27) read routes (none may contain `|`).
-pub(crate) const ROUTES: [Route; 66] = [
+/// Parity-ledger entries for all 85 R1 (18) + R2 (21) + R3 (27) + R4 (19) read routes (none may contain `|`).
+pub(crate) const ROUTES: [Route; 85] = [
     Route {
         operation_id: "listEmails",
         method: "GET",
@@ -782,6 +1383,123 @@ pub(crate) const ROUTES: [Route; 66] = [
         path: "/v1/rules/typings",
         shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
+    // R4 Worker 1: webhooks & endpoints (7, AES-256-GCM via ring)
+    Route {
+        operation_id: "listWebhooks",
+        method: "GET",
+        path: "/v1/webhooks",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL and valid NIGHTMAIL_ROOT_SECRET set, ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getWebhook",
+        method: "GET",
+        path: "/v1/webhooks/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL and valid NIGHTMAIL_ROOT_SECRET set, ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listInboundWebhooks",
+        method: "GET",
+        path: "/v1/inbound/webhooks",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL and valid NIGHTMAIL_ROOT_SECRET set, ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical cursor, limit 1..=100, addressId and valid eventType, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getInboundWebhook",
+        method: "GET",
+        path: "/v1/inbound/webhooks/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL and valid NIGHTMAIL_ROOT_SECRET set, ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listEndpoints",
+        method: "GET",
+        path: "/v1/endpoints",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), valid NIGHTMAIL_ROOT_SECRET set, ordinary bearer API key (not sender-bound or approval-backed), optional canonical type, cursor and limit 1..=200, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getEndpoint",
+        method: "GET",
+        path: "/v1/endpoints/{name}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), valid NIGHTMAIL_ROOT_SECRET set, ordinary bearer API key (not sender-bound or approval-backed), endpoint name matching [a-z0-9][a-z0-9-]{0,62}, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getEndpointReplyForwarding",
+        method: "GET",
+        path: "/v1/endpoints/{name}/reply-forwarding",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), valid NIGHTMAIL_ROOT_SECRET set, ordinary bearer API key (not sender-bound or approval-backed), endpoint name matching [a-z0-9][a-z0-9-]{0,62}, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    // R4 Worker 2: hosted domains, overview setup, campaigns & contact import (6)
+    Route {
+        operation_id: "listDomains",
+        method: "GET",
+        path: "/v1/domains",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), hosted (MULTI_TENANT=true) with PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=10 and refresh (no region; self-hosted passes through for AWS SES/DNS), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getDomain",
+        method: "GET",
+        path: "/v1/domains/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), hosted (MULTI_TENANT=true) with PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query (self-hosted passes through for AWS SES/DNS), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getOverviewSetup",
+        method: "GET",
+        path: "/v1/overview/setup",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), hosted (MULTI_TENANT=true) with PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), no query (self-hosted passes through), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listCampaigns",
+        method: "GET",
+        path: "/v1/campaigns",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100, archived, state and newsletter (no region, search or listId), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getCampaignStats",
+        method: "GET",
+        path: "/v1/campaigns/{id}/stats",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getContactImport",
+        method: "GET",
+        path: "/v1/contact-imports/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, bounded concurrency lease (IMPORT_CONCURRENCY_LIMIT), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    // R4 Worker 3: public reads, retiring app passwords, immediate polling & sender score (6)
+    Route {
+        operation_id: "getPublicStats",
+        method: "GET",
+        path: "/v1/public/stats",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, unauthenticated (security: []), no query, 60 s in-process cache emitting x-nightmail-stats-cache hit/miss, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "unsubscribeByLink",
+        method: "GET",
+        path: "/unsubscribe/{token}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set with canonical link/built-in settings, unauthenticated (security: []), canonical token u_ followed by 64 lowercase hex digits, no query, at most one valid UTF-8 Accept header, plain https stored pageUrl when present (non-plain pageUrl passes through), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listInboxAppPasswords",
+        method: "GET",
+        path: "/v1/inboxes/{id}/app-passwords",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, emits Deprecation/Sunset/Link headers and increments deprecated_call_days, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listInboundEvents",
+        method: "GET",
+        path: "/v1/inbound/events",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), wait omitted or 0 (wait 1..=30 passes through for long-poll), optional canonical after (0..=9007199254740991), limit 1..=100, types and either addressId or addressIds, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getRuleVersion",
+        method: "GET",
+        path: "/v1/rules/version",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), immediate poll only (both after and endpoints omitted with optional wait 0..=25, or wait=0 with optional canonical after 0..=2147483647 and endpoints 1..=19 digits; waiting calls pass through), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getSenderScore",
+        method: "GET",
+        path: "/v1/sender-score",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
 ];
 
 const fn get_answers(route: &'static str, health: &'static str) -> Answering {
@@ -914,6 +1632,38 @@ const ANS_LIST_RULE_RECIPES: Answering = get_answers("/v1/rules/recipes", "GET /
 const ANS_LIST_RULE_TEMPLATES: Answering =
     get_answers("/v1/rules/templates", "GET /v1/rules/templates");
 const ANS_GET_RULE_TYPINGS: Answering = get_answers("/v1/rules/typings", "GET /v1/rules/typings");
+const ANS_LIST_WEBHOOKS: Answering = get_answers("/v1/webhooks", "GET /v1/webhooks");
+const ANS_GET_WEBHOOK: Answering = get_answers("/v1/webhooks/:id", "GET /v1/webhooks/:id");
+const ANS_LIST_INBOUND_WEBHOOKS: Answering =
+    get_answers("/v1/inbound/webhooks", "GET /v1/inbound/webhooks");
+const ANS_GET_INBOUND_WEBHOOK: Answering =
+    get_answers("/v1/inbound/webhooks/:id", "GET /v1/inbound/webhooks/:id");
+const ANS_LIST_ENDPOINTS: Answering = get_answers("/v1/endpoints", "GET /v1/endpoints");
+const ANS_GET_ENDPOINT: Answering = get_answers("/v1/endpoints/:name", "GET /v1/endpoints/:name");
+const ANS_GET_ENDPOINT_REPLY_FORWARDING: Answering = get_answers(
+    "/v1/endpoints/:name/reply-forwarding",
+    "GET /v1/endpoints/:name/reply-forwarding",
+);
+const ANS_LIST_DOMAINS: Answering = get_answers("/v1/domains", "GET /v1/domains");
+const ANS_GET_DOMAIN: Answering = get_answers("/v1/domains/:id", "GET /v1/domains/:id");
+const ANS_GET_OVERVIEW_SETUP: Answering =
+    get_answers("/v1/overview/setup", "GET /v1/overview/setup");
+const ANS_LIST_CAMPAIGNS: Answering = get_answers("/v1/campaigns", "GET /v1/campaigns");
+const ANS_GET_CAMPAIGN_STATS: Answering =
+    get_answers("/v1/campaigns/:id/stats", "GET /v1/campaigns/:id/stats");
+const ANS_GET_CONTACT_IMPORT: Answering =
+    get_answers("/v1/contact-imports/:id", "GET /v1/contact-imports/:id");
+const ANS_GET_PUBLIC_STATS: Answering = get_answers("/v1/public/stats", "GET /v1/public/stats");
+const ANS_UNSUBSCRIBE_BY_LINK: Answering =
+    get_answers("/unsubscribe/:token", "GET /unsubscribe/:token");
+const ANS_LIST_INBOX_APP_PASSWORDS: Answering = get_answers(
+    "/v1/inboxes/:id/app-passwords",
+    "GET /v1/inboxes/:id/app-passwords",
+);
+const ANS_LIST_INBOUND_EVENTS: Answering =
+    get_answers("/v1/inbound/events", "GET /v1/inbound/events");
+const ANS_GET_RULE_VERSION: Answering = get_answers("/v1/rules/version", "GET /v1/rules/version");
+const ANS_GET_SENDER_SCORE: Answering = get_answers("/v1/sender-score", "GET /v1/sender-score");
 
 /// Decoded `(created_at, id, binding)` cursor (`api/src/core/http.ts readCursor`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1156,7 +1906,51 @@ pub(crate) struct IntCursorPageQuery {
     pub limit: i64,
 }
 
-/// A matched canonical R1, R2 or R3 read request ready to dispatch once authenticated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InboundWebhooksQuery {
+    pub cursor: Option<String>,
+    pub limit: i64,
+    pub address_id: Option<String>,
+    pub event_type: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EndpointsQuery {
+    pub kind: Option<String>,
+    pub cursor: Option<String>,
+    pub limit: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DomainsQuery {
+    pub cursor: Option<String>,
+    pub limit: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CampaignsQuery {
+    pub cursor: Option<BoundCursor>,
+    pub limit: i64,
+    pub archived: bool,
+    pub state: Option<String>,
+    pub newsletter: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InboundEventsQuery {
+    pub after: Option<i64>,
+    pub types: Option<Vec<String>>,
+    pub limit: i64,
+    pub address_ids: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RuleVersionQuery {
+    pub after: Option<i32>,
+    pub endpoints: Option<u64>,
+}
+
+/// A matched canonical R1, R2, R3 or R4 authenticated read request ready to dispatch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     // R1 (18)
@@ -1265,6 +2059,54 @@ pub(crate) enum Target {
     ListRuleRecipes,
     ListRuleTemplates,
     GetRuleTypings,
+    // R4 authenticated (17)
+    ListWebhooks(IdPageQuery),
+    GetWebhook(String),
+    ListInboundWebhooks(InboundWebhooksQuery),
+    GetInboundWebhook(String),
+    ListEndpoints(EndpointsQuery),
+    GetEndpoint(String),
+    GetEndpointReplyForwarding(String),
+    ListDomains(DomainsQuery),
+    GetDomain(String),
+    GetOverviewSetup,
+    ListCampaigns(CampaignsQuery),
+    GetCampaignStats(String),
+    GetContactImport(String),
+    ListInboxAppPasswords(String),
+    ListInboundEvents(InboundEventsQuery),
+    GetRuleVersion(RuleVersionQuery),
+    GetSenderScore,
+}
+
+/// A matched unauthenticated (`security: []`) canonical R4 read request (never eligible for
+/// `NIGHTMAIL_ORIGIN_MODE=reads`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PublicTarget {
+    GetPublicStats,
+    UnsubscribeByLink {
+        token: String,
+        host: String,
+        wants_html: bool,
+    },
+}
+
+impl PublicTarget {
+    pub(crate) fn supported_by(&self, settings: &Owned) -> bool {
+        match self {
+            Self::GetPublicStats => settings.public_url.is_some(),
+            Self::UnsubscribeByLink { .. } => {
+                settings.public_url.is_some() && !settings.r4_config_ambiguous
+            }
+        }
+    }
+
+    pub(crate) fn answering(&self) -> &'static Answering {
+        match self {
+            Self::GetPublicStats => &ANS_GET_PUBLIC_STATS,
+            Self::UnsubscribeByLink { .. } => &ANS_UNSUBSCRIBE_BY_LINK,
+        }
+    }
 }
 
 /// Whether a request URI is eligible for `NIGHTMAIL_ORIGIN_MODE=reads` under today's
@@ -1315,9 +2157,27 @@ impl Target {
                 settings.regional_sending.is_some()
                     && !(settings.multi_tenant && settings.has_mx_inbound_region)
             }
-            Self::ListInboundThreads(_) | Self::ListInboundMessages(_) => {
-                settings.public_url.is_some()
+            Self::ListInboundThreads(_)
+            | Self::ListInboundMessages(_)
+            | Self::ListInboundEvents(_) => settings.public_url.is_some(),
+            Self::ListWebhooks(_)
+            | Self::GetWebhook(_)
+            | Self::ListInboundWebhooks(_)
+            | Self::GetInboundWebhook(_) => {
+                settings.webhook_keys.is_some() && settings.public_url.is_some()
             }
+            Self::ListEndpoints(_) | Self::GetEndpoint(_) | Self::GetEndpointReplyForwarding(_) => {
+                settings.webhook_keys.is_some()
+            }
+            Self::ListDomains(_) | Self::GetDomain(_) | Self::GetOverviewSetup => {
+                settings.multi_tenant
+                    && settings.public_url.is_some()
+                    && !settings.r4_config_ambiguous
+            }
+            Self::ListCampaigns(_) => {
+                settings.public_url.is_some() && !settings.r4_config_ambiguous
+            }
+            Self::GetCampaignStats(_) => !settings.r4_config_ambiguous,
             _ => true,
         }
     }
@@ -1390,6 +2250,23 @@ impl Target {
             Self::ListRuleRecipes => &ANS_LIST_RULE_RECIPES,
             Self::ListRuleTemplates => &ANS_LIST_RULE_TEMPLATES,
             Self::GetRuleTypings => &ANS_GET_RULE_TYPINGS,
+            Self::ListWebhooks(_) => &ANS_LIST_WEBHOOKS,
+            Self::GetWebhook(_) => &ANS_GET_WEBHOOK,
+            Self::ListInboundWebhooks(_) => &ANS_LIST_INBOUND_WEBHOOKS,
+            Self::GetInboundWebhook(_) => &ANS_GET_INBOUND_WEBHOOK,
+            Self::ListEndpoints(_) => &ANS_LIST_ENDPOINTS,
+            Self::GetEndpoint(_) => &ANS_GET_ENDPOINT,
+            Self::GetEndpointReplyForwarding(_) => &ANS_GET_ENDPOINT_REPLY_FORWARDING,
+            Self::ListDomains(_) => &ANS_LIST_DOMAINS,
+            Self::GetDomain(_) => &ANS_GET_DOMAIN,
+            Self::GetOverviewSetup => &ANS_GET_OVERVIEW_SETUP,
+            Self::ListCampaigns(_) => &ANS_LIST_CAMPAIGNS,
+            Self::GetCampaignStats(_) => &ANS_GET_CAMPAIGN_STATS,
+            Self::GetContactImport(_) => &ANS_GET_CONTACT_IMPORT,
+            Self::ListInboxAppPasswords(_) => &ANS_LIST_INBOX_APP_PASSWORDS,
+            Self::ListInboundEvents(_) => &ANS_LIST_INBOUND_EVENTS,
+            Self::GetRuleVersion(_) => &ANS_GET_RULE_VERSION,
+            Self::GetSenderScore => &ANS_GET_SENDER_SCORE,
         }
     }
 }
@@ -2288,6 +3165,276 @@ pub(crate) fn match_route(path: &str, query: Option<&str>) -> Option<Target> {
         ["", "v1", "rules", "recipes"] if query.is_none() => Some(Target::ListRuleRecipes),
         ["", "v1", "rules", "templates"] if query.is_none() => Some(Target::ListRuleTemplates),
         ["", "v1", "rules", "typings"] if query.is_none() => Some(Target::GetRuleTypings),
+        // R4 authenticated (17)
+        ["", "v1", "webhooks"] => Some(Target::ListWebhooks(parse_id_page(query)?)),
+        ["", "v1", "webhooks", id] if plain_id(id, 120) && query.is_none() => {
+            Some(Target::GetWebhook((*id).to_owned()))
+        }
+        ["", "v1", "inbound", "webhooks"] => {
+            let mut params = parse_raw_query(query)?;
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) if plain_id(raw, 200) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 100,
+            };
+            let address_id = match take_param(&mut params, "addressId") {
+                Some(raw) if plain_id(raw, 120) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let event_type = match take_param(&mut params, "eventType") {
+                Some(raw) if is_inbound_event_type(raw) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            params
+                .is_empty()
+                .then_some(Target::ListInboundWebhooks(InboundWebhooksQuery {
+                    cursor,
+                    limit,
+                    address_id,
+                    event_type,
+                }))
+        }
+        ["", "v1", "inbound", "webhooks", id] if plain_id(id, 120) && query.is_none() => {
+            Some(Target::GetInboundWebhook((*id).to_owned()))
+        }
+        ["", "v1", "endpoints"] => {
+            let mut params = parse_query(query)?;
+            let kind = match take_param(&mut params, "type") {
+                Some(raw) if matches!(raw, "slack" | "discord" | "webhook" | "forward") => {
+                    Some(raw.to_owned())
+                }
+                Some(_) => return None,
+                None => None,
+            };
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) if plain_id(raw, 64) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit_range(raw, 1, 200)?,
+                None => 100,
+            };
+            params
+                .is_empty()
+                .then_some(Target::ListEndpoints(EndpointsQuery {
+                    kind,
+                    cursor,
+                    limit,
+                }))
+        }
+        ["", "v1", "endpoints", name] if is_rule_key(name) && query.is_none() => {
+            Some(Target::GetEndpoint((*name).to_owned()))
+        }
+        ["", "v1", "endpoints", name, "reply-forwarding"]
+            if is_rule_key(name) && query.is_none() =>
+        {
+            Some(Target::GetEndpointReplyForwarding((*name).to_owned()))
+        }
+        ["", "v1", "domains"] => {
+            let mut params = parse_query(query)?;
+            let cursor = take_param(&mut params, "cursor").map(str::to_owned);
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit_range(raw, 1, 10)?,
+                None => 5,
+            };
+            if let Some(raw) = take_param(&mut params, "refresh") {
+                parse_bool_str(raw)?;
+            }
+            params
+                .is_empty()
+                .then_some(Target::ListDomains(DomainsQuery { cursor, limit }))
+        }
+        ["", "v1", "domains", id] if plain_id(id, 120) && query.is_none() => {
+            Some(Target::GetDomain((*id).to_owned()))
+        }
+        ["", "v1", "overview", "setup"] if query.is_none() => Some(Target::GetOverviewSetup),
+        ["", "v1", "campaigns"] => {
+            let mut params = parse_query(query)?;
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 25,
+            };
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) => {
+                    let parsed = decode_bound_cursor(raw)?;
+                    if !is_hex24(&parsed.binding) {
+                        return None;
+                    }
+                    Some(parsed)
+                }
+                None => None,
+            };
+            let archived = match take_param(&mut params, "archived") {
+                Some(raw) => parse_bool_str(raw)?,
+                None => false,
+            };
+            let state = match take_param(&mut params, "state") {
+                Some(raw) if is_campaign_state(raw) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let newsletter = match take_param(&mut params, "newsletter") {
+                Some(raw) => Some(parse_bool_str(raw)?),
+                None => None,
+            };
+            params
+                .is_empty()
+                .then_some(Target::ListCampaigns(CampaignsQuery {
+                    cursor,
+                    limit,
+                    archived,
+                    state,
+                    newsletter,
+                }))
+        }
+        ["", "v1", "campaigns", id, "stats"] if plain_id(id, 120) && query.is_none() => {
+            Some(Target::GetCampaignStats((*id).to_owned()))
+        }
+        ["", "v1", "contact-imports", id] if plain_id(id, 120) && query.is_none() => {
+            Some(Target::GetContactImport((*id).to_owned()))
+        }
+        ["", "v1", "inboxes", id, "app-passwords"] if plain_id(id, 120) && query.is_none() => {
+            Some(Target::ListInboxAppPasswords((*id).to_owned()))
+        }
+        ["", "v1", "inbound", "events"] => {
+            let mut params = parse_raw_query_max(query, 4000)?;
+            if let Some(raw) = take_param(&mut params, "wait")
+                && raw != "0"
+            {
+                return None;
+            }
+            let after = match take_param(&mut params, "after") {
+                Some(raw) => {
+                    let parsed = parse_canonical_u64(raw, 19)?;
+                    if parsed > 9_007_199_254_740_991 {
+                        return None;
+                    }
+                    Some(parsed as i64)
+                }
+                None => None,
+            };
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 25,
+            };
+            let types = match take_param(&mut params, "types") {
+                Some(raw) => {
+                    let decoded = decode_comma_tokens(raw, 400, |b| {
+                        b.is_ascii_lowercase() || b == b'.' || b == b'_'
+                    })?;
+                    let mut list = Vec::new();
+                    for tok in decoded.split(',') {
+                        if !is_inbound_event_type(tok) {
+                            return None;
+                        }
+                        list.push(tok.to_owned());
+                    }
+                    Some(list)
+                }
+                None => None,
+            };
+            let single_id = take_param(&mut params, "addressId");
+            let multi_ids = take_param(&mut params, "addressIds");
+            let address_ids = match (single_id, multi_ids) {
+                (Some(_), Some(_)) => return None,
+                (Some(raw), None) if plain_id(raw, 120) => Some(vec![raw.to_owned()]),
+                (Some(_), None) => return None,
+                (None, Some(raw)) => {
+                    let decoded = decode_comma_tokens(raw, 4000, |b| {
+                        b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+                    })?;
+                    let mut list = Vec::new();
+                    for tok in decoded.split(',') {
+                        if !plain_id(tok, 120) {
+                            return None;
+                        }
+                        list.push(tok.to_owned());
+                    }
+                    Some(list)
+                }
+                (None, None) => None,
+            };
+            params
+                .is_empty()
+                .then_some(Target::ListInboundEvents(InboundEventsQuery {
+                    after,
+                    types,
+                    limit,
+                    address_ids,
+                }))
+        }
+        ["", "v1", "rules", "version"] => {
+            let mut params = parse_query(query)?;
+            let after = match take_param(&mut params, "after") {
+                Some(raw) => {
+                    let parsed = parse_canonical_u64(raw, 10)?;
+                    let v = i32::try_from(parsed).ok()?;
+                    Some(v)
+                }
+                None => None,
+            };
+            let endpoints = match take_param(&mut params, "endpoints") {
+                Some(raw) => Some(parse_canonical_u64(raw, 19)?),
+                None => None,
+            };
+            let wait = match take_param(&mut params, "wait") {
+                Some(raw) => {
+                    let parsed = parse_canonical_u64(raw, 2)?;
+                    if parsed > 25 {
+                        return None;
+                    }
+                    parsed
+                }
+                None => 25,
+            };
+            if (after.is_some() || endpoints.is_some()) && wait != 0 {
+                return None;
+            }
+            params
+                .is_empty()
+                .then_some(Target::GetRuleVersion(RuleVersionQuery {
+                    after,
+                    endpoints,
+                }))
+        }
+        ["", "v1", "sender-score"] if query.is_none() => Some(Target::GetSenderScore),
+        _ => None,
+    }
+}
+
+/// Positive grammar for unauthenticated (`security: []`) canonical R4 read routes.
+pub(crate) fn match_public_route(
+    path: &str,
+    query: Option<&str>,
+    host: &str,
+    accept: Option<&str>,
+) -> Option<PublicTarget> {
+    if query.is_some() {
+        return None;
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    match segments.as_slice() {
+        ["", "v1", "public", "stats"] => Some(PublicTarget::GetPublicStats),
+        ["", "unsubscribe", token] => {
+            let hex = token.strip_prefix("u_")?;
+            if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return None;
+            }
+            let hostname = host.split_once(':').map_or(host, |(h, _)| h);
+            let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
+            Some(PublicTarget::UnsubscribeByLink {
+                token: (*token).to_owned(),
+                host: hostname,
+                wants_html: accept.is_some_and(accepts_html),
+            })
+        }
         _ => None,
     }
 }
@@ -2295,8 +3442,10 @@ pub(crate) fn match_route(path: &str, query: Option<&str>) -> Option<Target> {
 pub(crate) async fn execute(
     db: &Database,
     settings: &Owned,
+    shared: &SharedState,
     key_hash: &str,
     target: Target,
+    cancelled: oneshot::Receiver<()>,
 ) -> Read {
     match target {
         Target::ListEmails(query) => emails::list_emails(db, settings, key_hash, &query).await,
@@ -2477,6 +3626,72 @@ pub(crate) async fn execute(
             routing_rules::list_rule_templates(db, settings, key_hash).await
         }
         Target::GetRuleTypings => routing_rules::get_rule_typings(db, settings, key_hash).await,
+        Target::ListWebhooks(query) => {
+            webhooks_endpoints::list_webhooks(db, settings, key_hash, &query).await
+        }
+        Target::GetWebhook(id) => {
+            webhooks_endpoints::get_webhook(db, settings, key_hash, &id).await
+        }
+        Target::ListInboundWebhooks(query) => {
+            webhooks_endpoints::list_inbound_webhooks(db, settings, key_hash, &query).await
+        }
+        Target::GetInboundWebhook(id) => {
+            webhooks_endpoints::get_inbound_webhook(db, settings, key_hash, &id).await
+        }
+        Target::ListEndpoints(query) => {
+            webhooks_endpoints::list_endpoints(db, settings, key_hash, &query).await
+        }
+        Target::GetEndpoint(name) => {
+            webhooks_endpoints::get_endpoint(db, settings, key_hash, &name).await
+        }
+        Target::GetEndpointReplyForwarding(name) => {
+            webhooks_endpoints::get_endpoint_reply_forwarding(db, settings, key_hash, &name).await
+        }
+        Target::ListDomains(query) => {
+            domains_campaigns::list_domains(db, settings, key_hash, &query).await
+        }
+        Target::GetDomain(id) => domains_campaigns::get_domain(db, settings, key_hash, &id).await,
+        Target::GetOverviewSetup => {
+            domains_campaigns::get_overview_setup(db, settings, key_hash).await
+        }
+        Target::ListCampaigns(query) => {
+            domains_campaigns::list_campaigns(db, settings, key_hash, &query).await
+        }
+        Target::GetCampaignStats(id) => {
+            domains_campaigns::get_campaign_stats(db, settings, key_hash, &id).await
+        }
+        Target::GetContactImport(id) => {
+            domains_campaigns::get_contact_import(db, settings, shared, key_hash, &id, cancelled)
+                .await
+        }
+        Target::ListInboxAppPasswords(id) => {
+            public_polling::list_inbox_app_passwords(db, settings, key_hash, &id).await
+        }
+        Target::ListInboundEvents(query) => {
+            public_polling::list_inbound_events(db, settings, key_hash, &query).await
+        }
+        Target::GetRuleVersion(query) => {
+            public_polling::get_rule_version(db, settings, key_hash, &query).await
+        }
+        Target::GetSenderScore => public_polling::get_sender_score(db, settings, key_hash).await,
+    }
+}
+
+pub(crate) async fn execute_public(
+    db: &Database,
+    settings: &Owned,
+    shared: &SharedState,
+    target: PublicTarget,
+) -> Read {
+    match target {
+        PublicTarget::GetPublicStats => {
+            public_polling::get_public_stats(db, settings, shared).await
+        }
+        PublicTarget::UnsubscribeByLink {
+            token,
+            host,
+            wants_html,
+        } => public_polling::unsubscribe_by_link(db, settings, &token, &host, wants_html).await,
     }
 }
 
@@ -2497,6 +3712,29 @@ where
         render(key, row).map(|body| (body, None))
     })
     .await
+}
+
+/// Like `run`, but also applies `base_headers` on BOTH `Ok` and `Err` responses (e.g.
+/// `Deprecation`, `Sunset`, and `Link` on `listInboxAppPasswords`).
+pub(crate) async fn run_with_headers<F>(
+    db: &Database,
+    settings: &Owned,
+    key_hash: &str,
+    statement: &Statement,
+    extra: &[&(dyn ToSql + Sync)],
+    base_headers: Vec<(HeaderName, HeaderValue)>,
+    render: F,
+) -> Read
+where
+    F: FnOnce(&KeyRow, &Row) -> Result<String, Failure>,
+{
+    match run(db, settings, key_hash, statement, extra, render).await {
+        Read::Unowned => Read::Unowned,
+        Read::Answered(mut outcome) => {
+            outcome.headers.extend(base_headers);
+            Read::Answered(outcome)
+        }
+    }
 }
 
 /// Like `run`, but also emits an optional `ETag` header on `Ok` (e.g. `getRouting`, `getRules`).
@@ -2521,11 +3759,17 @@ where
     let started = Instant::now();
     let rows = db.query(statement, &values).await;
     let timing = started.elapsed();
-    let outcome = |workspace, etag, result| Outcome {
-        workspace,
-        timing,
-        etag,
-        result,
+    let outcome = |workspace, etag, result| {
+        Box::new(Outcome {
+            workspace,
+            timing,
+            etag,
+            status: None,
+            content_type: None,
+            headers: Vec::new(),
+            lease: None,
+            result,
+        })
     };
     let rows = match rows {
         Ok(rows) => rows,
@@ -3601,6 +4845,95 @@ fn parse_bound_page(query: Option<&str>, expected_binding: &str) -> Option<Bound
         .then_some(BoundPageQuery { cursor, limit })
 }
 
+fn parse_limit_range(value: &str, min: i64, max: i64) -> Option<i64> {
+    if value.is_empty() || value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parsed: i64 = value.parse().ok()?;
+    (min..=max).contains(&parsed).then_some(parsed)
+}
+
+fn is_inbound_event_type(value: &str) -> bool {
+    matches!(
+        value,
+        "message.received"
+            | "message.junk"
+            | "message.stored"
+            | "message.queued"
+            | "message.sent"
+            | "message.delivered"
+            | "message.delayed"
+            | "message.bounced"
+            | "message.complained"
+            | "message.failed"
+            | "thread.updated"
+            | "address.created"
+            | "address.deleted"
+            | "inbox.created"
+            | "inbox.deleted"
+            | "message.held"
+            | "inbox.quota_exceeded"
+    )
+}
+
+fn is_campaign_state(value: &str) -> bool {
+    matches!(
+        value,
+        "draft" | "preparing" | "scheduled" | "sending" | "paused" | "done" | "failed" | "canceled"
+    )
+}
+
+fn decode_comma_tokens(raw: &str, max_decoded: usize, allow: fn(u8) -> bool) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(bytes.len().min(max_decoded));
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = if bytes[i] == b'%' {
+            let h1 = *bytes.get(i + 1)?;
+            let h2 = *bytes.get(i + 2)?;
+            if h1 == b'2' && matches!(h2, b'C' | b'c') {
+                i += 3;
+                b','
+            } else {
+                return None;
+            }
+        } else {
+            let b = bytes[i];
+            i += 1;
+            b
+        };
+        if ch != b',' && !allow(ch) {
+            return None;
+        }
+        if out.len() >= max_decoded {
+            return None;
+        }
+        out.push(char::from(ch));
+    }
+    Some(out)
+}
+
+/// Mirrors `/\btext\/html\b/i` in `api/src/audience/unsubscribe.ts`.
+fn accepts_html(accept: &str) -> bool {
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = accept.as_bytes();
+    let needle = b"text/html";
+    if bytes.len() < needle.len() {
+        return false;
+    }
+    for start in 0..=bytes.len() - needle.len() {
+        if bytes[start..start + needle.len()].eq_ignore_ascii_case(needle) {
+            let left_ok = start == 0 || !is_word(bytes[start - 1]);
+            let right_ok =
+                start + needle.len() == bytes.len() || !is_word(bytes[start + needle.len()]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3877,6 +5210,25 @@ mod tests {
             "/v1/rules/recipes",
             "/v1/rules/templates",
             "/v1/rules/typings",
+            "/v1/webhooks",
+            "/v1/webhooks/wh_1",
+            "/v1/inbound/webhooks",
+            "/v1/inbound/webhooks/mwh_1",
+            "/v1/endpoints",
+            "/v1/endpoints/ops",
+            "/v1/endpoints/ops/reply-forwarding",
+            "/v1/domains",
+            "/v1/domains/dom_1",
+            "/v1/overview/setup",
+            "/v1/campaigns",
+            "/v1/campaigns/cmp_1/stats",
+            "/v1/contact-imports/imp_1",
+            "/v1/public/stats",
+            "/unsubscribe/u_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "/v1/inboxes/mbx_1/app-passwords",
+            "/v1/inbound/events",
+            "/v1/rules/version",
+            "/v1/sender-score",
         ] {
             assert!(!is_reads_slot_target(ungranted, None), "{ungranted}");
         }
@@ -3888,7 +5240,7 @@ mod tests {
 
     #[test]
     fn route_shapes_have_no_pipes() {
-        assert_eq!(ROUTES.len(), 66);
+        assert_eq!(ROUTES.len(), 85);
         for route in ROUTES {
             assert!(!route.shape.contains('|'), "{}", route.operation_id);
         }
@@ -3917,6 +5269,166 @@ mod tests {
         );
         assert!(stmt.sql.contains("LEFT JOIN LATERAL"));
         assert!(stmt.sql.contains(") payload ON true"));
+
+        let dep = read_statement_with_deprecation!(
+            "test_dep",
+            auth_params!(),
+            "listInboxAppPasswords",
+            "SELECT 1 AS ok WHERE ",
+            mailbox_admin_ok!()
+        );
+        assert!(dep.sql.contains("deprecated_call_days"));
+        assert!(dep.sql.contains("listInboxAppPasswords"));
+
+        let rv = read_statement_rule_version!(
+            "test_rv",
+            auth_params!(),
+            "SELECT 1 AS ok WHERE ",
+            inbound_webhook_read_ok!(),
+            " AND (",
+            approval_tie_sql!("webhook", "w.id", "$4"),
+            ") IS NULL"
+        );
+        assert!(rv.sql.contains("THEN 2 ELSE 1 END AS cost"));
+        assert!(rv.sql.contains("mail_key_grant_allows"));
+
+        let cs = read_statement_campaign_stats!(
+            "test_cs",
+            auth_params!(tokio_postgres::types::Type::TEXT),
+            "SELECT id FROM stats_target"
+        );
+        assert!(cs.sql.contains("queued_stats AS ("));
+        assert!(cs.sql.contains("sending.campaignStats"));
+    }
+
+    #[tokio::test]
+    async fn shared_state_caches_stats_and_queues_import_reads() {
+        let state = Arc::new(SharedState::with_import_wait(Duration::from_secs(5)));
+        assert_eq!(state.cached_public_stats(), None);
+        state.store_public_stats(r#"{"available":true}"#.into());
+        assert_eq!(
+            state.cached_public_stats().as_deref(),
+            Some(r#"{"available":true}"#)
+        );
+        assert_eq!(import_stream_bytes(0), 256 * 1024);
+        assert_eq!(import_stream_bytes(1024 * 1024), 1024 * 1024);
+        assert_eq!(import_stream_bytes(50 * 1024 * 1024), 12 * 1024 * 1024);
+
+        let open = || oneshot::channel::<()>();
+        let (_c1, r1) = open();
+        let mut g1 = state.acquire_import_read("ws_1", r1).await.unwrap();
+        assert_eq!(state.import_usage("ws_1"), (24 << 20, 24 << 20, 0));
+
+        // Second request for the same workspace queues rather than failing with 429 immediately.
+        let (c2, r2) = open();
+        let s2 = state.clone();
+        let w2 = tokio::spawn(async move { s2.acquire_import_read("ws_1", r2).await });
+        while state.import_usage("ws_1").2 < 1 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!w2.is_finished());
+
+        // Another workspace bypasses ws_1's head waiter while global 64 MiB capacity remains (24+24 <= 64).
+        let (_c3, r3) = open();
+        let g3 = state.acquire_import_read("ws_2", r3).await.unwrap();
+        assert_eq!(state.import_usage("ws_2"), (48 << 20, 24 << 20, 1));
+
+        // Shrinking g1 from 24 MiB to 8 MiB frees enough of ws_1's 32 MiB cap and total 64 MiB (8+24+24=56) to admit w2.
+        g1.shrink(8 << 20);
+        let g2 = tokio::time::timeout(Duration::from_secs(1), w2)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(c2);
+        assert_eq!(state.import_usage("ws_1"), (56 << 20, 32 << 20, 0));
+        drop((g1, g2, g3));
+        assert_eq!(state.import_usage("ws_1"), (0, 0, 0));
+
+        // Cancelled waiter leaves the queue immediately, and an already-cancelled call never reserves.
+        let (dead_tx, dead_rx) = open();
+        drop(dead_tx);
+        assert!(matches!(
+            state.acquire_import_read("ws_1", dead_rx).await,
+            Err(ImportWaitError::Aborted)
+        ));
+        assert_eq!(state.import_usage("ws_1"), (0, 0, 0));
+
+        let (_ca, ra) = open();
+        let ga = state.acquire_import_read("ws_1", ra).await.unwrap();
+        let (cb, rb) = open();
+        let sb = state.clone();
+        let wb = tokio::spawn(async move { sb.acquire_import_read("ws_1", rb).await });
+        while state.import_usage("ws_1").2 < 1 {
+            tokio::task::yield_now().await;
+        }
+        drop(cb);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), wb)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(ImportWaitError::Aborted)
+        ));
+        assert_eq!(state.import_usage("ws_1").2, 0);
+
+        // Fill 64 MiB total (ws_1 + ws_2), queue 8 waiters each across 4 workspaces (32 total).
+        let (_cc, rc) = open();
+        let gc = state.acquire_import_read("ws_2", rc).await.unwrap();
+        let mut cancels = Vec::new();
+        let mut tasks = Vec::new();
+        for ws in ["ws_1", "ws_2", "ws_3", "ws_4"] {
+            for _ in 0..8 {
+                let (tx, rx) = open();
+                cancels.push(tx);
+                let s = state.clone();
+                tasks.push(tokio::spawn(
+                    async move { s.acquire_import_read(ws, rx).await },
+                ));
+            }
+        }
+        while state.import_usage("ws_1").2 < 32 {
+            tokio::task::yield_now().await;
+        }
+        // 9th waiter in ws_1 -> 429 IMPORT_CONCURRENCY_LIMIT; 33rd total in ws_5 -> 503.
+        let (_c_dup, r_dup) = open();
+        let dup = match state.acquire_import_read("ws_1", r_dup).await {
+            Err(ImportWaitError::Busy(f)) => f,
+            other => panic!("expected 429, got {other:?}"),
+        };
+        assert_eq!(dup.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(dup.code, "IMPORT_CONCURRENCY_LIMIT");
+        assert_eq!(dup.retry_after, Some("1"));
+
+        let (_c_full, r_full) = open();
+        let full = match state.acquire_import_read("ws_5", r_full).await {
+            Err(ImportWaitError::Busy(f)) => f,
+            other => panic!("expected 503, got {other:?}"),
+        };
+        assert_eq!(full.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(full.code, "IMPORT_CONCURRENCY_LIMIT");
+        assert_eq!(full.retry_after, Some("1"));
+
+        drop(cancels);
+        for task in tasks {
+            assert!(matches!(task.await.unwrap(), Err(ImportWaitError::Aborted)));
+        }
+        drop((ga, gc));
+        assert_eq!(state.import_usage("ws_1"), (0, 0, 0));
+
+        // Wait deadline returns 503 IMPORT_CONCURRENCY_LIMIT.
+        let short = SharedState::with_import_wait(Duration::from_millis(20));
+        let (_cs1, rs1) = open();
+        let _gs1 = short.acquire_import_read("ws_1", rs1).await.unwrap();
+        let (_cs2, rs2) = open();
+        let timed_out = match short.acquire_import_read("ws_1", rs2).await {
+            Err(ImportWaitError::Busy(f)) => f,
+            other => panic!("expected 503 timeout, got {other:?}"),
+        };
+        assert_eq!(timed_out.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(timed_out.code, "IMPORT_CONCURRENCY_LIMIT");
+        assert_eq!(timed_out.retry_after, Some("1"));
+        assert_eq!(short.import_usage("ws_1").2, 0);
     }
 
     #[test]
@@ -4097,16 +5609,83 @@ mod tests {
         assert!(match_route("/v1/rules/recipes", None).is_some());
         assert!(match_route("/v1/rules/templates", None).is_some());
         assert!(match_route("/v1/rules/typings", None).is_some());
-        // Deferred R3 routes must remain unowned.
-        assert!(match_route("/v1/endpoints", None).is_none());
-        assert!(match_route("/v1/inbound/events", None).is_none());
+        // Deferred R3 routes remaining unowned in R4.
         assert!(match_route("/v1/inbound/overview", None).is_none());
         assert!(match_route("/v1/inbound/endpoints", None).is_none());
         assert!(match_route("/v1/inbound/messages/msg_1", None).is_none());
         assert!(match_route("/v1/inbound/threads/thr_1", None).is_none());
         assert!(match_route("/v1/inboxes/mbx_1/messages", None).is_none());
         assert!(match_route("/v1/inboxes/mbx_1/messages/msg_1", None).is_none());
-        assert!(match_route("/v1/rules/version", None).is_none());
+
+        // R4 route grammar.
+        assert!(match_route("/v1/webhooks", None).is_some());
+        assert!(match_route("/v1/webhooks/wh_1", None).is_some());
+        assert!(match_route("/v1/webhooks/wh_1/secret", None).is_none());
+        assert!(match_route("/v1/inbound/webhooks", Some("eventType=message.received")).is_some());
+        assert!(match_route("/v1/inbound/webhooks", Some("eventType=bogus")).is_none());
+        assert!(match_route("/v1/inbound/webhooks/mwh_1", None).is_some());
+        assert!(match_route("/v1/endpoints", Some("type=forward&limit=200")).is_some());
+        assert!(match_route("/v1/endpoints", Some("limit=201")).is_none());
+        assert!(match_route("/v1/endpoints/ops-alert", None).is_some());
+        assert!(match_route("/v1/endpoints/Bad", None).is_none());
+        assert!(match_route("/v1/endpoints/ops-alert/reply-forwarding", None).is_some());
+        assert!(match_route("/v1/domains", Some("limit=10&refresh=false")).is_some());
+        assert!(match_route("/v1/domains", Some("limit=11")).is_none());
+        assert!(match_route("/v1/domains", Some("region=us-east-2")).is_none());
+        assert!(match_route("/v1/domains/dom_1", None).is_some());
+        assert!(match_route("/v1/overview/setup", None).is_some());
+        assert!(
+            match_route(
+                "/v1/campaigns",
+                Some("archived=true&state=done&newsletter=false")
+            )
+            .is_some()
+        );
+        assert!(match_route("/v1/campaigns", Some("listId=lst_1")).is_none());
+        assert!(match_route("/v1/campaigns/cmp_1", None).is_none());
+        assert!(match_route("/v1/campaigns/cmp_1/stats", None).is_some());
+        assert!(match_route("/v1/contact-imports/imp_1", None).is_some());
+        assert!(match_route("/v1/inboxes/mbx_1/app-passwords", None).is_some());
+        assert!(match_route("/v1/inbound/events", None).is_some());
+        assert!(
+            match_route(
+                "/v1/inbound/events",
+                Some("wait=0&after=0&types=message.received%2Cmessage.junk")
+            )
+            .is_some()
+        );
+        assert!(match_route("/v1/inbound/events", Some("wait=5")).is_none());
+        assert!(match_route("/v1/inbound/events", Some("addressId=a&addressIds=b")).is_none());
+        assert!(match_route("/v1/rules/version", None).is_some());
+        assert!(match_route("/v1/rules/version", Some("wait=25")).is_some());
+        assert!(match_route("/v1/rules/version", Some("after=3&wait=0")).is_some());
+        assert!(match_route("/v1/rules/version", Some("after=3")).is_none());
+        assert!(match_route("/v1/rules/version", Some("endpoints=10&wait=1")).is_none());
+        assert!(match_route("/v1/sender-score", None).is_some());
+
+        // R4 public routes.
+        assert!(match_public_route("/v1/public/stats", None, "mail.example", None).is_some());
+        assert!(
+            match_public_route("/v1/public/stats", Some("a=1"), "mail.example", None).is_none()
+        );
+        let tok = format!("u_{}", "a".repeat(64));
+        assert_eq!(
+            match_public_route(
+                &format!("/unsubscribe/{tok}"),
+                None,
+                "Mail.Example.:443",
+                Some("text/html, */*")
+            ),
+            Some(PublicTarget::UnsubscribeByLink {
+                token: tok,
+                host: "mail.example".into(),
+                wants_html: true,
+            })
+        );
+        assert!(match_public_route("/unsubscribe/u_short", None, "mail.example", None).is_none());
+        assert!(!accepts_html("application/json"));
+        assert!(!accepts_html("mytext/html"));
+        assert!(accepts_html("TEXT/HTML;q=0.9"));
 
         // Inbound cursor requires trailing Z (Zod z.iso.datetime()).
         let ok_cur = base64url_encode(br#"["2026-12-18T14:30:00.123456Z","thr_1"]"#);

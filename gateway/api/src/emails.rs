@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use axum::http::StatusCode;
+use axum::http::header::{HeaderName, HeaderValue};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::time::Instant;
@@ -49,6 +50,14 @@ pub struct Outcome {
     pub timing: Duration,
     /// Optional `ETag` response header emitted on success (e.g. `getRouting`, `getRules`).
     pub etag: Option<String>,
+    /// Optional status and logged failure code override on `Ok` (e.g. `unsubscribeByLink` HTML 404).
+    pub status: Option<(StatusCode, &'static str)>,
+    /// Optional `Content-Type` override on `Ok` (defaults to `application/json`).
+    pub content_type: Option<&'static str>,
+    /// Extra headers applied to both `Ok` and `Err` responses (`append` for `link`, `insert` otherwise).
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    /// Optional import-read memory lease held until the `Ok` response body finishes writing or drops.
+    pub(crate) lease: Option<crate::reads::ImportGuard>,
     pub result: Result<String, Failure>,
 }
 
@@ -57,7 +66,7 @@ pub enum Read {
     /// A sender key, or an approval key in the dedicated read slot. Nothing was charged, touched or read.
     Unowned,
     /// This server's answer.
-    Answered(Outcome),
+    Answered(Box<Outcome>),
 }
 
 pub async fn get_email(
@@ -72,11 +81,17 @@ pub async fn get_email(
         .key_get_email(settings.rate_limit, key_hash, id, reads_only)
         .await;
     let timing = started.elapsed();
-    let outcome = |workspace, result| Outcome {
-        workspace,
-        timing,
-        etag: None,
-        result,
+    let outcome = |workspace, result| {
+        Box::new(Outcome {
+            workspace,
+            timing,
+            etag: None,
+            status: None,
+            content_type: None,
+            headers: Vec::new(),
+            lease: None,
+            result,
+        })
     };
     let key = match row.and_then(auth::working_key) {
         Ok(key) => key,

@@ -6,10 +6,11 @@ use sha2::{Digest, Sha256};
 use crate::clock;
 use crate::emails::Found;
 use crate::respond::{
-    CONFIGURATION_WRITE, CONFIGURATION_WRITE_ADMIN, CONFIGURATION_WRITE_WORKSPACE, Details,
-    Failure, PERSON_ADMIN, RECEIVED_MAIL_DELIVERY, RECEIVED_MAIL_READ,
-    RECEIVED_MAIL_READ_WORKSPACE, RECEIVING_RULES_READ, RECEIVING_RULES_READ_WORKSPACE, Required,
-    SEND_EMAIL_ON, SENT_MAIL_READ,
+    CONFIGURATION_ONLY, CONFIGURATION_READ, CONFIGURATION_READ_WORKSPACE, CONFIGURATION_WRITE,
+    CONFIGURATION_WRITE_ADMIN, CONFIGURATION_WRITE_WORKSPACE, Details, Failure, PERSON_ADMIN,
+    RECEIVED_MAIL_DELIVERY, RECEIVED_MAIL_READ, RECEIVED_MAIL_READ_WORKSPACE, RECEIVING_RULES_READ,
+    RECEIVING_RULES_READ_WORKSPACE, Required, SEND_EMAIL_ON, SENT_MAIL_READ,
+    SENT_MAIL_READ_WORKSPACE,
 };
 
 /// The key in an Authorization header, exactly as sent: `^Bearer (.+)$` and API_KEY of api/src/auth/keys.ts. Anything else
@@ -413,6 +414,69 @@ pub fn delivery_details_refusal() -> Failure {
     );
     failure.required = Some(&RECEIVED_MAIL_DELIVERY);
     failure
+}
+
+/// Checks `mailboxAuth` on `GET /v1/inbound/webhooks` and `GET /v1/inbound/webhooks/{id}`
+/// (`api/src/core/access.ts workspaceMailAccess`). Unrestricted `manage` returns `Ok(true)` (header
+/// hints shown), unrestricted `read` returns `Ok(false)` (header names only), and all other keys
+/// fail with the exact `require_mailbox_admin` refusal for configuration read.
+pub fn require_inbound_webhook_read(key: &KeyRow, key_id: &str) -> Result<bool, Failure> {
+    if key.domains.is_empty() {
+        if key.manages() {
+            return Ok(true);
+        }
+        if key.may("read") {
+            return Ok(false);
+        }
+    }
+    require_mailbox_admin(
+        key,
+        key_id,
+        "Received mail and inboxes need",
+        &CONFIGURATION_READ,
+        &CONFIGURATION_READ_WORKSPACE,
+    )?;
+    Ok(true)
+}
+
+/// `api/src/core/access.ts senderDomainAllowed`: empty `allowed` permits any domain; otherwise
+/// `candidate` must equal or be a subdomain of one entry (case-insensitive ASCII).
+pub fn sender_domain_allowed(allowed: &[String], candidate: &str) -> bool {
+    if allowed.is_empty() {
+        return true;
+    }
+    let domain = candidate.to_ascii_lowercase();
+    allowed.iter().any(|value| {
+        let parent = value.to_ascii_lowercase();
+        domain == parent
+            || (domain.len() > parent.len()
+                && domain.ends_with(&parent)
+                && domain.as_bytes()[domain.len() - parent.len() - 1] == b'.')
+    })
+}
+
+/// `api/src/domains/hosted.ts allowedDomain(a, name, false)` refusal for `GET /v1/domains/{id}`.
+pub fn domain_not_allowed() -> Failure {
+    let mut failure = Failure::new(
+        StatusCode::FORBIDDEN,
+        "DOMAIN_NOT_ALLOWED",
+        format!(
+            "The API key is not authorized for this domain or its parent domain.{}",
+            needs_suffix(&CONFIGURATION_ONLY)
+        ),
+    );
+    failure.required = Some(&CONFIGURATION_ONLY);
+    failure
+}
+
+/// `GET /v1/sender-score` refusal ordering: `unrestrictedRoute` (`app.ts:467`) before `actor(c, 'read')`.
+pub fn require_sender_score_read(key: &KeyRow) -> Result<(), Failure> {
+    require_unrestricted(
+        key,
+        "Workspace-wide numbers need",
+        &SENT_MAIL_READ_WORKSPACE,
+    )?;
+    require_read(key, &SENT_MAIL_READ)
 }
 
 /// Refuses an API key that cannot administer keys or agent tokens (api/src/core/access.ts keyAdminRefusal + manageKeys).
@@ -895,5 +959,51 @@ pub(crate) mod tests {
             r#"received_mail=read; scope="allAddresses"; credential=not_delegated"#
         );
         assert!(body(&del).contains(r#""required":{"permission":"receivedMail","level":"read","scope":"allAddresses","credential":"notDelegated"}"#));
+    }
+
+    #[test]
+    fn r4_inbound_webhook_domain_and_sender_score_auth_match_typescript() {
+        let full = key(&["read", "send", "manage"], &[]);
+        let read_only = key(&["read"], &[]);
+        let send_only = key(&["send"], &[]);
+        let dom_manage = key(&["read", "send", "manage"], &["a.com"]);
+        let dom_read = key(&["read"], &["a.com"]);
+
+        assert_eq!(require_inbound_webhook_read(&full, "key_1"), Ok(true));
+        assert_eq!(require_inbound_webhook_read(&read_only, "key_1"), Ok(false));
+        assert_eq!(
+            require_inbound_webhook_read(&send_only, "key_1")
+                .unwrap_err()
+                .code,
+            "ADMIN_REQUIRED"
+        );
+        let dom_err = require_inbound_webhook_read(&dom_manage, "key_1").unwrap_err();
+        assert_eq!(dom_err.code, "UNRESTRICTED_KEY_REQUIRED");
+        assert!(dom_err.message.contains("Received mail and inboxes need"));
+
+        assert!(sender_domain_allowed(&[], "anything.example"));
+        assert!(sender_domain_allowed(&["A.COM".into()], "a.com"));
+        assert!(sender_domain_allowed(&["a.com".into()], "mail.a.com"));
+        assert!(!sender_domain_allowed(&["a.com".into()], "bada.com"));
+        let dna = domain_not_allowed();
+        assert_eq!(dna.code, "DOMAIN_NOT_ALLOWED");
+        assert_eq!(
+            dna.message,
+            "The API key is not authorized for this domain or its parent domain. Needs Configuration."
+        );
+        assert_eq!(dna.required.unwrap().header, "configuration");
+
+        assert!(require_sender_score_read(&read_only).is_ok());
+        let ss_dom = require_sender_score_read(&dom_read).unwrap_err();
+        assert_eq!(ss_dom.code, "UNRESTRICTED_KEY_REQUIRED");
+        assert!(ss_dom.message.contains("Workspace-wide numbers need"));
+        assert_eq!(
+            ss_dom.required.unwrap().header,
+            r#"sent_mail=read; scope="workspace""#
+        );
+        assert_eq!(
+            require_sender_score_read(&send_only).unwrap_err().code,
+            "PERMISSION_DENIED"
+        );
     }
 }

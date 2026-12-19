@@ -64,6 +64,40 @@ pub struct Owned {
     /// (or non-UTF-8), so inbound domain views pass through to TypeScript rather than guessing
     /// whether `mxInbound` credentials are active.
     pub has_mx_inbound_region: bool,
+    /// Derived AES-256-GCM keys from `NIGHTMAIL_ROOT_SECRET` (and optional rotation/legacy key).
+    /// `None` when absent, invalid, non-UTF-8, or conflicting; raw root secrets are never retained.
+    pub webhook_keys: Option<crate::reads::webhook_crypto::WebhookKeys>,
+    /// Validated `NIGHTMAIL_LINK_HOST` (hosted only, lowercase, disjoint site from installation origins).
+    pub link_host: Option<String>,
+    /// Validated `NIGHTMAIL_LINK_WARMUP` (`initial:full:days:workspacePercent`).
+    pub link_warmup: Option<LinkWarmup>,
+    /// Validated Cloudflare-for-SaaS own link hosts config (`NIGHTMAIL_LINK_SAAS_*`). Token is never retained.
+    pub link_hosts: Option<LinkHosts>,
+    /// True when any optional link/builtin env var is non-UTF-8 or cannot be verified against `api/src/config.ts`.
+    pub r4_config_ambiguous: bool,
+    /// Lowercase hostnames from `PREVIOUS_PUBLIC_URLS` (`https://` origins distinct from `PUBLIC_URL`).
+    pub previous_public_hosts: Vec<String>,
+    /// Validated `NIGHTMAIL_BUILTIN_DOMAIN` (hosted only, lowercase, non-overlapping with installation origins).
+    pub builtin_domain: Option<String>,
+    /// `NIGHTMAIL_BUILTIN_SEND_SCOPE` (`"anyone"` default, or `"members"`).
+    pub builtin_scope: &'static str,
+}
+
+/// `api/src/domains/link-domains.ts LinkWarmup`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkWarmup {
+    pub initial: u32,
+    pub full: u32,
+    pub days: u32,
+    pub workspace_percent: u32,
+}
+
+/// `api/src/config.ts Config['linkHosts']` without the SaaS API token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkHosts {
+    pub target: String,
+    /// Hosted: explicit allowlist of workspace IDs (empty means none). Self-hosted: `None` (all).
+    pub workspaces: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -307,6 +341,16 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         .into_iter()
         .find_map(&env)
         .is_some_and(|raw| !raw.is_empty());
+    let webhook_keys = load_webhook_keys(&env);
+    let (
+        previous_public_hosts,
+        link_host,
+        link_warmup,
+        link_hosts,
+        builtin_domain,
+        builtin_scope,
+        r4_config_ambiguous,
+    ) = load_link_and_builtin(&env, multi_tenant, public_url.as_deref());
     Ok(connection.map(|connection| Owned {
         connection,
         rate_limit,
@@ -329,7 +373,421 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         has_builtin_domain,
         regional_sending,
         has_mx_inbound_region,
+        webhook_keys,
+        link_host,
+        link_warmup,
+        link_hosts,
+        r4_config_ambiguous,
+        previous_public_hosts,
+        builtin_domain,
+        builtin_scope,
     }))
+}
+
+/// Extracts the lowercase hostname (without scheme, port, or path) from a canonical `PUBLIC_URL`.
+pub(crate) fn origin_hostname(origin: &str) -> Option<&str> {
+    let rest = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))?;
+    Some(rest.split_once(':').map_or(rest, |(host, _)| host))
+}
+
+fn first_raw_env(
+    env: &impl Fn(&str) -> Option<OsString>,
+    names: &[&str],
+) -> Result<Option<String>, ()> {
+    for name in names {
+        if let Some(raw) = env(name) {
+            return raw.into_string().map(Some).map_err(|_| ());
+        }
+    }
+    Ok(None)
+}
+
+fn load_webhook_keys(
+    env: &impl Fn(&str) -> Option<OsString>,
+) -> Option<crate::reads::webhook_crypto::WebhookKeys> {
+    use crate::reads::webhook_crypto::{WebhookKeys, decode_hex_key, derive_hkdf};
+    let root = first_raw_env(
+        env,
+        &[
+            "NIGHTMAIL_ROOT_SECRET",
+            "BANE_ROOT_SECRET",
+            "MX_ROOT_SECRET",
+        ],
+    )
+    .ok()??;
+    if root.encode_utf16().count() < 32 {
+        return None;
+    }
+    let prev_root = first_raw_env(
+        env,
+        &[
+            "PREVIOUS_NIGHTMAIL_ROOT_SECRET",
+            "PREVIOUS_BANE_ROOT_SECRET",
+        ],
+    )
+    .ok()?
+    .filter(|v| !v.is_empty());
+    let legacy_enc = first_raw_env(env, &["ENCRYPTION_KEY"])
+        .ok()?
+        .filter(|v| !v.is_empty());
+    if prev_root.is_some() && legacy_enc.is_some() {
+        return None;
+    }
+    let current = derive_hkdf(root.as_bytes())?;
+    let previous = if let Some(prev) = prev_root {
+        if prev.encode_utf16().count() < 32 {
+            return None;
+        }
+        Some(derive_hkdf(prev.as_bytes())?)
+    } else if let Some(hex) = legacy_enc {
+        Some(decode_hex_key(&hex)?)
+    } else {
+        None
+    };
+    WebhookKeys::from_raw(current, previous)
+}
+
+fn is_domain_name(value: &str, max_len: usize) -> bool {
+    if value.is_empty() || value.len() > max_len {
+        return false;
+    }
+    let labels: Vec<&str> = value.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    let Some((tld, rest)) = labels.split_last() else {
+        return false;
+    };
+    if !(2..=63).contains(&tld.len()) || !tld.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    rest.iter().all(|label| {
+        let b = label.as_bytes();
+        (1..=63).contains(&b.len())
+            && b[0].is_ascii_alphanumeric()
+            && !b[0].is_ascii_uppercase()
+            && b[b.len() - 1].is_ascii_alphanumeric()
+            && !b[b.len() - 1].is_ascii_uppercase()
+            && b.iter()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+    })
+}
+
+fn site_tail(host: &str) -> &str {
+    let mut dots = host.rmatch_indices('.');
+    let _ = dots.next();
+    match dots.next() {
+        Some((idx, _)) => &host[idx + 1..],
+        None => host,
+    }
+}
+
+fn domains_overlap(a: &str, b: &str) -> bool {
+    a == b
+        || (a.len() > b.len() && a.ends_with(b) && a.as_bytes()[a.len() - b.len() - 1] == b'.')
+        || (b.len() > a.len() && b.ends_with(a) && b.as_bytes()[b.len() - a.len() - 1] == b'.')
+}
+
+#[allow(clippy::type_complexity)]
+fn load_link_and_builtin(
+    env: &impl Fn(&str) -> Option<OsString>,
+    multi_tenant: bool,
+    public_url: Option<&str>,
+) -> (
+    Vec<String>,
+    Option<String>,
+    Option<LinkWarmup>,
+    Option<LinkHosts>,
+    Option<String>,
+    &'static str,
+    bool,
+) {
+    let mut ambiguous = false;
+    let mut prev_hosts = Vec::new();
+    match first_raw_env(env, &["PREVIOUS_PUBLIC_URLS"]) {
+        Err(()) => ambiguous = true,
+        Ok(Some(raw)) if !raw.is_empty() => {
+            for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let Some(origin) = parse_public_url(item) else {
+                    ambiguous = true;
+                    break;
+                };
+                if !origin.starts_with("https://") || public_url == Some(origin.as_str()) {
+                    ambiguous = true;
+                    break;
+                }
+                if let Some(host) = origin_hostname(&origin)
+                    && !prev_hosts.iter().any(|h: &String| h == host)
+                {
+                    prev_hosts.push(host.to_owned());
+                }
+            }
+        }
+        Ok(_) => {}
+    }
+
+    let mut origin_hosts: Vec<&str> = Vec::new();
+    if let Some(url) = public_url
+        && let Some(h) = origin_hostname(url)
+    {
+        origin_hosts.push(h);
+    }
+    for h in &prev_hosts {
+        origin_hosts.push(h.as_str());
+    }
+
+    let link_host = match first_raw_env(
+        env,
+        &["NIGHTMAIL_LINK_HOST", "BANE_LINK_HOST", "MX_LINK_HOST"],
+    ) {
+        Err(()) => {
+            ambiguous = true;
+            None
+        }
+        Ok(Some(raw)) if multi_tenant && !raw.is_empty() => {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if is_domain_name(&trimmed, 240)
+                && !origin_hosts
+                    .iter()
+                    .any(|oh| site_tail(oh) == site_tail(&trimmed))
+            {
+                Some(trimmed)
+            } else {
+                None
+            }
+        }
+        Ok(_) => None,
+    };
+
+    let link_warmup = match first_raw_env(
+        env,
+        &[
+            "NIGHTMAIL_LINK_WARMUP",
+            "BANE_LINK_WARMUP",
+            "MX_LINK_WARMUP",
+        ],
+    ) {
+        Err(()) => {
+            ambiguous = true;
+            None
+        }
+        Ok(Some(raw)) if !raw.is_empty() => parse_link_warmup(&raw),
+        Ok(_) => None,
+    };
+
+    let link_hosts = match load_link_hosts(env, multi_tenant) {
+        Ok(v) => v,
+        Err(()) => {
+            ambiguous = true;
+            None
+        }
+    };
+
+    let (builtin_domain, builtin_scope) = match load_builtin(env, multi_tenant, &origin_hosts) {
+        Ok(v) => v,
+        Err(()) => {
+            ambiguous = true;
+            (None, "members")
+        }
+    };
+
+    (
+        prev_hosts,
+        link_host,
+        link_warmup,
+        link_hosts,
+        builtin_domain,
+        builtin_scope,
+        ambiguous,
+    )
+}
+
+fn parse_link_warmup(raw: &str) -> Option<LinkWarmup> {
+    let mut parts = raw.split(':');
+    let a = parts.next()?;
+    let b = parts.next()?;
+    let c = parts.next()?;
+    let d = parts.next()?;
+    if parts.next().is_some()
+        || [a, b, c, d]
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|ch| ch.is_ascii_digit()))
+    {
+        return None;
+    }
+    let initial: u32 = a.parse().ok()?;
+    let full: u32 = b.parse().ok()?;
+    let days: u32 = c.parse().ok()?;
+    let workspace_percent: u32 = d.parse().ok()?;
+    if initial > 0
+        && full >= initial
+        && full <= i32::MAX as u32
+        && (2..=366).contains(&days)
+        && (1..=100).contains(&workspace_percent)
+    {
+        Some(LinkWarmup {
+            initial,
+            full,
+            days,
+            workspace_percent,
+        })
+    } else {
+        None
+    }
+}
+
+fn load_link_hosts(
+    env: &impl Fn(&str) -> Option<OsString>,
+    multi_tenant: bool,
+) -> Result<Option<LinkHosts>, ()> {
+    let zone = first_raw_env(
+        env,
+        &[
+            "NIGHTMAIL_LINK_SAAS_ZONE_ID",
+            "BANE_LINK_SAAS_ZONE_ID",
+            "MX_LINK_SAAS_ZONE_ID",
+        ],
+    )?
+    .filter(|v| !v.is_empty());
+    let token = first_raw_env(
+        env,
+        &[
+            "NIGHTMAIL_LINK_SAAS_TOKEN",
+            "BANE_LINK_SAAS_TOKEN",
+            "MX_LINK_SAAS_TOKEN",
+        ],
+    )?
+    .filter(|v| !v.is_empty());
+    let target = first_raw_env(
+        env,
+        &[
+            "NIGHTMAIL_LINK_SAAS_TARGET",
+            "BANE_LINK_SAAS_TARGET",
+            "MX_LINK_SAAS_TARGET",
+        ],
+    )?
+    .filter(|v| !v.is_empty());
+    let workspaces_raw = first_raw_env(
+        env,
+        &[
+            "NIGHTMAIL_LINK_HOST_WORKSPACES",
+            "BANE_LINK_HOST_WORKSPACES",
+            "MX_LINK_HOST_WORKSPACES",
+        ],
+    )?
+    .filter(|v| !v.is_empty());
+
+    let zone_valid = match &zone {
+        None => None,
+        Some(z) => {
+            let t = z.trim();
+            if t.len() == 32 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                Some(t)
+            } else {
+                return Ok(None);
+            }
+        }
+    };
+    let token_valid = match &token {
+        None => false,
+        Some(t) => {
+            if (20..=500).contains(&t.len())
+                && t.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+                })
+            {
+                true
+            } else {
+                return Ok(None);
+            }
+        }
+    };
+    let target_valid = match &target {
+        None => multi_tenant.then(|| "cname.nightmailedge.com".to_owned()),
+        Some(t) => {
+            let lower = t.trim().to_ascii_lowercase();
+            if is_domain_name(&lower, 240) {
+                Some(lower)
+            } else {
+                return Ok(None);
+            }
+        }
+    };
+    let workspaces = match &workspaces_raw {
+        None => multi_tenant.then(Vec::new),
+        Some(raw) => {
+            let mut list = Vec::new();
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            for item in trimmed.split(',') {
+                let id = item.trim();
+                let Some(hex) = id.strip_prefix("ws_") else {
+                    return Ok(None);
+                };
+                if hex.len() != 32 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                    return Ok(None);
+                }
+                if !list.iter().any(|existing: &String| existing == id) {
+                    list.push(id.to_owned());
+                }
+            }
+            multi_tenant.then_some(list)
+        }
+    };
+    match (zone_valid, token_valid, target_valid) {
+        (Some(_), true, Some(target)) => Ok(Some(LinkHosts { target, workspaces })),
+        _ => Ok(None),
+    }
+}
+
+fn load_builtin(
+    env: &impl Fn(&str) -> Option<OsString>,
+    multi_tenant: bool,
+    origin_hosts: &[&str],
+) -> Result<(Option<String>, &'static str), ()> {
+    let raw_domain = first_raw_env(
+        env,
+        &[
+            "NIGHTMAIL_BUILTIN_DOMAIN",
+            "BANE_BUILTIN_DOMAIN",
+            "MX_BUILTIN_DOMAIN",
+        ],
+    )?
+    .filter(|v| !v.is_empty());
+    let raw_scope = first_raw_env(
+        env,
+        &[
+            "NIGHTMAIL_BUILTIN_SEND_SCOPE",
+            "BANE_BUILTIN_SEND_SCOPE",
+            "MX_BUILTIN_SEND_SCOPE",
+        ],
+    )?;
+    let scope = match raw_scope.as_deref() {
+        None => "anyone",
+        Some("anyone") => "anyone",
+        Some("members") => "members",
+        Some(_) => return Ok((None, "members")),
+    };
+    let domain = match raw_domain {
+        None => None,
+        Some(raw) => {
+            let lower = raw.trim().to_ascii_lowercase();
+            if !is_domain_name(&lower, 200) {
+                return Ok((None, "members"));
+            }
+            if multi_tenant && !origin_hosts.iter().any(|oh| domains_overlap(&lower, oh)) {
+                Some(lower)
+            } else {
+                None
+            }
+        }
+    };
+    Ok((domain, scope))
 }
 
 fn soft_text(env: &impl Fn(&str) -> Option<OsString>, name: &str) -> Option<String> {
@@ -1251,5 +1709,87 @@ mod tests {
         .owned
         .unwrap();
         assert_eq!(runtime_creds.aws_fingerprint, None);
+    }
+
+    #[test]
+    fn r4_webhook_keys_and_link_settings_match_typescript() {
+        let root = "test-root-secret-0123456789abcdef";
+        let prev = "prev-root-secret-0123456789abcdef";
+        let zone = "7b0d7306312182f66e12368f93efbb96";
+        let owned = load(&[
+            UPSTREAM,
+            LOCAL,
+            ("MULTI_TENANT", "true"),
+            ("PUBLIC_URL", "https://nightmail.dev"),
+            ("PREVIOUS_PUBLIC_URLS", "https://bane.mx"),
+            ("BANE_ROOT_SECRET", root),
+            ("PREVIOUS_NIGHTMAIL_ROOT_SECRET", prev),
+            ("NIGHTMAIL_LINK_HOST", "links.nightmailedge.com"),
+            ("NIGHTMAIL_LINK_WARMUP", "2000:100000:36:25"),
+            ("NIGHTMAIL_LINK_SAAS_ZONE_ID", zone),
+            (
+                "NIGHTMAIL_LINK_SAAS_TOKEN",
+                "tok_0123456789abcdef0123456789",
+            ),
+            (
+                "NIGHTMAIL_LINK_HOST_WORKSPACES",
+                "ws_90b0696c835f49fbaa9396fb726e9fe2",
+            ),
+            ("NIGHTMAIL_BUILTIN_DOMAIN", "nightmail.email"),
+            ("NIGHTMAIL_BUILTIN_SEND_SCOPE", "members"),
+        ])
+        .unwrap()
+        .owned
+        .unwrap();
+        assert!(!owned.r4_config_ambiguous);
+        assert!(owned.webhook_keys.is_some());
+        assert!(!format!("{owned:?}").contains(root));
+        assert!(!format!("{owned:?}").contains("tok_0123456789"));
+        assert_eq!(owned.previous_public_hosts, vec!["bane.mx"]);
+        assert_eq!(owned.link_host.as_deref(), Some("links.nightmailedge.com"));
+        assert_eq!(
+            owned.link_warmup,
+            Some(LinkWarmup {
+                initial: 2000,
+                full: 100_000,
+                days: 36,
+                workspace_percent: 25,
+            })
+        );
+        let lh = owned.link_hosts.as_ref().unwrap();
+        assert_eq!(lh.target, "cname.nightmailedge.com");
+        assert_eq!(
+            lh.workspaces.as_deref(),
+            Some(&["ws_90b0696c835f49fbaa9396fb726e9fe2".to_owned()][..])
+        );
+        assert_eq!(owned.builtin_domain.as_deref(), Some("nightmail.email"));
+        assert_eq!(owned.builtin_scope, "members");
+
+        // Conflicting PREVIOUS_* and ENCRYPTION_KEY disables webhook_keys so requests pass through.
+        let conflict = load(&[
+            UPSTREAM,
+            LOCAL,
+            ("NIGHTMAIL_ROOT_SECRET", root),
+            ("PREVIOUS_NIGHTMAIL_ROOT_SECRET", prev),
+            ("ENCRYPTION_KEY", &"ab".repeat(32)),
+        ])
+        .unwrap()
+        .owned
+        .unwrap();
+        assert!(conflict.webhook_keys.is_none());
+
+        // Link host sharing site with PUBLIC_URL or PREVIOUS_PUBLIC_URLS is disabled.
+        let same_site = load(&[
+            UPSTREAM,
+            LOCAL,
+            ("MULTI_TENANT", "true"),
+            ("PUBLIC_URL", "https://nightmail.dev"),
+            ("PREVIOUS_PUBLIC_URLS", "https://bane.mx"),
+            ("NIGHTMAIL_LINK_HOST", "links.bane.mx"),
+        ])
+        .unwrap()
+        .owned
+        .unwrap();
+        assert_eq!(same_site.link_host, None);
     }
 }
