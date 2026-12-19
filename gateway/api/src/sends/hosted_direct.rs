@@ -250,6 +250,156 @@ pub(crate) fn screened_text(value: &str) -> String {
     jevf::probation_text(value)
 }
 
+/// Rendered `send_admission` refusal for reuse by extended hosted-send routes (byte-for-byte parity
+/// with `gateway/api/fixtures/hosted/refusals.json`).
+pub(crate) struct RenderedRefusal {
+    pub(crate) outcome: Box<Outcome>,
+    pub(crate) limit_reached: bool,
+    pub(crate) status: u16,
+    pub(crate) code: &'static str,
+}
+
+impl std::fmt::Debug for RenderedRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenderedRefusal")
+            .field("status", &self.status)
+            .field("code", &self.code)
+            .field("limit_reached", &self.limit_reached)
+            .finish()
+    }
+}
+
+/// Installation-side `send_admission` policy object (`limits`, `simulated: false`, `multiTenant`,
+/// `regional`, `trustedPool`, `requireDmarc`, `platform`, `platformWorkspace`, `caps`, `headroom`,
+/// `emailUc`, `builtin`, `readiness: null`). Callers merge `stage`, `locks`, `mails`, and charges.
+pub(crate) fn admission_policy_base(settings: &Owned) -> Option<Map<String, Value>> {
+    let site = Site::of(settings)?;
+    let empty = Charge {
+        cost: 0,
+        marketing: 0,
+        billable: 0,
+    };
+    let Value::Object(mut map) =
+        policy(&site.policy_inputs(), "none", &Value::Array(vec![]), &empty)?
+    else {
+        return None;
+    };
+    map.remove("stage");
+    map.remove("locks");
+    map.remove("mails");
+    map.remove("cost");
+    map.remove("marketing");
+    map.remove("billable");
+    Some(map)
+}
+
+/// Formats a `send_admission` refusal (`allowed: false`) using the shared 44-code mapper and logs
+/// any unreproduced/unknown code.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_admission_refusal(
+    settings: &Owned,
+    decision: &Map<String, Value>,
+    batch: bool,
+    count: usize,
+    oversize: &[Option<ScreenRefusal>],
+    workspace: Option<String>,
+    timing: Duration,
+    request_id: &RequestId,
+) -> RenderedRefusal {
+    let reply = match Site::of(settings) {
+        Some(site) => {
+            let local = Local {
+                batch,
+                count,
+                oversize,
+            };
+            let (reply, note) = refusal(decision, &site.refusal_site(), &local);
+            if let Some((code, refusal_code)) = note {
+                let mut fields = vec![
+                    ("requestId", request_id.to_string().into()),
+                    ("code", code.into()),
+                ];
+                if let Some(refusal_code) = refusal_code {
+                    fields.push(("refusal", refusal_code.into()));
+                }
+                log::write("error", fields);
+            }
+            reply
+        }
+        None => Reply::internal(),
+    };
+    let limit_reached = reply.limit_reached();
+    let (status, code) = reply.status_code();
+    let rendered = reply.render(request_id);
+    RenderedRefusal {
+        outcome: Box::new(Outcome {
+            workspace,
+            timing,
+            etag: None,
+            status: rendered.status,
+            content_type: None,
+            headers: rendered.headers,
+            lease: None,
+            result: rendered.result,
+        }),
+        limit_reached,
+        status,
+        code,
+    }
+}
+
+/// Formats `422 RECIPIENT_INELIGIBLE` from `eligibility.sql` rows.
+pub(crate) fn render_ineligible_refusal(
+    rows: &[Value],
+    batch: bool,
+    count: usize,
+    workspace: Option<String>,
+    timing: Duration,
+    request_id: &RequestId,
+) -> Box<Outcome> {
+    let rendered = recipient_ineligible(rows, batch, count).render(request_id);
+    Box::new(Outcome {
+        workspace,
+        timing,
+        etag: None,
+        status: rendered.status,
+        content_type: None,
+        headers: rendered.headers,
+        lease: None,
+        result: rendered.result,
+    })
+}
+
+/// Builds `(wake_keys, wake_header)` for non-held admitted emails from a `send_admission` decision.
+pub(crate) fn dispatch_wake(
+    decision: &Map<String, Value>,
+    held: &[bool],
+) -> (Vec<String>, Option<String>) {
+    wake(decision, held)
+}
+
+/// `api/src/sending/hosted-sending.ts:46-55` bulk check for a single transactional envelope.
+pub(crate) fn is_bulk_envelope(recipients: &[&str], headers: &[(&str, &str)]) -> bool {
+    let real = recipients
+        .iter()
+        .filter(|addr| is_real_destination(addr))
+        .count();
+    real >= BULK_RECIPIENTS
+        || headers
+            .iter()
+            .any(|(name, value)| list_header(name) || bulk_precedence(name, value))
+}
+
+/// `api/src/sending/hosted-sending.ts` `realDestination` (excludes `@simulator.amazonses.com`).
+pub(crate) fn is_real_destination(address: &str) -> bool {
+    !address.to_ascii_lowercase().ends_with(SIMULATOR_SUFFIX)
+}
+
+/// Formats epoch milliseconds as an IMF-fixdate `Retry-After` HTTP-date.
+pub(crate) fn format_http_date(ms: i64) -> Option<String> {
+    http_date(ms)
+}
+
 /// Parses and validates a canonical hosted send body before any DB access or admission-guard check.
 /// Returns `None` (`Unowned`, zero charge/side effects) for any unsupported shape, including any
 /// email carrying `html` (which requires unported R7 `readHtml` / `screened-html.ts`).

@@ -526,6 +526,7 @@ impl WriteConn {
             statements: self.statements,
             deadline,
             poisoned: false,
+            aborted: false,
         };
         wtx.query(&WRITE_LOCK_TIMEOUT, &[])
             .await
@@ -556,6 +557,7 @@ impl WriteConn {
             statements: self.statements,
             deadline,
             poisoned: false,
+            aborted: false,
         };
         wtx.query(&WRITE_LOCK_TIMEOUT, &[])
             .await
@@ -636,6 +638,10 @@ pub(crate) struct WriteTx<'a> {
     statements: Statements,
     deadline: Instant,
     poisoned: bool,
+    /// Set when any statement on this transaction failed; cleared only when `ROLLBACK TO SAVEPOINT`
+    /// succeeds. Prevents `commit` / `commit_send` from returning `Ok(())` when Postgres replies
+    /// `ROLLBACK` to `COMMIT` on an aborted transaction (`tokio-postgres` ignores that tag).
+    aborted: bool,
 }
 
 impl WriteTx<'_> {
@@ -668,6 +674,7 @@ impl WriteTx<'_> {
         };
         let Ok(rows) = timeout_at(self.deadline, sent).await else {
             self.poisoned = true;
+            self.aborted = true;
             tracing::warn!(
                 code = "DATABASE_STATEMENT_DEADLINE",
                 statement = statement.name
@@ -677,6 +684,7 @@ impl WriteTx<'_> {
         match rows {
             Ok(rows) => Ok(rows),
             Err(error) => {
+                self.aborted = true;
                 let reusable = error.code().is_some_and(|code| {
                     code != &SqlState::INVALID_SQL_STATEMENT_NAME && !code.code().starts_with("08")
                 });
@@ -699,12 +707,14 @@ impl WriteTx<'_> {
         let Ok(rows) = timeout_at(self.deadline, self.tx.query_typed(&query.sql, &typed)).await
         else {
             self.poisoned = true;
+            self.aborted = true;
             tracing::warn!(code = "DATABASE_STATEMENT_DEADLINE", statement = name);
             return Err(DbError::from_failure(unavailable()));
         };
         match rows {
             Ok(rows) => Ok(rows),
             Err(error) => {
+                self.aborted = true;
                 let reusable = error.code().is_some_and(|code| {
                     code != &SqlState::INVALID_SQL_STATEMENT_NAME && !code.code().starts_with("08")
                 });
@@ -718,6 +728,11 @@ impl WriteTx<'_> {
 
     pub(crate) fn is_poisoned(&self) -> bool {
         self.poisoned
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_aborted(&self) -> bool {
+        self.aborted
     }
 
     pub(crate) async fn savepoint(&mut self, name: &'static str) -> Result<(), DbError> {
@@ -748,12 +763,21 @@ impl WriteTx<'_> {
         let sql = format!("{verb} {name}");
         let Ok(res) = timeout_at(self.deadline, self.tx.batch_execute(&sql)).await else {
             self.poisoned = true;
+            self.aborted = true;
             tracing::warn!(code = "DATABASE_STATEMENT_DEADLINE", statement = name);
             return Err(DbError::from_failure(unavailable()));
         };
         match res {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                // Postgres only allows entering a savepoint from a non-aborted (sub)transaction, so
+                // a successful rollback to savepoint restores an active transaction state.
+                if verb == "ROLLBACK TO SAVEPOINT" {
+                    self.aborted = false;
+                }
+                Ok(())
+            }
             Err(error) => {
+                self.aborted = true;
                 let reusable = error.code().is_some_and(|code| {
                     code != &SqlState::INVALID_SQL_STATEMENT_NAME && !code.code().starts_with("08")
                 });
@@ -765,17 +789,34 @@ impl WriteTx<'_> {
         }
     }
 
-    /// Commits a transaction that executed send admission. Any timeout or ambiguous connection
-    /// failure (`None`, `08003`, `08006`, `08007`, `40003`) returns `SEND_RESULT_UNKNOWN`.
+    /// Commits a transaction that executed send admission. Any timeout or ambiguous commit failure
+    /// (`None`, `08003`, `08006`, `08007`, `40003`, `57P01`, `57P02`, `57P03`, `XX000`) returns
+    /// `SEND_RESULT_UNKNOWN`. Refuses an already-aborted transaction (`25P02`) so Postgres's
+    /// `ROLLBACK` reply to `COMMIT` is never reported as success.
     pub(crate) async fn commit_send(self) -> Result<(), Failure> {
         if self.poisoned {
             return Err(Failure::internal());
+        }
+        if self.aborted {
+            return Err(refused("25P02", ""));
         }
         match timeout_at(self.deadline, self.tx.commit()).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => {
                 let code = error.code().map(SqlState::code);
-                if matches!(code, None | Some("08003" | "08006" | "08007" | "40003")) {
+                if matches!(
+                    code,
+                    None | Some(
+                        "08003"
+                            | "08006"
+                            | "08007"
+                            | "40003"
+                            | "57P01"
+                            | "57P02"
+                            | "57P03"
+                            | "XX000"
+                    )
+                ) {
                     Err(Failure {
                         database_code: code.map(str::to_owned),
                         ..Failure::send_result_unknown()
@@ -789,9 +830,13 @@ impl WriteTx<'_> {
     }
 
     /// Commits the transaction within `deadline`. Returns `Ok(())` when safe to recycle `WriteConn`.
+    /// Refuses an already-aborted transaction (`25P02`) instead of letting `COMMIT` report `Ok(())`.
     pub(crate) async fn commit(self) -> Result<(), Failure> {
         if self.poisoned {
             return Err(Failure::internal());
+        }
+        if self.aborted {
+            return Err(refused("25P02", ""));
         }
         match timeout_at(self.deadline, self.tx.commit()).await {
             Ok(Ok(())) => Ok(()),
@@ -2373,5 +2418,299 @@ pub(crate) mod tests {
             "SELECT id FROM audience_contacts WHERE workspace_id = $1 AND suppressed = $2 AND score >= $3 LIMIT $4"
         );
         assert_eq!(q.param_count(), 4);
+    }
+
+    async fn tx_stand_in(
+        on_query: impl Fn(&str, usize) -> Reply + Send + 'static,
+        on_simple: impl Fn(&str, usize) -> SimpleReply + Send + 'static,
+    ) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut q_idx = 0usize;
+            let mut s_idx = 0usize;
+            let mut tx_aborted = false;
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            if startup(&mut stream).await.is_none() {
+                return;
+            }
+            let mut greeting = message(b'R', &0_u32.to_be_bytes());
+            greeting.extend(message(b'Z', b"I"));
+            if stream.write_all(&greeting).await.is_err() {
+                return;
+            }
+            while let Some(req) = request(&mut stream).await {
+                if req.tags == "Q" {
+                    let sql = str::from_utf8(&req.parse)
+                        .unwrap_or("")
+                        .trim_end_matches('\0');
+                    let reply = on_simple(sql, s_idx);
+                    s_idx += 1;
+                    match reply {
+                        SimpleReply::Ok(tag) => {
+                            let wire_tag = if sql == "COMMIT" && tx_aborted {
+                                tx_aborted = false;
+                                "ROLLBACK"
+                            } else {
+                                if sql.starts_with("ROLLBACK") {
+                                    tx_aborted = false;
+                                }
+                                tag
+                            };
+                            let mut body = wire_tag.as_bytes().to_vec();
+                            body.push(0);
+                            if stream.write_all(&message(b'C', &body)).await.is_err() {
+                                return;
+                            }
+                            let state = if tx_aborted { b"E" } else { b"T" };
+                            if stream.write_all(&message(b'Z', state)).await.is_err() {
+                                return;
+                            }
+                        }
+                        SimpleReply::Error(code, text) => {
+                            tx_aborted = true;
+                            let fields = format!("SERROR\0C{code}\0M{text}\0\0");
+                            if stream
+                                .write_all(&message(b'E', fields.as_bytes()))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            if stream.write_all(&message(b'Z', b"E")).await.is_err() {
+                                return;
+                            }
+                        }
+                        SimpleReply::HangUp => return,
+                    }
+                    continue;
+                }
+                let sql = req
+                    .parse
+                    .splitn(3, |&b| b == 0)
+                    .nth(1)
+                    .and_then(|s| str::from_utf8(s).ok())
+                    .unwrap_or("");
+                let declared = declared(&req.parse).to_vec();
+                let reply = on_query(sql, q_idx);
+                q_idx += 1;
+                let wire = match reply {
+                    Reply::Rows(cols, vals) => rows(&req.tags, &declared, &cols, vals),
+                    Reply::Error(code, text) => {
+                        tx_aborted = true;
+                        let fields = format!("SERROR\0C{code}\0M{text}\0\0");
+                        message(b'E', fields.as_bytes())
+                    }
+                    Reply::Held(rx) => {
+                        drop(rx.await);
+                        rows(&req.tags, &declared, &[], None)
+                    }
+                    Reply::HangUp => return,
+                };
+                if stream.write_all(&wire).await.is_err() {
+                    return;
+                }
+                let state = if tx_aborted { b"E" } else { b"T" };
+                if stream.write_all(&message(b'Z', state)).await.is_err() {
+                    return;
+                }
+            }
+        });
+        address
+    }
+
+    enum SimpleReply {
+        Ok(&'static str),
+        Error(&'static str, &'static str),
+        HangUp,
+    }
+
+    #[tokio::test]
+    async fn commit_send_maps_ambiguous_shutdown_and_internal_errors_to_unknown() {
+        for code in [
+            "08003", "08006", "08007", "40003", "57P01", "57P02", "57P03", "XX000",
+        ] {
+            let addr = tx_stand_in(
+                |_, _| Reply::Rows(vec![], None),
+                move |sql, _| {
+                    if sql == "COMMIT" {
+                        SimpleReply::Error(code, "commit interrupted")
+                    } else {
+                        SimpleReply::Ok("OK")
+                    }
+                },
+            )
+            .await;
+            let db = database(addr);
+            let mut conn = db.connect_write().await.unwrap();
+            let tx = conn
+                .transaction(Instant::now() + Duration::from_secs(2))
+                .await
+                .unwrap();
+            let err = tx.commit_send().await.unwrap_err();
+            assert_eq!(
+                code_of(&err),
+                (503, "SEND_RESULT_UNKNOWN", false, None),
+                "{code}"
+            );
+            assert_eq!(err.database_code.as_deref(), Some(code), "{code}");
+        }
+
+        // Socket hangup during COMMIT also returns SEND_RESULT_UNKNOWN with no SQLSTATE.
+        let addr = tx_stand_in(
+            |_, _| Reply::Rows(vec![], None),
+            |sql, _| {
+                if sql == "COMMIT" {
+                    SimpleReply::HangUp
+                } else {
+                    SimpleReply::Ok("OK")
+                }
+            },
+        )
+        .await;
+        let db = database(addr);
+        let mut conn = db.connect_write().await.unwrap();
+        let tx = conn
+            .transaction(Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+        let err = tx.commit_send().await.unwrap_err();
+        assert_eq!(code_of(&err), (503, "SEND_RESULT_UNKNOWN", false, None));
+        assert_eq!(err.database_code, None);
+
+        // Definitive rollback errors on COMMIT stay distinct from SEND_RESULT_UNKNOWN.
+        for (code, expected) in [
+            ("40001", (503, "DATABASE_CONFLICT", true, Some("1"))),
+            ("40P01", (503, "DATABASE_CONFLICT", true, Some("1"))),
+            ("25P02", (500, "INTERNAL_ERROR", false, None)),
+            ("23505", (500, "INTERNAL_ERROR", false, None)),
+        ] {
+            let addr = tx_stand_in(
+                |_, _| Reply::Rows(vec![], None),
+                move |sql, _| {
+                    if sql == "COMMIT" {
+                        SimpleReply::Error(code, "rolled back")
+                    } else {
+                        SimpleReply::Ok("OK")
+                    }
+                },
+            )
+            .await;
+            let db = database(addr);
+            let mut conn = db.connect_write().await.unwrap();
+            let tx = conn
+                .transaction(Instant::now() + Duration::from_secs(2))
+                .await
+                .unwrap();
+            let err = tx.commit_send().await.unwrap_err();
+            assert_eq!(code_of(&err), expected, "{code}");
+            assert_eq!(err.database_code.as_deref(), Some(code), "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_and_commit_send_refuse_aborted_transactions_unless_savepoint_recovers() {
+        static PROBE: Statement = Statement::read("test_probe", &[], "SELECT 1");
+
+        // Non-poisoning query error leaves WriteTx aborted; neither commit nor commit_send may
+        // report Ok(()) even though Postgres answers CommandComplete("ROLLBACK") to COMMIT.
+        for use_send in [false, true] {
+            let addr = tx_stand_in(
+                |_, i| {
+                    if i == 0 {
+                        Reply::Rows(vec![], None)
+                    } else {
+                        Reply::Error("57014", "canceled")
+                    }
+                },
+                |_, _| SimpleReply::Ok("OK"),
+            )
+            .await;
+            let db = database(addr);
+            let mut conn = db.connect_write().await.unwrap();
+            let mut tx = conn
+                .transaction(Instant::now() + Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(tx.query(&PROBE, &[]).await.is_err());
+            assert!(!tx.is_poisoned());
+            assert!(tx.is_aborted());
+            let err = if use_send {
+                tx.commit_send().await.unwrap_err()
+            } else {
+                tx.commit().await.unwrap_err()
+            };
+            assert_eq!(code_of(&err), (500, "INTERNAL_ERROR", false, None));
+            assert_eq!(err.database_code.as_deref(), Some("25P02"));
+        }
+
+        // Failed ROLLBACK TO SAVEPOINT (3B001) keeps WriteTx aborted so commit_send refuses.
+        let addr = tx_stand_in(
+            |_, i| {
+                if i == 0 {
+                    Reply::Rows(vec![], None)
+                } else {
+                    Reply::Error("57014", "canceled")
+                }
+            },
+            |sql, _| {
+                if sql.starts_with("ROLLBACK TO SAVEPOINT") {
+                    SimpleReply::Error("3B001", "no such savepoint")
+                } else {
+                    SimpleReply::Ok("OK")
+                }
+            },
+        )
+        .await;
+        let db = database(addr);
+        let mut conn = db.connect_write().await.unwrap();
+        let mut tx = conn
+            .transaction(Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+        tx.savepoint("runtime_overrides_read").await.unwrap();
+        assert!(tx.query(&PROBE, &[]).await.is_err());
+        assert!(
+            tx.rollback_savepoint("runtime_overrides_read")
+                .await
+                .is_err()
+        );
+        assert!(tx.is_aborted());
+        let err = tx.commit_send().await.unwrap_err();
+        assert_eq!(code_of(&err), (500, "INTERNAL_ERROR", false, None));
+        assert_eq!(err.database_code.as_deref(), Some("25P02"));
+
+        // Successful ROLLBACK TO SAVEPOINT clears aborted so commit_send succeeds.
+        let addr = tx_stand_in(
+            |_, i| {
+                if i == 0 {
+                    Reply::Rows(vec![], None)
+                } else {
+                    Reply::Error("57014", "canceled")
+                }
+            },
+            |_, _| SimpleReply::Ok("OK"),
+        )
+        .await;
+        let db = database(addr);
+        let mut conn = db.connect_write().await.unwrap();
+        let mut tx = conn
+            .transaction(Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+        tx.savepoint("runtime_overrides_read").await.unwrap();
+        assert!(tx.query(&PROBE, &[]).await.is_err());
+        assert!(tx.is_aborted());
+        tx.rollback_savepoint("runtime_overrides_read")
+            .await
+            .unwrap();
+        assert!(!tx.is_aborted());
+        tx.release_savepoint("runtime_overrides_read")
+            .await
+            .unwrap();
+        assert!(!tx.is_aborted());
+        tx.commit_send().await.unwrap();
     }
 }

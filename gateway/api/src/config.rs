@@ -103,6 +103,8 @@ pub struct Owned {
     pub s3: Option<S3Config>,
     /// `NIGHTMAIL_MAIL_BUCKET` (legacy `BANE_` / `MX_` aliases) for `r2:<name>` mail-object links.
     pub mail_bucket: Option<String>,
+    /// `NIGHTMAIL_MAIL_STORE == "r2"` (legacy `BANE_` / `MX_` aliases; `api/src/worker.ts:324`).
+    pub mail_store_r2: bool,
     /// `NIGHTMAIL_DOH_URL` (`"default"` -> Cloudflare DoH, or explicit `http(s)://` URL).
     /// `None` when unset so unconfigured instances defer DoH routes.
     pub doh_url: Option<String>,
@@ -141,6 +143,8 @@ pub struct Owned {
     pub screen_campaign_limit_bytes: usize,
     /// True when any optional R7 env var (`NIGHTMAIL_BROWSER_CDP_URL`, `JEVF_*`, `JEV_*_LIMIT_BYTES`) is invalid/non-UTF-8.
     pub r7_config_ambiguous: bool,
+    /// `NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on` (default `false`). Requires `hosted_sends == On`.
+    pub hosted_sends_extended: bool,
 }
 
 /// Validated loopback-only headless-Chromium CDP HTTP endpoint (`NIGHTMAIL_BROWSER_CDP_URL`).
@@ -442,6 +446,8 @@ pub struct HostedSendConfig {
     pub operator_slack_configured: bool,
     /// `NIGHTMAIL_RS_SHADOW_JEVF=on`: optionally sample JevF calls in `shadow` mode without mutating live breaker/cache.
     pub shadow_jevf: bool,
+    /// True when `NIGHTMAIL_RAMP` is present in the environment (tuned readiness lines are not yet parsed in Rust).
+    pub has_ramp_lines: bool,
 }
 /// Static AWS credentials with redacted `Debug` and SHA-256 fingerprint equality.
 #[derive(Clone)]
@@ -858,6 +864,7 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         regional_sending,
     )?;
     let r7 = load_r7_config(&env);
+    let hosted_sends_extended = parse_hosted_send_extended(&env, hosted_sends)?;
     Ok(connection.map(|connection| Owned {
         connection,
         rate_limit,
@@ -896,6 +903,7 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         claim_fence: r6.claim_fence,
         s3: r6.s3,
         mail_bucket: r6.mail_bucket,
+        mail_store_r2: r6.mail_store_r2,
         doh_url: r6.doh_url,
         doh_fallback_url: r6.doh_fallback_url,
         mx_inbound_region: r6.mx_inbound_region,
@@ -913,6 +921,7 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         screen_message_limit_bytes: r7.screen_message_limit_bytes,
         screen_campaign_limit_bytes: r7.screen_campaign_limit_bytes,
         r7_config_ambiguous: r7.ambiguous,
+        hosted_sends_extended,
     }))
 }
 
@@ -1392,6 +1401,7 @@ struct R6Config {
     claim_fence: bool,
     s3: Option<S3Config>,
     mail_bucket: Option<String>,
+    mail_store_r2: bool,
     doh_url: Option<String>,
     doh_fallback_url: Option<String>,
     mx_inbound_region: Option<String>,
@@ -1597,6 +1607,19 @@ fn load_r6_config(
         }
     };
 
+    // Hosted R2 mail store switch (api/src/worker.ts:324).
+    let mail_store_r2 = match first_raw_env(
+        env,
+        &["NIGHTMAIL_MAIL_STORE", "BANE_MAIL_STORE", "MX_MAIL_STORE"],
+    ) {
+        Ok(Some(v)) => v == "r2",
+        Ok(None) => false,
+        Err(()) => {
+            ambiguous = true;
+            false
+        }
+    };
+
     // DoH endpoint (explicit opt-in; unset -> None so unconfigured instances defer DoH routes).
     let (doh_url, doh_fallback_url) = match (
         opt_nonempty_env(env, "NIGHTMAIL_DOH_URL"),
@@ -1782,6 +1805,7 @@ fn load_r6_config(
         claim_fence,
         s3,
         mail_bucket,
+        mail_store_r2,
         doh_url,
         doh_fallback_url,
         mx_inbound_region,
@@ -2118,6 +2142,7 @@ fn parse_headroom_percent(raw: &str) -> Option<String> {
 }
 
 const HOSTED_SENDS: &str = "NIGHTMAIL_RS_HOSTED_SENDS";
+const HOSTED_SENDS_EXTENDED: &str = "NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED";
 const DEFAULT_JEVF_ENDPOINT: &str = "https://jevf-inference.opencode.ai/v1/systemone";
 const DEFAULT_JEVF_MODEL: &str = "jevf";
 
@@ -2164,6 +2189,20 @@ fn parse_hosted_send_mode(
             Some("shadow") => Ok(HostedSendMode::Shadow),
             Some("on") => Ok(HostedSendMode::On),
             _ => Err(Invalid(HOSTED_SENDS)),
+        },
+    }
+}
+
+fn parse_hosted_send_extended(
+    env: &impl Fn(&str) -> Option<OsString>,
+    hosted_sends: HostedSendMode,
+) -> Result<bool, Invalid> {
+    match env(HOSTED_SENDS_EXTENDED) {
+        None => Ok(false),
+        Some(raw) => match raw.to_str() {
+            Some("off") => Ok(false),
+            Some("on") if hosted_sends.is_on() => Ok(true),
+            _ => Err(Invalid(HOSTED_SENDS_EXTENDED)),
         },
     }
 }
@@ -2405,6 +2444,7 @@ fn load_hosted_send_config(
         platform_domain_workspace,
         operator_slack_configured,
         shadow_jevf,
+        has_ramp_lines: env("NIGHTMAIL_RAMP").is_some(),
     }))
 }
 const SENDS: &str = "NIGHTMAIL_RS_SENDS";
@@ -3278,6 +3318,7 @@ mod tests {
         assert!(!empty.claim_fence);
         assert!(empty.s3.is_none());
         assert!(empty.mail_bucket.is_none());
+        assert!(!empty.mail_store_r2);
         assert!(empty.doh_url.is_none());
         assert!(empty.doh_fallback_url.is_none());
         assert!(empty.mx_inbound_region.is_none());
@@ -3307,6 +3348,7 @@ mod tests {
             ("S3_SECRET_ACCESS_KEY", "s3-secret-value-000"),
             ("S3_ENDPOINT", "http://127.0.0.1:4569/"),
             ("NIGHTMAIL_MAIL_BUCKET", "nm-mail-prod"),
+            ("NIGHTMAIL_MAIL_STORE", "r2"),
             ("NIGHTMAIL_DOH_URL", "default"),
             ("NIGHTMAIL_MX_INBOUND_REGION", "us-east-2"),
             ("MX_INBOUND_TOKEN", "tok"),
@@ -3329,6 +3371,35 @@ mod tests {
         assert_eq!(s3.region, "us-east-1");
         assert_eq!(s3.endpoint.as_deref(), Some("http://127.0.0.1:4569"));
         assert_eq!(full.mail_bucket.as_deref(), Some("nm-mail-prod"));
+        assert!(full.mail_store_r2);
+        let legacy_store = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://api@127.0.0.1:5432/nightmail"),
+            ("BANE_MAIL_STORE", "r2"),
+        ])
+        .unwrap()
+        .owned
+        .unwrap();
+        assert!(legacy_store.mail_store_r2);
+        let overridden_store = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://api@127.0.0.1:5432/nightmail"),
+            ("NIGHTMAIL_MAIL_STORE", ""),
+            ("BANE_MAIL_STORE", "r2"),
+        ])
+        .unwrap()
+        .owned
+        .unwrap();
+        assert!(!overridden_store.mail_store_r2);
+        let other_store = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://api@127.0.0.1:5432/nightmail"),
+            ("MX_MAIL_STORE", "s3"),
+        ])
+        .unwrap()
+        .owned
+        .unwrap();
+        assert!(!other_store.mail_store_r2);
         assert_eq!(
             full.doh_url.as_deref(),
             Some(crate::outbound::DEFAULT_DOH_PRIMARY)
@@ -3668,6 +3739,141 @@ mod tests {
             assert_eq!(
                 base(&[m, ("NIGHTMAIL_ORIGIN_MODE", "shadow")]),
                 Err(Invalid("NIGHTMAIL_RS_HOSTED_SENDS"))
+            );
+        }
+    }
+
+    #[test]
+    fn hosted_sends_extended_gate() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let base = |extra: &[(&str, &str)]| {
+            let mut vars: Vec<(&str, &str)> = vec![
+                UPSTREAM,
+                LOCAL,
+                ("MULTI_TENANT", "true"),
+                ("ENABLE_LIVE_SES", "true"),
+                ("PUBLIC_URL", "https://nightmail.dev"),
+                ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+                (
+                    "AWS_SECRET_ACCESS_KEY",
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                ),
+                ("JEVF_API_KEY", "jevf-secret-primary-123"),
+                ("NIGHTMAIL_RS_HOSTED_SENDS", "on"),
+            ];
+            vars.retain(|(k, _)| !extra.iter().any(|(ek, _)| ek == k));
+            vars.extend_from_slice(extra);
+            load(&vars)
+        };
+
+        // Default off, even when NIGHTMAIL_RS_HOSTED_SENDS=on.
+        let default_off = base(&[]).unwrap().owned.unwrap();
+        assert!(!default_off.hosted_sends_extended);
+        assert!(!default_off.hosted_send.as_ref().unwrap().has_ramp_lines);
+        assert!(
+            !load(&[UPSTREAM, LOCAL])
+                .unwrap()
+                .owned
+                .unwrap()
+                .hosted_sends_extended
+        );
+        assert!(load(&[UPSTREAM]).unwrap().owned.is_none());
+
+        // Explicit off allowed with or without DATABASE_URL / hosted sends.
+        assert!(
+            !load(&[
+                UPSTREAM,
+                LOCAL,
+                ("NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED", "off")
+            ])
+            .unwrap()
+            .owned
+            .unwrap()
+            .hosted_sends_extended
+        );
+        assert!(
+            load(&[UPSTREAM, ("NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED", "off")])
+                .unwrap()
+                .owned
+                .is_none()
+        );
+
+        // Invalid UTF-8 and unknown values rejected even without DATABASE_URL.
+        let bad_utf8 = Config::load(|name| match name {
+            "NIGHTMAIL_TS_UPSTREAM" => Some("http://127.0.0.1:9".into()),
+            "NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED" => Some(OsString::from_vec(vec![0xff])),
+            _ => None,
+        });
+        assert_eq!(bad_utf8, Err(Invalid("NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED")));
+        for bad in ["", "true", "1", "shadow", "ON"] {
+            assert_eq!(
+                base(&[("NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED", bad)]),
+                Err(Invalid("NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED")),
+                "{bad}"
+            );
+            assert_eq!(
+                load(&[UPSTREAM, ("NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED", bad)]),
+                Err(Invalid("NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED")),
+                "no-db {bad}"
+            );
+        }
+
+        // Requires NIGHTMAIL_RS_HOSTED_SENDS=on (rejects unset, off, and shadow).
+        assert_eq!(
+            load(&[
+                UPSTREAM,
+                LOCAL,
+                ("NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED", "on")
+            ]),
+            Err(Invalid("NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED"))
+        );
+        assert_eq!(
+            base(&[
+                ("NIGHTMAIL_RS_HOSTED_SENDS", "off"),
+                ("NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED", "on")
+            ]),
+            Err(Invalid("NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED"))
+        );
+        assert_eq!(
+            base(&[
+                ("NIGHTMAIL_RS_HOSTED_SENDS", "shadow"),
+                ("NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED", "on")
+            ]),
+            Err(Invalid("NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED"))
+        );
+
+        // Enabled when NIGHTMAIL_RS_HOSTED_SENDS=on and all preconditions hold; tracks NIGHTMAIL_RAMP.
+        let enabled = base(&[
+            ("NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED", "on"),
+            ("NIGHTMAIL_RAMP", "{}"),
+        ])
+        .unwrap()
+        .owned
+        .unwrap();
+        assert!(enabled.hosted_sends.is_on());
+        assert!(enabled.hosted_sends_extended);
+        assert!(enabled.hosted_send.as_ref().unwrap().has_ramp_lines);
+
+        // Still mutually exclusive with NIGHTMAIL_RS_SENDS and reads/shadow origin modes.
+        assert_eq!(
+            load(&[
+                UPSTREAM,
+                LOCAL,
+                SENDS_ON,
+                ("NIGHTMAIL_RS_HOSTED_SENDS", "on"),
+                ("NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED", "on"),
+            ]),
+            Err(Invalid("NIGHTMAIL_RS_HOSTED_SENDS"))
+        );
+        for origin_mode in ["reads", "shadow"] {
+            assert_eq!(
+                base(&[
+                    ("NIGHTMAIL_ORIGIN_MODE", origin_mode),
+                    ("NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED", "on"),
+                ]),
+                Err(Invalid("NIGHTMAIL_RS_HOSTED_SENDS")),
+                "{origin_mode}"
             );
         }
     }

@@ -64,7 +64,53 @@ const SEND_EMAIL_BATCH: Route = Route {
     path: "/v1/emails/batch",
     shape: "only with NIGHTMAIL_RS_SENDS=self-hosted-simulated or NIGHTMAIL_RS_HOSTED_SENDS=shadow or on (default off; live hosted screened plain-text mode): the head sendEmail owns, and a body of exactly {\"emails\": [1 to 100 items]} whose every item is the single send sendEmail owns; admitted all or nothing by one statement (a body over 65,536 bytes, and in hosted mode HTML, BYO connections, built-in domains, and sender-bound or approval-backed keys, pass through uncharged)",
 };
-pub const OWNED: [Route; 3] = [GET_EMAIL, SEND_EMAIL, SEND_EMAIL_BATCH];
+const SEND_CAMPAIGN: Route = Route {
+    operation_id: "sendCampaign",
+    method: "POST",
+    path: "/v1/campaigns/{id}/send",
+    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; reverse-proxy and owned modes, not NIGHTMAIL_ORIGIN_MODE=reads or shadow; requires MULTI_TENANT, ENABLE_LIVE_SES, PUBLIC_URL, AWS credentials, canonical link/built-in settings, and NIGHTMAIL_RAMP unset): ordinary bearer API key (not sender-bound or approval-backed; ready BYO connections pass through uncharged), ID 1..=120, no query, at most one valid Idempotency-Key (replays and in-flight duplicates pass through uncharged), Content-Type application/json (or charset=utf-8), Content-Length 1..=65,536, valid CampaignSend JSON without senderId; currently answers refusals natively (401/429, 403, 404, 409, 422 CAMPAIGN_INCOMPLETE) for drafts without HTML, attachments, or segmented/prioritized audiences, while every draft with non-blank HTML or a built-in domain sender passes through uncharged (no launch queues in Rust until HTML screening lands), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+};
+const SCHEDULE_CAMPAIGN: Route = Route {
+    operation_id: "scheduleCampaign",
+    method: "POST",
+    path: "/v1/campaigns/{id}/schedule",
+    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; same installation, header, key, and uncharged pass-through rules as sendCampaign): valid CampaignSchedule JSON without senderId and UTC Z scheduledAt (second or millisecond precision); currently answers refusals natively (401/429, 403, 404, 409, 422 INVALID_SCHEDULE, 422 CAMPAIGN_INCOMPLETE) for drafts without HTML, while every draft with non-blank HTML passes through uncharged (no launch queues in Rust until HTML screening lands)",
+};
+const TEST_CAMPAIGN: Route = Route {
+    operation_id: "testCampaign",
+    method: "POST",
+    path: "/v1/campaigns/{id}/test",
+    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; reverse-proxy and owned modes, not NIGHTMAIL_ORIGIN_MODE=reads or shadow; requires MULTI_TENANT, ENABLE_LIVE_SES, PUBLIC_URL, AWS credentials, and canonical link/built-in settings with a link host when PUBLIC_URL is a served domain): ordinary unrestricted bearer API key (domain-restricted, sender-bound, or approval-backed keys and ready BYO connections pass through uncharged), ID 1..=120, no query, at most one valid Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=131,072, valid TestCampaign JSON without senderId; currently answers refusals natively (401/429, 403, 404, 409 CAMPAIGN_ARCHIVED, 413/422 template and CAMPAIGN_RECIPIENT_INVALID) for drafts without HTML, while every draft with non-blank HTML, attachments, or a built-in domain sender passes through uncharged until HTML rendering and screening land, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+};
+const SEND_ENDPOINT_VERIFICATION: Route = Route {
+    operation_id: "sendEndpointVerification",
+    method: "POST",
+    path: "/v1/endpoints/{name}/verification",
+    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; reverse-proxy and owned modes, not NIGHTMAIL_ORIGIN_MODE=reads or shadow; requires MULTI_TENANT, ENABLE_LIVE_SES, PUBLIC_URL, AWS credentials, and NIGHTMAIL_ROOT_SECRET): route and SQL statements are wired and statement-checked, but currently every request passes through uncharged to TypeScript (R7_HTML_SCREENING_READY = false) because confirmation notices always carry an HTML part requiring HTML screening",
+};
+const CREATE_INBOUND_THREAD: Route = Route {
+    operation_id: "createInboundThread",
+    method: "POST",
+    path: "/v1/inbound/threads",
+    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; reverse-proxy and owned modes, not NIGHTMAIL_ORIGIN_MODE=reads or shadow; requires MULTI_TENANT, ENABLE_LIVE_SES, PUBLIC_URL, AWS credentials, and unambiguous R6/MX config): ordinary unrestricted manage bearer API key (non-manage, domain-restricted, inbox, sender-bound, or approval-backed keys and ready BYO connections pass through uncharged), no query, at most one valid Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65,536, strict CreateInbound plain-text JSON (native live queued send and screening; html, non-empty attachments, built-in domain senders/mailboxes, and mailboxes whose stored display name contains =? pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+};
+const REPLY_TO_INBOUND_THREAD: Route = Route {
+    operation_id: "replyToInboundThread",
+    method: "POST",
+    path: "/v1/inbound/threads/{threadId}/reply",
+    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; same installation, header, and key rules as createInboundThread): threadId 1..=120, no query, at most one valid Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65,536, strict ReplyInbound plain-text JSON (native live queued reply and screening; html, non-empty attachments, built-in domain senders/mailboxes, mailboxes whose stored display name contains =?, and quote=true against a parent without text or with HTML pass through uncharged)",
+};
+pub const OWNED: [Route; 9] = [
+    GET_EMAIL,
+    SEND_EMAIL,
+    SEND_EMAIL_BATCH,
+    SEND_CAMPAIGN,
+    SCHEDULE_CAMPAIGN,
+    TEST_CAMPAIGN,
+    SEND_ENDPOINT_VERIFICATION,
+    CREATE_INBOUND_THREAD,
+    REPLY_TO_INBOUND_THREAD,
+];
 
 /// How long an owned send's body may take to arrive (it is at most 64 KiB) before the request passes through with what
 /// was read in front of the rest, for TypeScript to wait on. This route's own bound: the general upload lifetime is not
@@ -240,6 +286,7 @@ async fn dispatch(
     }
     match &app.owned {
         Some(owned) => guarded(&app.proxy, owned, peer, request).await,
+        None if crate::origin::shadow_send(&request).is_some() => shadow_noop(&RequestId::new()),
         None => forward(&app.proxy, peer, request).await,
     }
 }
@@ -282,6 +329,14 @@ async fn guarded(
     }
     if crate::origin::shadow_send(&request).is_some() {
         return shadow_noop(&RequestId::new());
+    }
+    if !proxy.reads_only()
+        && !proxy.is_shadow()
+        && owned.settings.hosted_sends.is_on()
+        && owned.settings.hosted_sends_extended
+        && let Some(head) = send_extended_head(&request, &owned.settings)
+    {
+        return send_extended(proxy, owned, peer, started, guard, head, request).await;
     }
     // Pure-Postgres R5a/R5b writes run strictly in reverse-proxy mode (never NIGHTMAIL_ORIGIN_MODE=reads).
     if !proxy.reads_only()
@@ -662,6 +717,173 @@ async fn send_hosted(
         Ok(None) => pass_through(proxy, owned, peer, &guard, buffered(parts, bytes)).await,
         Err(_) if is_shadow => shadow_noop(&request_id),
         Err(_) => finish(answers, &request_id, started, None, &owned.health),
+    }
+}
+
+/// Extended hosted-send request head (`POST` to one of the 6 R8b routes, no query, bounded JSON body).
+#[derive(Debug, PartialEq)]
+struct ExtendedSendHead {
+    target: crate::sends::ExtendedTarget,
+    key_hash: String,
+    idempotency_key: Option<String>,
+    length: usize,
+}
+
+fn send_extended_head(request: &Request, settings: &config::Owned) -> Option<ExtendedSendHead> {
+    if request.method() != Method::POST || request.uri().query().is_some() {
+        return None;
+    }
+    let target = crate::sends::match_extended(request.uri().path())?;
+    if !target.supported_by(settings) {
+        return None;
+    }
+    let length = json_body_length(request, target.max_body())?;
+    let idempotency_key = if target.supports_idempotency() {
+        let mut keys = request.headers().get_all("idempotency-key").iter();
+        match (keys.next(), keys.next()) {
+            (None, _) => None,
+            (Some(key), None) => {
+                let text = key.to_str().ok()?;
+                Some(writes::valid_idempotency_key(text).then(|| text.to_owned())?)
+            }
+            (Some(_), Some(_)) => return None,
+        }
+    } else {
+        None
+    };
+    Some(ExtendedSendHead {
+        target,
+        key_hash: credential(request)?,
+        idempotency_key,
+        length,
+    })
+}
+
+/// Extended hosted-send routes (`sendCampaign`, `scheduleCampaign`, `testCampaign`,
+/// `sendEndpointVerification`, `createInboundThread`, `replyToInboundThread`), gated by
+/// `NIGHTMAIL_RS_HOSTED_SENDS=on` and `NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on`.
+/// Unowned shapes (including HTML requiring unported helpers) pass through uncharged with buffered
+/// bytes. Never handles shadow-tagged requests (already dropped to 204 above).
+#[allow(clippy::too_many_arguments)]
+async fn send_extended(
+    proxy: &Proxy,
+    owned: &Arc<Owned>,
+    peer: SocketAddr,
+    started: Instant,
+    guard: Guard,
+    head: ExtendedSendHead,
+    request: Request,
+) -> Response {
+    use crate::sends::{self, ExtendedSent};
+
+    let has_origin = proxy.has_origin();
+    let run_pg_notify = !has_origin || proxy.has_upstream();
+    let answering = head.target.answering();
+    let (parts, body) = request.into_parts();
+    let bytes = match read_whole(body, head.length, owned.body_deadline).await {
+        Ok(bytes) => bytes,
+        Err(rest) => {
+            return pass_through(proxy, owned, peer, &guard, Request::from_parts(parts, rest))
+                .await;
+        }
+    };
+    let Some(prepared) = sends::prepare_extended(
+        head.target,
+        &bytes,
+        head.idempotency_key.as_deref(),
+        &owned.settings,
+    ) else {
+        return pass_through(proxy, owned, peer, &guard, buffered(parts, bytes)).await;
+    };
+    let verdict = match guard.verdict(owned, Some(Lane::Auth)) {
+        Ok(verdict) => verdict,
+        Err(refused) => return *refused,
+    };
+    let request_id = RequestId::new();
+    let audit = build_audit_meta(proxy, peer, &parts.headers, request_id);
+    let path = parts.uri.path().to_owned();
+    let answer = {
+        let (owned, peer_hash, key_hash) = (owned.clone(), guard.peer_hash.clone(), head.key_hash);
+        async move {
+            match sends::execute_extended(
+                &owned.db,
+                &owned.settings,
+                &owned.shared,
+                &key_hash,
+                &path,
+                prepared,
+                &audit,
+            )
+            .await
+            {
+                ExtendedSent::Unowned => None,
+                ExtendedSent::Answered {
+                    outcome,
+                    wake_keys,
+                    wake_header,
+                    job_wake,
+                } => {
+                    let unauthorized = matches!(
+                        &outcome.result,
+                        Err(failure) if failure.status == StatusCode::UNAUTHORIZED
+                    );
+                    if unauthorized && verdict == Verdict::Counted {
+                        owned
+                            .failures
+                            .failed((owned.clock)(), Lane::Auth, &peer_hash);
+                    }
+                    let mut response = finish(
+                        answering,
+                        &request_id,
+                        started,
+                        Some(*outcome),
+                        &owned.health,
+                    );
+                    if response.status() == StatusCode::ACCEPTED {
+                        if has_origin
+                            && let Some(raw_wake) = wake_header
+                            && let Ok(val) = HeaderValue::from_str(&raw_wake)
+                        {
+                            response
+                                .headers_mut()
+                                .insert(crate::sends::DISPATCH_WAKE_HEADER, val);
+                        }
+                        if has_origin
+                            && job_wake > 0
+                            && let Ok(val) = HeaderValue::from_str(&job_wake.to_string())
+                        {
+                            response
+                                .headers_mut()
+                                .insert(crate::sends::JOB_WAKE_HEADER, val);
+                        }
+                        if run_pg_notify && !wake_keys.is_empty() {
+                            tokio::spawn(wake_dispatcher(owned.clone(), wake_keys, request_id));
+                        }
+                    }
+                    Some(response)
+                }
+            }
+        }
+    };
+    match tokio::spawn(answer).await {
+        Ok(Some(response)) => response,
+        Ok(None) => pass_through(proxy, owned, peer, &guard, buffered(parts, bytes)).await,
+        Err(_) => finish(
+            answering,
+            &request_id,
+            started,
+            Some(Outcome {
+                workspace: None,
+                timing: started.elapsed(),
+                etag: None,
+                status: None,
+                content_type: None,
+                headers: Vec::new(),
+                lease: None,
+                result: Err(Failure::send_result_unknown()),
+            }),
+            &owned.health,
+        ),
     }
 }
 /// An owned R5a write route: read any bounded JSON body, parse/validate via `writes::prepare`
@@ -1482,7 +1704,7 @@ pub fn ledger(openapi: &Value) -> String {
         })
         .count();
     format!(
-        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1–R7 reads [18 R1 + 21 R2 + 27 R3 + 19 R4 + 8 R5c + 4 R5d + 6 R6a + 4 R6b + 2 R7], of which {} — `getEmail` and {} R1–R4 reads whose columns `api/scripts/grant-origin-reads.ts` grants — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a–R7 writes behind `!proxy.reads_only()` [35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b + 4 R7: 3 rules_r7 + 1 email_preview_r7]; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated` or `NIGHTMAIL_RS_HOSTED_SENDS=shadow`/`on`, default off). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
+        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations registered in Rust on their stated request shapes ({read_count}/110 GET reads: 1 existing `getEmail` + {} R1–R7 reads [18 R1 + 21 R2 + 27 R3 + 19 R4 + 8 R5c + 4 R5d + 6 R6a + 4 R6b + 2 R7], of which {} — `getEmail` and {} R1–R4 reads whose columns `api/scripts/grant-origin-reads.ts` grants — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a–R7 writes behind `!proxy.reads_only()` [35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b + 4 R7: 3 rules_r7 + 1 email_preview_r7]; {send_count} POST sends [2 R8a direct/batch behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated` or `NIGHTMAIL_RS_HOSTED_SENDS=shadow`/`on` + 6 R8b extended hosted sends (2 plain-text native, 3 refusal-only, 1 pass-through until HTML screening) behind `NIGHTMAIL_RS_HOSTED_SENDS=on` and `NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on`, all default off]). {ts_count}/{total} remains solely on TypeScript (`checkEmail`).\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
         reads::ROUTES.len(),
         reads_slot + 1,
         reads_slot,
@@ -1563,7 +1785,17 @@ Behind `NIGHTMAIL_RS_HOSTED_SENDS=shadow` or `on` (default off, Milestone R8a; m
 sender-bound or approval-backed keys pass through uncharged; `shadow` handles only authenticated edge shadow copies
 read-only (always returning 204, never forwarding upstream).
 
-Remaining public GET operations intentionally proxied to TypeScript after Milestone R7 (0 of 110 public GETs — 100% owned in Rust; 7 of 259 non-GET operations remain on TypeScript: `checkEmail` deferred from R7 to R7b plus 6 live-send POSTs).
+Behind `NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on` (default off, Milestone R8b; requires `NIGHTMAIL_RS_HOSTED_SENDS=on`,
+never active in `reads` or `shadow` origin modes), the remaining 6 public POST send operations are registered with
+their current pre-HTML-screening subset:
+- `createInboundThread` and `replyToInboundThread` run the live hosted plain-text send and screening path natively
+  (HTML, attachments, built-in domains, and mailboxes whose stored display name contains `=?` pass through uncharged).
+- `sendCampaign`, `scheduleCampaign`, and `testCampaign` answer refusals natively for drafts without HTML; every
+  draft with non-blank HTML passes through uncharged until HTML rendering and screening land.
+- `sendEndpointVerification` is wired and statement-checked, and currently passes every request through uncharged
+  (`R7_HTML_SCREENING_READY = false`) because confirmation notices always carry an HTML part.
+
+Remaining public GET operations intentionally proxied to TypeScript after Milestone R7 + R8b (0 of 110 public GETs — 100% owned in Rust; 1 of 259 operations remains solely on TypeScript: `checkEmail`, deferred from R7 to R7b).
 
 ";
 
@@ -2007,6 +2239,7 @@ pub(crate) mod tests {
             claim_fence: false,
             s3: None,
             mail_bucket: None,
+            mail_store_r2: false,
             doh_url: None,
             doh_fallback_url: None,
             mx_inbound_region: None,
@@ -2024,6 +2257,7 @@ pub(crate) mod tests {
             screen_message_limit_bytes: 64 * 1024,
             screen_campaign_limit_bytes: 128 * 1024,
             r7_config_ambiguous: false,
+            hosted_sends_extended: false,
         };
         let config = config::Config {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -2600,13 +2834,13 @@ pub(crate) mod tests {
             assert_eq!(&head[9..12], "403", "{blocked}: {head}");
             assert!(values(head, "x-request-id").is_empty(), "{blocked}: {head}");
         }
-        // No write (35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b + 4 R7 + 2 sends) ever executes in NIGHTMAIL_ORIGIN_MODE=reads.
+        // No write (35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b + 4 R7 + 2 sends + 6 extended sends) ever executes in NIGHTMAIL_ORIGIN_MODE=reads.
         let writes: Vec<_> = OWNED
             .iter()
             .chain(&crate::writes::ROUTES)
             .filter(|route| route.method != "GET")
             .collect();
-        assert_eq!(writes.len(), 142);
+        assert_eq!(writes.len(), 148);
         for route in writes {
             let path = route
                 .path
@@ -3403,5 +3637,170 @@ pub(crate) mod tests {
             assert_eq!(values(head, "x-nightmail-origin-unowned"), ["1"]);
         }
         assert!(statements.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn shadow_send_without_owned_config_never_forwards_to_upstream() {
+        let token = "b".repeat(64);
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = upstream.local_addr().unwrap();
+        let (hit_tx, mut hit_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = upstream.accept().await {
+                let mut buf = [0u8; 64];
+                drop(stream.read(&mut buf).await);
+                hit_tx.send(()).unwrap_or_default();
+                drop(
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await,
+                );
+            }
+        });
+        let front = "c".repeat(64);
+        let origin = crate::origin::Origin::load_from(|name| match name {
+            "NIGHTMAIL_ORIGIN_MODE" => Some("active".into()),
+            "NIGHTMAIL_ORIGIN_TOKEN" => Some(token.clone().into()),
+            "NIGHTMAIL_FRONT_TOKEN" => Some(front.clone().into()),
+            "ENABLE_LIVE_SES" => Some("true".into()),
+            _ => None,
+        })
+        .unwrap();
+        let config = config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upstream: target.to_string().parse().unwrap(),
+            header_timeout: WAIT,
+            owned: None,
+        };
+        let router = router(Proxy::new(&config).with_origin(origin), None);
+        let listener = TcpListener::bind(config.listen).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            crate::server::serve(
+                listener,
+                router,
+                std::future::pending(),
+                Duration::ZERO,
+                crate::server::Limits::new(16),
+            )
+            .await;
+        });
+        let body = "{}";
+        for path in ["/v1/emails/send", "/v1/campaigns/cmp_1/send"] {
+            let wire = format!(
+                "POST {path} HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\nx-nightmail-origin-token: {token}\r\nx-nightmail-client-ip: 198.51.100.1\r\nx-nightmail-origin-live: true\r\nx-nightmail-shadow-send: 1\r\n\r\n{body}",
+                body.len()
+            );
+            let answer = exchange(address, &wire).await;
+            let (head, resp_body) = answer.split_once("\r\n\r\n").unwrap();
+            assert_eq!(&head[9..12], "204", "{path}: {head}");
+            assert!(resp_body.is_empty(), "{path}: {resp_body}");
+            assert_eq!(values(head, "x-request-id").len(), 1, "{path}: {head}");
+            assert!(
+                values(head, "x-nightmail-origin-unowned").is_empty(),
+                "{path}: {head}"
+            );
+        }
+        assert!(
+            hit_rx.try_recv().is_err(),
+            "upstream must not receive shadow copy"
+        );
+    }
+
+    #[test]
+    fn send_extended_head_gates_on_flag_and_headers() {
+        let load_owned = |extra: &[(&str, &str)]| {
+            let mut vars: Vec<(&str, &str)> = vec![
+                ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:9"),
+                ("DATABASE_URL", "postgres://api@127.0.0.1:5432/nightmail"),
+                ("MULTI_TENANT", "true"),
+                ("ENABLE_LIVE_SES", "true"),
+                ("PUBLIC_URL", "https://nightmail.dev"),
+                ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+                (
+                    "AWS_SECRET_ACCESS_KEY",
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                ),
+                ("JEVF_API_KEY", "jevf-secret-primary-123"),
+                (
+                    "NIGHTMAIL_ROOT_SECRET",
+                    "0123456789abcdef0123456789abcdef0123456789abcdef",
+                ),
+                ("NIGHTMAIL_RS_HOSTED_SENDS", "on"),
+                ("NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED", "on"),
+            ];
+            vars.retain(|(k, _)| !extra.iter().any(|(ek, _)| ek == k));
+            vars.extend_from_slice(extra);
+            config::Config::load(|name| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| (*v).into())
+            })
+            .unwrap()
+            .owned
+            .unwrap()
+        };
+        let auth = format!("Bearer nm_{}", "a".repeat(64));
+        let off = load_owned(&[("NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED", "off")]);
+        let shadow = load_owned(&[
+            ("NIGHTMAIL_RS_HOSTED_SENDS", "shadow"),
+            ("NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED", "off"),
+        ]);
+        let on = load_owned(&[]);
+
+        for path in [
+            "/v1/campaigns/cmp_1/send",
+            "/v1/campaigns/cmp_1/schedule",
+            "/v1/campaigns/cmp_1/test",
+            "/v1/endpoints/ops-alert/verification",
+            "/v1/inbound/threads",
+            "/v1/inbound/threads/thr_1/reply",
+        ] {
+            let req = request(
+                "POST",
+                path,
+                &[
+                    ("host", "api.example"),
+                    ("authorization", &auth),
+                    ("content-type", "application/json"),
+                    ("content-length", "2"),
+                    ("idempotency-key", "idem-1"),
+                ],
+            );
+            assert!(send_extended_head(&req, &off).is_none(), "off {path}");
+            assert!(send_extended_head(&req, &shadow).is_none(), "shadow {path}");
+            let matched = send_extended_head(&req, &on).expect(path);
+            let want_key = if path.ends_with("/verification") {
+                None
+            } else {
+                Some("idem-1")
+            };
+            assert_eq!(matched.idempotency_key.as_deref(), want_key, "{path}");
+        }
+
+        // Invalid Idempotency-Key or query string passes through.
+        let bad_key = request(
+            "POST",
+            "/v1/campaigns/cmp_1/send",
+            &[
+                ("host", "api.example"),
+                ("authorization", &auth),
+                ("content-type", "application/json"),
+                ("content-length", "2"),
+                ("idempotency-key", "has space"),
+            ],
+        );
+        assert!(send_extended_head(&bad_key, &on).is_none());
+        let with_query = request(
+            "POST",
+            "/v1/inbound/threads?foo=bar",
+            &[
+                ("host", "api.example"),
+                ("authorization", &auth),
+                ("content-type", "application/json"),
+                ("content-length", "2"),
+            ],
+        );
+        assert!(send_extended_head(&with_query, &on).is_none());
     }
 }
