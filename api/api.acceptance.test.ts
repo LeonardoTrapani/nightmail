@@ -764,6 +764,400 @@ test('origin edge gates reads mode to the 70 granted reads, allows active-mode w
     Date.now = realNow;
   }
 });
+test('origin edge strips wake/shadow headers, fires 202 wakes, uses 20s send timeout, gates NIGHTMAIL_ORIGIN_SENDS, and routes owned preview-image GETs', async t => {
+  const { clientHeaders, originOrLocal, originRequest, setOriginSampleRateOverride, workerResponse } = await import('./src/adapters/origin-edge.js');
+  type OriginWake = import('./src/adapters/origin-edge.js').OriginWake;
+  const site = 'https://edge-sends.example', target = 'http://127.0.0.1:8889';
+  const rawKey = `nm_${'d'.repeat(64)}`;
+  const bearer = `Bearer ${rawKey}`;
+  const expectedKeyHash = createHash('sha256').update(rawKey).digest('hex');
+  const reqId = `req_${'e'.repeat(32)}`;
+  const body = '{"from":"a@example.com","to":"b@example.com","subject":"hi","text":"hello"}';
+  const jsonHeaders = (payload: string, extra: Record<string, string> = {}) => ({
+    'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)), ...extra,
+  });
+  const makeEnv = (fetchImpl: Fetcher['fetch'] = (async () => new Response()) as unknown as Fetcher['fetch'], mode = 'owned', sends?: string, sampleRate = '1') => ({
+    PUBLIC_URL: site, NIGHTMAIL_ORIGIN_TRAFFIC: 'canary', NIGHTMAIL_ORIGIN_SAMPLE_RATE: sampleRate,
+    NIGHTMAIL_ORIGIN_MODE: mode,
+    ...(sends !== undefined ? { NIGHTMAIL_ORIGIN_SENDS: sends } : {}),
+    NIGHTMAIL_ORIGIN_URL: target, NIGHTMAIL_ORIGIN_TOKEN: 'a'.repeat(64),
+    NIGHTMAIL_ORIGIN_VPC: { fetch: fetchImpl },
+  });
+  const makeReq = (path: string, init: RequestInit = {}) => new Request(site + path, {
+    ...init,
+    headers: { authorization: bearer, 'cf-connecting-ip': '203.0.113.20', ...(init.headers as Record<string, string>) },
+  });
+  const fwd = (path: string, init: RequestInit = {}, env: object = makeEnv()) => {
+    const req = makeReq(path, init);
+    return originRequest(env, req, new URL(req.url), clientHeaders(req, '203.0.113.20'));
+  };
+
+  // 1. Incoming request header stripping via clientHeaders and allowlisted outgoing headers.
+  const spoofedHeaders = {
+    'x-nightmail-dispatch-wake': '009882681002:us-east-2:1:1',
+    'x-nightmail-job-wake': '9',
+    'x-nightmail-shadow-send': '1',
+    'x-nightmail-ts-status': '202',
+    'x-nightmail-ts-code': 'OK',
+    'x-nightmail-ts-screen': 'passed',
+    'x-nightmail-ts-hash': '0'.repeat(64),
+    'x-nightmail-ts-extra': 'spoof',
+    'x-nightmail-origin-token': 'f'.repeat(64),
+    'x-nightmail-key-hash': 'f'.repeat(64),
+    'x-nightmail-origin-unowned': '1',
+    'idempotency-key': 'idem-1',
+  };
+  const inbound = clientHeaders(makeReq('/v1/lists', { headers: spoofedHeaders }), '203.0.113.20');
+  for (const name of Object.keys(spoofedHeaders)) {
+    if (name === 'idempotency-key') assert.equal(inbound.get(name), 'idem-1');
+    else assert.equal(inbound.get(name), null, `clientHeaders must strip ${name}`);
+  }
+  assert.equal(inbound.get('x-nightmail-client-ip'), '203.0.113.20');
+  assert.equal(inbound.get('authorization'), bearer);
+  const rawReq = makeReq('/v1/lists', { method: 'POST', body, headers: jsonHeaders(body, spoofedHeaders) });
+  const rawFwd = originRequest(makeEnv(), rawReq, new URL(rawReq.url), rawReq.headers)!;
+  for (const name of ['x-nightmail-dispatch-wake', 'x-nightmail-job-wake', 'x-nightmail-shadow-send', 'x-nightmail-ts-status', 'x-nightmail-ts-extra', 'x-nightmail-key-hash']) {
+    assert.equal(rawFwd.headers.get(name), null, `outgoing must omit spoofed ${name}`);
+  }
+
+  // 2. workerResponse strips wake/shadow/ts headers unconditionally (both routed=true and routed=false).
+  for (const routed of [true, false]) {
+    const res = workerResponse(new Response(JSON.stringify({ ok: true }), {
+      status: 202,
+      headers: {
+        'content-type': 'application/json',
+        'x-nightmail-dispatch-wake': '009882681002:us-east-2:1:1',
+        'x-nightmail-job-wake': '3',
+        'x-nightmail-shadow-send': '1',
+        'x-nightmail-ts-status': '202',
+        'x-nightmail-ts-custom': 'x',
+        'x-nightmail-client-ip': '203.0.113.20',
+      },
+    }), 1, 2, routed);
+    for (const name of ['x-nightmail-dispatch-wake', 'x-nightmail-job-wake', 'x-nightmail-shadow-send', 'x-nightmail-ts-status', 'x-nightmail-ts-custom', 'x-nightmail-client-ip']) {
+      assert.equal(res.headers.get(name), null, `workerResponse(routed=${routed}) must strip ${name}`);
+    }
+  }
+
+  // 3. NIGHTMAIL_ORIGIN_SENDS=off (unset, explicit 'off', and invalid values) keeps all 8 hosted send routes off the origin.
+  const directSends = ['/v1/emails/send', '/v1/emails/batch'];
+  const extendedSends = [
+    '/v1/campaigns/cmp_1/send', '/v1/campaigns/cmp_1/schedule', '/v1/campaigns/cmp_1/test',
+    '/v1/endpoints/ops/verification', '/v1/inbound/threads', '/v1/inbound/threads/thr_1/reply',
+  ];
+  const allSends = [...directSends, ...extendedSends];
+  for (const sends of [undefined, 'off', '', 'canary', 'ON', 'true', 'shadow ']) {
+    for (const mode of ['owned', 'active']) {
+      const env = makeEnv(undefined, mode, sends);
+      for (const path of allSends) {
+        assert.equal(fwd(path, { method: 'POST', body, headers: jsonHeaders(body) }, env), undefined, `mode=${mode} sends=${String(sends)} ${path}`);
+      }
+    }
+  }
+  // POST /v1/emails remains excluded even when NIGHTMAIL_ORIGIN_SENDS=on; reads mode blocks all sends.
+  assert.equal(fwd('/v1/emails', { method: 'POST', body, headers: jsonHeaders(body) }, makeEnv(undefined, 'owned', 'on')), undefined);
+  for (const sends of ['shadow', 'on']) {
+    for (const path of allSends) {
+      assert.equal(fwd(path, { method: 'POST', body, headers: jsonHeaders(body) }, makeEnv(undefined, 'reads', sends)), undefined, `reads sends=${sends} ${path}`);
+    }
+  }
+
+  // 4. Preview-image GET routing is owned-mode only (active and reads remain excluded, non-GET remains excluded).
+  for (const path of ['/v1/campaigns/cmp_1/preview-image', '/v1/templates/tpl_1/preview-image', '/v1/templates/tpl_1/preview-image?published=true']) {
+    const ownedPreview = fwd(path, { method: 'GET' }, makeEnv(undefined, 'owned'));
+    assert.equal(ownedPreview?.target, target + path);
+    assert.equal(ownedPreview?.previewImage, true);
+    assert.equal(fwd(path, { method: 'GET' }, makeEnv(undefined, 'active')), undefined, `active ${path}`);
+    assert.equal(fwd(path, { method: 'GET' }, makeEnv(undefined, 'reads')), undefined, `reads ${path}`);
+  }
+  assert.equal(fwd('/v1/campaigns/cmp_1/preview-image', { method: 'POST', body, headers: jsonHeaders(body) }, makeEnv(undefined, 'owned')), undefined);
+
+  // 5. Runtime tests with shifted clock, timeout spy, and clean override teardown.
+  const realNow = Date.now;
+  let now = realNow() - 240_000;
+  Date.now = () => now;
+  const timeouts: number[] = [];
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => { timeouts.push(ms); return realTimeout(ms); });
+  try {
+    // 5a. 20s timeout on all 8 send routes vs 8s on ordinary writes and 5s on ordinary reads.
+    const okEnv = makeEnv((async (req: Request) => {
+      assert.equal(req.headers.get('x-nightmail-key-hash'), expectedKeyHash);
+      assert.equal(req.headers.get('authorization'), null);
+      assert.equal(req.headers.get('x-nightmail-shadow-send'), null);
+      return Response.json({ id: 'email_1', status: 'queued', simulated: false }, { status: 202, headers: { 'x-request-id': reqId } });
+    }) as unknown as Fetcher['fetch'], 'owned', 'on');
+    for (const path of allSends) {
+      timeouts.length = 0;
+      const f = fwd(path, { method: 'POST', body, headers: jsonHeaders(body) }, okEnv);
+      assert.ok(f, `expected send route ${path} to forward in on mode`);
+      assert.equal(f.timeoutMs, 20_000, path);
+      await originOrLocal(f, okEnv, performance.now(), async () => new Response('unexpected', { status: 500 }));
+      assert.deepEqual(timeouts, [20_000], `AbortSignal.timeout for ${path}`);
+    }
+    // Query strings and empty bodies on send routes stay on TypeScript.
+    assert.equal(fwd('/v1/emails/send?x=1', { method: 'POST', body, headers: jsonHeaders(body) }, okEnv), undefined);
+    assert.equal(fwd('/v1/emails/send', { method: 'POST', headers: { 'content-length': '0' } }, okEnv), undefined);
+    assert.equal(fwd('/v1/campaigns/cmp_1/send?x=1', { method: 'POST', body, headers: jsonHeaders(body) }, okEnv), undefined);
+    assert.equal(fwd('/v1/campaigns/cmp_1/send', { method: 'POST', headers: { 'content-length': '0' } }, okEnv), undefined);
+
+    for (const path of ['/v1/lists', '/v1/campaigns/cmp_1/pause']) {
+      timeouts.length = 0;
+      const f = fwd(path, { method: 'POST', body, headers: jsonHeaders(body) }, okEnv)!;
+      assert.equal(f.timeoutMs, 8_000, path);
+      await originOrLocal(f, okEnv, performance.now(), async () => new Response());
+      assert.deepEqual(timeouts, [8_000], `AbortSignal.timeout for ${path}`);
+    }
+    timeouts.length = 0;
+    const readF = fwd('/v1/campaigns', { method: 'GET' }, okEnv)!;
+    assert.equal(readF.timeoutMs, 5_000);
+    await originOrLocal(readF, okEnv, performance.now(), async () => new Response());
+    assert.deepEqual(timeouts, [5_000]);
+    // GET /v1/inbound/threads stays a 5s read, not a send write.
+    assert.equal(fwd('/v1/inbound/threads', { method: 'GET' }, okEnv)?.timeoutMs, 5_000);
+
+    // 5b. Wake callback triggered on 202 (merging duplicate partitions, ignoring invalid/non-202, always stripping headers).
+    const wakes: OriginWake[] = [];
+    const wakeEnv = makeEnv((async () => Response.json({ id: 'email_1' }, {
+      status: 202,
+      headers: {
+        'x-request-id': reqId,
+        'x-nightmail-dispatch-wake': '009882681002:us-east-2:2:0, 009882681002:eu-west-1:1:1, 009882681002:us-east-2:3:1, bad, UPPER:us-east-2:1:1, 009882681002:us-east-2:0:1, 009882681002:us-east-2:1:2',
+        'x-nightmail-job-wake': '12',
+      },
+    })) as unknown as Fetcher['fetch'], 'owned', 'on');
+    const wakeRes = await originOrLocal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, wakeEnv)!, wakeEnv, performance.now(), async () => new Response(), {
+      onWake: w => { wakes.push(w); },
+    });
+    assert.equal(wakeRes.status, 202);
+    assert.equal(wakeRes.headers.get('x-nightmail-dispatch-wake'), null);
+    assert.equal(wakeRes.headers.get('x-nightmail-job-wake'), null);
+    assert.deepEqual(wakes, [{
+      requestId: reqId,
+      dispatch: [
+        { accountId: '009882681002', region: 'us-east-2', count: 5, priority: true },
+        { accountId: '009882681002', region: 'eu-west-1', count: 1, priority: true },
+      ],
+      jobs: 12,
+    }]);
+
+    // Immutable origin response headers (as returned by workerd fetch) still strip cleanly.
+    const immutableWakeEnv = makeEnv((async () => {
+      const res = Response.json({ id: 'email_imm' }, { status: 202, headers: { 'x-request-id': reqId, 'x-nightmail-job-wake': '4' } });
+      Object.defineProperty(res.headers, 'delete', { value() { throw new TypeError('immutable'); } });
+      return res;
+    }) as unknown as Fetcher['fetch'], 'owned', 'on');
+    const immWakes: OriginWake[] = [];
+    const immRes = await originOrLocal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, immutableWakeEnv)!, immutableWakeEnv, performance.now(), async () => new Response(), {
+      onWake: w => { immWakes.push(w); },
+    });
+    assert.equal(immRes.headers.get('x-nightmail-job-wake'), null);
+    assert.deepEqual(immWakes, [{ requestId: reqId, dispatch: [], jobs: 4 }]);
+
+    // Non-202 and zero/malformed wake headers never call onWake, yet headers are still stripped.
+    const non202Wakes: OriginWake[] = [];
+    const non202Env = makeEnv((async () => Response.json({ id: 'lst_1' }, {
+      status: 201,
+      headers: { 'x-request-id': reqId, 'x-nightmail-dispatch-wake': '009882681002:us-east-2:1:1', 'x-nightmail-job-wake': '1' },
+    })) as unknown as Fetcher['fetch'], 'owned', 'on');
+    const non202Res = await originOrLocal(fwd('/v1/lists', { method: 'POST', body, headers: jsonHeaders(body) }, non202Env)!, non202Env, performance.now(), async () => new Response(), {
+      onWake: w => { non202Wakes.push(w); },
+    });
+    assert.equal(non202Res.status, 201);
+    assert.equal(non202Res.headers.get('x-nightmail-dispatch-wake'), null);
+    assert.equal(non202Res.headers.get('x-nightmail-job-wake'), null);
+    assert.deepEqual(non202Wakes, []);
+
+    const zeroWakes: OriginWake[] = [];
+    const zeroWakeEnv = makeEnv((async () => Response.json({ id: 'email_2' }, {
+      status: 202,
+      headers: { 'x-request-id': reqId, 'x-nightmail-dispatch-wake': 'malformed', 'x-nightmail-job-wake': '0' },
+    })) as unknown as Fetcher['fetch'], 'owned', 'on');
+    const zeroWakeRes = await originOrLocal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, zeroWakeEnv)!, zeroWakeEnv, performance.now(), async () => new Response(), {
+      onWake: w => { zeroWakes.push(w); },
+    });
+    assert.equal(zeroWakeRes.headers.get('x-nightmail-job-wake'), null);
+    assert.deepEqual(zeroWakes, []);
+
+    // A rejecting or throwing onWake never breaks the 202 response.
+    const throwWakeRes = await originOrLocal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, wakeEnv)!, wakeEnv, performance.now(), async () => new Response(), {
+      onWake: () => { throw new Error('wake failed'); },
+    });
+    assert.equal(throwWakeRes.status, 202);
+    const rejectWakeRes = await originOrLocal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, wakeEnv)!, wakeEnv, performance.now(), async () => new Response(), {
+      onWake: async () => { throw new Error('wake rejected'); },
+    });
+    assert.equal(rejectWakeRes.status, 202);
+
+    // 5c. on mode respects origin.read_sample_rate kill switch, passes through 204 unowned, and never replays on failure.
+    setOriginSampleRateOverride(site, 0, now + 60_000);
+    assert.equal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, okEnv), undefined);
+    assert.equal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, makeEnv(undefined, 'owned', 'shadow')), undefined);
+    setOriginSampleRateOverride(site, undefined);
+
+    let unownedOriginCalls = 0;
+    const unownedSendEnv = makeEnv((async () => {
+      unownedOriginCalls++;
+      return new Response(null, { status: 204, headers: { 'x-nightmail-origin-unowned': '1' } });
+    }) as unknown as Fetcher['fetch'], 'owned', 'on');
+    let localBody = '';
+    const unownedSendRes = await originOrLocal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, unownedSendEnv)!, unownedSendEnv, performance.now(), async buf => {
+      localBody = new TextDecoder().decode(buf);
+      return Response.json({ local: true }, { status: 202 });
+    });
+    assert.equal(unownedSendRes.status, 202);
+    assert.equal(localBody, body);
+    assert.equal(unownedOriginCalls, 1);
+
+    let failLocalCalls = 0;
+    const failSendEnv = makeEnv((async () => { throw new Error('timeout'); }) as unknown as Fetcher['fetch'], 'owned', 'on');
+    const failUnkeyed = await originOrLocal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, failSendEnv)!, failSendEnv, performance.now(), async () => { failLocalCalls++; return new Response(); });
+    assert.equal(failUnkeyed.status, 503);
+    const failUnkeyedErr = (await failUnkeyed.json()) as { error: { code: string; retryable: boolean } };
+    assert.equal(failUnkeyedErr.error.code, 'ORIGIN_RESULT_UNKNOWN');
+    assert.equal(failUnkeyedErr.error.retryable, false);
+    assert.equal(failLocalCalls, 0);
+    now += 11_000;
+    const failKeyed = await originOrLocal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body, { 'Idempotency-Key': 'idem-send-1' }) }, failSendEnv)!, failSendEnv, performance.now(), async () => { failLocalCalls++; return new Response(); });
+    const failKeyedErr = (await failKeyed.json()) as { error: { code: string; retryable: boolean } };
+    assert.equal(failKeyedErr.error.code, 'ORIGIN_RESULT_UNKNOWN');
+    assert.equal(failKeyedErr.error.retryable, true);
+    assert.equal(failLocalCalls, 0);
+
+    // 5d. shadow mode: owned only (blocked in active), direct/batch only (not R8b), fires via waitUntil after local() with digest headers, never mutates response or trips circuit.
+    now += 11_000;
+    assert.equal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, makeEnv(undefined, 'active', 'shadow')), undefined);
+    for (const path of extendedSends) {
+      assert.equal(fwd(path, { method: 'POST', body, headers: jsonHeaders(body) }, makeEnv(undefined, 'owned', 'shadow')), undefined, `shadow excludes ${path}`);
+    }
+    const shadowSeen: { url: string; headers: Headers; body: string }[] = [];
+    const shadowEnv = makeEnv((async (req: Request) => {
+      shadowSeen.push({ url: req.url, headers: new Headers(req.headers), body: await req.text() });
+      return new Response(null, { status: 204, headers: { 'x-request-id': reqId } });
+    }) as unknown as Fetcher['fetch'], 'owned', 'shadow');
+    const shadowFwd = fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body, { 'Idempotency-Key': 'idem-shadow' }) }, shadowEnv)!;
+    assert.equal(shadowFwd.shadow, true);
+    assert.equal(shadowFwd.headers.get('x-nightmail-shadow-send'), '1');
+    assert.equal(shadowFwd.timeoutMs, 20_000);
+    const pending: Promise<unknown>[] = [];
+    const localPayload = { id: 'email_1', status: 'queued', simulated: false, screen: { status: 'passed' } };
+    const shadowClientRes = await originOrLocal(shadowFwd, shadowEnv, performance.now(), async buf => {
+      assert.equal(shadowSeen.length, 0, 'shadow fetch must not start before local() finishes');
+      assert.equal(new TextDecoder().decode(buf), body);
+      return Response.json(localPayload, { status: 202, headers: { 'x-custom': 'keep' } });
+    }, { waitUntil: p => { pending.push(p); } });
+    assert.equal(shadowClientRes.status, 202);
+    assert.equal(shadowClientRes.headers.get('x-custom'), 'keep');
+    assert.deepEqual(await shadowClientRes.json(), localPayload);
+    assert.equal(pending.length, 1);
+    await Promise.all(pending);
+    assert.equal(shadowSeen.length, 1);
+    assert.equal(shadowSeen[0]!.url, `${target}/v1/emails/send`);
+    assert.equal(shadowSeen[0]!.body, body);
+    assert.equal(shadowSeen[0]!.headers.get('x-nightmail-shadow-send'), '1');
+    assert.equal(shadowSeen[0]!.headers.get('x-nightmail-key-hash'), expectedKeyHash);
+    assert.equal(shadowSeen[0]!.headers.get('authorization'), null);
+    assert.equal(shadowSeen[0]!.headers.get('idempotency-key'), 'idem-shadow');
+    assert.equal(shadowSeen[0]!.headers.get('x-nightmail-ts-status'), '202');
+    assert.equal(shadowSeen[0]!.headers.get('x-nightmail-ts-screen'), 'passed');
+    assert.equal(shadowSeen[0]!.headers.get('x-nightmail-ts-code'), null);
+    assert.equal(shadowSeen[0]!.headers.get('x-nightmail-ts-hash'), null);
+
+    // Shadow refusal attaches x-nightmail-ts-code; failing shadow fetch never retries or trips the live circuit.
+    shadowSeen.length = 0;
+    pending.length = 0;
+    let shadowFailCalls = 0;
+    const shadowFailEnv = makeEnv((async (req: Request) => {
+      shadowFailCalls++;
+      shadowSeen.push({ url: req.url, headers: new Headers(req.headers), body: await req.text() });
+      throw new Error('shadow boom');
+    }) as unknown as Fetcher['fetch'], 'owned', 'shadow');
+    const batchBody = JSON.stringify({ emails: [{ from: 'a@example.com', to: 'b@example.com', subject: 'hi', text: 'hello' }] });
+    const shadowErrRes = await originOrLocal(fwd('/v1/emails/batch', { method: 'POST', body: batchBody, headers: jsonHeaders(batchBody) }, shadowFailEnv)!, shadowFailEnv, performance.now(), async () => {
+      return Response.json({ error: { code: 'CONTENT_REJECTED_SPAM', message: 'nope' } }, { status: 422 });
+    }, { waitUntil: p => { pending.push(p); } });
+    assert.equal(shadowErrRes.status, 422);
+    assert.equal(((await shadowErrRes.json()) as { error: { code: string } }).error.code, 'CONTENT_REJECTED_SPAM');
+    await Promise.all(pending);
+    assert.equal(shadowFailCalls, 1, 'shadow copy must never retry');
+    assert.equal(shadowSeen[0]!.headers.get('x-nightmail-ts-status'), '422');
+    assert.equal(shadowSeen[0]!.headers.get('x-nightmail-ts-code'), 'CONTENT_REJECTED_SPAM');
+    // Live origin call still runs immediately (shadow failure did not trip the circuit).
+    let liveAfterShadow = 0;
+    const liveProbeEnv = makeEnv((async () => { liveAfterShadow++; return Response.json({ ok: true }, { headers: { 'x-request-id': reqId } }); }) as unknown as Fetcher['fetch'], 'owned', 'on');
+    await originOrLocal(fwd('/v1/campaigns', { method: 'GET' }, liveProbeEnv)!, liveProbeEnv, performance.now(), async () => new Response());
+    assert.equal(liveAfterShadow, 1);
+
+    // Without waitUntil, shadow skips origin and runs local() directly.
+    const noWaitReq = makeReq('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) });
+    const noWaitFwd = originRequest(shadowEnv, noWaitReq, new URL(noWaitReq.url), clientHeaders(noWaitReq, '203.0.113.20'))!;
+    shadowSeen.length = 0;
+    await originOrLocal(noWaitFwd, shadowEnv, performance.now(), async buf => {
+      assert.equal(buf, undefined);
+      assert.equal(noWaitReq.bodyUsed, false);
+      return Response.json(localPayload, { status: 202 });
+    });
+    assert.equal(shadowSeen.length, 0);
+
+    // 5e. Preview-image GET responses: 204 unowned fallback, 303 redirect + JSON, 200 image/png + headers, 429 Retry-After, and bad 303 rejection.
+    const previewUnownedEnv = makeEnv((async () => new Response(null, { status: 204, headers: { 'x-nightmail-origin-unowned': '1' } })) as unknown as Fetcher['fetch'], 'owned');
+    let previewLocalCalls = 0;
+    const prevFallback = await originOrLocal(fwd('/v1/campaigns/cmp_1/preview-image', {}, previewUnownedEnv)!, previewUnownedEnv, performance.now(), async () => {
+      previewLocalCalls++;
+      return Response.json({ fallback: true }, { status: 200 });
+    });
+    assert.equal(prevFallback.status, 200);
+    assert.equal(previewLocalCalls, 1);
+
+    const previewUrl = `${site}/v1/preview-images/abc.def`;
+    const preview303Env = makeEnv((async () => Response.json({ url: previewUrl, expiresAt: '2026-12-19T17:00:00.000Z', mimeType: 'image/png' }, {
+      status: 303, headers: { 'x-request-id': reqId, location: previewUrl, 'cache-control': 'no-store' },
+    })) as unknown as Fetcher['fetch'], 'owned');
+    const prev303 = workerResponse(await originOrLocal(fwd('/v1/templates/tpl_1/preview-image?published=true', {}, preview303Env)!, preview303Env, performance.now(), async () => new Response()), 1, 2, true);
+    assert.equal(prev303.status, 303);
+    assert.equal(prev303.headers.get('location'), previewUrl);
+    assert.equal(((await prev303.json()) as { url: string }).url, previewUrl);
+
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const previewPngEnv = makeEnv((async () => new Response(pngBytes, {
+      status: 200,
+      headers: { 'x-request-id': reqId, 'content-type': 'image/png', etag: '"p1"', 'cache-control': 'private, max-age=60' },
+    })) as unknown as Fetcher['fetch'], 'owned');
+    const prevPng = workerResponse(await originOrLocal(fwd('/v1/campaigns/cmp_1/preview-image', {}, previewPngEnv)!, previewPngEnv, performance.now(), async () => new Response()), 1, 2, true);
+    assert.equal(prevPng.status, 200);
+    assert.equal(prevPng.headers.get('content-type'), 'image/png');
+    assert.equal(prevPng.headers.get('etag'), '"p1"');
+    assert.equal(prevPng.headers.get('cache-control'), 'private, max-age=60');
+    assert.deepEqual(new Uint8Array(await prevPng.arrayBuffer()), pngBytes);
+
+    const preview429Env = makeEnv((async () => Response.json({ error: { code: 'PREVIEW_BUSY', message: 'busy' } }, {
+      status: 429, headers: { 'x-request-id': reqId, 'retry-after': '5' },
+    })) as unknown as Fetcher['fetch'], 'owned');
+    const prev429 = await originOrLocal(fwd('/v1/campaigns/cmp_1/preview-image', {}, preview429Env)!, preview429Env, performance.now(), async () => new Response());
+    assert.equal(prev429.status, 429);
+    assert.equal(prev429.headers.get('retry-after'), '5');
+
+    const bad303Env = makeEnv((async () => Response.json({ url: previewUrl }, { status: 303, headers: { 'x-request-id': reqId } })) as unknown as Fetcher['fetch'], 'owned');
+    const bad303 = await originOrLocal(fwd('/v1/campaigns/cmp_1/preview-image', {}, bad303Env)!, bad303Env, performance.now(), async () => new Response());
+    assert.equal(bad303.status, 503);
+    assert.equal(((await bad303.json()) as { error: { code: string } }).error.code, 'ORIGIN_UNAVAILABLE');
+
+    now += 11_000;
+    const noReqId303Env = makeEnv((async () => new Response(null, { status: 303, headers: { location: previewUrl } })) as unknown as Fetcher['fetch'], 'owned');
+    const noReqId303 = await originOrLocal(fwd('/v1/campaigns/cmp_1/preview-image', {}, noReqId303Env)!, noReqId303Env, performance.now(), async () => new Response());
+    assert.equal(noReqId303.status, 503);
+    assert.equal(((await noReqId303.json()) as { error: { code: string } }).error.code, 'ORIGIN_UNAVAILABLE');
+
+    now += 11_000;
+    const html303Env = makeEnv((async () => new Response('<html>redirect</html>', { status: 303, headers: { 'x-request-id': reqId, location: previewUrl, 'content-type': 'text/html' } })) as unknown as Fetcher['fetch'], 'owned');
+    const html303 = await originOrLocal(fwd('/v1/campaigns/cmp_1/preview-image', {}, html303Env)!, html303Env, performance.now(), async () => new Response());
+    assert.equal(html303.status, 503);
+    assert.equal(((await html303.json()) as { error: { code: string } }).error.code, 'ORIGIN_UNAVAILABLE');
+  } finally {
+    setOriginSampleRateOverride(site, undefined);
+    Date.now = realNow;
+  }
+});
 test('Cloudflare static files: build files and fonts get a lifetime, and a missing one is the Worker\'s 404',async()=>{
   // _headers applies only to files Workers Assets has: with not_found_handling none and these paths not run Worker-first,
   // a miss reaches the Worker, which answers 404 no-store (the cold isolates below), so a directory-wide lifetime keeps no shell.

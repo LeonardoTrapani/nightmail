@@ -619,8 +619,21 @@ export default {
             bot: cf?.botManagement?.verifiedBot === true || (cf?.botManagement?.score ?? 100) === 1,
           } } : runtime), 1, ctx);
       };
+      const waitUntil = typeof ctx?.waitUntil === 'function' ? (promise: Promise<unknown>) => ctx.waitUntil(promise) : undefined;
       let response = staticDoc ? await local() : await admission.guardPublicRequest(pathname, headers, peer,
-        () => origin ? originOrLocal(origin, env, runtimeStarted, local) : local());
+        () => origin ? originOrLocal(origin, env, runtimeStarted, local, {
+          waitUntil,
+          onWake: wake => afterwards(env, ctx, async runtime => {
+            for (const target of wake.dispatch) {
+              try { await runtime.dispatch?.(target.region, target.accountId, target.count, 'shared', target.priority); }
+              catch { logging.log('warn', { requestId: wake.requestId, code: 'DISPATCH_WAKE_FAILED', message: 'Queued mail is durable; the dispatcher polls and the scheduler pings it.' }); }
+            }
+            if (wake.jobs > 0) {
+              try { await runtime.wake?.(wake.jobs); }
+              catch { logging.log('warn', { requestId: wake.requestId, code: 'QUEUE_WAKE_FAILED', message: 'The job is durable in Postgres; scheduler will recover it.' }); }
+            }
+          }),
+        }) : local());
       if (pathname === '/llms.txt' && request.method === 'GET' && response.ok && assets) response = await withSitePages(response, assets, url);
       const runtimeMs = performance.now() - runtimeStarted;
       // What this isolate counted (app.ts logRequest), written after the response, at most every 20 seconds. Without a

@@ -3,8 +3,44 @@ import { digest, id, secureResponse } from '../core/admission.js';
 import { log } from '../log.js';
 import { apiKeyBearer, clientIpHeader, clientNetworkHeader, legacyClientIpHeaders, requestHeaderNames, setting } from '../brand.js';
 
+const dispatchWakeHeader = 'x-nightmail-dispatch-wake';
+const jobWakeHeader = 'x-nightmail-job-wake';
+const shadowSendHeader = 'x-nightmail-shadow-send';
+const tsDigestPrefix = 'x-nightmail-ts-';
+// Private hop headers shared with gateway/api/src/origin.rs (stripped on inbound requests and outbound responses).
+const privateOriginHeaders = [
+  'x-nightmail-origin-token',
+  'x-nightmail-front-token',
+  'x-nightmail-not-forwarded',
+  'x-nightmail-origin-unowned',
+  'x-nightmail-origin-live',
+  'x-nightmail-key-hash',
+  shadowSendHeader,
+  `${tsDigestPrefix}status`,
+  `${tsDigestPrefix}code`,
+  `${tsDigestPrefix}screen`,
+  `${tsDigestPrefix}hash`,
+  dispatchWakeHeader,
+  jobWakeHeader,
+] as const;
+
+function stripPrivateHeaders(headers: Headers) {
+  for (const name of privateOriginHeaders) headers.delete(name);
+  const tsHeaders: string[] = [];
+  for (const name of headers.keys()) if (name.startsWith(tsDigestPrefix)) tsHeaders.push(name);
+  for (const name of tsHeaders) headers.delete(name);
+}
+
+function hasOriginHeader(headers: Headers): boolean {
+  if (headers.has(clientIpHeader) || headers.has(clientNetworkHeader)) return true;
+  for (const name of privateOriginHeaders) if (headers.has(name)) return true;
+  for (const name of headers.keys()) if (name.startsWith(tsDigestPrefix)) return true;
+  return false;
+}
+
 export function clientHeaders(request: Request, address: string) {
   const headers = new Headers(request.headers);
+  stripPrivateHeaders(headers);
   for (const name of legacyClientIpHeaders) headers.delete(name);
   headers.set(clientIpHeader, address);
   // The network Cloudflare resolved the client to, never a value the request carried.
@@ -18,20 +54,23 @@ export function clientHeaders(request: Request, address: string) {
 }
 
 function stripOriginHeaders(responseHeaders: Headers) {
-  responseHeaders.delete('x-nightmail-origin-token');
-  responseHeaders.delete('x-nightmail-front-token');
-  responseHeaders.delete('x-nightmail-not-forwarded');
-  responseHeaders.delete('x-nightmail-origin-unowned');
-  responseHeaders.delete('x-nightmail-origin-live');
-  responseHeaders.delete('x-nightmail-key-hash');
+  stripPrivateHeaders(responseHeaders);
   responseHeaders.delete(clientIpHeader);
   responseHeaders.delete(clientNetworkHeader);
 }
 
-export function workerResponse(response: Response, admissionMs: number, runtimeMs: number, routed: boolean, feedbackIngress = false) {
+function withoutOriginHeaders(response: Response): Response {
+  if (!hasOriginHeader(response.headers)) return response;
+  const headers = new Headers(response.headers);
+  stripOriginHeaders(headers);
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+export function workerResponse(response: Response, admissionMs: number, runtimeMs: number, _routed: boolean, feedbackIngress = false) {
   const result = secureResponse(response);
   const { headers, status } = result;
-  if (routed) stripOriginHeaders(headers);
+  // Strip unconditionally so wake, shadow, digest, and origin-hop headers can never leak publicly.
+  stripOriginHeaders(headers);
   if (headers.get('server-timing')) headers.append('server-timing', `admission;dur=${admissionMs.toFixed(1)}, runtime;dur=${runtimeMs.toFixed(1)}`);
   if (runtimeLine(headers, status, feedbackIngress)) log('info', {
     requestId: headers.get('x-request-id'), operation: 'worker-runtime', status,
@@ -42,26 +81,89 @@ export function workerResponse(response: Response, admissionMs: number, runtimeM
 
 type OriginService = Pick<Fetcher, 'fetch'>;
 type OriginMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+type OriginSendsMode = 'off' | 'shadow' | 'on';
+export type OriginDispatchWake = {
+  accountId: string;
+  region: string;
+  count: number;
+  priority: boolean;
+};
+export type OriginWake = {
+  requestId: string | null;
+  dispatch: OriginDispatchWake[];
+  jobs: number;
+};
+export type OriginHooks = {
+  onWake?: (wake: OriginWake) => void | Promise<void>;
+  waitUntil?: (promise: Promise<unknown>) => void;
+};
 type OriginForward = {
   service: OriginService;
   target: string;
   method: OriginMethod;
   headers: Headers;
-  // Present only on no-upstream hops (reads mode); fetchOrigin hashes it into x-nightmail-key-hash.
+  // Present only on no-upstream hops (reads and owned modes); fetchOrigin hashes it into x-nightmail-key-hash.
   bearerKey?: string;
   expectedLength: number;
   source: Request;
+  timeoutMs: number;
+  shadow?: boolean;
+  previewImage?: boolean;
 };
 
 const defaultSampleRate = 0.01;
 const maxPathLength = 512;
 const maxSearchLength = 2048;
 const maxBodyBytes = 65_536; // Matches gateway/api/src/writes/mod.rs MAX_BODY.
+const maxShadowResponseBytes = 131_072;
 // Matches api/src/core/idempotency.ts validIdempotencyKey and gateway/api/src/writes/mod.rs (1-200 visible ASCII).
 const validIdempotencyKey = /^[\x21-\x7e]{1,200}$/;
 const maxUserAgentLength = 512;
 const readTimeoutMs = 5_000;
+const previewTimeoutMs = 20_000; // Above Rust's 10s CDP RENDER_TIMEOUT plus inline-image S3 I/O.
 const writeTimeoutMs = 8_000; // Above Rust's 5s WRITE_LOCK_TIMEOUT so lock failures return JSON.
+const sendTimeoutMs = 20_000; // Above Rust's 15s STATEMENT_DEADLINE (14s statement_timeout) so send refusals return JSON.
+const wakeSegment = /^[a-z0-9-]{1,40}$/; // Matches gateway/api/src/sends/hosted_direct.rs wake().
+const positiveInt = /^[1-9]\d{0,9}$/;
+const plainErrorCode = /^[A-Z0-9_]{1,64}$/; // Matches gateway/api/src/sends/hosted_direct.rs plain_code().
+const maxDispatchWakes = 64;
+const maxJobWake = 10_000;
+
+// NIGHTMAIL_ORIGIN_SENDS=off|shadow|on (default off; invalid values fail closed to off).
+// shadow and on must only target origin slots running R8a+ binaries. shadow is also limited to
+// NIGHTMAIL_ORIGIN_MODE=owned (no Node upstream) so a pre-R8a active reverse-proxy slot cannot
+// forward a tagged shadow copy to Node as a second live send.
+function originSendsMode(env: object): OriginSendsMode {
+  const raw = setting(env, 'ORIGIN_SENDS');
+  return raw === 'shadow' || raw === 'on' ? raw : 'off';
+}
+
+function parseDispatchWake(raw: string | null): OriginDispatchWake[] {
+  if (!raw) return [];
+  const merged = new Map<string, OriginDispatchWake>();
+  for (const part of raw.split(',', maxDispatchWakes)) {
+    const fields = part.trim().split(':');
+    if (fields.length !== 4) continue;
+    const [accountId, region, rawCount, rawPriority] = fields as [string, string, string, string];
+    if (!wakeSegment.test(accountId) || !wakeSegment.test(region) || !positiveInt.test(rawCount) || (rawPriority !== '0' && rawPriority !== '1')) continue;
+    const count = Number(rawCount);
+    const priority = rawPriority === '1';
+    const key = `${accountId}:${region}`;
+    const existing = merged.get(key);
+    if (existing) {
+      existing.count += count;
+      existing.priority = existing.priority || priority;
+    } else {
+      merged.set(key, { accountId, region, count, priority });
+    }
+  }
+  return [...merged.values()];
+}
+
+function parseJobWake(raw: string | null): number {
+  const trimmed = raw?.trim() ?? '';
+  return positiveInt.test(trimmed) ? Math.min(Number(trimmed), maxJobWake) : 0;
+}
 
 let sampleRateOverride: { origin: string; rate: number; expiresAt: number } | undefined;
 /** Updates the isolate-local cached `origin.read_sample_rate` override populated by loadRuntimeOverrides. */
@@ -203,10 +305,15 @@ function slotRead(pathname: string, search: string) {
 }
 
 const allowedMethods = new Set<string>(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
-const excludedPostPaths = new Set(['/v1/emails', '/v1/emails/send', '/v1/emails/batch', '/v1/attachments', '/v1/attachments/upload']);
+const directSendPaths = new Set(['/v1/emails/send', '/v1/emails/batch']);
+// Matches the 6 R8b extended hosted-send POST routes in gateway/api/src/sends/mod.rs.
+const extendedSendPattern = /^\/v1\/(?:campaigns\/[^/]+\/(?:send|schedule|test)|endpoints\/[^/]+\/verification|inbound\/threads(?:\/[^/]+\/reply)?)$/;
+const previewImagePattern = /^\/v1\/(?:templates|campaigns)\/[^/]+\/preview-image$/;
+const excludedPostPaths = new Set(['/v1/emails', '/v1/attachments', '/v1/attachments/upload']);
 // WebSocket, attachment download, redirect (303/307), and binary endpoints. With redirect:'manual' and the
 // JSON-or-204 check in fetchOrigin, forwarding a 3xx or non-JSON 2xx would return 503 and trip the circuit.
-const excludedPattern = /^\/v1\/(?:campaigns\/[^/]+\/room|attachments\/[^/]+\/content|inbound\/messages\/[^/]+\/(?:raw|attachments\/[^/]+|parts\/[^/]+)|(?:templates|campaigns)\/[^/]+\/preview-image|domains\/[^/]+\/dns-setup\/return\/[^/]+|objects\/[^/]+|ui-notes\/screenshots\/[^/]+)$/;
+// GET /v1/{campaigns,templates}/{id}/preview-image is allowed in owned mode and validated in fetchOrigin.
+const excludedPattern = /^\/v1\/(?:campaigns\/[^/]+\/room|attachments\/[^/]+\/content|inbound\/messages\/[^/]+\/(?:raw|attachments\/[^/]+|parts\/[^/]+)|domains\/[^/]+\/dns-setup\/return\/[^/]+|objects\/[^/]+|ui-notes\/screenshots\/[^/]+)$/;
 const unsafePath = /\.\.|%2[ef]|%5c|%00|[\\\0]/i;
 // A conditional request may expect a 304/412 the origin never sends.
 const conditional = ['if-none-match', 'if-modified-since', 'if-match', 'if-unmodified-since', 'if-range'];
@@ -221,12 +328,18 @@ function rawPathname(rawUrl: string): string {
   return end < 0 ? rest : rest.slice(0, end);
 }
 
-// Paths kept directly on the Worker in owned and active modes: hosted sends while NIGHTMAIL_RS_SENDS is
-// off, streaming/long-poll, WebSocket, SNS ingress, attachment endpoints, and 3xx/non-JSON responses. Other
-// /v1/ requests go to Rust, which answers owned ones natively and emits 204 x-nightmail-origin-unowned: 1
-// in owned/reads modes (no upstream) or proxies unowned ones to Node in active (reverse-proxy) mode.
-function excludedPath(method: OriginMethod, path: string): boolean {
-  if (method === 'POST' && excludedPostPaths.has(path)) return true;
+// Paths kept directly on the Worker in owned and active modes: hosted sends unless enabled by
+// NIGHTMAIL_ORIGIN_SENDS (R8a direct/batch support shadow in owned mode or on; R8b extended routes require on),
+// streaming/long-poll, WebSocket, SNS ingress, attachment endpoints, and 3xx/non-JSON responses (except
+// GET preview-image in owned mode). Other /v1/ requests go to Rust, which answers owned ones natively and emits
+// 204 x-nightmail-origin-unowned: 1 in owned/reads modes (no upstream) or proxies to Node in active mode.
+function excludedPath(method: OriginMethod, path: string, mode: 'owned' | 'active', sends: OriginSendsMode): boolean {
+  if (method === 'POST') {
+    if (excludedPostPaths.has(path)) return true;
+    if (directSendPaths.has(path)) return sends === 'off' || (sends === 'shadow' && mode !== 'owned');
+    if (extendedSendPattern.test(path)) return sends !== 'on';
+  }
+  if (previewImagePattern.test(path)) return method !== 'GET' || mode !== 'owned';
   return path === '/v1/inbound/events' || path.startsWith('/v1/events/') || excludedPattern.test(path);
 }
 
@@ -251,7 +364,14 @@ export function originRequest(env: object, request: Request, url: URL, headers: 
   const path = url.pathname;
   if (!path.startsWith('/v1/') || path.length > maxPathLength || url.search.length > maxSearchLength ||
       rawPathname(request.url) !== path || unsafePath.test(path)) return;
-  if (broad ? excludedPath(method, path) : !slotRead(path, url.search)) return;
+  const sends = broad ? originSendsMode(env) : 'off';
+  if (broad ? excludedPath(method, path, mode, sends) : !slotRead(path, url.search)) return;
+  const isDirectSend = method === 'POST' && directSendPaths.has(path);
+  const isSend = isDirectSend || (method === 'POST' && extendedSendPattern.test(path));
+  const shadow = isDirectSend && sends === 'shadow';
+  const previewImage = mode === 'owned' && method === 'GET' && previewImagePattern.test(path);
+  // Rust's send_head and send_extended_head require no query string and a non-empty JSON body.
+  if (isSend && url.search) return;
 
   let expectedLength = 0;
   let contentType: string | undefined;
@@ -262,7 +382,7 @@ export function originRequest(env: object, request: Request, url: URL, headers: 
     if (headers.has('transfer-encoding') || headers.has('expect') || headers.has('content-encoding')) return;
     const rawLen = headers.get('content-length');
     if (rawLen === null || rawLen === '0') {
-      if (request.body) return;
+      if (request.body || isSend) return;
     } else {
       if (!/^[1-9]\d*$/.test(rawLen)) return;
       const parsed = Number(rawLen);
@@ -301,20 +421,18 @@ export function originRequest(env: object, request: Request, url: URL, headers: 
     log('warn', { code: 'ORIGIN_READ_FALLBACK', method, reason: 'missing_client_ip' });
     return;
   }
-  // Keep caller-supplied routing headers (including any spoofed x-nightmail-key-hash) out of the private
-  // hop; unrelated client metadata can also exceed the gate's HTTP/1 header limit. In active (reverse-proxy)
-  // mode, the gateway strips x-nightmail-key-hash and forwards unowned requests to Node, so keep sending
-  // Authorization: Bearer. In reads and owned modes (no upstream, !has_upstream()), omit Authorization and let
-  // fetchOrigin send only x-nightmail-key-hash after the circuit check.
-  // Deploy order: the origin gateway must run commit 2d067a38c (PR #1401) before this Worker change deploys;
-  // older gateways ignore x-nightmail-key-hash and require Authorization. Because 2d067a38c continues
-  // accepting Authorization during the transition, deploying the gateway first makes cutover zero-downtime.
+  // Keep caller-supplied routing headers (including any spoofed x-nightmail-key-hash, shadow, ts-digest, or
+  // wake headers) out of the private hop; unrelated client metadata can also exceed the gate's HTTP/1 header
+  // limit. In active (reverse-proxy) mode, the gateway strips x-nightmail-key-hash and forwards unowned
+  // requests to Node, so keep sending Authorization: Bearer. In reads and owned modes (no upstream,
+  // !has_upstream()), omit Authorization and let fetchOrigin/sendShadow send only x-nightmail-key-hash.
   const outgoing = reverseProxy ? new Headers({ authorization: bearer[0] }) : new Headers();
   const network = headers.get(clientNetworkHeader);
   if (network) outgoing.set(clientNetworkHeader, network);
   outgoing.set(clientIpHeader, ip);
   outgoing.set('x-nightmail-origin-token', token);
   outgoing.set('x-nightmail-origin-live', 'ENABLE_LIVE_SES' in env && env.ENABLE_LIVE_SES === 'true' ? 'true' : 'false');
+  if (shadow) outgoing.set(shadowSendHeader, '1');
   if (idempotencyKey) outgoing.set('idempotency-key', idempotencyKey);
   const userAgent = headers.get('user-agent');
   if (userAgent && userAgent.length <= maxUserAgentLength) outgoing.set('user-agent', userAgent);
@@ -322,9 +440,12 @@ export function originRequest(env: object, request: Request, url: URL, headers: 
     outgoing.set('content-type', contentType);
     outgoing.set('content-length', String(expectedLength));
   }
+  const timeoutMs = isSend ? sendTimeoutMs : previewImage ? previewTimeoutMs : method === 'GET' ? readTimeoutMs : writeTimeoutMs;
   return {
-    service, target: target + path + url.search, method, headers: outgoing, expectedLength, source: request,
+    service, target: target + path + url.search, method, headers: outgoing, expectedLength, source: request, timeoutMs,
     ...(reverseProxy ? {} : { bearerKey: bearer[1] }),
+    ...(shadow ? { shadow: true } : {}),
+    ...(previewImage ? { previewImage: true } : {}),
   };
 }
 
@@ -378,7 +499,7 @@ async function fetchOrigin(origin: OriginForward, env: object): Promise<OriginOu
     outgoingHeaders.delete('authorization');
     outgoingHeaders.set('x-nightmail-key-hash', await digest(origin.bearerKey));
   }
-  const signal = AbortSignal.any([origin.source.signal, AbortSignal.timeout(origin.method === 'GET' ? readTimeoutMs : writeTimeoutMs)]);
+  const signal = AbortSignal.any([origin.source.signal, AbortSignal.timeout(origin.timeoutMs)]);
   // Copy the buffered ArrayBuffer for the subrequest so detachment in workerd cannot corrupt local fallback.
   const outgoing = new Request(origin.target, {
     method: origin.method, headers: outgoingHeaders, redirect: 'manual', signal, cache: 'no-store',
@@ -392,7 +513,7 @@ async function fetchOrigin(origin: OriginForward, env: object): Promise<OriginOu
     if (!origin.source.signal.aborted) await trip();
     throw error;
   }
-  // A private handoff (emitted by proxy.rs in reads mode for eligible GETs with unowned keys) is the
+  // A private handoff (emitted by proxy.rs in reads/owned modes for unowned requests) is the
   // only empty response that authorizes an immediate local call without tripping the circuit.
   // In active (reverse-proxy) mode, the gateway proxies unowned requests to Node instead.
   const { status, headers } = response;
@@ -403,11 +524,20 @@ async function fetchOrigin(origin: OriginForward, env: object): Promise<OriginOu
   }
 
   // Every routed API response carries a Nightmail request ID, even on refusal, and JSON unless 204.
-  // A tunnel error page, redirect, or empty acknowledgement is not an API result. Keep the body streaming.
+  // Preview-image GETs in owned mode also allow 302/303/307 redirects with Location (R7 emits 303 + JSON
+  // PreviewImageLink) and 200 image/png streams. A tunnel error page or unauthenticated redirect is rejected.
   const validStatus = (status >= 200 && status < 300) || status >= 400;
   const hasReqId = /^req_[0-9a-f]{32}$/.test(requestId ?? '');
-  const isJson = Boolean(response.body) && /^application\/json(?:\s*;|$)/i.test(headers.get('content-type') ?? '');
-  if (validStatus && hasReqId && (status === 204 || isJson)) return { kind: 'response', response };
+  const contentType = headers.get('content-type') ?? '';
+  const isJson = Boolean(response.body) && /^application\/json(?:\s*;|$)/i.test(contentType);
+  const isPreviewPng = origin.previewImage === true && status === 200 && Boolean(response.body) && /^image\/png(?:\s*;|$)/i.test(contentType);
+  const isPreviewRedirect = origin.previewImage === true
+    && (status === 302 || status === 303 || status === 307)
+    && Boolean(headers.get('location')?.trim())
+    && (!response.body || isJson);
+  if (hasReqId && ((validStatus && (status === 204 || isJson)) || isPreviewPng || isPreviewRedirect)) {
+    return { kind: 'response', response };
+  }
 
   // Only the gate can prove that the request never reached the backend. Every other failure
   // may already have charged or executed the request, so never replay this request.
@@ -417,7 +547,84 @@ async function fetchOrigin(origin: OriginForward, env: object): Promise<OriginOu
   throw new Error('Unexpected origin response');
 }
 
-export async function originOrLocal(origin: OriginForward, env: object, runtimeStarted: number, local: (body?: ArrayBuffer) => Promise<Response>) {
+function cancelUnusedBody(response: Response | undefined) {
+  if (response?.body && !response.bodyUsed && !response.body.locked) void response.body.cancel().catch(() => {});
+}
+
+// Reads the optional TypeScript outcome digest for gateway/api/src/origin.rs parse_shadow_digest.
+// x-nightmail-ts-hash is omitted here because Rust compares it against the Zod-normalized canonical
+// request hash (gateway/api/src/send.rs), not a digest of raw request bytes.
+async function readShadowDigest(status: number, pathname: string, response: Response): Promise<{ code?: string; screen?: string }> {
+  const rawLen = response.headers.get('content-length');
+  if (rawLen !== null && (!/^\d+$/.test(rawLen) || Number(rawLen) > maxShadowResponseBytes)) return {};
+  let parsed: unknown;
+  try { parsed = await response.json(); } catch { return {}; }
+  if (!parsed || typeof parsed !== 'object') return {};
+  if (status >= 400) {
+    const code = (parsed as { error?: { code?: unknown } }).error?.code;
+    return typeof code === 'string' && plainErrorCode.test(code) ? { code } : {};
+  }
+  if (status === 202 && pathname === '/v1/emails/send') {
+    const screen = (parsed as { screen?: { status?: unknown } }).screen?.status;
+    return screen === 'passed' || screen === 'skipped' || screen === 'held' ? { screen } : {};
+  }
+  return {};
+}
+
+async function sendShadow(origin: OriginForward, env: object, body: ArrayBuffer, status: number, responseCopy?: Response) {
+  try {
+    if (origin.bearerKey === undefined) return;
+    const targetUrl = new URL(origin.target);
+    if (!await readCircuit(targetUrl.origin, env)) return;
+    const outgoingHeaders = new Headers(origin.headers);
+    outgoingHeaders.delete('authorization');
+    outgoingHeaders.set(shadowSendHeader, '1');
+    outgoingHeaders.set('x-nightmail-key-hash', await digest(origin.bearerKey));
+    if (status >= 100 && status <= 599) outgoingHeaders.set(`${tsDigestPrefix}status`, String(status));
+    if (responseCopy) {
+      const { code, screen } = await readShadowDigest(status, targetUrl.pathname, responseCopy);
+      if (code) outgoingHeaders.set(`${tsDigestPrefix}code`, code);
+      if (screen) outgoingHeaders.set(`${tsDigestPrefix}screen`, screen);
+    }
+    const signal = AbortSignal.timeout(origin.timeoutMs);
+    const outgoing = new Request(origin.target, {
+      method: 'POST', headers: outgoingHeaders, body, redirect: 'manual', signal, cache: 'no-store',
+    });
+    const res = await origin.service.fetch(outgoing, { signal });
+    await res.body?.cancel().catch(() => {});
+  } catch {
+    // Shadow verification is strictly fire-and-forget: never retry, throw, or trip the live circuit.
+  } finally {
+    cancelUnusedBody(responseCopy);
+  }
+}
+
+export async function originOrLocal(
+  origin: OriginForward,
+  env: object,
+  runtimeStarted: number,
+  local: (body?: ArrayBuffer) => Promise<Response>,
+  hooks?: OriginHooks,
+) {
+  if (origin.shadow) {
+    if (!hooks?.waitUntil || origin.expectedLength <= 0) return local();
+    const targetUrl = new URL(origin.target);
+    if (unavailable?.origin === targetUrl.origin && Date.now() < unavailable.until) return local();
+    const body = await origin.source.arrayBuffer();
+    if (body.byteLength !== origin.expectedLength) return local(body);
+    const shadowBody = body.slice(0);
+    const response = await local(body);
+    const isJson = Boolean(response.body) && /^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '');
+    const wantDigestBody = isJson && (response.status >= 400 || (response.status === 202 && targetUrl.pathname === '/v1/emails/send'));
+    let responseCopy: Response | undefined;
+    try {
+      responseCopy = wantDigestBody ? response.clone() : undefined;
+      hooks.waitUntil(sendShadow(origin, env, shadowBody, response.status, responseCopy));
+    } catch {
+      cancelUnusedBody(responseCopy);
+    }
+    return response;
+  }
   const duration = () => Math.round(performance.now() - runtimeStarted);
   let outcome: OriginOutcome;
   try { outcome = await fetchOrigin(origin, env); }
@@ -440,8 +647,18 @@ export async function originOrLocal(origin: OriginForward, env: object, runtimeS
     log('warn', { code: 'ORIGIN_READ_FALLBACK', method: origin.method, durationMs: duration() });
     return local(outcome.body);
   }
-  const answer = outcome.response;
-  log(answer.ok ? 'info' : 'warn', { code: 'ORIGIN_RESPONSE', requestId: answer.headers.get('x-request-id'),
+  const raw = outcome.response;
+  const requestId = raw.headers.get('x-request-id');
+  if (raw.status === 202 && hooks?.onWake) {
+    const dispatch = parseDispatchWake(raw.headers.get(dispatchWakeHeader));
+    const jobs = parseJobWake(raw.headers.get(jobWakeHeader));
+    if (dispatch.length > 0 || jobs > 0) {
+      try { void Promise.resolve(hooks.onWake({ requestId, dispatch, jobs })).catch(() => {}); }
+      catch { /* Wake is best-effort; queued work is durable and recovered by cron. */ }
+    }
+  }
+  const answer = withoutOriginHeaders(raw);
+  log(answer.status < 400 ? 'info' : 'warn', { code: 'ORIGIN_RESPONSE', requestId,
     status: answer.status, method: origin.method, durationMs: duration() });
   return answer;
 }
