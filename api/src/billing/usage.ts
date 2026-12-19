@@ -1,7 +1,7 @@
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql } from 'drizzle-orm';
 import { actor, actorMailAccess } from '../core/access.js';
-import { ApiError, errors, requiredOf, restrictedArea, unrestrictedRequired, notFound } from '../core/errors.js';
+import { errors, requiredOf, restrictedArea, unrestrictedRequired, notFound } from '../core/errors.js';
 import { isSimulatedSes } from '../core/ses.js';
 import { response, security } from '../core/http.js';
 import type { App } from '../core/types.js';

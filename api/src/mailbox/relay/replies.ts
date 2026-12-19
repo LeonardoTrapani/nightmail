@@ -57,11 +57,6 @@ const AMAZON_ID = /^([^@]+)@(?:[a-z0-9-]+\.)?amazonses\.com$/i;
 export async function relayWorkspace(db: DbExecutor, w: string) {
   return !!(await db.execute<{ on: boolean }>(sql`SELECT relay_replies_enabled AS on FROM workspaces WHERE id=${w}`)).rows[0]?.on;
 }
-/** Whether this forward's copies go out in the reply-through form now: the workspace's switch and the forward's own. */
-export async function relayForward(db: DbExecutor, w: string, endpointId: string) {
-  return !!(await db.execute<{ on: boolean }>(sql`SELECT ws.relay_replies_enabled AND h.relay_replies_enabled AND h.relay_replies_status='on' AS on FROM mailbox_webhooks h JOIN workspaces ws ON ws.id=h.workspace_id
-    WHERE h.workspace_id=${w} AND h.id=${endpointId}`)).rows[0]?.on;
-}
 /** The hosts this workspace receives mail at now (a released domain's row stays, disabled): its own addresses are never relay recipients. */
 async function ownHosts(db: DbExecutor, w: string) {
   return new Set((await db.execute<{ host: string }>(sql`SELECT lower(coalesce(receiving_host,name)) AS host FROM mailbox_domains WHERE workspace_id=${w} AND status='active'`)).rows.map(r => r.host));
@@ -474,4 +469,3 @@ export async function inboxAncestors(db: DbExecutor, w: string, recipient: strin
   return ids.flatMap(id => rows.filter(r => r.original === id).flatMap(r => r.ids));
 }
 export { TESTS_PER_HOUR, charge as relayCharge };
-export type { Copy as ForwardCopy };

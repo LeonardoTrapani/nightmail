@@ -5,7 +5,7 @@ import { usd } from './rates.js';
 // number except through Number() for display. API JSON carries it as an integer string; API inputs are whole cents;
 // Stripe amounts are cents.
 export type MicroCents = bigint & { readonly __brand: 'MicroCents' };
-export const UC_PER_CENT = 1_000_000n, UC_PER_USD = 100_000_000n;
+export const UC_PER_CENT = 1_000_000n;
 export { RATES } from './rates.js';
 
 /** Parses an integer µ¢ value (bigint or integer string). Throws on anything else. */

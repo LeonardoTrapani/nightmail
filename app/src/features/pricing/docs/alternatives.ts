@@ -1,6 +1,6 @@
 // (With extensions: the build's config imports this file, through pages.ts.)
 import { productName, publicOrigin } from '../../../../../api/src/brand.ts'
-import { checkedOn, dayOf, fitWords, formatCount, money, nightmail, quote, shownSources, type Comparison, type Source } from '../prices.ts'
+import { checkedOn, fitWords, formatCount, money, nightmail, quote, shownSources, type Comparison, type Source } from '../prices.ts'
 import { billAt, groupOf, ORDERED, perSize } from '../page/comparison.ts'
 import { briefFactsSection, rowLines } from '../page/facts.ts'
 import { comparisonQuestions } from '../questions.ts'

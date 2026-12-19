@@ -18,7 +18,7 @@ import type { JobBatchItem, JobBatchOutcome, JobContext, JobHandler, Runtime } f
 import { JobDeferred, MAX_ATTEMPTS, retryDatabaseFailures, wakeWebhooks } from '../../core/jobs.js';
 import { mailAttachments, mailReceipts, type MailAddress, type MailHeader, type Verdicts } from '../../db/mailbox.js';
 import { mailboxS3, STAGING_PREFIX, refreshMailboxDns } from '../setup.js';
-import { ADDRESS, messageIdListCounted, normalizeMessageId, snippetOf, type Scope } from '../store.js';
+import { ADDRESS, messageIdListCounted, normalizeMessageId, snippetOf } from '../store.js';
 import { INBOUND_ADDRESS_ADDR_LIMIT, INBOUND_ADDRESS_NAME_LIMIT, INBOUND_ADDRESS_STORE_LIMIT } from '../inbound/bounds.js';
 import { dmarcForwardable, MX_STORE_MS, mxIdPattern, mxIdTime, type ReceivedNotification } from './receipts.js';
 import { scheduleMailRecovery, stagingJobs } from './staging.js';

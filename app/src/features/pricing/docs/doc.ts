@@ -1,7 +1,7 @@
 // (With extensions: the build's config imports this file, through pages.ts and readable.ts.)
 import { productName, publicOrigin } from '../../../../../api/src/brand.ts'
 import type { WorkspaceFocus } from '../../../../../api/src/auth/workspace-focus.ts'
-import { answerMarkdown, linesOf, plain, type Block, type PageDoc, type Question, type Section, type Table, type Text } from '../page/shape.ts'
+import { answerMarkdown, linesOf, plain, type Block, type PageDoc, type Question, type Section, type Text } from '../page/shape.ts'
 import { dayOf, sourceNote, type Source } from '../prices.ts'
 import { faqPage } from '../questions.ts'
 import { START } from '../start.ts'

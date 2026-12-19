@@ -33,14 +33,9 @@ function readMode(hosted: boolean, staff: boolean) {
   return { mode, resume: mode === 'live' && param?.startsWith('conv_') ? param : null }
 }
 
-// Whether Help's launcher is on screen, known while the shell first renders (before its page reads it): Overview's Latest
-// emails fits its rows above the room every page keeps for it (features/overview/latest.ts).
-let launcherShown = false
-export const supportLauncherShown = () => launcherShown
-
 export type SupportChat = ReturnType<typeof useSupportChat>
 export function useSupportChat({ hosted, staff }: { hosted: boolean; staff: boolean }) {
-  const [{ mode, resume }] = useState(() => { const read = readMode(hosted, staff); launcherShown = Boolean(read.mode); return read })
+  const [{ mode, resume }] = useState(() => readMode(hosted, staff))
   const [open, setOpen] = useState(Boolean(resume))
   const [used, setUsed] = useState(Boolean(resume))
   const [unread, setUnread] = useState(false)

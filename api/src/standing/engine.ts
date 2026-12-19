@@ -8,7 +8,7 @@ import { enqueue, JobDeferred, retryDatabaseFailures } from '../core/jobs.js';
 import { deliverNotice, evaluationFinished, lastAttempt, logNoticeFailed, noticeRecipients } from '../auth/notices.js';
 import { customerNotice, type NoticeInput } from '../auth/customer-notices.js';
 import { queueTenantStatus, resumeHostedConnection, tenantStatusDrift, terminalColumns, terminalEvents, type HostedCaps } from '../core/states.js';
-import { dailyLimit, ESTABLISHED, GOOD_STANDING, establishedBy, EVALUATION, evaluated, FREEZE_FLOOR, GROWTH, moveScore, nextGrowth, nextStanding, noticeReasons, quality, stepRank, type DayEvidence, type GrowthHour, type DomainAuth, type Factor, type LadderInput, type Reason, type ScoreState, type Step, type TrackRecord, type Window } from '../standing-model.js';
+import { dailyLimit, ESTABLISHED, GOOD_STANDING, establishedBy, EVALUATION, evaluated, FREEZE_FLOOR, moveScore, nextGrowth, nextStanding, noticeReasons, quality, stepRank, type DayEvidence, type GrowthHour, type DomainAuth, type Factor, type LadderInput, type Reason, type ScoreState, type Step, type TrackRecord, type Window } from '../standing-model.js';
 import { DISPLAY_SCORE_ID_PREFIX, DISPLAY_SCORE_JOB } from './sender-score.js';
 import { productName } from '../brand.js';
 import { getStandingAutoPauseMode, loadRuntimeOverrides } from '../operator/overrides.js';

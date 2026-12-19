@@ -4,7 +4,6 @@ import { ApiError, lazyModule } from '../../core/errors.js';
 import { abortingFetchHandler, assertSharedAccount } from '../../core/ses.js';
 import type { Config, Runtime } from '../../core/types.js';
 import { connectionReady } from '../../core/states.js';
-import { productName } from '../../brand.js';
 import { requirePlatformAccount } from '../../config.js';
 import { byoSessionPolicy, type ByoPurpose } from './permissions.js';
 export { assertSharedAccount };

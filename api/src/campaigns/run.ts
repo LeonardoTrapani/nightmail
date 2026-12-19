@@ -65,7 +65,6 @@ async function prepareStaticStamp(
  * between Tx 1 commit and Tx 2 commit.
  */
 async function finalizeCapture(runtime: Runtime, a: Actor, row: RunRow, jobId: string) {
-  const ref = campaignRef(a, row.id);
   const hosted = row.account?.kind === 'shared';
   await runtime.db.transaction(async db => {
     const held = await lockSendScope(db, a.workspaceId, { campaignId: row.id });

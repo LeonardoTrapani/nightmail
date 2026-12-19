@@ -1,7 +1,7 @@
 import { createRoute, z } from '@hono/zod-openapi';
 import { and, eq, sql } from 'drizzle-orm';
 import { auditContext, auditInsert, recordAudit, type AuditContext } from './audit.js';
-import { ApiError, denied, errors, logError, ModuleLoadError, notFound, wrapModuleLoad } from '../core/errors.js';
+import { ApiError, denied, errors, notFound, wrapModuleLoad } from '../core/errors.js';
 import { dashboardSession, memberAdminRefusal } from '../core/access.js';
 import { digest, id, IdParams, json, response } from '../core/http.js';
 import type { App, Ctx, DbExecutor } from '../core/types.js';

@@ -29,7 +29,7 @@ import { withMemory } from '../core/isolate-memory.js';
 import { productName } from '../brand.js';
 import { capabilityPattern, FORWARD_CONFIRM_TOKEN, SIGNIN_LINK_TOKEN } from '../core/capabilities.js';
 import { builtinRefusal, isBuiltinHost } from '../domains/builtin-domain.js';
-import { ownsUploadKey, uploadKey } from '../core/storage-keys.js';
+import { ownsUploadKey } from '../core/storage-keys.js';
 
 /** An address or inbox has no hourly or daily send cap: the workspace's sending limits apply (standing, pacing, the
  * evaluation). Only the loop guards are per address. perHour and perDay are deprecated and shown as set (these values
