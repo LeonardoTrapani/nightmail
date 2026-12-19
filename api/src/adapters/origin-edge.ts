@@ -221,10 +221,10 @@ function rawPathname(rawUrl: string): string {
   return end < 0 ? rest : rest.slice(0, end);
 }
 
-// Paths kept directly on the Worker in active (reverse-proxy) mode: hosted sends while NIGHTMAIL_RS_SENDS is
+// Paths kept directly on the Worker in owned and active modes: hosted sends while NIGHTMAIL_RS_SENDS is
 // off, streaming/long-poll, WebSocket, SNS ingress, attachment endpoints, and 3xx/non-JSON responses. Other
-// /v1/ requests go to Rust, which answers owned ones natively and proxies unowned ones through to Node
-// (gateway/api/src/proxy.rs only emits 204 x-nightmail-origin-unowned: 1 in reads mode).
+// /v1/ requests go to Rust, which answers owned ones natively and emits 204 x-nightmail-origin-unowned: 1
+// in owned/reads modes (no upstream) or proxies unowned ones to Node in active (reverse-proxy) mode.
 function excludedPath(method: OriginMethod, path: string): boolean {
   if (method === 'POST' && excludedPostPaths.has(path)) return true;
   return path === '/v1/inbound/events' || path.startsWith('/v1/events/') || excludedPattern.test(path);
@@ -232,24 +232,26 @@ function excludedPath(method: OriginMethod, path: string): boolean {
 
 // Defaults to reads mode (matching infra/origin/compose.yaml NIGHTMAIL_ORIGIN_MODE=reads): only the 70
 // reads-slot GETs are forwarded (authenticated with x-nightmail-key-hash, never raw Authorization) and
-// writes stay off. Only explicit NIGHTMAIL_ORIGIN_MODE=active opts into reverse-proxy forwarding of broader
-// /v1/ GETs and small JSON or bodiless writes (keeping Authorization: Bearer for the Node upstream, never
-// x-nightmail-key-hash). Synchronous and never reads the body; originOrLocal buffers the body only after
-// sampling and the circuit check pass.
+// writes stay off. NIGHTMAIL_ORIGIN_MODE=owned targets a no-upstream Rust origin answering both reads and
+// small JSON or bodiless writes (also authenticated with x-nightmail-key-hash, never raw Authorization,
+// with unowned requests returning 204 x-nightmail-origin-unowned: 1). NIGHTMAIL_ORIGIN_MODE=active targets
+// a reverse-proxy Rust origin backed by Node (keeping Authorization: Bearer for the Node upstream).
+// Synchronous and never reads the body; originOrLocal buffers the body only after sampling and the circuit check pass.
 export function originRequest(env: object, request: Request, url: URL, headers: Headers): OriginForward | undefined {
   if (setting(env, 'ORIGIN_TRAFFIC') !== 'canary' || !allowedMethods.has(request.method)) return;
   const mode = setting(env, 'ORIGIN_MODE') ?? 'reads';
-  if (mode !== 'reads' && mode !== 'active') return;
+  if (mode !== 'reads' && mode !== 'owned' && mode !== 'active') return;
   const reverseProxy = mode === 'active';
+  const broad = mode === 'owned' || mode === 'active';
   const method = request.method as OriginMethod;
-  if (!reverseProxy && method !== 'GET') return;
+  if (!broad && method !== 'GET') return;
   if (!('PUBLIC_URL' in env) || url.origin !== env.PUBLIC_URL || url.protocol !== 'https:' ||
       headers.has('cookie') || headers.has('upgrade') ||
       conditional.some(name => headers.has(name)) || requestHeaderNames('environment').some(name => headers.has(name))) return;
   const path = url.pathname;
   if (!path.startsWith('/v1/') || path.length > maxPathLength || url.search.length > maxSearchLength ||
       rawPathname(request.url) !== path || unsafePath.test(path)) return;
-  if (reverseProxy ? excludedPath(method, path) : !slotRead(path, url.search)) return;
+  if (broad ? excludedPath(method, path) : !slotRead(path, url.search)) return;
 
   let expectedLength = 0;
   let contentType: string | undefined;
@@ -302,7 +304,7 @@ export function originRequest(env: object, request: Request, url: URL, headers: 
   // Keep caller-supplied routing headers (including any spoofed x-nightmail-key-hash) out of the private
   // hop; unrelated client metadata can also exceed the gate's HTTP/1 header limit. In active (reverse-proxy)
   // mode, the gateway strips x-nightmail-key-hash and forwards unowned requests to Node, so keep sending
-  // Authorization: Bearer. In reads mode (no upstream, !has_upstream()), omit Authorization and let
+  // Authorization: Bearer. In reads and owned modes (no upstream, !has_upstream()), omit Authorization and let
   // fetchOrigin send only x-nightmail-key-hash after the circuit check.
   // Deploy order: the origin gateway must run commit 2d067a38c (PR #1401) before this Worker change deploys;
   // older gateways ignore x-nightmail-key-hash and require Authorization. Because 2d067a38c continues

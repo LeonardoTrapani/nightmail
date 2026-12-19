@@ -410,6 +410,21 @@ test('origin edge gates reads mode to the 70 granted reads, allows active-mode w
     assert.equal(forwarded('/v1/contacts', {}, makeEnv(undefined, badMode)), undefined, `mode:${badMode}`);
   }
 
+  // Owned (no-upstream read/write) mode: forwards broader GETs and small JSON/bodiless writes with x-nightmail-key-hash only.
+  const ownedEnv = makeEnv(undefined, 'owned');
+  const ownedGet = forwarded('/v1/inbound/messages/msg_1', { headers: { 'x-nightmail-key-hash': 'f'.repeat(64) } }, ownedEnv);
+  assert.equal(ownedGet?.target, `${target}/v1/inbound/messages/msg_1`);
+  assert.equal(ownedGet?.headers.get('authorization'), null, 'owned mode must omit raw Authorization');
+  assert.equal(ownedGet?.headers.get('x-nightmail-key-hash'), null, 'originRequest hashes lazily in fetchOrigin');
+  assert.equal(ownedGet?.bearerKey, rawKey);
+  const ownedPost = forwarded('/v1/lists', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody, { 'Idempotency-Key': 'idem-owned' }) }, ownedEnv);
+  assert.equal(ownedPost?.target, `${target}/v1/lists`);
+  assert.equal(ownedPost?.method, 'POST');
+  assert.equal(ownedPost?.headers.get('authorization'), null, 'owned mode must omit raw Authorization on writes');
+  assert.equal(ownedPost?.bearerKey, rawKey);
+  assert.equal(ownedPost?.headers.get('idempotency-key'), 'idem-owned');
+  assert.equal(forwarded('/v1/emails/send', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv), undefined, 'owned mode excludes hosted sends');
+
   // Active (reverse-proxy) mode: eligible reads and writes.
   assert.equal(forwarded('/v1/emails/em_1')?.target, `${target}/v1/emails/em_1`);
   assert.equal(forwarded('/v1/campaigns')?.target, `${target}/v1/campaigns`);

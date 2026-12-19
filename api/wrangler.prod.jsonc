@@ -24,6 +24,7 @@
   "vpc_services": [{ "binding": "NIGHTMAIL_ORIGIN_VPC", "service_id": "01a26ba4-9956-7aa2-8f0c-9ba2c27bcd1f" }],
   "vars": {
     "NIGHTMAIL_ORIGIN_URL": "http://127.0.0.1:8889",
+    "NIGHTMAIL_ORIGIN_MODE": "owned",
     "NIGHTMAIL_ORIGIN_TRAFFIC": "canary",
     "NIGHTMAIL_BACKGROUND_OWNER": "worker",
     "NIGHTMAIL_ORIGIN_SAMPLE_RATE": "0.10",
