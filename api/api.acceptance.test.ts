@@ -20126,7 +20126,7 @@ describe('Lists, compound segments, imports and exports', () => {
     await open(async () => {
       await join(a, list, joining.id);
       const deleting = http('DELETE', `/v1/contacts/${joining.id}`, key.secret);
-      await waitingOnLock(observer, 'update "audience_contacts" set.*"deleted_at"');
+      await waitingOnLock(observer, 'update "?audience_contacts"? set.*"?deleted_at"?');
       await a.query('COMMIT'); await a.query('BEGIN');
       ok(await deleting);
     });
@@ -20171,17 +20171,17 @@ describe('Lists, compound segments, imports and exports', () => {
     let removing: Promise<Reply>, deleting: Promise<Reply>;
     await held(first, async () => {
       removing = http('DELETE', `/v1/lists/${list.id}/members/${first.id}`, key.secret);
-      await waitingOnLock(observer, 'delete from "audience_list_members"');
+      await waitingOnLock(observer, 'delete from "?audience_list_members"?');
       await assert.rejects(observer.query('SELECT 1 FROM audience_contacts WHERE id=$1 FOR UPDATE NOWAIT', [first.id]), { code: '55P03' }, 'The removal holds its contact while it waits for the membership.');
       deleting = http('DELETE', `/v1/contacts/${first.id}`, key.secret);
-      await waitingOnLock(observer, 'update "audience_contacts" set.*"deleted_at"');
+      await waitingOnLock(observer, 'update "?audience_contacts"? set.*"?deleted_at"?');
     });
     ok(await removing!); ok(await deleting!);
     await counts({ total: 1, subscribed: 1 }, 'a member removed while its contact was being deleted');
     // The deletion first: it holds the contact and waits for the membership; the removal waits for the contact, holding nothing.
     await held(second, async () => {
       deleting = http('DELETE', `/v1/contacts/${second.id}`, key.secret);
-      await waitingOnLock(observer, 'delete from "audience_list_members"');
+      await waitingOnLock(observer, 'delete from "?audience_list_members"?');
       removing = http('DELETE', `/v1/lists/${list.id}/members/${second.id}`, key.secret);
       await waitingOnLock(observer, 'audience_contacts.*for share');
     });
