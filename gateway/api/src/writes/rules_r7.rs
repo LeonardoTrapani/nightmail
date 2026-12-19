@@ -6,9 +6,12 @@
 //! - `POST /v1/rules/test` (`testRules`)
 //!
 //! [`lang`] is `api/src/rituals/engine.ts`: a lexer and parser for the JavaScript a rule is written in (what
-//! acorn reads of it), `compileRitual` and `runRitual`. A source this parser does not read the way acorn does
-//! (a syntax error, whose wording is acorn's; a regex literal only RE2 can judge; a name or an escape outside
-//! ASCII) is not compiled here: `prepare` hands the request back before the key is looked up.
+//! acorn reads of it), `compileRitual` and `runRitual`. `prepare` performs only JSON structure and size
+//! validation (no rule lexing, parsing, compilation, or pasted-MIME parsing). `execute` runs the
+//! non-charging `GATE_AUTH_PROBE` before dispatching parsing and compilation onto Tokio's blocking pool
+//! under `COMPILE_SLOTS`; unknown, revoked, and expired keys receive 401 without parsing, and any source or
+//! message outside the supported subset passes through uncharged (a syntax error, whose wording is acorn's;
+//! nesting past `PARSE_DEPTH`; a regex literal only RE2 can judge; a name or an escape outside ASCII).
 //!
 //! What passes through to TypeScript, uncharged:
 //! - every body its Zod schema refuses, text with U+0000, and text other than a rule's source or a pasted message
@@ -31,11 +34,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::sync::{Arc, LazyLock};
 
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::{Map, Value as Json, json};
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tokio_postgres::types::{ToSql, Type};
 
@@ -51,9 +56,9 @@ use crate::respond::Failure;
 use crate::writes::routing::{address_glob, plus_base, warn_forward_for_recipients};
 use crate::writes::rules::{self, Binding, Config, Ir, IrMeta, Param, RecipeRef, Ritual};
 use crate::writes::{
-    AuditMeta, AuthResult, AuthenticatedKey, RulesR7Target, WriteOk, authenticate,
-    authenticate_gated, begin_tx, finish_write, is_routing_key, js_len, lock_mailbox_lane,
-    record_audit, value_has_nul,
+    AuditMeta, AuthResult, AuthenticatedKey, MAX_RULE_SOURCE_BODY, MAX_RULE_TEST_BODY,
+    RulesR7Target, WriteOk, authenticate, authenticate_gated, begin_tx, finish_write,
+    is_routing_key, js_len, lock_mailbox_lane, record_audit, value_has_nul,
 };
 
 use self::lang::{
@@ -77,6 +82,26 @@ const MESSAGE_INBOX_LIMIT: usize = 10;
 const MESSAGE_WEBHOOK_LIMIT: usize = 20;
 /// testRules' `mime`, in bytes.
 const MIME_MAX_BYTES: usize = 256 * 1024;
+/// Maximum concurrent rule parse/compile tasks on Tokio's blocking pool.
+const COMPILE_CONCURRENCY: usize = 8;
+static COMPILE_SLOTS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(COMPILE_CONCURRENCY)));
+
+/// Runs rule parsing and compilation off async request workers under `COMPILE_SLOTS`.
+/// Returns `None` if the semaphore is closed or the blocking task fails to join.
+async fn run_compile<T, F>(work: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit = Arc::clone(&COMPILE_SLOTS).acquire_owned().await.ok()?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .ok()
+}
 
 // ---------- statements ----------
 
@@ -114,6 +139,22 @@ macro_rules! receiving_admin_peek_ok {
              AND b.used >= credential.max_requests)"
     };
 }
+
+/// Non-charging authentication and eligibility probe run before lexing, parsing, or compiling any
+/// rule source or pasted MIME message. `gate` is always `false` so `api_request_budgets` and
+/// `last_used_at` stay untouched; unknown, revoked, and expired keys still return 401 before any
+/// parse, while sender-bound, approval-backed, non-manage, domain-restricted, and exhausted keys
+/// yield `allow_parse = false` and pass through uncharged.
+static GATE_AUTH_PROBE: Statement = crate::reads::read_statement_gated!(
+    "write_w1g_gate_auth_probe",
+    crate::reads::auth_params!(),
+    "false",
+    concat!(
+        "SELECT coalesce((",
+        receiving_admin_peek_ok!(),
+        "), false) AS allow_parse"
+    )
+);
 
 /// `GATE_SAVE_PROBE` parameter types: auth params plus `$4` (target rule key).
 const SAVE_PROBE_PARAMS: &[Type] = crate::reads::auth_params!(Type::TEXT);
@@ -192,6 +233,7 @@ static ROUTE_INPUT: Statement = Statement::write(
 /// Every static SQL statement owned by `writes::rules_r7` (prefix `write_w1g_`).
 pub(crate) fn statements() -> Vec<&'static Statement> {
     vec![
+        &GATE_AUTH_PROBE,
         &GATE_SAVE,
         &GATE_SAVE_PROBE,
         &GATE_TEST,
@@ -274,8 +316,12 @@ fn js_order<T>(entries: Entries<T>) -> Entries<T> {
     indexed
 }
 
-/// The body as a JSON object. Text with U+0000 is TypeScript's to refuse (Postgres stores none).
-fn parsed(body: &[u8]) -> Option<Json> {
+/// The body as a JSON object within `max_bytes`, using `serde_json`'s default 128-level recursion
+/// limit. Text with U+0000 is TypeScript's to refuse (Postgres stores none).
+fn parsed(body: &[u8], max_bytes: usize) -> Option<Json> {
+    if body.len() > max_bytes {
+        return None;
+    }
     let value: Json = serde_json::from_slice(body).ok()?;
     (value.is_object() && !value_has_nul(&value)).then_some(value)
 }
@@ -500,27 +546,37 @@ fn zod_email(text: &str) -> bool {
 
 // ---------- prepare ----------
 
-/// checkRule: the rule compiled, or the diagnostic it stopped at.
+/// checkRule: structurally validated request fields; `source` is compiled only after auth.
 #[derive(Debug)]
 pub(crate) struct Check {
     key: String,
-    compiled: Result<Program, Diag>,
+    source: String,
     /// The lists to check against; the saved ones when the body names none.
     lists: Option<Vec<(String, Vec<String>)>>,
 }
 
-/// saveRule: the rule, and its compiled form unless its key is not the URL's.
+/// saveRule: structurally validated request fields; `rule.source` is compiled only after auth.
 #[derive(Debug)]
 pub(crate) struct Save {
     key: String,
     rule: Ritual,
-    program: Option<Program>,
     if_match: Option<String>,
 }
 
-/// testRules: what a dry run is given.
+/// testRules: structurally validated request fields; `mime` and `draft` are parsed only after auth.
 #[derive(Debug)]
-pub(crate) struct Dry {
+pub(crate) struct TestInput {
+    mime: String,
+    /// Explicit `to` recipients, when provided by the caller.
+    to: Option<Vec<String>>,
+    /// `scores`, by question.
+    scores: Vec<(String, f64)>,
+    /// A proposed config, compiled after authentication succeeds.
+    draft: Option<Config>,
+}
+
+/// testRules: parsed message and compiled proposed config, constructed after authentication.
+struct Dry {
     message: Pasted,
     /// `envelope.to`.
     recipients: Vec<String>,
@@ -530,12 +586,21 @@ pub(crate) struct Dry {
     draft: Option<(Config, Vec<(String, Program)>)>,
 }
 
+/// Post-auth result of parsing a `testRules` pasted message and optional draft config.
+enum PreparedTest {
+    Ready(Box<Dry>),
+    Refused {
+        code: &'static str,
+        message: &'static str,
+    },
+}
+
 /// Prepared `rules_r7` write command.
 #[derive(Debug)]
 pub(crate) enum Command {
     Check(Box<Check>),
     Save(Box<Save>),
-    Test(Box<Dry>),
+    Test(Box<TestInput>),
     /// testRules' 422 for a body the handler refuses by itself.
     TestRefused {
         code: &'static str,
@@ -544,7 +609,7 @@ pub(crate) enum Command {
 }
 
 fn check_command(body: &[u8]) -> Option<Command> {
-    let value = parsed(body)?;
+    let value = parsed(body, MAX_RULE_SOURCE_BODY)?;
     let fields = members(&value, &["source", "key", "senderLists"])?;
     let source = fields.get("source")?.as_str()?;
     if js_len(source) > 65_536 {
@@ -561,14 +626,9 @@ fn check_command(body: &[u8]) -> Option<Command> {
             Some(lists_of(raw, &order.sender_lists.0)?)
         }
     };
-    let compiled = match lang::compile_ritual(source, false) {
-        Ok(program) => Ok(program),
-        Err(Stop::Diag(diag)) => Err(*diag),
-        Err(Stop::Unknown) => return None,
-    };
     Some(Command::Check(Box::new(Check {
         key: key.to_owned(),
-        compiled,
+        source: source.to_owned(),
         lists,
     })))
 }
@@ -577,23 +637,16 @@ fn save_command(key: String, body: &[u8], if_match: Option<&str>) -> Option<Comm
     if if_match.is_some_and(|header| js_len(header) > 32) {
         return None;
     }
-    let rule = ritual_of(&parsed(body)?)?;
-    // The handler refuses a key that is not the URL's before it reads the rule.
-    let program = if rule.key == key {
-        Some(lang::compile_ritual(&rule.source, false).ok()?)
-    } else {
-        None
-    };
+    let rule = ritual_of(&parsed(body, MAX_RULE_SOURCE_BODY)?)?;
     Some(Command::Save(Box::new(Save {
         key,
         rule,
-        program,
         if_match: if_match.map(str::to_owned),
     })))
 }
 
 fn test_command(body: &[u8]) -> Option<Command> {
-    let value = parsed(body)?;
+    let value = parsed(body, MAX_RULE_TEST_BODY)?;
     let fields = members(
         &value,
         &[
@@ -677,8 +730,28 @@ fn test_command(body: &[u8]) -> Option<Command> {
             message: "Paste a MIME message of at most 256 KiB.",
         });
     }
-    let message = pasted(mime)?;
-    let recipients = match to {
+    Some(Command::Test(Box::new(TestInput {
+        mime: mime.to_owned(),
+        to,
+        scores,
+        draft,
+    })))
+}
+
+/// Compiles a `checkRule` source after authentication succeeds; `None` passes through uncharged.
+fn compile_check(source: &str) -> Option<Result<Program, Diag>> {
+    match lang::compile_ritual(source, false) {
+        Ok(program) => Some(Ok(program)),
+        Err(Stop::Diag(diag)) => Some(Err(*diag)),
+        Err(Stop::Unknown) => None,
+    }
+}
+
+/// Parses a `testRules` pasted MIME message and compiles any proposed draft config after
+/// authentication succeeds; `None` passes through uncharged.
+fn prepare_dry(input: TestInput) -> Option<PreparedTest> {
+    let message = pasted(&input.mime)?;
+    let recipients = match input.to {
         Some(to) => to,
         None => message
             .to
@@ -688,12 +761,12 @@ fn test_command(body: &[u8]) -> Option<Command> {
             .collect(),
     };
     if recipients.is_empty() || recipients.len() > 100 {
-        return Some(Command::TestRefused {
+        return Some(PreparedTest::Refused {
             code: "INVALID_TEST",
             message: "Supply 1–100 envelope recipients.",
         });
     }
-    let draft = match draft {
+    let draft = match input.draft {
         None => None,
         Some(config) => {
             let mut programs: Vec<(String, Program)> = Vec::with_capacity(config.rituals.len());
@@ -712,15 +785,15 @@ fn test_command(body: &[u8]) -> Option<Command> {
             Some((config, programs))
         }
     };
-    Some(Command::Test(Box::new(Dry {
+    Some(PreparedTest::Ready(Box::new(Dry {
         message,
         recipients,
-        scores,
+        scores: input.scores,
         draft,
     })))
 }
 
-/// Validates and parses the request body before authentication or DB access.
+/// Performs JSON structure and size validation only before authentication or DB access.
 pub(crate) fn prepare(
     target: RulesR7Target,
     body: &[u8],
@@ -981,11 +1054,13 @@ async fn analyze(
 async fn check_rule(
     db: &Database,
     key: &AuthenticatedKey,
-    check: Check,
+    rule: &str,
+    compiled: &Result<Program, Diag>,
+    lists: Option<Vec<(String, Vec<String>)>>,
 ) -> Result<WriteOk, Failure> {
     auth::require_receiving_admin(&key.row)?;
     let workspace = key.row.workspace_id.as_str();
-    let lists = match check.lists {
+    let lists = match lists {
         Some(lists) => lists,
         None => {
             let rows = db.query(&SAVED_CONFIG, &[&workspace]).await?;
@@ -994,9 +1069,8 @@ async fn check_rule(
             rules::saved_config(saved.as_deref())?.sender_lists
         }
     };
-    let rule = check.key.as_str();
     let mut diagnostics: Vec<Found> = Vec::new();
-    match &check.compiled {
+    match compiled {
         Err(diag) => diagnostics.push(Found {
             rule: rule.to_owned(),
             line: u64::from(diag.line),
@@ -1059,7 +1133,7 @@ async fn check_rule(
     let mut decisions: Vec<String> = Vec::new();
     let mut questions: Vec<String> = Vec::new();
     let mut read: Vec<String> = Vec::new();
-    if let Ok(program) = &check.compiled {
+    if let Ok(program) = compiled {
         for reference in &program.refs {
             calls.push(match reference.strip_prefix("inbox:") {
                 Some(inbox) => format!("inbox.deliver(\"{inbox}\")"),
@@ -1182,6 +1256,55 @@ async fn probe_gated(
     }
 }
 
+/// Runs the non-charging `GATE_AUTH_PROBE` before any rule source or MIME body is parsed.
+/// Returns `Err(Read)` for 401/5xx responses (unknown, revoked, expired, or DB/invariant errors),
+/// `Ok(false)` when the caller should pass through uncharged (sender-bound, approval-backed,
+/// non-manage, domain-restricted, or over minute budget), and `Ok(true)` when parsing may proceed.
+async fn probe_parse_allowed(
+    db: &Database,
+    settings: &Owned,
+    key_hash: &str,
+    started: Instant,
+) -> Result<bool, Read> {
+    let clock_iso = clock::now_iso();
+    let values: [&(dyn ToSql + Sync); 3] = [&settings.rate_limit, &key_hash, &clock_iso];
+    let refuse = |failure| Err(finish_write(None, started, Err((failure, Vec::new()))));
+    let rows = match db.query(&GATE_AUTH_PROBE, &values).await {
+        Ok(rows) => rows,
+        Err(failure) => return refuse(failure),
+    };
+    if rows.len() > 1 {
+        return refuse(Failure::internal());
+    }
+    let Some(row) = rows.first() else {
+        return match auth::working_key(None) {
+            Ok(_) => refuse(Failure::internal()),
+            Err(failure) => refuse(failure),
+        };
+    };
+    let key = match key_columns(row, Ok(None)).and_then(|k| auth::working_key(Some(k))) {
+        Ok(key) => key,
+        Err(failure) => return refuse(failure),
+    };
+    let gated_ok = match column::<bool>(row, "_r5c_owned") {
+        Ok(ok) => ok,
+        Err(failure) => return refuse(failure),
+    };
+    if gated_ok || key.used.is_some() {
+        return refuse(Failure::internal());
+    }
+    if key.sender_id.is_some() || key.grant_id.is_some() {
+        return Ok(false);
+    }
+    if !key.manages() || !key.domains.is_empty() {
+        return Ok(false);
+    }
+    match column::<bool>(row, "allow_parse") {
+        Ok(allowed) => Ok(allowed),
+        Err(failure) => refuse(failure),
+    }
+}
+
 /// Authenticates `saveRule`, probing other saved rules before charging when the workspace has any.
 async fn probe_and_auth_save(
     db: &Database,
@@ -1203,10 +1326,15 @@ async fn probe_and_auth_save(
         Probe::Unowned | Probe::Peek(None) => AuthResult::Unowned,
         Probe::Refused(failure) => AuthResult::Refused(failure),
         Probe::Peek(Some(saved)) => {
+            let target = target.to_owned();
             let compilable = !saved.is_empty()
-                && rules::saved_config(Some(&saved))
-                    .ok()
-                    .is_some_and(|config| others(&config, target).is_some());
+                && run_compile(move || {
+                    rules::saved_config(Some(&saved))
+                        .ok()
+                        .is_some_and(|config| others(&config, &target).is_some())
+                })
+                .await
+                .unwrap_or(false);
             if compilable {
                 authenticate_gated(db, settings, key_hash, &GATE_SAVE, &[]).await
             } else {
@@ -1232,8 +1360,18 @@ async fn save_edit(
     rules::check_version(save.if_match.as_deref(), version)?;
     let config = rules::saved_config(saved.as_deref())?;
     // What the uncharged read found compilable changed since: the caller retries.
-    let Some(kept) = others(&config, &save.key) else {
-        return Err(rules::raced());
+    let kept = if config.rituals.iter().any(|ritual| ritual.key != save.key) {
+        let kept_config = config.clone();
+        let target = save.key.clone();
+        let Some(compiled) = run_compile(move || others(&kept_config, &target)).await else {
+            return Err(Failure::internal());
+        };
+        let Some(kept) = compiled else {
+            return Err(rules::raced());
+        };
+        kept
+    } else {
+        Vec::new()
     };
     let prev = config.rituals.iter().find(|ritual| ritual.key == save.key);
     let rule = Ritual {
@@ -1283,9 +1421,10 @@ async fn save_rule(
     db: &Database,
     key: &AuthenticatedKey,
     save: &Save,
+    program: Option<&Program>,
     meta: &AuditMeta,
 ) -> Result<WriteOk, Failure> {
-    let Some(program) = &save.program else {
+    let Some(program) = program else {
         return Err(rules::refusal(
             StatusCode::UNPROCESSABLE_ENTITY,
             "INVALID_KEY",
@@ -1336,45 +1475,99 @@ pub(crate) async fn execute(
     let started = Instant::now();
     let (key, ran) = match cmd {
         Command::Check(check) => {
+            match probe_parse_allowed(db, settings, key_hash, started).await {
+                Ok(true) => {}
+                Ok(false) => return Read::Unowned,
+                Err(answer) => return answer,
+            }
+            let source = check.source;
+            let Some(Some(compiled)) = run_compile(move || compile_check(&source)).await else {
+                return Read::Unowned;
+            };
             let key = match signed(authenticate(db, settings, key_hash).await, started) {
                 Ok(key) => key,
                 Err(answer) => return answer,
             };
-            let ran = check_rule(db, &key, *check).await;
+            let ran = check_rule(db, &key, &check.key, &compiled, check.lists).await;
             (key, ran)
         }
         Command::Save(save) => {
-            // What the write would compile again is judged before the key is charged.
-            let gated = if save.program.is_some() {
-                probe_and_auth_save(db, settings, key_hash, &save.key).await
+            if save.rule.key != save.key {
+                // The handler refuses a body/URL key mismatch before reading the rule source.
+                let key = match signed(authenticate(db, settings, key_hash).await, started) {
+                    Ok(key) => key,
+                    Err(answer) => return answer,
+                };
+                let ran = save_rule(db, &key, &save, None, audit).await;
+                (key, ran)
             } else {
-                authenticate(db, settings, key_hash).await
-            };
-            let key = match signed(gated, started) {
-                Ok(key) => key,
-                Err(answer) => return answer,
-            };
-            let ran = save_rule(db, &key, &save, audit).await;
-            (key, ran)
+                match probe_parse_allowed(db, settings, key_hash, started).await {
+                    Ok(true) => {}
+                    Ok(false) => return Read::Unowned,
+                    Err(answer) => return answer,
+                }
+                let source = save.rule.source.clone();
+                let Some(Ok(program)) =
+                    run_compile(move || lang::compile_ritual(&source, false)).await
+                else {
+                    return Read::Unowned;
+                };
+                // What the write would compile again is judged before the key is charged.
+                let gated = probe_and_auth_save(db, settings, key_hash, &save.key).await;
+                let key = match signed(gated, started) {
+                    Ok(key) => key,
+                    Err(answer) => return answer,
+                };
+                let ran = save_rule(db, &key, &save, Some(&program), audit).await;
+                (key, ran)
+            }
         }
-        Command::Test(dry) => {
-            // Draft configs are already compiled and rejected in prepare when any rule contains a regex;
-            // saved configs are gated so any workspace with a `"regex"` token in programs passes through
-            // uncharged (preserving TypeScript's re2js lazy-DFA step accounting).
-            let gated = if dry.draft.is_some() {
-                authenticate(db, settings, key_hash).await
-            } else {
-                authenticate_gated(db, settings, key_hash, &GATE_TEST, &[]).await
-            };
-            let key = match signed(gated, started) {
-                Ok(key) => key,
+        Command::Test(input) => {
+            match probe_parse_allowed(db, settings, key_hash, started).await {
+                Ok(true) => {}
+                Ok(false) => return Read::Unowned,
                 Err(answer) => return answer,
+            }
+            let Some(Some(prepared)) = run_compile(move || prepare_dry(*input)).await else {
+                return Read::Unowned;
             };
-            let ran = match auth::require_receiving_admin(&key.row) {
-                Ok(()) => test_rules(db, settings, &key, &dry).await,
-                Err(failure) => Err(failure),
-            };
-            (key, ran)
+            match prepared {
+                PreparedTest::Refused { code, message } => {
+                    let key = match signed(authenticate(db, settings, key_hash).await, started) {
+                        Ok(key) => key,
+                        Err(answer) => return answer,
+                    };
+                    let ran = match auth::require_receiving_admin(&key.row) {
+                        Ok(()) => Err(rules::refusal(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            code,
+                            message,
+                            None,
+                        )),
+                        Err(failure) => Err(failure),
+                    };
+                    (key, ran)
+                }
+                PreparedTest::Ready(dry) => {
+                    // Draft configs are rejected above when any rule contains a regex; saved configs
+                    // are gated so any workspace with a `"regex"` token in programs passes through
+                    // uncharged (preserving TypeScript's re2js lazy-DFA step accounting).
+                    let gated = if dry.draft.is_some() {
+                        authenticate(db, settings, key_hash).await
+                    } else {
+                        authenticate_gated(db, settings, key_hash, &GATE_TEST, &[]).await
+                    };
+                    let key = match signed(gated, started) {
+                        Ok(key) => key,
+                        Err(answer) => return answer,
+                    };
+                    let ran = match auth::require_receiving_admin(&key.row) {
+                        Ok(()) => test_rules(db, settings, &key, &dry).await,
+                        Err(failure) => Err(failure),
+                    };
+                    (key, ran)
+                }
+            }
         }
         Command::TestRefused { code, message } => {
             let key = match signed(authenticate(db, settings, key_hash).await, started) {
@@ -1976,7 +2169,7 @@ fn inst_of(value: &Json, depth: usize) -> Inst {
         .map_or(Op::Other, Op::of);
     let mut inst = Inst::new(op, line);
     inst.k = fields.get("k").and_then(Json::as_str).map(str::to_owned);
-    if depth < 256
+    if depth + 1 < lang::IR_DEPTH
         && let Some(items) = fields.get("a").and_then(Json::as_array)
     {
         inst.a = Some(items.iter().map(|item| inst_of(item, depth + 1)).collect());
@@ -3118,7 +3311,9 @@ pub(super) mod lang {
     const NAME_MAX: u32 = 64;
     const NESTING_MAX: usize = 64;
     /// How deep this parser recurses before it leaves a source to TypeScript.
-    const PARSE_DEPTH: usize = 96;
+    const PARSE_DEPTH: usize = 128;
+    /// How deep compiled or stored IR trees are decoded, scanned, or serialized.
+    pub(super) const IR_DEPTH: usize = 128;
     /// How tall a syntax tree this parser builds before it leaves a source to TypeScript.
     const TREE_HEIGHT: u32 = 400;
 
@@ -3998,7 +4193,30 @@ pub(super) mod lang {
         exported: bool,
     }
 
-    impl Parser<'_> {
+    /// RAII guard incrementing `Parser::depth` on entry and always decrementing it on exit.
+    struct DepthGuard<'p, 'a>(&'p mut Parser<'a>);
+
+    impl<'a> std::ops::Deref for DepthGuard<'_, 'a> {
+        type Target = Parser<'a>;
+
+        fn deref(&self) -> &Self::Target {
+            self.0
+        }
+    }
+
+    impl std::ops::DerefMut for DepthGuard<'_, '_> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            self.0
+        }
+    }
+
+    impl Drop for DepthGuard<'_, '_> {
+        fn drop(&mut self) {
+            self.0.depth = self.0.depth.saturating_sub(1);
+        }
+    }
+
+    impl<'a> Parser<'a> {
         /// acorn's `onToken` for the current token, as engine.ts gives it.
         fn count(&mut self, start: Pos, end: Pos, name_units: Option<u32>) -> P<()> {
             self.tokens += 1;
@@ -4080,16 +4298,12 @@ pub(super) mod lang {
             unknown()
         }
 
-        fn enter(&mut self) -> P<()> {
-            self.depth += 1;
-            if self.depth > PARSE_DEPTH {
+        fn enter(&mut self) -> P<DepthGuard<'_, 'a>> {
+            if self.depth >= PARSE_DEPTH {
                 return unknown();
             }
-            Ok(())
-        }
-
-        fn leave(&mut self) {
-            self.depth = self.depth.saturating_sub(1);
+            self.depth += 1;
+            Ok(DepthGuard(self))
         }
 
         // ----- scopes (acorn scope.js) -----
@@ -4212,6 +4426,17 @@ pub(super) mod lang {
             is_async: bool,
             nullable: bool,
         ) -> P<Node> {
+            let mut parser = self.enter()?;
+            parser.function_inner(start, statement, is_async, nullable)
+        }
+
+        fn function_inner(
+            &mut self,
+            start: Pos,
+            statement: bool,
+            is_async: bool,
+            nullable: bool,
+        ) -> P<Node> {
             self.expect_kw("function")?;
             let generator = self.eat_p("*")?;
             if let Tok::Name(name) = &self.cur.tok {
@@ -4278,6 +4503,11 @@ pub(super) mod lang {
 
         /// acorn's `parseBlock`.
         fn block(&mut self, scoped: bool) -> P<Node> {
+            let mut parser = self.enter()?;
+            parser.block_inner(scoped)
+        }
+
+        fn block_inner(&mut self, scoped: bool) -> P<Node> {
             let open = self.expect_p("{")?;
             if scoped {
                 self.push_scope(false, false);
@@ -4299,6 +4529,11 @@ pub(super) mod lang {
         /// acorn's `parseVar` after the keyword. `in_for`: a loop's head, where `in` ends an initializer and a
         /// lone `const x` may be a `for…of` binding.
         fn declarations(&mut self, kind: &'static str, in_for: bool) -> P<Vec<Declarator>> {
+            let mut parser = self.enter()?;
+            parser.declarations_inner(kind, in_for)
+        }
+
+        fn declarations_inner(&mut self, kind: &'static str, in_for: bool) -> P<Vec<Declarator>> {
             let mut decls: Vec<Declarator> = Vec::new();
             loop {
                 let Tok::Name(name) = &self.cur.tok else {
@@ -4353,25 +4588,25 @@ pub(super) mod lang {
         }
 
         fn paren_expression(&mut self) -> P<Node> {
-            self.expect_p("(")?;
-            let expression = self.expression(false)?;
-            self.expect_p(")")?;
+            let mut parser = self.enter()?;
+            parser.expect_p("(")?;
+            let expression = parser.expression(false)?;
+            parser.expect_p(")")?;
             Ok(expression)
         }
 
         fn loop_body(&mut self) -> P<()> {
-            self.labels.push(Label::Loop);
-            let body = self.statement(true);
-            self.labels.pop();
+            let mut parser = self.enter()?;
+            parser.labels.push(Label::Loop);
+            let body = parser.statement(true);
+            parser.labels.pop();
             body.map(|_| ())
         }
 
         /// acorn's `parseStatement`. `sub`: the body of an `if` or a loop, where a declaration is a syntax error.
         fn statement(&mut self, sub: bool) -> P<Node> {
-            self.enter()?;
-            let parsed = self.statement_inner(sub);
-            self.leave();
-            parsed
+            let mut parser = self.enter()?;
+            parser.statement_inner(sub)
         }
 
         fn statement_inner(&mut self, sub: bool) -> P<Node> {
@@ -4399,14 +4634,7 @@ pub(super) mod lang {
                         };
                         return node(Kind::Other(name), start, self.last_end);
                     }
-                    "do" => {
-                        self.next()?;
-                        self.loop_body()?;
-                        self.expect_kw("while")?;
-                        self.paren_expression()?;
-                        self.eat_p(";")?;
-                        return node(Kind::Other("DoWhileStatement"), start, self.last_end);
-                    }
+                    "do" => return self.do_statement(start),
                     "for" => return self.for_statement(start),
                     "function" => {
                         if sub {
@@ -4420,115 +4648,11 @@ pub(super) mod lang {
                             _ => unknown(),
                         };
                     }
-                    "if" => {
-                        self.next()?;
-                        let test = self.paren_expression()?;
-                        let then = self.statement(true)?;
-                        let otherwise = if self.at_kw("else") {
-                            self.next()?;
-                            Some(Box::new(self.statement(true)?))
-                        } else {
-                            None
-                        };
-                        return node(
-                            Kind::If {
-                                test: Box::new(test),
-                                then: Box::new(then),
-                                otherwise,
-                            },
-                            start,
-                            self.last_end,
-                        );
-                    }
-                    "return" => {
-                        if !self.in_function() {
-                            return unknown();
-                        }
-                        self.next()?;
-                        let argument = if self.eat_p(";")? || self.can_insert_semicolon() {
-                            None
-                        } else {
-                            let argument = self.expression(false)?;
-                            self.semicolon()?;
-                            Some(Box::new(argument))
-                        };
-                        return node(Kind::Return(argument), start, self.last_end);
-                    }
-                    "switch" => {
-                        self.next()?;
-                        self.paren_expression()?;
-                        self.expect_p("{")?;
-                        self.labels.push(Label::Switch);
-                        self.push_scope(false, false);
-                        let mut defaulted = false;
-                        let mut cased = false;
-                        while !self.at_p("}") {
-                            if self.at_kw("case") {
-                                self.next()?;
-                                self.expression(false)?;
-                                self.expect_p(":")?;
-                                cased = true;
-                            } else if self.at_kw("default") {
-                                if defaulted {
-                                    return unknown();
-                                }
-                                defaulted = true;
-                                self.next()?;
-                                self.expect_p(":")?;
-                                cased = true;
-                            } else {
-                                if !cased || matches!(self.cur.tok, Tok::Eof) {
-                                    return unknown();
-                                }
-                                self.statement(false)?;
-                            }
-                        }
-                        self.pop_scope();
-                        self.next()?;
-                        self.labels.pop();
-                        return node(Kind::Other("SwitchStatement"), start, self.last_end);
-                    }
-                    "throw" => {
-                        self.next()?;
-                        if self.cur.nl {
-                            return unknown();
-                        }
-                        self.expression(false)?;
-                        self.semicolon()?;
-                        return node(Kind::Other("ThrowStatement"), start, self.last_end);
-                    }
-                    "try" => {
-                        self.next()?;
-                        self.block(true)?;
-                        let mut handled = false;
-                        if self.at_kw("catch") {
-                            self.next()?;
-                            if self.eat_p("(")? {
-                                let Tok::Name(name) = &self.cur.tok else {
-                                    return unknown();
-                                };
-                                let name = name.clone();
-                                self.next()?;
-                                self.push_scope(false, true);
-                                self.declare(&name, Bind::SimpleCatch)?;
-                                self.expect_p(")")?;
-                            } else {
-                                self.push_scope(false, false);
-                            }
-                            self.block(false)?;
-                            self.pop_scope();
-                            handled = true;
-                        }
-                        if self.at_kw("finally") {
-                            self.next()?;
-                            self.block(true)?;
-                            handled = true;
-                        }
-                        if !handled {
-                            return unknown();
-                        }
-                        return node(Kind::Other("TryStatement"), start, self.last_end);
-                    }
+                    "if" => return self.if_statement(start),
+                    "return" => return self.return_statement(start),
+                    "switch" => return self.switch_statement(start),
+                    "throw" => return self.throw_statement(start),
+                    "try" => return self.try_statement(start),
                     "const" | "var" => {
                         if sub && keyword != "var" {
                             return unknown();
@@ -4545,12 +4669,7 @@ pub(super) mod lang {
                             self.last_end,
                         );
                     }
-                    "while" => {
-                        self.next()?;
-                        self.paren_expression()?;
-                        self.loop_body()?;
-                        return node(Kind::Other("WhileStatement"), start, self.last_end);
-                    }
+                    "while" => return self.while_statement(start),
                     "class" | "debugger" | "with" | "import" | "export" => return unknown(),
                     _ => {}
                 }
@@ -4580,8 +4699,150 @@ pub(super) mod lang {
             node(Kind::ExprStmt(Box::new(expression)), start, self.last_end)
         }
 
+        fn do_statement(&mut self, start: Pos) -> P<Node> {
+            let mut parser = self.enter()?;
+            parser.next()?;
+            parser.loop_body()?;
+            parser.expect_kw("while")?;
+            parser.paren_expression()?;
+            parser.eat_p(";")?;
+            node(Kind::Other("DoWhileStatement"), start, parser.last_end)
+        }
+
+        fn if_statement(&mut self, start: Pos) -> P<Node> {
+            let mut parser = self.enter()?;
+            parser.next()?;
+            let test = parser.paren_expression()?;
+            let then = parser.statement(true)?;
+            let otherwise = if parser.at_kw("else") {
+                parser.next()?;
+                Some(Box::new(parser.statement(true)?))
+            } else {
+                None
+            };
+            node(
+                Kind::If {
+                    test: Box::new(test),
+                    then: Box::new(then),
+                    otherwise,
+                },
+                start,
+                parser.last_end,
+            )
+        }
+
+        fn return_statement(&mut self, start: Pos) -> P<Node> {
+            let mut parser = self.enter()?;
+            if !parser.in_function() {
+                return unknown();
+            }
+            parser.next()?;
+            let argument = if parser.eat_p(";")? || parser.can_insert_semicolon() {
+                None
+            } else {
+                let argument = parser.expression(false)?;
+                parser.semicolon()?;
+                Some(Box::new(argument))
+            };
+            node(Kind::Return(argument), start, parser.last_end)
+        }
+
+        fn switch_statement(&mut self, start: Pos) -> P<Node> {
+            let mut parser = self.enter()?;
+            parser.next()?;
+            parser.paren_expression()?;
+            parser.expect_p("{")?;
+            parser.labels.push(Label::Switch);
+            parser.push_scope(false, false);
+            let mut defaulted = false;
+            let mut cased = false;
+            while !parser.at_p("}") {
+                if parser.at_kw("case") {
+                    parser.next()?;
+                    parser.expression(false)?;
+                    parser.expect_p(":")?;
+                    cased = true;
+                } else if parser.at_kw("default") {
+                    if defaulted {
+                        return unknown();
+                    }
+                    defaulted = true;
+                    parser.next()?;
+                    parser.expect_p(":")?;
+                    cased = true;
+                } else {
+                    if !cased || matches!(parser.cur.tok, Tok::Eof) {
+                        return unknown();
+                    }
+                    parser.statement(false)?;
+                }
+            }
+            parser.pop_scope();
+            parser.next()?;
+            parser.labels.pop();
+            node(Kind::Other("SwitchStatement"), start, parser.last_end)
+        }
+
+        fn throw_statement(&mut self, start: Pos) -> P<Node> {
+            let mut parser = self.enter()?;
+            parser.next()?;
+            if parser.cur.nl {
+                return unknown();
+            }
+            parser.expression(false)?;
+            parser.semicolon()?;
+            node(Kind::Other("ThrowStatement"), start, parser.last_end)
+        }
+
+        fn try_statement(&mut self, start: Pos) -> P<Node> {
+            let mut parser = self.enter()?;
+            parser.next()?;
+            parser.block(true)?;
+            let mut handled = false;
+            if parser.at_kw("catch") {
+                parser.next()?;
+                if parser.eat_p("(")? {
+                    let Tok::Name(name) = &parser.cur.tok else {
+                        return unknown();
+                    };
+                    let name = name.clone();
+                    parser.next()?;
+                    parser.push_scope(false, true);
+                    parser.declare(&name, Bind::SimpleCatch)?;
+                    parser.expect_p(")")?;
+                } else {
+                    parser.push_scope(false, false);
+                }
+                parser.block(false)?;
+                parser.pop_scope();
+                handled = true;
+            }
+            if parser.at_kw("finally") {
+                parser.next()?;
+                parser.block(true)?;
+                handled = true;
+            }
+            if !handled {
+                return unknown();
+            }
+            node(Kind::Other("TryStatement"), start, parser.last_end)
+        }
+
+        fn while_statement(&mut self, start: Pos) -> P<Node> {
+            let mut parser = self.enter()?;
+            parser.next()?;
+            parser.paren_expression()?;
+            parser.loop_body()?;
+            node(Kind::Other("WhileStatement"), start, parser.last_end)
+        }
+
         /// acorn's `parseForStatement`.
         fn for_statement(&mut self, start: Pos) -> P<Node> {
+            let mut parser = self.enter()?;
+            parser.for_statement_inner(start)
+        }
+
+        fn for_statement_inner(&mut self, start: Pos) -> P<Node> {
             self.next()?;
             // `for await`.
             if matches!(self.cur.tok, Tok::Name(_)) {
@@ -4655,6 +4916,11 @@ pub(super) mod lang {
 
         /// acorn's `parseExpression`.
         fn expression(&mut self, no_in: bool) -> P<Node> {
+            let mut parser = self.enter()?;
+            parser.expression_inner(no_in)
+        }
+
+        fn expression_inner(&mut self, no_in: bool) -> P<Node> {
             let start = self.cur.start;
             let first = self.maybe_assign(no_in)?;
             if !self.at_p(",") {
@@ -4708,6 +4974,11 @@ pub(super) mod lang {
 
         /// An arrow function whose head is the next `head` tokens.
         fn arrow(&mut self, head: usize, no_in: bool) -> P<Node> {
+            let mut parser = self.enter()?;
+            parser.arrow_inner(head, no_in)
+        }
+
+        fn arrow_inner(&mut self, head: usize, no_in: bool) -> P<Node> {
             let start = self.cur.start;
             let mut names: Vec<String> = Vec::new();
             for _ in 0..head {
@@ -4740,10 +5011,8 @@ pub(super) mod lang {
 
         /// acorn's `parseMaybeAssign`.
         fn maybe_assign(&mut self, no_in: bool) -> P<Node> {
-            self.enter()?;
-            let parsed = self.maybe_assign_inner(no_in);
-            self.leave();
-            parsed
+            let mut parser = self.enter()?;
+            parser.maybe_assign_inner(no_in)
         }
 
         fn maybe_assign_inner(&mut self, no_in: bool) -> P<Node> {
@@ -4771,6 +5040,11 @@ pub(super) mod lang {
 
         /// acorn's `parseMaybeConditional`.
         fn maybe_conditional(&mut self, no_in: bool) -> P<Node> {
+            let mut parser = self.enter()?;
+            parser.maybe_conditional_inner(no_in)
+        }
+
+        fn maybe_conditional_inner(&mut self, no_in: bool) -> P<Node> {
             let start = self.cur.start;
             let test = self.expr_ops(no_in)?;
             if !self.eat_p("?")? {
@@ -4816,13 +5090,19 @@ pub(super) mod lang {
         }
 
         fn expr_ops(&mut self, no_in: bool) -> P<Node> {
-            let start = self.cur.start;
-            let left = self.maybe_unary(no_in)?;
-            self.expr_op(left, start, 0, no_in)
+            let mut parser = self.enter()?;
+            let start = parser.cur.start;
+            let left = parser.maybe_unary(no_in)?;
+            parser.expr_op(left, start, 0, no_in)
         }
 
         /// acorn's `parseExprOp`: `min` is one more than its `minPrec`.
         fn expr_op(&mut self, left: Node, start: Pos, min: u8, no_in: bool) -> P<Node> {
+            let mut parser = self.enter()?;
+            parser.expr_op_inner(left, start, min, no_in)
+        }
+
+        fn expr_op_inner(&mut self, left: Node, start: Pos, min: u8, no_in: bool) -> P<Node> {
             let mut left = left;
             loop {
                 let Some((precedence, operator)) = self.binop(no_in) else {
@@ -4858,10 +5138,8 @@ pub(super) mod lang {
 
         /// acorn's `parseMaybeUnary`.
         fn maybe_unary(&mut self, no_in: bool) -> P<Node> {
-            self.enter()?;
-            let parsed = self.maybe_unary_inner(no_in);
-            self.leave();
-            parsed
+            let mut parser = self.enter()?;
+            parser.maybe_unary_inner(no_in)
         }
 
         fn maybe_unary_inner(&mut self, no_in: bool) -> P<Node> {
@@ -4912,6 +5190,11 @@ pub(super) mod lang {
 
         /// acorn's `parseExprList` up to `close`: a call's arguments or an array's elements.
         fn list(&mut self, close: &'static str, holes: bool) -> P<Vec<Option<Node>>> {
+            let mut parser = self.enter()?;
+            parser.list_inner(close, holes)
+        }
+
+        fn list_inner(&mut self, close: &'static str, holes: bool) -> P<Vec<Option<Node>>> {
             let mut items: Vec<Option<Node>> = Vec::new();
             let mut first = true;
             while !self.eat_p(close)? {
@@ -4939,12 +5222,18 @@ pub(super) mod lang {
 
         /// acorn's `parseExprSubscripts` and `parseSubscripts`.
         fn subscripts(&mut self, no_in: bool) -> P<Node> {
-            let start = self.cur.start;
-            let base = self.atom(no_in)?;
-            self.subscripts_of(base, start, false)
+            let mut parser = self.enter()?;
+            let start = parser.cur.start;
+            let base = parser.atom(no_in)?;
+            parser.subscripts_of(base, start, false)
         }
 
         fn subscripts_of(&mut self, base: Node, start: Pos, no_calls: bool) -> P<Node> {
+            let mut parser = self.enter()?;
+            parser.subscripts_of_inner(base, start, no_calls)
+        }
+
+        fn subscripts_of_inner(&mut self, base: Node, start: Pos, no_calls: bool) -> P<Node> {
             let mut base = base;
             let mut chained = false;
             let mut links = 0usize;
@@ -5025,6 +5314,11 @@ pub(super) mod lang {
 
         /// acorn's `parseExprAtom`.
         fn atom(&mut self, no_in: bool) -> P<Node> {
+            let mut parser = self.enter()?;
+            parser.atom_inner(no_in)
+        }
+
+        fn atom_inner(&mut self, no_in: bool) -> P<Node> {
             let start = self.cur.start;
             if self.at_p("/") || self.at_p("/=") {
                 let (at, nl) = (self.cur.at, self.cur.nl);
@@ -5055,32 +5349,7 @@ pub(super) mod lang {
                 }
                 Tok::Regex(pattern, flags) => {
                     let (pattern, flags) = (pattern.clone(), flags.clone());
-                    let info = if self.trusted {
-                        None
-                    } else {
-                        // acorn refuses a flag it does not know, and one given twice.
-                        let known = flags.chars().all(|flag| "dgimsuy".contains(flag))
-                            && flags.char_indices().all(|(at, flag)| {
-                                !flags.get(..at).unwrap_or_default().contains(flag)
-                            });
-                        if !known {
-                            return unknown();
-                        }
-                        match regex_check(&pattern, &flags) {
-                            Some(info) => Some(info),
-                            None => return unknown(),
-                        }
-                    };
-                    let token = self.next()?;
-                    node(
-                        Kind::Regex {
-                            pattern,
-                            flags,
-                            info,
-                        },
-                        token.start,
-                        token.end,
-                    )
+                    self.regex_atom(pattern, flags)
                 }
                 Tok::Kw(keyword) => {
                     let keyword = *keyword;
@@ -5099,50 +5368,11 @@ pub(super) mod lang {
                             node(Kind::Other("ThisExpression"), token.start, token.end)
                         }
                         "function" => self.function(start, false, false, true),
-                        "new" => {
-                            self.next()?;
-                            // `new.target`.
-                            if self.at_p(".") || self.at_kw("import") {
-                                return unknown();
-                            }
-                            let callee_start = self.cur.start;
-                            let callee = self.atom(false)?;
-                            self.subscripts_of(callee, callee_start, true)?;
-                            if self.eat_p("(")? {
-                                self.list(")", false)?;
-                            }
-                            node(Kind::Other("NewExpression"), start, self.last_end)
-                        }
+                        "new" => self.new_expression(start),
                         _ => unknown(),
                     }
                 }
-                Tok::P("(") => {
-                    self.next()?;
-                    let inner_start = self.cur.start;
-                    let mut count = 0usize;
-                    let only = loop {
-                        // `()`, a trailing comma and a rest element belong to an arrow function's head.
-                        if self.at_p(")") || self.at_p("...") {
-                            return unknown();
-                        }
-                        let item = self.maybe_assign(false)?;
-                        count += 1;
-                        if !self.eat_p(",")? {
-                            break item;
-                        }
-                    };
-                    let inner_end = self.last_end;
-                    self.expect_p(")")?;
-                    // An arrow function with a head this parser does not read.
-                    if self.at_p("=>") {
-                        return unknown();
-                    }
-                    if count == 1 {
-                        Ok(only)
-                    } else {
-                        node(Kind::Other("SequenceExpression"), inner_start, inner_end)
-                    }
-                }
+                Tok::P("(") => self.paren_atom(),
                 Tok::P("[") => {
                     self.next()?;
                     let elements = self.list("]", true)?;
@@ -5154,8 +5384,87 @@ pub(super) mod lang {
             }
         }
 
+        fn regex_atom(&mut self, pattern: String, flags: String) -> P<Node> {
+            let info = if self.trusted {
+                None
+            } else {
+                // acorn refuses a flag it does not know, and one given twice.
+                let known = flags.chars().all(|flag| "dgimsuy".contains(flag))
+                    && flags
+                        .char_indices()
+                        .all(|(at, flag)| !flags.get(..at).unwrap_or_default().contains(flag));
+                if !known {
+                    return unknown();
+                }
+                match regex_check(&pattern, &flags) {
+                    Some(info) => Some(info),
+                    None => return unknown(),
+                }
+            };
+            let token = self.next()?;
+            node(
+                Kind::Regex {
+                    pattern,
+                    flags,
+                    info,
+                },
+                token.start,
+                token.end,
+            )
+        }
+
+        fn new_expression(&mut self, start: Pos) -> P<Node> {
+            let mut parser = self.enter()?;
+            parser.next()?;
+            // `new.target`.
+            if parser.at_p(".") || parser.at_kw("import") {
+                return unknown();
+            }
+            let callee_start = parser.cur.start;
+            let callee = parser.atom(false)?;
+            parser.subscripts_of(callee, callee_start, true)?;
+            if parser.eat_p("(")? {
+                parser.list(")", false)?;
+            }
+            node(Kind::Other("NewExpression"), start, parser.last_end)
+        }
+
+        fn paren_atom(&mut self) -> P<Node> {
+            let mut parser = self.enter()?;
+            parser.next()?;
+            let inner_start = parser.cur.start;
+            let mut count = 0usize;
+            let only = loop {
+                // `()`, a trailing comma and a rest element belong to an arrow function's head.
+                if parser.at_p(")") || parser.at_p("...") {
+                    return unknown();
+                }
+                let item = parser.maybe_assign(false)?;
+                count += 1;
+                if !parser.eat_p(",")? {
+                    break item;
+                }
+            };
+            let inner_end = parser.last_end;
+            parser.expect_p(")")?;
+            // An arrow function with a head this parser does not read.
+            if parser.at_p("=>") {
+                return unknown();
+            }
+            if count == 1 {
+                Ok(only)
+            } else {
+                node(Kind::Other("SequenceExpression"), inner_start, inner_end)
+            }
+        }
+
         /// acorn's `parseObj`.
         fn object(&mut self, start: Pos) -> P<Node> {
+            let mut parser = self.enter()?;
+            parser.object_inner(start)
+        }
+
+        fn object_inner(&mut self, start: Pos) -> P<Node> {
             self.next()?;
             let mut props: Vec<Prop> = Vec::new();
             let mut first = true;
@@ -5254,7 +5563,12 @@ pub(super) mod lang {
         }
 
         /// acorn's `parseTemplate`, with the tokens it counts: the backticks, each run of text, `${` and `}`.
-        fn template(&mut self, start: Pos, _no_in: bool) -> P<Node> {
+        fn template(&mut self, start: Pos, no_in: bool) -> P<Node> {
+            let mut parser = self.enter()?;
+            parser.template_inner(start, no_in)
+        }
+
+        fn template_inner(&mut self, start: Pos, _no_in: bool) -> P<Node> {
             // The opening backtick.
             self.count_cur()?;
             let mut quasis: Vec<String> = Vec::new();
@@ -5292,6 +5606,11 @@ pub(super) mod lang {
     struct Module {
         body: Vec<Node>,
         end: Pos,
+    }
+
+    #[cfg(test)]
+    pub(super) fn parse_only(source: &str) -> P<()> {
+        parse_module(source, false).map(|_| ())
     }
 
     fn parse_module(source: &str, trusted: bool) -> P<Module> {
@@ -5435,9 +5754,9 @@ pub(super) mod lang {
         translate_regex(pattern, flags).is_some()
     }
 
-    /// True when `inst` contains `Op::Regex` (or exceeds the AST depth guard, failing closed).
+    /// True when `inst` contains `Op::Regex` (or exceeds the IR depth guard, failing closed).
     pub(crate) fn has_regex(inst: &Inst, depth: usize) -> bool {
-        if depth >= 256 || matches!(inst.op, Op::Regex) {
+        if depth >= IR_DEPTH || matches!(inst.op, Op::Regex) {
             return true;
         }
         inst.a
@@ -6343,8 +6662,11 @@ pub(super) mod lang {
             self
         }
 
-        /// `JSON.stringify` of it. A compiled rule nests at most as deep as the compiler lets its source.
-        fn write(&self, out: &mut String) {
+        /// `JSON.stringify` of it, returning `Stop::Unknown` if nesting reaches `IR_DEPTH`.
+        pub(super) fn write_at(&self, out: &mut String, depth: usize) -> P<()> {
+            if depth >= IR_DEPTH {
+                return unknown();
+            }
             out.push_str("{\"op\":\"");
             out.push_str(self.op.name());
             out.push_str("\",\"l\":");
@@ -6359,7 +6681,7 @@ pub(super) mod lang {
                     if position > 0 {
                         out.push(',');
                     }
-                    argument.write(out);
+                    argument.write_at(out, depth + 1)?;
                 }
                 out.push(']');
             }
@@ -6378,6 +6700,7 @@ pub(super) mod lang {
                 out.push_str(&format!(",\"p\":[{line},{column},{end_line},{end_column}]"));
             }
             out.push('}');
+            Ok(())
         }
     }
 
@@ -6455,9 +6778,9 @@ pub(super) mod lang {
         omens: &[(String, OmenDef)],
         sites: &[CallSite],
         lists: &[ListSite],
-    ) -> String {
+    ) -> P<String> {
         let mut out = String::from("{\"v\":1,\"root\":");
-        root.write(&mut out);
+        root.write_at(&mut out, 0)?;
         out.push_str(",\"refs\":");
         out.push_str(&strings_json(refs));
         out.push_str(",\"omens\":{");
@@ -6499,7 +6822,7 @@ pub(super) mod lang {
             ));
         }
         out.push_str("]}");
-        out
+        Ok(out)
     }
 
     // ---------- compiler (engine.ts compileRitual) ----------
@@ -6749,14 +7072,7 @@ pub(super) mod lang {
             let line = node.start.line;
             let below = depth + 1;
             match &node.kind {
-                Kind::Block(body) => {
-                    let mut names = env.clone();
-                    let mut statements: Vec<Inst> = Vec::with_capacity(body.len());
-                    for statement in body {
-                        statements.push(self.compile(statement, &mut names, below)?);
-                    }
-                    Ok(Inst::new(Op::Block, line).with(statements))
-                }
+                Kind::Block(body) => self.compile_block(body, env, line, below),
                 Kind::Empty => Ok(Inst::new(Op::Block, line).with(Vec::new())),
                 Kind::Return(argument) => {
                     let mut arguments: Vec<Inst> = Vec::new();
@@ -6769,123 +7085,19 @@ pub(super) mod lang {
                     self.compile(expression, env, below)
                 }
                 Kind::VarDecl { kind, decls } => {
-                    if *kind != "const" {
-                        return fail(
-                            node,
-                            format!("Use const, not {kind}."),
-                            Some("Bindings cannot change after they are declared."),
-                        );
-                    }
-                    let [decl] = decls.as_slice() else {
-                        return fail(node, "Declare one const per statement.", None);
-                    };
-                    let name = decl.name.as_str();
-                    let Some(init) = &decl.init else {
-                        return diag_at(
-                            decl.start,
-                            decl.end,
-                            format!("const {name} needs a value."),
-                            None,
-                        );
-                    };
-                    if env.iter().any(|known| known == name) || self.global(name).is_some() {
-                        return diag_at(
-                            decl.id_start,
-                            decl.id_end,
-                            format!("{name} is already defined."),
-                            Some(String::from("Choose a new name.")),
-                        );
-                    }
-                    if reserved(name) {
-                        return diag_at(
-                            decl.id_start,
-                            decl.id_end,
-                            format!("{name} is a reserved name."),
-                            None,
-                        );
-                    }
-                    let value = self.compile(init, env, below)?;
-                    if let Kind::Call { callee, .. } = &init.kind
-                        && asks(&dotted(callee)?)
-                    {
-                        let names: Vec<String> = value
-                            .a
-                            .iter()
-                            .flatten()
-                            .filter_map(|key| key.k.clone())
-                            .collect();
-                        self.asked.retain(|(known, _)| known != name);
-                        self.asked.push((name.to_owned(), names));
-                    }
-                    env.push(name.to_owned());
-                    Ok(Inst::new(Op::Bind, line).keyed(name).with(vec![value]))
+                    self.compile_var_decl(node, kind, decls, env, line, below)
                 }
                 Kind::If {
                     test,
                     then,
                     otherwise,
-                } => {
-                    let mut arguments = vec![self.compile(test, env, below)?];
-                    let mut inner = env.clone();
-                    arguments.push(self.compile(then, &mut inner, below)?);
-                    if let Some(otherwise) = otherwise {
-                        arguments.push(self.compile(otherwise, env, below)?);
-                    }
-                    let mut compiled = Inst::new(Op::If, line).with(arguments);
-                    compiled.p = Some(span(test));
-                    Ok(compiled)
-                }
+                } => self.compile_if(test, then, otherwise.as_deref(), env, line, below),
                 Kind::Conditional {
                     test,
                     then,
                     otherwise,
-                } => {
-                    let arguments = vec![
-                        self.compile(test, env, below)?,
-                        self.compile(then, env, below)?,
-                        self.compile(otherwise, env, below)?,
-                    ];
-                    let mut compiled = Inst::new(Op::If, line).with(arguments);
-                    compiled.p = Some(span(test));
-                    Ok(compiled)
-                }
-                Kind::Ident(name) => {
-                    if env.contains(name) {
-                        return Ok(Inst::new(Op::Load, line).keyed(name.as_str()));
-                    }
-                    if name == "undefined" {
-                        return Ok(Inst::new(Op::Literal, line).valued(Lit::Null));
-                    }
-                    if matches!(
-                        name.as_str(),
-                        "endpoints" | "inbox" | "lists" | "addr" | "text"
-                    ) {
-                        let example = if name == "endpoints" {
-                            "endpoints.<name>(…)"
-                        } else {
-                            let prefix = format!("{name}.");
-                            BUILTINS
-                                .iter()
-                                .find(|known| known.name.starts_with(&prefix))
-                                .map_or("", |known| known.signature)
-                        };
-                        return fail(
-                            node,
-                            format!("{name} is only available as a call, such as {example}."),
-                            None,
-                        );
-                    }
-                    let known: Vec<&str> = env
-                        .iter()
-                        .map(String::as_str)
-                        .chain(["email", "ctx"])
-                        .collect();
-                    let hint = match closest(name, &known) {
-                        Some(guess) => format!("Did you mean {guess}?"),
-                        None => String::from("Available: email, ctx and your const bindings."),
-                    };
-                    fail(node, format!("Unknown name {name}."), Some(&hint))
-                }
+                } => self.compile_conditional(test, then, otherwise, env, line, below),
+                Kind::Ident(name) => Self::compile_ident(node, name.as_str(), env, line),
                 Kind::Str(text) => Ok(Inst::new(Op::Literal, line).valued(Lit::Str(text.clone()))),
                 Kind::Num(value) => {
                     if !value.is_finite() {
@@ -6901,148 +7113,360 @@ pub(super) mod lang {
                     object,
                     property,
                     computed,
-                } => {
-                    let key = if *computed {
-                        match &property.kind {
-                            Kind::Str(text) => text.clone(),
-                            Kind::Num(value) => number_text(*value),
-                            _ => {
-                                return fail(
-                                    property,
-                                    "Use a literal property name or index.",
-                                    Some("Computed lookups like value[key] are not available."),
-                                );
-                            }
-                        }
-                    } else {
-                        match &property.kind {
-                            Kind::Ident(name) => name.clone(),
-                            _ => String::new(),
-                        }
-                    };
-                    if key.is_empty() || reserved(&key) {
-                        return fail(property, "Use a literal property name.", None);
-                    }
-                    if let Some(path) = static_path(node)? {
-                        if let Some(found) = field_at(&path) {
-                            let hint = match closest(&found.missing, &found.options) {
-                                Some(guess) => format!("Did you mean {}.{guess}?", found.at),
-                                None => {
-                                    let shown: Vec<&str> =
-                                        found.options.iter().copied().take(12).collect();
-                                    format!("Fields: {}.", shown.join(", "))
-                                }
-                            };
-                            return fail(
-                                property,
-                                format!("{} has no field {}.", found.at, found.missing),
-                                Some(&hint),
-                            );
-                        }
-                        if let [binding, decision] = path.as_slice()
-                            && let Some((_, names)) =
-                                self.asked.iter().find(|(known, _)| known == binding)
-                            && !names.contains(decision)
-                        {
-                            let options: Vec<&str> = names.iter().map(String::as_str).collect();
-                            let hint = match closest(decision, &options) {
-                                Some(guess) => format!("Did you mean {binding}.{guess}?"),
-                                None => format!("Decisions: {}.", options.join(", ")),
-                            };
-                            return fail(
-                                property,
-                                format!("{binding} has no decision named {decision}."),
-                                Some(&hint),
-                            );
-                        }
-                    }
-                    let target = self.compile(object, env, below)?;
-                    Ok(Inst::new(Op::Get, line).keyed(key).with(vec![target]))
-                }
-                Kind::Array(elements) => {
-                    let mut items: Vec<Inst> = Vec::with_capacity(elements.len());
-                    for element in elements {
-                        let Some(element) = element else {
-                            return fail(node, "Arrays cannot have holes.", None);
-                        };
-                        items.push(self.compile(element, env, below)?);
-                    }
-                    Ok(Inst::new(Op::Array, line).with(items))
-                }
-                Kind::Object(_) => {
-                    let mut fields: Vec<Inst> = Vec::new();
-                    for (key, value) in props(node)? {
-                        let value = self.compile(value, env, below)?;
-                        fields.push(Inst::new(Op::Field, line).keyed(key).with(vec![value]));
-                    }
-                    Ok(Inst::new(Op::Record, line).with(fields))
-                }
+                } => self.compile_member(node, object, property, *computed, env, line, below),
+                Kind::Array(elements) => self.compile_array(node, elements, env, line, below),
+                Kind::Object(_) => self.compile_object(node, env, line, below),
                 Kind::Template { quasis, parts } => {
-                    let mut pieces: Vec<Inst> = Vec::with_capacity(quasis.len() + parts.len());
-                    for (position, quasi) in quasis.iter().enumerate() {
-                        pieces.push(Inst::new(Op::Literal, line).valued(Lit::Str(quasi.clone())));
-                        if let Some(part) = parts.get(position) {
-                            pieces.push(self.compile(part, env, below)?);
-                        }
-                    }
-                    Ok(Inst::new(Op::Template, line).with(pieces))
+                    self.compile_template(quasis, parts, env, line, below)
                 }
                 Kind::Unary { operator, argument } => {
-                    if *operator == "!" {
-                        let inner = self.compile(argument, env, below)?;
-                        return Ok(Inst::new(Op::Not, line).with(vec![inner]));
-                    }
-                    if *operator == "-"
-                        && let Kind::Num(value) = &argument.kind
-                    {
-                        // `JSON.stringify` writes a number past a double's range as null.
-                        let negated = if value.is_finite() {
-                            Lit::Num(-*value)
-                        } else {
-                            Lit::Null
-                        };
-                        return Ok(Inst::new(Op::Literal, line).valued(negated));
-                    }
-                    fail(
-                        node,
-                        format!("The {operator} operator is not available."),
-                        Some("Use !, comparisons, && and ||."),
-                    )
+                    self.compile_unary(node, operator, argument, env, line, below)
                 }
                 Kind::Binary {
                     operator,
                     left,
                     right,
-                } => {
-                    if matches!(
-                        *operator,
-                        "&&" | "||" | "??" | "===" | "!==" | ">" | "<" | ">=" | "<=" | "+"
-                    ) {
-                        let arguments = vec![
-                            self.compile(left, env, below)?,
-                            self.compile(right, env, below)?,
-                        ];
-                        return Ok(Inst::new(Op::Binary, line).keyed(*operator).with(arguments));
-                    }
-                    if matches!(*operator, "==" | "!=") {
-                        return fail(
-                            node,
-                            format!("Use {operator}= instead of {operator}."),
-                            Some("Loose equality is not available."),
-                        );
-                    }
-                    fail(
-                        node,
-                        format!("The {operator} operator is not available."),
-                        Some("Available: === !== < <= > >= + && || ??"),
-                    )
-                }
+                } => self.compile_binary(node, operator, left, right, env, line, below),
                 Kind::Call { callee, arguments } => self.call(node, callee, arguments, env, depth),
                 Kind::Other(kind) => fail(node, unsupported(kind), None),
                 Kind::Spread => fail(node, unsupported("SpreadElement"), None),
                 Kind::ExportDefault(_) => fail(node, unsupported("ExportDefaultDeclaration"), None),
                 Kind::FunctionDecl(_) => fail(node, unsupported("FunctionDeclaration"), None),
             }
+        }
+
+        fn compile_block(
+            &mut self,
+            body: &'m [Node],
+            env: &[String],
+            line: u32,
+            below: usize,
+        ) -> P<Inst> {
+            let mut names = env.to_vec();
+            let mut statements: Vec<Inst> = Vec::with_capacity(body.len());
+            for statement in body {
+                statements.push(self.compile(statement, &mut names, below)?);
+            }
+            Ok(Inst::new(Op::Block, line).with(statements))
+        }
+
+        fn compile_if(
+            &mut self,
+            test: &'m Node,
+            then: &'m Node,
+            otherwise: Option<&'m Node>,
+            env: &mut Vec<String>,
+            line: u32,
+            below: usize,
+        ) -> P<Inst> {
+            let mut arguments = vec![self.compile(test, env, below)?];
+            let mut inner = env.clone();
+            arguments.push(self.compile(then, &mut inner, below)?);
+            if let Some(otherwise) = otherwise {
+                arguments.push(self.compile(otherwise, env, below)?);
+            }
+            let mut compiled = Inst::new(Op::If, line).with(arguments);
+            compiled.p = Some(span(test));
+            Ok(compiled)
+        }
+
+        fn compile_conditional(
+            &mut self,
+            test: &'m Node,
+            then: &'m Node,
+            otherwise: &'m Node,
+            env: &mut Vec<String>,
+            line: u32,
+            below: usize,
+        ) -> P<Inst> {
+            let arguments = vec![
+                self.compile(test, env, below)?,
+                self.compile(then, env, below)?,
+                self.compile(otherwise, env, below)?,
+            ];
+            let mut compiled = Inst::new(Op::If, line).with(arguments);
+            compiled.p = Some(span(test));
+            Ok(compiled)
+        }
+
+        fn compile_array(
+            &mut self,
+            node: &Node,
+            elements: &'m [Option<Node>],
+            env: &mut Vec<String>,
+            line: u32,
+            below: usize,
+        ) -> P<Inst> {
+            let mut items: Vec<Inst> = Vec::with_capacity(elements.len());
+            for element in elements {
+                let Some(element) = element else {
+                    return fail(node, "Arrays cannot have holes.", None);
+                };
+                items.push(self.compile(element, env, below)?);
+            }
+            Ok(Inst::new(Op::Array, line).with(items))
+        }
+
+        fn compile_object(
+            &mut self,
+            node: &'m Node,
+            env: &mut Vec<String>,
+            line: u32,
+            below: usize,
+        ) -> P<Inst> {
+            let mut fields: Vec<Inst> = Vec::new();
+            for (key, value) in props(node)? {
+                let value = self.compile(value, env, below)?;
+                fields.push(Inst::new(Op::Field, line).keyed(key).with(vec![value]));
+            }
+            Ok(Inst::new(Op::Record, line).with(fields))
+        }
+
+        fn compile_template(
+            &mut self,
+            quasis: &[String],
+            parts: &'m [Node],
+            env: &mut Vec<String>,
+            line: u32,
+            below: usize,
+        ) -> P<Inst> {
+            let mut pieces: Vec<Inst> = Vec::with_capacity(quasis.len() + parts.len());
+            for (position, quasi) in quasis.iter().enumerate() {
+                pieces.push(Inst::new(Op::Literal, line).valued(Lit::Str(quasi.clone())));
+                if let Some(part) = parts.get(position) {
+                    pieces.push(self.compile(part, env, below)?);
+                }
+            }
+            Ok(Inst::new(Op::Template, line).with(pieces))
+        }
+
+        fn compile_unary(
+            &mut self,
+            node: &Node,
+            operator: &str,
+            argument: &'m Node,
+            env: &mut Vec<String>,
+            line: u32,
+            below: usize,
+        ) -> P<Inst> {
+            if operator == "!" {
+                let inner = self.compile(argument, env, below)?;
+                return Ok(Inst::new(Op::Not, line).with(vec![inner]));
+            }
+            if operator == "-"
+                && let Kind::Num(value) = &argument.kind
+            {
+                // `JSON.stringify` writes a number past a double's range as null.
+                let negated = if value.is_finite() {
+                    Lit::Num(-*value)
+                } else {
+                    Lit::Null
+                };
+                return Ok(Inst::new(Op::Literal, line).valued(negated));
+            }
+            fail(
+                node,
+                format!("The {operator} operator is not available."),
+                Some("Use !, comparisons, && and ||."),
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn compile_binary(
+            &mut self,
+            node: &Node,
+            operator: &str,
+            left: &'m Node,
+            right: &'m Node,
+            env: &mut Vec<String>,
+            line: u32,
+            below: usize,
+        ) -> P<Inst> {
+            if matches!(
+                operator,
+                "&&" | "||" | "??" | "===" | "!==" | ">" | "<" | ">=" | "<=" | "+"
+            ) {
+                let arguments = vec![
+                    self.compile(left, env, below)?,
+                    self.compile(right, env, below)?,
+                ];
+                return Ok(Inst::new(Op::Binary, line).keyed(operator).with(arguments));
+            }
+            if matches!(operator, "==" | "!=") {
+                return fail(
+                    node,
+                    format!("Use {operator}= instead of {operator}."),
+                    Some("Loose equality is not available."),
+                );
+            }
+            fail(
+                node,
+                format!("The {operator} operator is not available."),
+                Some("Available: === !== < <= > >= + && || ??"),
+            )
+        }
+
+        fn compile_var_decl(
+            &mut self,
+            node: &'m Node,
+            kind: &str,
+            decls: &'m [Declarator],
+            env: &mut Vec<String>,
+            line: u32,
+            below: usize,
+        ) -> P<Inst> {
+            if kind != "const" {
+                return fail(
+                    node,
+                    format!("Use const, not {kind}."),
+                    Some("Bindings cannot change after they are declared."),
+                );
+            }
+            let [decl] = decls else {
+                return fail(node, "Declare one const per statement.", None);
+            };
+            let name = decl.name.as_str();
+            let Some(init) = &decl.init else {
+                return diag_at(
+                    decl.start,
+                    decl.end,
+                    format!("const {name} needs a value."),
+                    None,
+                );
+            };
+            if env.iter().any(|known| known == name) || self.global(name).is_some() {
+                return diag_at(
+                    decl.id_start,
+                    decl.id_end,
+                    format!("{name} is already defined."),
+                    Some(String::from("Choose a new name.")),
+                );
+            }
+            if reserved(name) {
+                return diag_at(
+                    decl.id_start,
+                    decl.id_end,
+                    format!("{name} is a reserved name."),
+                    None,
+                );
+            }
+            let value = self.compile(init, env, below)?;
+            if let Kind::Call { callee, .. } = &init.kind
+                && asks(&dotted(callee)?)
+            {
+                let names: Vec<String> = value
+                    .a
+                    .iter()
+                    .flatten()
+                    .filter_map(|key| key.k.clone())
+                    .collect();
+                self.asked.retain(|(known, _)| known != name);
+                self.asked.push((name.to_owned(), names));
+            }
+            env.push(name.to_owned());
+            Ok(Inst::new(Op::Bind, line).keyed(name).with(vec![value]))
+        }
+
+        fn compile_ident(node: &Node, name: &str, env: &[String], line: u32) -> P<Inst> {
+            if env.iter().any(|known| known == name) {
+                return Ok(Inst::new(Op::Load, line).keyed(name));
+            }
+            if name == "undefined" {
+                return Ok(Inst::new(Op::Literal, line).valued(Lit::Null));
+            }
+            if matches!(name, "endpoints" | "inbox" | "lists" | "addr" | "text") {
+                let example = if name == "endpoints" {
+                    "endpoints.<name>(…)"
+                } else {
+                    let prefix = format!("{name}.");
+                    BUILTINS
+                        .iter()
+                        .find(|known| known.name.starts_with(&prefix))
+                        .map_or("", |known| known.signature)
+                };
+                return fail(
+                    node,
+                    format!("{name} is only available as a call, such as {example}."),
+                    None,
+                );
+            }
+            let known: Vec<&str> = env
+                .iter()
+                .map(String::as_str)
+                .chain(["email", "ctx"])
+                .collect();
+            let hint = match closest(name, &known) {
+                Some(guess) => format!("Did you mean {guess}?"),
+                None => String::from("Available: email, ctx and your const bindings."),
+            };
+            fail(node, format!("Unknown name {name}."), Some(&hint))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn compile_member(
+            &mut self,
+            node: &'m Node,
+            object: &'m Node,
+            property: &Node,
+            computed: bool,
+            env: &mut Vec<String>,
+            line: u32,
+            below: usize,
+        ) -> P<Inst> {
+            let key = if computed {
+                match &property.kind {
+                    Kind::Str(text) => text.clone(),
+                    Kind::Num(value) => number_text(*value),
+                    _ => {
+                        return fail(
+                            property,
+                            "Use a literal property name or index.",
+                            Some("Computed lookups like value[key] are not available."),
+                        );
+                    }
+                }
+            } else {
+                match &property.kind {
+                    Kind::Ident(name) => name.clone(),
+                    _ => String::new(),
+                }
+            };
+            if key.is_empty() || reserved(&key) {
+                return fail(property, "Use a literal property name.", None);
+            }
+            if let Some(path) = static_path(node)? {
+                if let Some(found) = field_at(&path) {
+                    let hint = match closest(&found.missing, &found.options) {
+                        Some(guess) => format!("Did you mean {}.{guess}?", found.at),
+                        None => {
+                            let shown: Vec<&str> = found.options.iter().copied().take(12).collect();
+                            format!("Fields: {}.", shown.join(", "))
+                        }
+                    };
+                    return fail(
+                        property,
+                        format!("{} has no field {}.", found.at, found.missing),
+                        Some(&hint),
+                    );
+                }
+                if let [binding, decision] = path.as_slice()
+                    && let Some((_, names)) = self.asked.iter().find(|(known, _)| known == binding)
+                    && !names.contains(decision)
+                {
+                    let options: Vec<&str> = names.iter().map(String::as_str).collect();
+                    let hint = match closest(decision, &options) {
+                        Some(guess) => format!("Did you mean {binding}.{guess}?"),
+                        None => format!("Decisions: {}.", options.join(", ")),
+                    };
+                    return fail(
+                        property,
+                        format!("{binding} has no decision named {decision}."),
+                        Some(&hint),
+                    );
+                }
+            }
+            let target = self.compile(object, env, below)?;
+            Ok(Inst::new(Op::Get, line).keyed(key).with(vec![target]))
         }
 
         /// engine.ts `call`.
@@ -7054,6 +7478,9 @@ pub(super) mod lang {
             env: &mut Vec<String>,
             depth: usize,
         ) -> P<Inst> {
+            if depth > NESTING_MAX {
+                return fail(node, "Nesting exceeds 64 levels.", None);
+            }
             let line = node.start.line;
             let below = depth + 1;
             for argument in arguments {
@@ -7078,262 +7505,37 @@ pub(super) mod lang {
                 },
                 _ => None,
             };
-            // /pattern/flags.test(text)
             if let Some((object, _, false)) = member
                 && method == Some("test")
-                && let Kind::Regex {
-                    pattern,
-                    flags,
-                    info,
-                } = &object.kind
+                && matches!(object.kind, Kind::Regex { .. })
             {
-                let [text] = arguments else {
-                    return fail(
-                        node,
-                        ".test() takes one argument: the text to search.",
-                        None,
-                    );
-                };
-                if js_len(pattern) > 256
-                    || flags.chars().any(|flag| !"imsu".contains(flag))
-                    || pattern.contains(['{', '}'])
-                {
-                    return fail(
-                        object,
-                        "Use a short RE2 pattern with flags i, m, s or u and no counted repeats such as {2,5}.",
-                        None,
-                    );
-                }
-                match info.as_ref().map(|info| &info.re2) {
-                    // A saved rule's pattern compiled when it was saved.
-                    None | Some(Re2::Ok(_)) => {}
-                    Some(Re2::Refused) => {
-                        return fail(
-                            object,
-                            "This pattern is not supported by RE2.",
-                            Some("Lookarounds and backreferences are not available."),
-                        );
-                    }
-                    Some(Re2::Unjudged) => return unknown(),
-                }
-                let searched = self.compile(text, env, below)?;
-                return Ok(Inst::new(Op::Regex, line)
-                    .keyed(flags.as_str())
-                    .with(vec![searched])
-                    .valued(Lit::Str(pattern.clone())));
+                return self.call_regex_test(node, object, arguments, env, line, below);
             }
-            // endpoints.<name>(payload?): the endpoint is syntax, resolved and type-checked when the rule is saved.
             if let Some((object, property, computed)) = member
                 && let Kind::Ident(space) = &object.kind
             {
                 if space == "endpoints" {
-                    let endpoint = if computed {
-                        text_of(property, "a literal endpoint name")?
-                    } else {
-                        method.unwrap_or_default()
-                    };
-                    if !endpoint_name(endpoint) || reserved(endpoint) {
-                        return fail(
-                            property,
-                            "Endpoint names use lowercase letters, digits and hyphens.",
-                            Some(
-                                "Hyphenated names are called with quotes: endpoints[\"support-hook\"](…).",
-                            ),
-                        );
-                    }
-                    if arguments.len() > 1 {
-                        return fail(
-                            node,
-                            format!("endpoints.{endpoint}() takes at most one payload argument."),
-                            None,
-                        );
-                    }
-                    let reference = format!("endpoint:{endpoint}");
-                    self.refer(&reference);
-                    let fields = match arguments.first() {
-                        Some(payload) if matches!(payload.kind, Kind::Object(_)) => Some(
-                            props(payload)?
-                                .into_iter()
-                                .map(|(key, _)| key.to_owned())
-                                .collect::<Vec<String>>(),
-                        ),
-                        _ => None,
-                    };
-                    self.sites.push(CallSite {
-                        reference: reference.clone(),
-                        line,
-                        column: node.start.col + 1,
-                        args: arguments.len(),
-                        fields,
-                    });
-                    let mut compiled =
-                        vec![Inst::new(Op::Literal, line).valued(Lit::Str(reference))];
-                    for argument in arguments {
-                        compiled.push(self.compile(argument, env, below)?);
-                    }
-                    return Ok(Inst::new(Op::Action, line).keyed("endpoint").with(compiled));
+                    return self.call_endpoint(
+                        node, property, computed, method, arguments, env, line, below,
+                    );
                 }
                 if matches!(space.as_str(), "slack" | "discord" | "webhook" | "forward")
                     && !env.contains(space)
                 {
-                    let endpoint = if computed {
-                        match &property.kind {
-                            Kind::Str(text) => text.clone(),
-                            Kind::Num(value) => number_text(*value),
-                            Kind::Bool(flag) => flag.to_string(),
-                            Kind::Null => String::from("null"),
-                            // `String()` of a RegExp or a BigInt.
-                            Kind::Regex { .. } | Kind::BigInt => return unknown(),
-                            _ => String::from("<name>"),
-                        }
-                    } else {
-                        method.unwrap_or("<name>").to_owned()
-                    };
-                    let payload = match space.as_str() {
-                        "slack" => "{ text }",
-                        "discord" => "{ content }",
-                        "webhook" => "payload",
-                        _ => "",
-                    };
-                    return fail(
-                        callee,
-                        "Endpoints are called by name, whatever their type.",
-                        Some(&format!("Write endpoints.{endpoint}({payload}).")),
-                    );
+                    return Self::call_endpoint_typo(callee, space, property, computed, method);
                 }
             }
             if name == "inbox.deliver" {
-                arity(
-                    node,
-                    &name,
-                    arguments.len(),
-                    (1, 1),
-                    "inbox.deliver(key: string)",
-                )?;
-                let Some(first) = arguments.first() else {
-                    return unknown();
-                };
-                let key = text_of(first, "a literal inbox key")?;
-                if !inbox_key(key) {
-                    return fail(
-                        first,
-                        "Use the inbox key, not an address or URL.",
-                        Some("Find keys with listInboundAddresses or in the typings."),
-                    );
-                }
-                let reference = format!("inbox:{key}");
-                self.refer(&reference);
-                self.sites.push(CallSite {
-                    reference: reference.clone(),
-                    line: first.start.line,
-                    column: first.start.col + 1,
-                    args: 1,
-                    fields: None,
-                });
-                let target = Inst::new(Op::Literal, line).valued(Lit::Str(reference));
-                return Ok(Inst::new(Op::Action, line).keyed(name).with(vec![target]));
+                return self.call_inbox_deliver(node, name, arguments, line);
             }
             if asks(&name) {
-                arity(
-                    node,
-                    &name,
-                    arguments.len(),
-                    (2, 2),
-                    "decisions(email, { name: \"question\" })",
-                )?;
-                let [subject, questions] = arguments else {
-                    return unknown();
-                };
-                if dotted(subject)? != "email" {
-                    return fail(
-                        subject,
-                        format!("The first argument to {name}() is email."),
-                        None,
-                    );
-                }
-                let record = match &questions.kind {
-                    Kind::Ident(set) => match self.global(set) {
-                        Some(record) => record,
-                        None => {
-                            return fail(
-                                questions,
-                                format!("Unknown question set {set}."),
-                                Some("Declare it at the top level as a literal const."),
-                            );
-                        }
-                    },
-                    _ => questions,
-                };
-                let defs = props(record)?;
-                if defs.is_empty() {
-                    return fail(questions, "Ask at least one question.", None);
-                }
-                for &(key, value) in &defs {
-                    self.decision(key, value)?;
-                }
-                let keys: Vec<Inst> = defs
-                    .iter()
-                    .map(|(key, _)| Inst::new(Op::Key, line).keyed(*key))
-                    .collect();
-                return Ok(Inst::new(Op::Scores, line).with(keys));
+                return self.call_decisions(node, &name, arguments, line);
             }
             if name == "lists.has" {
-                arity(
-                    node,
-                    &name,
-                    arguments.len(),
-                    (2, 2),
-                    "lists.has(list: string, value: string)",
-                )?;
-                let [list, value] = arguments else {
-                    return unknown();
-                };
-                let written = text_of(list, "a literal list name")?;
-                let list_name = written.strip_prefix("list:").unwrap_or(written);
-                self.lists.push(ListSite {
-                    name: list_name.to_owned(),
-                    line: list.start.line,
-                    column: list.start.col + 1,
-                });
-                let compiled = vec![
-                    Inst::new(Op::Literal, line).valued(Lit::Str(list_name.to_owned())),
-                    self.compile(value, env, below)?,
-                ];
-                return Ok(Inst::new(Op::Builtin, line).keyed(name).with(compiled));
+                return self.call_lists_has(node, name, arguments, env, line, below);
             }
             if let Some(known) = BUILTINS.iter().find(|known| known.name == name) {
-                arity(node, &name, arguments.len(), known.args, known.signature)?;
-                if name == "label"
-                    && let Some(first) = arguments.first()
-                {
-                    let written = match &first.kind {
-                        Kind::Str(text) => Some(text.clone()),
-                        Kind::Num(value) => Some(number_text(*value)),
-                        Kind::Bool(flag) => Some(flag.to_string()),
-                        Kind::Null => Some(String::from("null")),
-                        // `String()` of a RegExp starts with a slash, which no label does.
-                        Kind::Regex { .. } => Some(String::from("/")),
-                        Kind::BigInt => return unknown(),
-                        _ => None,
-                    };
-                    if written.is_some_and(|written| !label_name(&written)) {
-                        return fail(
-                            first,
-                            "Labels use letters, digits, :, - and _ (up to 64).",
-                            None,
-                        );
-                    }
-                }
-                let mut compiled: Vec<Inst> = Vec::with_capacity(arguments.len());
-                for argument in arguments {
-                    compiled.push(self.compile(argument, env, below)?);
-                }
-                let op = if known.action {
-                    Op::Action
-                } else {
-                    Op::Builtin
-                };
-                return Ok(Inst::new(op, line).keyed(name).with(compiled));
+                return self.call_builtin(node, name, known, arguments, env, line, below);
             }
             if let Some((object, _, _)) = member
                 && let Some(method) = method
@@ -7347,6 +7549,325 @@ pub(super) mod lang {
                 }
                 return Ok(Inst::new(Op::Builtin, line).keyed(method).with(compiled));
             }
+            Self::call_unknown(callee, &name, member, method)
+        }
+
+        fn call_regex_test(
+            &mut self,
+            node: &Node,
+            object: &Node,
+            arguments: &'m [Node],
+            env: &mut Vec<String>,
+            line: u32,
+            below: usize,
+        ) -> P<Inst> {
+            let Kind::Regex {
+                pattern,
+                flags,
+                info,
+            } = &object.kind
+            else {
+                return unknown();
+            };
+            let [text] = arguments else {
+                return fail(
+                    node,
+                    ".test() takes one argument: the text to search.",
+                    None,
+                );
+            };
+            if js_len(pattern) > 256
+                || flags.chars().any(|flag| !"imsu".contains(flag))
+                || pattern.contains(['{', '}'])
+            {
+                return fail(
+                    object,
+                    "Use a short RE2 pattern with flags i, m, s or u and no counted repeats such as {2,5}.",
+                    None,
+                );
+            }
+            match info.as_ref().map(|info| &info.re2) {
+                None | Some(Re2::Ok(_)) => {}
+                Some(Re2::Refused) => {
+                    return fail(
+                        object,
+                        "This pattern is not supported by RE2.",
+                        Some("Lookarounds and backreferences are not available."),
+                    );
+                }
+                Some(Re2::Unjudged) => return unknown(),
+            }
+            let searched = self.compile(text, env, below)?;
+            Ok(Inst::new(Op::Regex, line)
+                .keyed(flags.as_str())
+                .with(vec![searched])
+                .valued(Lit::Str(pattern.clone())))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn call_endpoint(
+            &mut self,
+            node: &Node,
+            property: &Node,
+            computed: bool,
+            method: Option<&str>,
+            arguments: &'m [Node],
+            env: &mut Vec<String>,
+            line: u32,
+            below: usize,
+        ) -> P<Inst> {
+            let endpoint = if computed {
+                text_of(property, "a literal endpoint name")?
+            } else {
+                method.unwrap_or_default()
+            };
+            if !endpoint_name(endpoint) || reserved(endpoint) {
+                return fail(
+                    property,
+                    "Endpoint names use lowercase letters, digits and hyphens.",
+                    Some(
+                        "Hyphenated names are called with quotes: endpoints[\"support-hook\"](…).",
+                    ),
+                );
+            }
+            if arguments.len() > 1 {
+                return fail(
+                    node,
+                    format!("endpoints.{endpoint}() takes at most one payload argument."),
+                    None,
+                );
+            }
+            let reference = format!("endpoint:{endpoint}");
+            self.refer(&reference);
+            let fields = match arguments.first() {
+                Some(payload) if matches!(payload.kind, Kind::Object(_)) => Some(
+                    props(payload)?
+                        .into_iter()
+                        .map(|(key, _)| key.to_owned())
+                        .collect::<Vec<String>>(),
+                ),
+                _ => None,
+            };
+            self.sites.push(CallSite {
+                reference: reference.clone(),
+                line,
+                column: node.start.col + 1,
+                args: arguments.len(),
+                fields,
+            });
+            let mut compiled = vec![Inst::new(Op::Literal, line).valued(Lit::Str(reference))];
+            for argument in arguments {
+                compiled.push(self.compile(argument, env, below)?);
+            }
+            Ok(Inst::new(Op::Action, line).keyed("endpoint").with(compiled))
+        }
+
+        fn call_endpoint_typo(
+            callee: &Node,
+            space: &str,
+            property: &Node,
+            computed: bool,
+            method: Option<&str>,
+        ) -> P<Inst> {
+            let endpoint = if computed {
+                match &property.kind {
+                    Kind::Str(text) => text.clone(),
+                    Kind::Num(value) => number_text(*value),
+                    Kind::Bool(flag) => flag.to_string(),
+                    Kind::Null => String::from("null"),
+                    // `String()` of a RegExp or a BigInt.
+                    Kind::Regex { .. } | Kind::BigInt => return unknown(),
+                    _ => String::from("<name>"),
+                }
+            } else {
+                method.unwrap_or("<name>").to_owned()
+            };
+            let payload = match space {
+                "slack" => "{ text }",
+                "discord" => "{ content }",
+                "webhook" => "payload",
+                _ => "",
+            };
+            fail(
+                callee,
+                "Endpoints are called by name, whatever their type.",
+                Some(&format!("Write endpoints.{endpoint}({payload}).")),
+            )
+        }
+
+        fn call_inbox_deliver(
+            &mut self,
+            node: &Node,
+            name: String,
+            arguments: &[Node],
+            line: u32,
+        ) -> P<Inst> {
+            arity(
+                node,
+                &name,
+                arguments.len(),
+                (1, 1),
+                "inbox.deliver(key: string)",
+            )?;
+            let Some(first) = arguments.first() else {
+                return unknown();
+            };
+            let key = text_of(first, "a literal inbox key")?;
+            if !inbox_key(key) {
+                return fail(
+                    first,
+                    "Use the inbox key, not an address or URL.",
+                    Some("Find keys with listInboundAddresses or in the typings."),
+                );
+            }
+            let reference = format!("inbox:{key}");
+            self.refer(&reference);
+            self.sites.push(CallSite {
+                reference: reference.clone(),
+                line: first.start.line,
+                column: first.start.col + 1,
+                args: 1,
+                fields: None,
+            });
+            let target = Inst::new(Op::Literal, line).valued(Lit::Str(reference));
+            Ok(Inst::new(Op::Action, line).keyed(name).with(vec![target]))
+        }
+
+        fn call_decisions(
+            &mut self,
+            node: &Node,
+            name: &str,
+            arguments: &'m [Node],
+            line: u32,
+        ) -> P<Inst> {
+            arity(
+                node,
+                name,
+                arguments.len(),
+                (2, 2),
+                "decisions(email, { name: \"question\" })",
+            )?;
+            let [subject, questions] = arguments else {
+                return unknown();
+            };
+            if dotted(subject)? != "email" {
+                return fail(
+                    subject,
+                    format!("The first argument to {name}() is email."),
+                    None,
+                );
+            }
+            let record = match &questions.kind {
+                Kind::Ident(set) => match self.global(set) {
+                    Some(record) => record,
+                    None => {
+                        return fail(
+                            questions,
+                            format!("Unknown question set {set}."),
+                            Some("Declare it at the top level as a literal const."),
+                        );
+                    }
+                },
+                _ => questions,
+            };
+            let defs = props(record)?;
+            if defs.is_empty() {
+                return fail(questions, "Ask at least one question.", None);
+            }
+            for &(key, value) in &defs {
+                self.decision(key, value)?;
+            }
+            let keys: Vec<Inst> = defs
+                .iter()
+                .map(|(key, _)| Inst::new(Op::Key, line).keyed(*key))
+                .collect();
+            Ok(Inst::new(Op::Scores, line).with(keys))
+        }
+
+        fn call_lists_has(
+            &mut self,
+            node: &Node,
+            name: String,
+            arguments: &'m [Node],
+            env: &mut Vec<String>,
+            line: u32,
+            below: usize,
+        ) -> P<Inst> {
+            arity(
+                node,
+                &name,
+                arguments.len(),
+                (2, 2),
+                "lists.has(list: string, value: string)",
+            )?;
+            let [list, value] = arguments else {
+                return unknown();
+            };
+            let written = text_of(list, "a literal list name")?;
+            let list_name = written.strip_prefix("list:").unwrap_or(written);
+            self.lists.push(ListSite {
+                name: list_name.to_owned(),
+                line: list.start.line,
+                column: list.start.col + 1,
+            });
+            let compiled = vec![
+                Inst::new(Op::Literal, line).valued(Lit::Str(list_name.to_owned())),
+                self.compile(value, env, below)?,
+            ];
+            Ok(Inst::new(Op::Builtin, line).keyed(name).with(compiled))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn call_builtin(
+            &mut self,
+            node: &Node,
+            name: String,
+            known: &Builtin,
+            arguments: &'m [Node],
+            env: &mut Vec<String>,
+            line: u32,
+            below: usize,
+        ) -> P<Inst> {
+            arity(node, &name, arguments.len(), known.args, known.signature)?;
+            if name == "label"
+                && let Some(first) = arguments.first()
+            {
+                let written = match &first.kind {
+                    Kind::Str(text) => Some(text.clone()),
+                    Kind::Num(value) => Some(number_text(*value)),
+                    Kind::Bool(flag) => Some(flag.to_string()),
+                    Kind::Null => Some(String::from("null")),
+                    // `String()` of a RegExp starts with a slash, which no label does.
+                    Kind::Regex { .. } => Some(String::from("/")),
+                    Kind::BigInt => return unknown(),
+                    _ => None,
+                };
+                if written.is_some_and(|written| !label_name(&written)) {
+                    return fail(
+                        first,
+                        "Labels use letters, digits, :, - and _ (up to 64).",
+                        None,
+                    );
+                }
+            }
+            let mut compiled: Vec<Inst> = Vec::with_capacity(arguments.len());
+            for argument in arguments {
+                compiled.push(self.compile(argument, env, below)?);
+            }
+            let op = if known.action {
+                Op::Action
+            } else {
+                Op::Builtin
+            };
+            Ok(Inst::new(op, line).keyed(name).with(compiled))
+        }
+
+        fn call_unknown(
+            callee: &Node,
+            name: &str,
+            member: Option<(&Node, &Node, bool)>,
+            method: Option<&str>,
+        ) -> P<Inst> {
             let namespace = match member {
                 Some((object, _, _)) => dotted(object)?,
                 None => String::new(),
@@ -7361,7 +7882,7 @@ pub(super) mod lang {
                     .map(|known| known.name)
                     .filter(|known| known.starts_with(&prefix))
                     .collect();
-                let hint = match closest(&name, &options) {
+                let hint = match closest(name, &options) {
                     Some(guess) => format!("Did you mean {guess}()?"),
                     None => format!("Available: {}.", options.join(", ")),
                 };
@@ -7382,7 +7903,7 @@ pub(super) mod lang {
                     Some(&hint),
                 );
             }
-            let hint = match closest(if name.is_empty() { "?" } else { &name }, &CALLABLE) {
+            let hint = match closest(if name.is_empty() { "?" } else { name }, &CALLABLE) {
                 Some(guess) => format!("Did you mean {guess}()?"),
                 None => format!("Rules can call {}.", CALLABLE.join(", ")),
             };
@@ -7390,7 +7911,7 @@ pub(super) mod lang {
                 callee,
                 format!(
                     "Unknown function {}().",
-                    if name.is_empty() { "call" } else { &name }
+                    if name.is_empty() { "call" } else { name }
                 ),
                 Some(&hint),
             )
@@ -7627,7 +8148,7 @@ pub(super) mod lang {
             &compiler.omens,
             &compiler.sites,
             &compiler.lists,
-        );
+        )?;
         if json.len() > IR_MAX_BYTES {
             return fail(entry, "The compiled rule exceeds 128 KiB.", None);
         }
@@ -7858,8 +8379,8 @@ pub(super) mod lang {
     /// How deep a value is written or weighed before it is cut short. A rule's own values nest no deeper than
     /// its source may.
     const VALUE_DEPTH: usize = 128;
-    /// How deep the VM follows a compiled rule read from the database.
-    const VISIT_DEPTH: usize = 160;
+    /// How deep the VM follows a compiled rule read from the database (above `NESTING_MAX`).
+    const VISIT_DEPTH: usize = 96;
     /// engine.ts `REGEX_STATE_BYTES`.
     const REGEX_STATE_BYTES: usize = 512 * 1024;
     /// What one dry run's regex tests may cost together, in text bytes times pattern bytes: the `regex` crate
@@ -8363,6 +8884,9 @@ pub(super) mod lang {
             arguments: &[Inst],
             depth: usize,
         ) -> Result<Value, Fault> {
+            if depth > VISIT_DEPTH {
+                return fault("Invalid instruction");
+            }
             let left = self.argument(arguments, 0, depth)?;
             match operator {
                 "&&" => {
@@ -8437,6 +8961,9 @@ pub(super) mod lang {
             arguments: &[Inst],
             depth: usize,
         ) -> Result<Value, Fault> {
+            if depth > VISIT_DEPTH {
+                return fault("Invalid instruction");
+            }
             let mut values: Vec<Value> = Vec::with_capacity(arguments.len());
             for argument in arguments {
                 let value = match self.visit(argument, depth + 1)? {
@@ -8536,6 +9063,9 @@ pub(super) mod lang {
             arguments: &[Inst],
             depth: usize,
         ) -> Result<Value, Fault> {
+            if depth > VISIT_DEPTH {
+                return fault("Invalid instruction");
+            }
             if self.intents.len() >= 32 {
                 return fault("Action budget exceeded");
             }
@@ -9071,6 +9601,16 @@ export default function route(email) {
         }
     }
 
+    fn test_settings() -> Owned {
+        let env = |k: &str| match k {
+            "NIGHTMAIL_TS_UPSTREAM" => Some("http://127.0.0.1:8787".into()),
+            "DATABASE_URL" => Some("postgres://localhost/db".into()),
+            "PUBLIC_URL" => Some("https://nightmail.dev".into()),
+            _ => None,
+        };
+        crate::config::Config::load(env).unwrap().owned.unwrap()
+    }
+
     #[test]
     fn owns_only_the_test_shapes_it_reads() {
         let command = |body: &str| test_command(body.as_bytes());
@@ -9078,10 +9618,6 @@ export default function route(email) {
         assert!(command(r#"{"messageId":"msg_1"}"#).is_none());
         assert!(command(r#"{"mime":"To: a@x.io\r\n\r\nhi","to":["not an address"]}"#).is_none());
         assert!(command(r#"{"mime":"To: a@x.io\r\n\r\nhi","scores":{"q":2}}"#).is_none());
-        assert!(command(r#"{"mime":"To: a@x.io\r\n\r\nhi","config":{"rules":[{"key":"r","source":"export default"}]}}"#).is_none());
-        // Draft configs containing any regex (even a simple RE2-compatible one) pass through uncharged.
-        assert!(command(r#"{"mime":"To: a@x.io\r\n\r\nhi","config":{"rules":[{"key":"r","source":"export default function route(email) { if (/refund/i.test(email.subject)) junk() }"}]}}"#).is_none());
-        assert!(command(r#"{"mime":"To: a@x.io\r\n\r\nhi","config":{"rules":[{"key":"r","source":"export default function route(email) { if (/^[a-z]+$/.test(email.subject)) junk() }"}]}}"#).is_none());
         assert!(matches!(
             command("{}"),
             Some(Command::TestRefused {
@@ -9089,14 +9625,25 @@ export default function route(email) {
                 message: "Supply messageId or mime."
             })
         ));
+
+        // MIME parsing and draft compilation are deferred until after auth (prepare_dry).
+        let post = |body: &str| match command(body) {
+            Some(Command::Test(input)) => prepare_dry(*input),
+            other => panic!("expected Command::Test for {body}, got {other:?}"),
+        };
+        assert!(post(r#"{"mime":"To: a@x.io\r\n\r\nhi","config":{"rules":[{"key":"r","source":"export default"}]}}"#).is_none());
+        // Draft configs containing any regex (even a simple RE2-compatible one) pass through uncharged.
+        assert!(post(r#"{"mime":"To: a@x.io\r\n\r\nhi","config":{"rules":[{"key":"r","source":"export default function route(email) { if (/refund/i.test(email.subject)) junk() }"}]}}"#).is_none());
+        assert!(post(r#"{"mime":"To: a@x.io\r\n\r\nhi","config":{"rules":[{"key":"r","source":"export default function route(email) { if (/^[a-z]+$/.test(email.subject)) junk() }"}]}}"#).is_none());
+        assert!(post(r#"{"mime":"Content-Type: multipart/mixed; boundary=b\r\n\r\nx"}"#).is_none());
         assert!(matches!(
-            command(r#"{"mime":"Subject: none\r\n\r\nhi"}"#),
-            Some(Command::TestRefused {
+            post(r#"{"mime":"Subject: none\r\n\r\nhi"}"#),
+            Some(PreparedTest::Refused {
                 code: "INVALID_TEST",
                 message: "Supply 1–100 envelope recipients."
             })
         ));
-        let Some(Command::Test(dry)) = command(
+        let Some(PreparedTest::Ready(dry)) = post(
             r#"{"mime":"To: a@x.io\r\nCc: c@x.io\r\n\r\nhi","scores":{"Is it?":0.5},"config":{"rules":[{"key":"r","source":"export default function route(email) { junk() }"}],"senderLists":{"b":[],"2":["A@X.io"],"a":[]}}}"#,
         ) else {
             panic!("not owned");
@@ -9118,31 +9665,298 @@ export default function route(email) {
     fn owns_only_the_rules_it_compiles() {
         let good = r#"{"key":"r","source":"export default function route(email) { junk() }"}"#;
         let with_regex = r#"{"key":"r","source":"export default function route(email) { if (/refund/i.test(email.subject)) junk() }"}"#;
-        assert!(matches!(
-            check_command(with_regex.as_bytes()),
-            Some(Command::Check(check)) if check.compiled.is_ok()
-        ));
-        assert!(matches!(
-            save_command(String::from("r"), with_regex.as_bytes(), None),
-            Some(Command::Save(save)) if save.program.is_some()
-        ));
+        let Some(Command::Check(check)) = check_command(with_regex.as_bytes()) else {
+            panic!("expected Command::Check");
+        };
+        assert!(matches!(compile_check(&check.source), Some(Ok(_))));
+        let Some(Command::Save(save)) =
+            save_command(String::from("r"), with_regex.as_bytes(), None)
+        else {
+            panic!("expected Command::Save");
+        };
+        assert!(lang::compile_ritual(&save.rule.source, false).is_ok());
         assert!(matches!(
             save_command(String::from("r"), good.as_bytes(), Some("\"3\"")),
-            Some(Command::Save(save)) if save.program.is_some() && save.if_match.as_deref() == Some("\"3\"")
+            Some(Command::Save(save)) if save.rule.key == "r" && save.if_match.as_deref() == Some("\"3\"")
         ));
         // The handler refuses a key that is not the URL's before it reads the rule.
         assert!(matches!(
             save_command(String::from("other"), good.as_bytes(), None),
-            Some(Command::Save(save)) if save.program.is_none()
+            Some(Command::Save(save)) if save.rule.key != save.key
         ));
         let bad = r#"{"key":"r","source":"export default function route(email) { let a = 1 }"}"#;
-        assert!(save_command(String::from("r"), bad.as_bytes(), None).is_none());
-        assert!(matches!(
-            check_command(bad.replace("\"key\":\"r\",", "").as_bytes()),
-            Some(Command::Check(check)) if check.key == "draft" && check.compiled.is_err()
-        ));
-        assert!(check_command(br#"{"source":"export default function ("}"#).is_none());
+        let Some(Command::Save(bad_save)) = save_command(String::from("r"), bad.as_bytes(), None)
+        else {
+            panic!("expected structurally valid Command::Save");
+        };
+        assert!(lang::compile_ritual(&bad_save.rule.source, false).is_err());
+        let Some(Command::Check(bad_check)) =
+            check_command(bad.replace("\"key\":\"r\",", "").as_bytes())
+        else {
+            panic!("expected structurally valid Command::Check");
+        };
+        assert_eq!(bad_check.key, "draft");
+        assert!(matches!(compile_check(&bad_check.source), Some(Err(_))));
+        let Some(Command::Check(syntax_err)) =
+            check_command(br#"{"source":"export default function ("}"#)
+        else {
+            panic!("prepare must defer syntax errors until after auth");
+        };
+        assert!(compile_check(&syntax_err.source).is_none());
         assert!(check_command(br#"{"source":"","extra":1}"#).is_none());
+    }
+
+    #[test]
+    fn prepare_defers_parsing_for_deep_new_and_invalid_syntax() {
+        let settings = test_settings();
+        let deep_new = "new ".repeat(3_000);
+        let check_deep = serde_json::to_vec(&json!({ "source": deep_new })).unwrap();
+        let save_deep = serde_json::to_vec(&json!({ "key": "x", "source": deep_new })).unwrap();
+        let test_deep = serde_json::to_vec(&json!({
+            "mime": "To: a@x.io\r\n\r\nhi",
+            "config": { "rules": [{ "key": "x", "source": deep_new }] }
+        }))
+        .unwrap();
+
+        assert!(matches!(
+            prepare(RulesR7Target::CheckRule, &check_deep, None, &settings),
+            Some(Command::Check(_))
+        ));
+        assert!(matches!(
+            prepare(
+                RulesR7Target::SaveRule(String::from("x")),
+                &save_deep,
+                None,
+                &settings
+            ),
+            Some(Command::Save(_))
+        ));
+        assert!(matches!(
+            prepare(RulesR7Target::TestRules, &test_deep, None, &settings),
+            Some(Command::Test(_))
+        ));
+
+        let bad_syntax = "export default function ( {";
+        let check_bad = serde_json::to_vec(&json!({ "source": bad_syntax })).unwrap();
+        let save_bad = serde_json::to_vec(&json!({ "key": "x", "source": bad_syntax })).unwrap();
+        let test_bad = serde_json::to_vec(&json!({
+            "mime": "not plain\r\n folded",
+            "config": { "rules": [{ "key": "x", "source": bad_syntax }] }
+        }))
+        .unwrap();
+        assert!(matches!(
+            prepare(RulesR7Target::CheckRule, &check_bad, None, &settings),
+            Some(Command::Check(_))
+        ));
+        assert!(matches!(
+            prepare(
+                RulesR7Target::SaveRule(String::from("x")),
+                &save_bad,
+                None,
+                &settings
+            ),
+            Some(Command::Save(_))
+        ));
+        assert!(matches!(
+            prepare(RulesR7Target::TestRules, &test_bad, None, &settings),
+            Some(Command::Test(_))
+        ));
+
+        // Body length limits and serde_json's default 128-level recursion cap remain enforced.
+        let oversized_source = vec![b' '; MAX_RULE_SOURCE_BODY + 1];
+        assert!(prepare(RulesR7Target::CheckRule, &oversized_source, None, &settings).is_none());
+        assert!(
+            prepare(
+                RulesR7Target::SaveRule(String::from("x")),
+                &oversized_source,
+                None,
+                &settings
+            )
+            .is_none()
+        );
+        let oversized_test = vec![b' '; MAX_RULE_TEST_BODY + 1];
+        assert!(prepare(RulesR7Target::TestRules, &oversized_test, None, &settings).is_none());
+        let nested_json = format!(
+            r#"{{"source":"a","x":{}{}}}"#,
+            "[".repeat(140),
+            "]".repeat(140)
+        );
+        assert!(
+            prepare(
+                RulesR7Target::CheckRule,
+                nested_json.as_bytes(),
+                None,
+                &settings
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn adversarial_recursion_survives_small_stack() {
+        let run_suite = || {
+            let repeated = [
+                "new ",
+                "function(){",
+                "function f(){",
+                "(function(){",
+                "new function(){",
+                "if(1){}else ",
+                "for(;;) ",
+                "if(1)",
+                "while(1)",
+                "for(;;)",
+                "(",
+                "[",
+                "{a:",
+                "!",
+                "1?2:",
+                "a.",
+                "a[0]",
+                "a=",
+                "x=>",
+                "do ",
+                "try{",
+                "switch(1){case 1:",
+                "`${",
+                "a[",
+                "a(",
+                "typeof ",
+                "delete ",
+                "{",
+                "const x=",
+            ];
+            for pattern in repeated {
+                let full = pattern.repeat(8_000);
+                assert_eq!(
+                    lang::parse_only(&full),
+                    Err(Stop::Unknown),
+                    "parse {pattern}"
+                );
+                assert_eq!(
+                    lang::parse_only(&rule(&full)),
+                    Err(Stop::Unknown),
+                    "parse in fn {pattern}"
+                );
+                assert!(
+                    lang::compile_ritual(&full, false).is_err(),
+                    "compile {pattern}"
+                );
+                let under = (65_000 / pattern.len()).min(8_000);
+                let bounded = pattern.repeat(under);
+                assert_eq!(
+                    lang::compile_ritual(&bounded, false),
+                    Err(Stop::Unknown),
+                    "compile bounded {pattern}"
+                );
+                assert_eq!(
+                    lang::compile_ritual(&rule(&bounded), false),
+                    Err(Stop::Unknown),
+                    "compile bounded in fn {pattern}"
+                );
+            }
+            for suffix in [".a", "[0]", "()"] {
+                let chain = format!("a{}", suffix.repeat(8_000));
+                assert_eq!(
+                    lang::parse_only(&chain),
+                    Err(Stop::Unknown),
+                    "chain {suffix}"
+                );
+                let under = (65_000 / suffix.len()).min(8_000);
+                let bounded = format!("a{}", suffix.repeat(under));
+                assert_eq!(
+                    lang::compile_ritual(&bounded, false),
+                    Err(Stop::Unknown),
+                    "compile chain {suffix}"
+                );
+            }
+            // Iterative parser chains (links <= 256) that reach Compiler::compile / Compiler::call depth.
+            let trims_100 = rule(&format!("email.subject{}", ".trim()".repeat(100)));
+            assert!(matches!(
+                lang::compile_ritual(&trims_100, false),
+                Err(Stop::Diag(_))
+            ));
+            let trims_200 = rule(&format!("email.subject{}", ".trim()".repeat(200)));
+            assert_eq!(lang::compile_ritual(&trims_200, false), Err(Stop::Unknown));
+            let adds = rule(&format!("1{}", "+1".repeat(200)));
+            assert!(matches!(
+                lang::compile_ritual(&adds, false),
+                Err(Stop::Diag(_))
+            ));
+            let members = rule(&format!("email.headers{}", "[\"x\"]".repeat(200)));
+            assert!(matches!(
+                lang::compile_ritual(&members, false),
+                Err(Stop::Diag(_))
+            ));
+
+            // Deep Inst trees (constructed and dropped iteratively) are capped in has_regex, write_at, and VM.
+            for (op, key, two_args) in [(Op::Not, None, false), (Op::Binary, Some("&&"), true)] {
+                let mut deep = Inst::new(Op::Literal, 1);
+                for _ in 0..500 {
+                    let mut parent = Inst::new(op, 1);
+                    parent.k = key.map(str::to_owned);
+                    parent.a = Some(if two_args {
+                        vec![deep, Inst::new(Op::Literal, 1)]
+                    } else {
+                        vec![deep]
+                    });
+                    deep = parent;
+                }
+                assert!(lang::has_regex(&deep, 0));
+                let mut out = String::new();
+                assert_eq!(deep.write_at(&mut out, 0), Err(Stop::Unknown));
+                let outcome = lang::run_ritual(
+                    &Runnable {
+                        current: true,
+                        root: &deep,
+                        refs: &[],
+                    },
+                    &Value::record(Vec::new()),
+                    &Value::record(Vec::new()),
+                    &[],
+                    &[],
+                    lang::RUN_STEPS,
+                    None,
+                    &mut Regexes::default(),
+                );
+                assert_eq!(
+                    outcome.error.as_deref(),
+                    Some("Line 1: Invalid instruction")
+                );
+                let mut stack = vec![deep];
+                while let Some(mut node) = stack.pop() {
+                    if let Some(children) = node.a.take() {
+                        stack.extend(children);
+                    }
+                }
+            }
+
+            // Parser depth guard still returns to 0 across sibling expressions after errors and valid rules.
+            for (source, ir) in GOLDEN_RULES {
+                assert_eq!(compiled(source).json, ir);
+            }
+        };
+
+        for stack_bytes in [2 * 1024 * 1024, 1024 * 1024] {
+            std::thread::Builder::new()
+                .name(format!("rules-r7-stack-{stack_bytes}"))
+                .stack_size(stack_bytes)
+                .spawn(run_suite)
+                .expect("spawn stack-bounded test thread")
+                .join()
+                .expect("adversarial recursion thread must not overflow stack or panic");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_compile_executes_off_worker_thread() {
+        let source = GOLDEN_RULES[0].0.to_owned();
+        let compiled = run_compile(move || lang::compile_ritual(&source, false)).await;
+        assert!(matches!(compiled, Some(Ok(p)) if p.json == GOLDEN_RULES[0].1));
+
+        let deep = "new ".repeat(8_000);
+        let rejected = run_compile(move || lang::compile_ritual(&deep, false)).await;
+        assert_eq!(rejected, Some(Err(Stop::Unknown)));
     }
 
     #[test]
@@ -9189,7 +10003,7 @@ export default function route(email) {
     #[test]
     fn names_each_statement_once() {
         let all = statements();
-        assert_eq!(all.len(), 8);
+        assert_eq!(all.len(), 9);
         let mut names = std::collections::HashSet::new();
         for statement in all {
             assert!(
@@ -9210,6 +10024,35 @@ export default function route(email) {
 
     #[test]
     fn probe_statements_enforce_admin_scope_budget_and_no_false_gate() {
+        assert!(
+            statements()
+                .iter()
+                .any(|statement| statement.name == GATE_AUTH_PROBE.name)
+        );
+        let auth_sql = GATE_AUTH_PROBE.sql;
+        assert!(
+            auth_sql.contains("THEN coalesce(( false ), false)"),
+            "{}",
+            GATE_AUTH_PROBE.name
+        );
+        for required in [
+            "credential.workspace_id",
+            "NOT credential.ended",
+            "credential.sender_id IS NULL",
+            "credential.grant_id IS NULL",
+            "jsonb_array_length(credential.domains) = 0",
+            "credential.permissions ? 'manage'",
+            "credential.max_requests > 0",
+            "api_request_budgets",
+            "b.used >= credential.max_requests",
+            "AS allow_parse",
+        ] {
+            assert!(
+                auth_sql.contains(required),
+                "{} missing {required}",
+                GATE_AUTH_PROBE.name
+            );
+        }
         let save_sql = GATE_SAVE_PROBE.sql;
         assert!(
             !save_sql.contains("coalesce(( false ),"),
