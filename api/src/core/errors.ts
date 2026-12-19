@@ -39,6 +39,9 @@ export function awsDenialFacts(failure: { message?: unknown; $metadata?: { reque
 export function describeApiFailure(error: unknown) {
   const known = error instanceof ApiError;
   const invalidJson = error instanceof SyntaxError || error instanceof HTTPException && error.status===400 && error.message==='Malformed JSON in request body';
+  // @hono/zod-openapi's mediaTypeGate refuses a body sent as anything but the route's declared type (every body route
+  // here takes JSON) with an HTTPException(415): the caller's mistake, not an internal error.
+  const unsupportedType = error instanceof HTTPException && error.status === 415;
   const database = ((error as { cause?: unknown }).cause ?? error) as { code?: string; constraint?: string };
   const keyTaken = database.code === '23505' && (database.constraint === 'mailboxes_key' || database.constraint === 'mailbox_webhooks_key');
   // A deadlock or serialization victim was rolled back whole: retryable, not a 500 that tells clients never to retry.
@@ -53,6 +56,7 @@ export function describeApiFailure(error: unknown) {
   const refused = known || invalidJson ? undefined : databaseCodeOf(error);
   const nul = refused === '22021' || refused === '22P05', badDate = refused === '22007' || refused === '22008' || refused === '22009';
   const responseError = known ? error : invalidJson ? new ApiError(400, 'INVALID_JSON', 'Request body is not valid JSON.')
+    : unsupportedType ? new ApiError(415, 'UNSUPPORTED_MEDIA_TYPE', 'Send the request body as JSON with Content-Type: application/json.')
     : transient ? databaseUnavailable()
     : nul ? new ApiError(422, 'VALIDATION_FAILED', 'Request fields are invalid: text cannot contain the NUL character (U+0000).')
     : badDate ? new ApiError(422, 'VALIDATION_FAILED', 'Request fields are invalid: a date is out of range. Use a year from 0001 to 9999 and an offset within ±15:59.')

@@ -383,7 +383,10 @@ function renderBlock(node: Node): string {
     if (node.attrs.some(a => a.name === 'data-button')) {
       const align = attribute(node, 'align') ?? 'left';
       const custom = customStyle(node), background = /(?:^|;)background-color:([^;]+)/.exec(custom)?.[1] ?? BUTTON, radius = /(?:^|;)border-radius:([^;]+)/.exec(custom)?.[1] ?? '4px';
-      return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" align="${align}" style="margin:0 0 16px;${align === 'center' ? 'margin-left:auto;margin-right:auto;' : align === 'right' ? 'margin-left:auto;' : ''}"><tr><td bgcolor="${escape(legacyColor(background))}" style="border-radius:${escape(radius)};background-color:${escape(background)}"><a href="${escape(attribute(node, 'href') ?? '')}" style="${styles.button}${escape(custom)}">${inlineChildren(node)}</a></td></tr></table>`;
+      // A full-width row holds the button so the next block starts under it: an aligned table on its own floats, and the
+      // paragraph after it wraps beside the button. The row's cell aligns the button's own table (Outlook reads align).
+      const position = align === 'left' ? '' : ` align="${align}" style="margin:${align === 'center' ? '0 auto' : '0 0 0 auto'}"`;
+      return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="width:100%;margin:0 0 16px"><tr><td align="${align}" style="text-align:${align}"><table role="presentation" cellpadding="0" cellspacing="0" border="0"${position}><tr><td bgcolor="${escape(legacyColor(background))}" style="border-radius:${escape(radius)};background-color:${escape(background)}"><a href="${escape(attribute(node, 'href') ?? '')}" style="${styles.button}${escape(custom)}">${inlineChildren(node)}</a></td></tr></table></td></tr></table>`;
     }
     const image = node.childNodes.find((child): child is Element => isElement(child) && child.tagName === 'img');
     return image ? renderImage(image, node) : '';

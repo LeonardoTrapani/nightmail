@@ -25295,6 +25295,8 @@ describe('Private attachment assets and campaign revisions', () => {
     error(await http('POST', '/v1/attachments', key.secret, { filename: 'unsafe.exe', content: bytes.toString('base64') }), 422, 'UNSUPPORTED_ATTACHMENT_TYPE');
     error(await http('POST', '/v1/attachments', key.secret, { filename: 'bad.txt', content: '!!!!' }), 422, 'INVALID_BASE64');
     error(await http('POST', '/v1/attachments', key.secret, { filename: 'inline.png', content: bytes.toString('base64'), disposition: 'inline' }), 422, 'INLINE_ATTACHMENT_INVALID');
+    // A body in another type is refused before validation (@hono/zod-openapi's mediaTypeGate): the caller's 415, never a 500.
+    for (const type of ['text/plain', 'multipart/form-data']) assert.match(error(await http('POST', '/v1/attachments', key.secret, { filename: 'typed.txt', content: 'YQ==' }, { 'content-type': type }), 415, 'UNSUPPORTED_MEDIA_TYPE').message, /application\/json/, type);
     // Only size and SES's banned extensions are checked: any type, MIME-wrapped base64, URL-safe alphabets and unpadded input all decode.
     const wrapped = ok(await http('POST', '/v1/attachments', key.secret, { filename: 'report.tar.gz', contentType: 'image/jpg', content: bytes.toString('base64').match(/.{1,4}/g)!.join('\r\n') + '\n' }), 201);
     cleanup(t, async () => { ok(await http('DELETE', `/v1/attachments/${wrapped.id}`, key.secret), [200, 404]); });
@@ -25815,6 +25817,12 @@ describe('Dashboard API capabilities', () => {
     const renderedList=renderBlockHtml(styledList);
     assert.match(renderedList,/<li style="[^"]*color:#666666;font-size:14px;">First<\/li>/);
     assert.match(renderedList,/<li style="[^"]*color:#666666;font-size:14px;color:#111111;">Second<\/li>/);
+    // A button is a full-width row: an aligned table on its own floats, and the paragraph after it wrapped beside the button.
+    for(const align of ['left','center','right']){
+      const rendered=renderBlockHtml(`<a data-button href="https://example.com/go" align="${align}">Go</a><p>Under</p>`);
+      assert.match(rendered,new RegExp(`<table role="presentation" [^>]*width="100%"[^>]*><tr><td align="${align}" [^>]*><table [^>]*><tr><td bgcolor="[^"]+" style="[^"]*"><a [^>]*>Go</a></td></tr></table></td></tr></table>\n<p `),align);
+      assert.doesNotMatch(rendered,/<table[^>]*align="left"/,align);
+    }
   });
 
   test('campaign content is block HTML: the guide, validation errors, preview rendering and text alternative are observable', async t => {
