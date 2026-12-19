@@ -338,7 +338,7 @@ const OUTLOOK_WEB: usize = 7;
 const OUTLOOK_NEW_WINDOWS: usize = 8;
 const OUTLOOK_CLASSIC: usize = 10;
 
-fn client_name(client: usize) -> &'static str {
+pub(crate) fn client_name(client: usize) -> &'static str {
     CLIENTS.get(client).copied().unwrap_or("")
 }
 fn client_index(name: &str) -> Option<usize> {
@@ -412,7 +412,7 @@ const LIMIT_RESULT: &str = "Rendered HTML exceeds 4 MiB. Request fewer clients."
 
 /// index.ts `PreviewLimitError` (its message), or the origin's uncaught `TypeError` (500).
 #[derive(Debug, PartialEq, Eq)]
-enum PreviewErr {
+pub(crate) enum PreviewErr {
     Limit(&'static str),
     Crash,
 }
@@ -720,10 +720,10 @@ fn analyze(doc: &Doc, classic: bool) -> Result<Analysis, PreviewErr> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Issue {
-    feature: String,
-    clients: Vec<usize>,
-    error: bool,
+pub(crate) struct Issue {
+    pub(crate) feature: String,
+    pub(crate) clients: Vec<usize>,
+    pub(crate) error: bool,
 }
 
 fn findings<'a>(keys: impl Iterator<Item = &'a String>, targets: &[usize]) -> Vec<Issue> {
@@ -1377,6 +1377,28 @@ struct Preview {
     client: usize,
     html: String,
     issues: Vec<Issue>,
+}
+
+/// `api/src/email-preview/index.ts lint`: parses `html` (recording `html5ever` parse errors when
+/// `track_errors` is true) and returns compatibility issues across all 14 clients plus classic-only
+/// issues from positive MSO conditional comments, together with the parsed document.
+pub(crate) fn lint_html(html: &str, track_errors: bool) -> Result<(Vec<Issue>, Doc), PreviewErr> {
+    if html.len() > MAX_BYTES {
+        return Err(PreviewErr::Limit(LIMIT_SIZE));
+    }
+    let doc = parse_document(html, track_errors).ok_or(PreviewErr::Limit(LIMIT_TREE))?;
+    let analysis = analyze(&doc, true)?;
+    let common: BTreeSet<&str> = analysis.keys.iter().map(String::as_str).collect();
+    let all: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+    let mut issues = findings(analysis.keys.iter(), &all);
+    issues.extend(findings(
+        analysis
+            .classic_keys
+            .iter()
+            .filter(|key| !common.contains(key.as_str())),
+        &[OUTLOOK_CLASSIC],
+    ));
+    Ok((issues, doc))
 }
 
 /// index.ts `emulateMany`: parse and lint once for all requested profiles. Classic Word is lint only.

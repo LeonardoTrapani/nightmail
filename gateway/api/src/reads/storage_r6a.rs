@@ -1694,7 +1694,7 @@ fn decode_base64(content: &str) -> Result<Vec<u8>, Failure> {
 
 /// outbound-content.ts blockedExtension: the extension Amazon SES refuses, as Windows reads the name (trailing dots
 /// and spaces ignored).
-fn blocked_extension(filename: &str) -> Option<&'static str> {
+pub(crate) fn blocked_extension(filename: &str) -> Option<&'static str> {
     let name = filename.trim_end_matches(['.', ' ']);
     let dot = name.rfind('.').filter(|at| *at > 0)?;
     let extension = js_trim(name.get(dot + 1..)?).to_lowercase();

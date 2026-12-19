@@ -28,6 +28,7 @@ pub(crate) mod campaigns_sends_r6b;
 pub(crate) mod contacts_audience;
 pub(crate) mod dns_hosts;
 pub(crate) mod domains_org;
+pub(crate) mod email_check_r7b;
 pub(crate) mod email_preview_r7;
 pub(crate) mod endpoints_hooks;
 pub(crate) mod inbound_admin;
@@ -218,6 +219,7 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
     all.extend(campaigns_sends_r6b::statements());
     all.extend(rules_r7::statements());
     all.extend(email_preview_r7::statements());
+    all.extend(email_check_r7b::statements());
     // Note: crate::reads::storage_r6a::statements() (including its 3 writes) is registered once via reads::statements().
     all
 }
@@ -2129,6 +2131,11 @@ pub(crate) enum EmailPreviewR7Target {
 }
 
 #[derive(Debug, PartialEq)]
+pub(crate) enum EmailCheckR7bTarget {
+    CheckEmail,
+}
+
+#[derive(Debug, PartialEq)]
 pub(crate) enum Target {
     Audience(AudienceTarget),
     KeysSettings(KeysSettingsTarget),
@@ -2153,6 +2160,7 @@ pub(crate) enum Target {
     CampaignsSendsR6b(CampaignsSendsR6bTarget),
     RulesR7(RulesR7Target),
     EmailPreviewR7(EmailPreviewR7Target),
+    EmailCheckR7b(EmailCheckR7bTarget),
 }
 
 pub(crate) enum Prepared {
@@ -2182,6 +2190,7 @@ pub(crate) enum Prepared {
     CampaignsSendsR6b(campaigns_sends_r6b::Command),
     RulesR7(rules_r7::Command),
     EmailPreviewR7(email_preview_r7::Command),
+    EmailCheckR7b(email_check_r7b::Command),
 }
 
 macro_rules! ans {
@@ -3198,6 +3207,13 @@ ans!(
     "POST /v1/emails/preview",
     StatusCode::OK
 );
+ans!(
+    ANS_CHECK_EMAIL,
+    "/v1/emails/check",
+    "POST",
+    "POST /v1/emails/check",
+    StatusCode::OK
+);
 
 fn has_dns_hosts_config(settings: &Owned) -> bool {
     settings.doh_url.is_some()
@@ -3467,11 +3483,19 @@ impl Target {
                     && !settings.r6_config_ambiguous
                     && !settings.r7_config_ambiguous
             }
-            // R7 w2: offline email preview (checkEmail deferred to R7b).
+            // R7 w2: offline email preview.
             Self::EmailPreviewR7(EmailPreviewR7Target::PreviewEmail) => {
                 settings.public_url.is_some()
                     && !settings.r4_config_ambiguous
                     && !settings.r6_config_ambiguous
+            }
+            // R7b: offline advisory sendability check.
+            Self::EmailCheckR7b(EmailCheckR7bTarget::CheckEmail) => {
+                settings.public_url.is_some()
+                    && !settings.r4_config_ambiguous
+                    && !settings.r6_config_ambiguous
+                    && !settings.r7_config_ambiguous
+                    && (!settings.multi_tenant || settings.daily_headroom_percent.is_some())
             }
             _ => true,
         }
@@ -3490,7 +3514,7 @@ impl Target {
                 MAX_RULE_SOURCE_BODY
             }
             Self::RulesR7(RulesR7Target::TestRules) => MAX_RULE_TEST_BODY,
-            Self::EmailPreviewR7(_) => MAX_EMAIL_PREVIEW_BODY,
+            Self::EmailPreviewR7(_) | Self::EmailCheckR7b(_) => MAX_EMAIL_PREVIEW_BODY,
             _ => MAX_BODY,
         }
     }
@@ -3858,6 +3882,9 @@ impl Target {
             },
             Self::EmailPreviewR7(t) => match t {
                 EmailPreviewR7Target::PreviewEmail => &ANS_PREVIEW_EMAIL,
+            },
+            Self::EmailCheckR7b(t) => match t {
+                EmailCheckR7bTarget::CheckEmail => &ANS_CHECK_EMAIL,
             },
         }
     }
@@ -4561,9 +4588,12 @@ pub(crate) fn match_route(method: &Method, path: &str, query: Option<&str>) -> O
             Some(Target::RulesR7(RulesR7Target::SaveRule((*key).to_owned())))
         }
         (&Method::POST, ["rules", "test"]) => Some(Target::RulesR7(RulesR7Target::TestRules)),
-        // R7 w2: offline email preview (POST /v1/emails/check deferred to R7b)
+        // R7 w2: offline email preview; R7b: offline sendability check.
         (&Method::POST, ["emails", "preview"]) => {
             Some(Target::EmailPreviewR7(EmailPreviewR7Target::PreviewEmail))
+        }
+        (&Method::POST, ["emails", "check"]) => {
+            Some(Target::EmailCheckR7b(EmailCheckR7bTarget::CheckEmail))
         }
         _ => None,
     }
@@ -4644,6 +4674,9 @@ pub(crate) fn prepare(
         Target::RulesR7(t) => rules_r7::prepare(t, body, if_match, settings).map(Prepared::RulesR7),
         Target::EmailPreviewR7(t) => {
             email_preview_r7::prepare(t, body, settings).map(Prepared::EmailPreviewR7)
+        }
+        Target::EmailCheckR7b(t) => {
+            email_check_r7b::prepare(t, body, settings).map(Prepared::EmailCheckR7b)
         }
     }
 }
@@ -4745,6 +4778,12 @@ pub(crate) async fn execute(
             };
             return email_preview_r7::execute(db, settings, hash, path, cmd, &audit).await;
         }
+        Prepared::EmailCheckR7b(cmd) => {
+            let Some(hash) = key_hash else {
+                return Read::Unowned;
+            };
+            return email_check_r7b::execute(db, settings, hash, path, cmd, &audit).await;
+        }
         _ => {}
     }
     let started = Instant::now();
@@ -4824,7 +4863,7 @@ pub(crate) async fn execute(
 }
 
 /// Parity ledger entries for the 71 R5a+R5b write routes (35 R5a + 36 R5b).
-pub(crate) const ROUTES: [Route; 140] = [
+pub(crate) const ROUTES: [Route; 141] = [
     // w1: audience (11)
     Route {
         operation_id: "createTopic",
@@ -5677,12 +5716,18 @@ pub(crate) const ROUTES: [Route; 140] = [
         path: "/v1/rules/test",
         shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL and NIGHTMAIL_ROOT_SECRET set with canonical link/built-in and R7 settings, ordinary unrestricted receiving-admin bearer API key (not sender-bound or approval-backed), no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=1048576, strict RuleTest JSON with ASCII metadata and pasted plain single-part ASCII text/plain message up to 256 KiB (single-line headers, <= 200 header lines, optional scores and/or proposed config whose rules all compile here; plus 422 INVALID_TEST/INVALID_MIME; evaluateDecisions=true, messageId alone, non-plain MIME, and dry runs whose saved programs or proposed draft config contain a regex pass through uncharged; runs in a rolled-back transaction), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
     },
-    // R7 w2: email_preview_r7 writes (1; checkEmail deferred to R7b)
+    // R7 w2: email_preview_r7 (1) and R7b: email_check_r7b (1).
     Route {
         operation_id: "previewEmail",
         method: "POST",
         path: "/v1/emails/preview",
         shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set with canonical link/built-in settings, ordinary bearer API key with read or manage permission (not sender-bound or approval-backed), no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=2097152, strict EmailPreviewInput JSON (html up to 256 KiB UTF-8 or retained non-sealed non-deferred outbound emailId with snapshot <= 1 MiB; offline html5ever + CSS + Can I Email 14-client emulation), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "checkEmail",
+        method: "POST",
+        path: "/v1/emails/check",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set with canonical link/built-in and R7 settings (plus canonical DISPATCH_DAILY_HEADROOM_PERCENT when hosted), ordinary bearer API key with read or manage permission (not sender-bound or approval-backed), no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=2097152, strict EmailCheckInput JSON (draft with ASCII display names, no non-doctype HTML parse errors, strict ISO-8601/RFC 2822 Date header if present; non-sealed non-deferred non-campaign non-mailbox emailId with snapshot <= 1 MiB and HTML <= 256 KiB without non-doctype parse errors or Date header; or unreviewed campaignId with canonical block HTML, empty or single-listId audience without topics or risky contacts, and valid attachments; non-probation domains for HTML, and empty recent standing when not backed by a hosted shared pool; CSS expansion past 1 MiB per variant or 4 MiB total, selector need checks past 16,000,000, or matched/inline style declarations past 2,000,000 (or 16 MiB), returns 413 EMAIL_CHECK_LIMIT_EXCEEDED where TypeScript may return 200 or 500), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
     },
 ];
 
@@ -5843,7 +5888,7 @@ mod tests {
 
     #[test]
     fn route_matching_covers_all_35_and_rejects_unowned() {
-        assert_eq!(ROUTES.len(), 140);
+        assert_eq!(ROUTES.len(), 141);
         for route in ROUTES {
             assert!(!route.shape.contains('|'), "{}", route.operation_id);
         }
@@ -6295,8 +6340,29 @@ mod tests {
                 .accepts_if_match()
         );
         assert!(match_route(&Method::PUT, "/v1/rules/scripts/Bad", None).is_none());
-        // checkEmail is deferred to R7b and remains unowned.
-        assert!(match_route(&Method::POST, "/v1/emails/check", None).is_none());
+        let check = match_route(&Method::POST, "/v1/emails/check", None).expect("checkEmail");
+        assert!(
+            !check.supported_by(&unconfigured),
+            "unconfigured checkEmail"
+        );
+        assert!(check.supported_by(&minimal), "minimal checkEmail");
+        assert_eq!(check.max_body(), MAX_EMAIL_PREVIEW_BODY);
+        assert!(match_route(&Method::POST, "/v1/emails/check", Some("x=1")).is_none());
+        let bad_r7 = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+            ("PUBLIC_URL", "https://nightmail.dev"),
+            ("JEV_MESSAGE_LIMIT_BYTES", "not-a-number"),
+        ]);
+        assert!(!check.supported_by(&bad_r7));
+        let hosted_bad_headroom = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+            ("PUBLIC_URL", "https://nightmail.dev"),
+            ("MULTI_TENANT", "true"),
+            ("DISPATCH_DAILY_HEADROOM_PERCENT", "bad"),
+        ]);
+        assert!(!check.supported_by(&hosted_bad_headroom));
         let no_root = load(&[
             ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
             ("DATABASE_URL", "postgres://localhost/db"),

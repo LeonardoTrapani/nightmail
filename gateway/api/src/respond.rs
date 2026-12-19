@@ -425,8 +425,22 @@ impl Failure {
         self.retry(TABLE[idx])
     }
 
+    /// Dynamic `required.scope` stored inside `details` without growing `Failure` past 120 bytes.
+    fn dynamic_scope(&self) -> Option<&str> {
+        match self.details.as_deref() {
+            Some(Details::RequiredScope(scope)) => Some(scope.as_str()),
+            _ => None,
+        }
+    }
+
     /// api/src/core/errors.ts apiFailureBody.
     pub fn body(&self, request_id: &RequestId) -> String {
+        let scope_override = self.dynamic_scope();
+        let details = if scope_override.is_some() {
+            None
+        } else {
+            self.details.as_deref()
+        };
         let envelope = Envelope {
             error: ErrorBody {
                 code: self.code,
@@ -434,11 +448,11 @@ impl Failure {
                 request_id: request_id.to_string(),
                 retryable: self.retryable,
                 field: self.field_path(),
-                details: self.details.as_deref(),
+                details,
                 required: self.required.map(|required| Needs {
                     permission: required.permission,
                     level: required.level,
-                    scope: required.scope,
+                    scope: scope_override.or(required.scope),
                     credential: required.credential,
                     person: required.person,
                 }),
@@ -471,8 +485,16 @@ impl Failure {
             headers.insert(RETRY_AFTER, HeaderValue::from_static(after));
         }
         if let Some(required) = self.required {
-            let needed = HeaderValue::from_static(required.header);
-            headers.insert(REQUIRED_PERMISSION, needed);
+            if let Some(scope) = self.dynamic_scope() {
+                if let Ok(needed) =
+                    HeaderValue::from_str(&required_header_with_scope(required, scope))
+                {
+                    headers.insert(REQUIRED_PERMISSION, needed);
+                }
+            } else {
+                let needed = HeaderValue::from_static(required.header);
+                headers.insert(REQUIRED_PERMISSION, needed);
+            }
         }
         response
     }
@@ -495,7 +517,7 @@ struct ErrorBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     details: Option<&'a Details>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    required: Option<Needs>,
+    required: Option<Needs<'a>>,
 }
 
 /// error.details as TypeScript writes them.
@@ -508,6 +530,9 @@ pub enum Details {
     Recipients(Vec<Recipient>),
     /// CONTENT_TOO_LARGE_TO_SCREEN's entry (screening/classifier.ts refused), keys in TypeScript's order.
     ScreenLimit(Vec<ScreenLimit>),
+    /// Dynamic `required.scope` override (not serialized as `error.details`); keeps `Failure` under 128 bytes.
+    #[serde(skip)]
+    RequiredScope(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -539,17 +564,56 @@ pub struct Recipient {
 }
 
 #[derive(Serialize)]
-struct Needs {
+struct Needs<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     permission: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     level: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    scope: Option<&'static str>,
+    scope: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     credential: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     person: Option<&'static str>,
+}
+
+/// `api/src/core/errors.ts requiredHeaderValue` with a dynamic `scope` override.
+fn required_header_with_scope(r: &Required, scope: &str) -> String {
+    let snake = |v: &str| -> String {
+        let mut out = String::with_capacity(v.len() + 4);
+        for c in v.chars() {
+            if c.is_ascii_uppercase() {
+                out.push('_');
+                out.push(c.to_ascii_lowercase());
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    };
+    let clean_scope: String = scope
+        .chars()
+        .filter(|&c| (' '..='~').contains(&c) && c != '"' && c != '\\')
+        .collect();
+    let mut parts = Vec::with_capacity(4);
+    if let Some(permission) = r.permission {
+        parts.push(match r.level {
+            Some(level) => format!("{}={level}", snake(permission)),
+            None => snake(permission),
+        });
+    } else if let Some(level) = r.level {
+        parts.push(format!("level={level}"));
+    }
+    if !clean_scope.is_empty() {
+        parts.push(format!("scope=\"{clean_scope}\""));
+    }
+    if let Some(credential) = r.credential {
+        parts.push(format!("credential={}", snake(credential)));
+    }
+    if let Some(person) = r.person {
+        parts.push(format!("person={person}"));
+    }
+    parts.join("; ")
 }
 
 /// A JSON answer with the headers every one carries.
@@ -603,6 +667,37 @@ mod tests {
         assert_eq!(
             failure.body(&id),
             r#"{"error":{"code":"AUTH_INVALID","message":"a \"quoted\" → message","requestId":"req_6f1c0d7e8a9b4c2d8e3f405162738495","retryable":true,"field":"to","details":[{"revokedAt":"2026-11-29T14:30:00.000Z"}],"required":{"permission":"sentMail","level":"read"}}}"#
+        );
+    }
+
+    #[test]
+    fn dynamic_required_scope_keeps_failure_compact() {
+        assert!(std::mem::size_of::<Failure>() < 128);
+        let id = RequestId::from_u128(ID);
+        let mut failure = Failure::known(
+            StatusCode::FORBIDDEN,
+            "DOMAIN_NOT_ALLOWED",
+            "The From domain is outside this key’s scope. Needs Send email for example.net.",
+        );
+        failure.field = Some("from");
+        failure.required = Some(&SEND_EMAIL_ON);
+        failure.details = Some(Box::new(Details::RequiredScope(
+            "domain:example.net".to_owned(),
+        )));
+        let body = failure.body(&id);
+        assert!(!body.contains("\"details\""), "{body}");
+        assert!(
+            body.contains(
+                r#""required":{"permission":"sendEmail","level":"on","scope":"domain:example.net"}"#
+            ),
+            "{body}"
+        );
+        let resp = failure.response(&id);
+        assert_eq!(
+            resp.headers()
+                .get("nightmail-required-permission")
+                .and_then(|v| v.to_str().ok()),
+            Some(r#"send_email=on; scope="domain:example.net""#)
         );
     }
 

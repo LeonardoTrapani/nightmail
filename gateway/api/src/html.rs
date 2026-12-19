@@ -83,8 +83,6 @@ pub(crate) struct Node {
     pub(crate) children: Vec<usize>,
     /// Optional auxiliary fragment parsed for `clients: true` (`bounded-html.ts:39-40`):
     /// non-conditional comment markup, or `<iframe>`/`<noembed>`/`<noframes>` fallback + `srcdoc`.
-    // Reserved for deferred R7b checkEmail (covered by html::tests).
-    #[allow(dead_code)]
     pub(crate) content: Option<usize>,
 }
 
@@ -128,8 +126,6 @@ pub(crate) fn parse_fragment(html: &str, track_errors: bool) -> Option<Doc> {
 /// Parses an HTML fragment and recursively expands Outlook conditional comments (into `node.children`)
 /// and non-conditional comments / `<iframe>` / `<noembed>` / `<noframes>` fallback + `srcdoc`
 /// (into `node.content`) under the shared `bounded-html.ts` budgets (`clients: true`).
-// Reserved for deferred R7b checkEmail (covered by html::tests).
-#[allow(dead_code)]
 pub(crate) fn parse_fragment_clients(html: &str) -> Option<Doc> {
     let mut doc = parse_inner(html, true, false, Budget::default())?;
     let mut budget = count_budget(&doc);
@@ -293,8 +289,6 @@ fn conditional_comment_inner(trimmed: &str) -> Option<&str> {
 
 /// True when `html5ever`'s error string represents a missing DOCTYPE before the root element
 /// (`parse5`'s `missing-doctype`, skipped by `api/src/sending/sendability/check.ts:127`).
-// Reserved for deferred R7b checkEmail (covered by html::tests).
-#[allow(dead_code)]
 pub(crate) fn is_missing_doctype_error(msg: &str) -> bool {
     msg.starts_with("Unexpected token ") && msg.ends_with(" in insertion mode Initial")
 }

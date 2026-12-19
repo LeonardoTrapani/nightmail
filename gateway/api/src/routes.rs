@@ -1704,7 +1704,7 @@ pub fn ledger(openapi: &Value) -> String {
         })
         .count();
     format!(
-        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations registered in Rust on their stated request shapes ({read_count}/110 GET reads: 1 existing `getEmail` + {} R1–R7 reads [18 R1 + 21 R2 + 27 R3 + 19 R4 + 8 R5c + 4 R5d + 6 R6a + 4 R6b + 2 R7], of which {} — `getEmail` and {} R1–R4 reads whose columns `api/scripts/grant-origin-reads.ts` grants — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a–R7 writes behind `!proxy.reads_only()` [35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b + 4 R7: 3 rules_r7 + 1 email_preview_r7]; {send_count} POST sends [2 R8a direct/batch behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated` or `NIGHTMAIL_RS_HOSTED_SENDS=shadow`/`on` + 6 R8b extended hosted sends (2 plain-text native, 3 refusal-only, 1 pass-through until HTML screening) behind `NIGHTMAIL_RS_HOSTED_SENDS=on` and `NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on`, all default off]). {ts_count}/{total} remains solely on TypeScript (`checkEmail`).\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
+        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations registered in Rust on their stated request shapes ({read_count}/110 GET reads: 1 existing `getEmail` + {} R1–R7 reads [18 R1 + 21 R2 + 27 R3 + 19 R4 + 8 R5c + 4 R5d + 6 R6a + 4 R6b + 2 R7], of which {} — `getEmail` and {} R1–R4 reads whose columns `api/scripts/grant-origin-reads.ts` grants — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a–R7b writes behind `!proxy.reads_only()` [35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b + 5 R7/R7b: 3 rules_r7 + 1 email_preview_r7 + 1 email_check_r7b]; {send_count} POST sends [2 R8a direct/batch behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated` or `NIGHTMAIL_RS_HOSTED_SENDS=shadow`/`on` + 6 R8b extended hosted sends (2 plain-text native, 3 refusal-only, 1 pass-through until HTML screening) behind `NIGHTMAIL_RS_HOSTED_SENDS=on` and `NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on`, all default off]). {ts_count}/{total} remain solely on TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
         reads::ROUTES.len(),
         reads_slot + 1,
         reads_slot,
@@ -1762,12 +1762,12 @@ self-hosted simulated mode only:
   R5c–R7 rows failing their gated ownership predicate) are left uncharged, untouched and unread and pass through (or
   answer 204 `x-nightmail-origin-unowned: 1` in `reads`/`owned` mode); `nm_mbx_` inbox keys also pass through on
   inbound/inbox routes without touching the database.
-  On the 140 R5a–R7 write routes (`writes/`), the same ordinary-key rule applies whenever
+  On the 141 R5a–R7b write routes (`writes/`), the same ordinary-key rule applies whenever
   `!proxy.reads_only()` (plus 6 unauthenticated routes: `/v1/agent/{setup,device,device/token}`,
   `POST /unsubscribe/{token}`, and AWS-signed `POST /v1/events/{cloudformation,ses}`, requiring no
   `Authorization`, `Cookie`, or `x-nightmail-key-hash` header): bodies
   outside the stated canonical shape (or exceeding 65,536 bytes, 524,288 bytes for SNS envelopes, sandbox inbox
-  simulation and rule check/save, 1,048,576 bytes for rule dry-run tests, 2,097,152 bytes for email preview,
+  simulation and rule check/save, 1,048,576 bytes for rule dry-run tests, 2,097,152 bytes for email preview and check,
   or 12,582,912 bytes for attachment and template-asset JSON uploads, or carrying non-safe JSON numbers
   under `Idempotency-Key`) pass through with the buffered bytes
   untouched before touching the database; sender-bound, approval-backed, and R5c–R7 gated-out keys (and unconfigured
@@ -1795,7 +1795,7 @@ their current pre-HTML-screening subset:
 - `sendEndpointVerification` is wired and statement-checked, and currently passes every request through uncharged
   (`R7_HTML_SCREENING_READY = false`) because confirmation notices always carry an HTML part.
 
-Remaining public GET operations intentionally proxied to TypeScript after Milestone R7 + R8b (0 of 110 public GETs — 100% owned in Rust; 1 of 259 operations remains solely on TypeScript: `checkEmail`, deferred from R7 to R7b).
+Remaining public operations solely on TypeScript after Milestone R7b + R8b: 0 of 110 public GETs and 0 of 259 public OpenAPI operations (100% registered in Rust on their stated request shapes).
 
 ";
 
@@ -2834,13 +2834,13 @@ pub(crate) mod tests {
             assert_eq!(&head[9..12], "403", "{blocked}: {head}");
             assert!(values(head, "x-request-id").is_empty(), "{blocked}: {head}");
         }
-        // No write (35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b + 4 R7 + 2 sends + 6 extended sends) ever executes in NIGHTMAIL_ORIGIN_MODE=reads.
+        // No write (35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b + 5 R7/R7b + 2 sends + 6 extended sends) ever executes in NIGHTMAIL_ORIGIN_MODE=reads.
         let writes: Vec<_> = OWNED
             .iter()
             .chain(&crate::writes::ROUTES)
             .filter(|route| route.method != "GET")
             .collect();
-        assert_eq!(writes.len(), 148);
+        assert_eq!(writes.len(), 149);
         for route in writes {
             let path = route
                 .path
@@ -3620,7 +3620,7 @@ pub(crate) mod tests {
             ("PUT", "/v1/rules/scripts/my-rule", Some("application/json")),
             ("POST", "/v1/rules/test", Some("application/json")),
             ("POST", "/v1/emails/preview", Some("application/json")),
-            // checkEmail is deferred to R7b (unmatched -> 204 unowned without DB).
+            // checkEmail (R7b) returns 204 unowned without DB when unconfigured or body is {}.
             ("POST", "/v1/emails/check", Some("application/json")),
         ];
         for (method, path, ct) in cases {

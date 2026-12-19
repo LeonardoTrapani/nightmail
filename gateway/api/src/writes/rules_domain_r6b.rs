@@ -2232,6 +2232,11 @@ fn suffixes() -> Option<&'static Suffixes> {
         .as_ref()
 }
 
+/// `api/src/domains/registry.ts placementRoot(host).root` over `psl_snapshot.json`.
+pub(crate) fn placement_root(host: &str) -> Option<String> {
+    suffixes().and_then(|s| s.root(host).root)
+}
+
 /// record-check.ts `dnsZone`: the zone that answers for `name`, its provider, and whether nobody serves DNS for the
 /// name's own registered domain. Nothing when no resolver answered: unknown, never no DNS.
 async fn dns_zone(resolver: &Resolver, name: &str) -> Option<Zone> {
