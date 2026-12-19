@@ -1,8 +1,10 @@
 //! The environment, validated once at start. Anything invalid stops the process.
 
-use std::ffi::OsString;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -145,6 +147,10 @@ pub struct Owned {
     pub r7_config_ambiguous: bool,
     /// `NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on` (default `false`). Requires `hosted_sends == On`.
     pub hosted_sends_extended: bool,
+    /// `NIGHTMAIL_RS_DISPATCH=off|shadow|on` (default `Off`). Local SQLite WAL dispatch queue.
+    pub dispatch_mode: DispatchMode,
+    /// Validated bare-metal dispatch settings (`Some` when `dispatch_mode` is `Shadow` or `On`).
+    pub dispatch: Option<DispatchConfig>,
 }
 
 /// Validated loopback-only headless-Chromium CDP HTTP endpoint (`NIGHTMAIL_BROWSER_CDP_URL`).
@@ -269,6 +275,187 @@ impl HostedSendMode {
         matches!(self, Self::On)
     }
 }
+
+/// `NIGHTMAIL_RS_DISPATCH`: bare-metal SQLite WAL dispatch queue (`off` default).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DispatchMode {
+    #[default]
+    Off,
+    /// Zero Postgres writes and zero AWS SESv2 calls; reads due rows into local SQLite for metrics.
+    Shadow,
+    /// Live partition-leased dispatch for partitions whose `dispatch.owner` resolves to `rust`.
+    On,
+}
+
+impl DispatchMode {
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_shadow(self) -> bool {
+        matches!(self, Self::Shadow)
+    }
+
+    pub fn is_on(self) -> bool {
+        matches!(self, Self::On)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Shadow => "shadow",
+            Self::On => "on",
+        }
+    }
+}
+
+/// Blue/green container slot recorded in `dispatch_partition_leases.owner_slot` (`blue` default).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DispatchSlot {
+    #[default]
+    Blue,
+    Green,
+}
+
+impl DispatchSlot {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blue => "blue",
+            Self::Green => "green",
+        }
+    }
+}
+
+/// AWS resource-name prefix (`api/src/core/resource-tags.ts` `TAG_PREFIX`: `nightmail` or `bane`).
+/// Required when `NIGHTMAIL_RS_DISPATCH` is `shadow` or `on` so SES configuration sets match the
+/// deployment's TypeScript bundle (`NIGHTMAIL_DISPATCH_TAG_PREFIX`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DispatchTagPrefix {
+    Nightmail,
+    Bane,
+}
+
+impl DispatchTagPrefix {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nightmail => "nightmail",
+            Self::Bane => "bane",
+        }
+    }
+}
+
+/// Validated settings for the local SQLite WAL dispatcher (`Some` only when `dispatch_mode != Off`).
+/// Redacts `listen_postgres` in `Debug` so host/user/password never appear in logs.
+#[derive(Clone)]
+pub struct DispatchConfig {
+    pub mode: DispatchMode,
+    pub db_path: PathBuf,
+    pub tag_prefix: DispatchTagPrefix,
+    /// Optional explicit host identity (e.g. `dispatch-1`). When `None`, `DispatchRuntime`
+    /// assigns a per-process `anon-<uuid4>` so unconfigured nodes never share a lease owner.
+    pub node_id: Option<String>,
+    pub slot: DispatchSlot,
+    /// Direct session-mode Postgres config for `LISTEN bane_priority` (never port `6432`, and
+    /// never inherits `statement_timeout`). `None` runs the puller in poll-only mode.
+    pub listen_postgres: Option<tokio_postgres::Config>,
+    /// Optional explicit canonical partition keys; empty enables Postgres discovery.
+    pub partitions: Vec<String>,
+    pub pull_batch: usize,
+    pub claim_batch: usize,
+    pub concurrency: usize,
+    pub read_conns: usize,
+    pub lease_ttl_ms: u64,
+    pub poll_active_ms: u64,
+    pub poll_idle_ms: u64,
+    pub rate_factor: f64,
+    pub target_rate: Option<u32>,
+    pub bulk_send: bool,
+    pub customer_share_percent: f64,
+    pub daily_headroom_percent: f64,
+}
+
+impl DispatchConfig {
+    #[cfg(test)]
+    pub(crate) fn default_for_test(db_path: PathBuf) -> Self {
+        Self {
+            mode: DispatchMode::On,
+            db_path,
+            tag_prefix: DispatchTagPrefix::Nightmail,
+            node_id: Some("test-node".to_owned()),
+            slot: DispatchSlot::Blue,
+            listen_postgres: None,
+            partitions: Vec::new(),
+            pull_batch: 500,
+            claim_batch: 32,
+            concurrency: 64,
+            read_conns: 2,
+            lease_ttl_ms: 15_000,
+            poll_active_ms: 250,
+            poll_idle_ms: 2_000,
+            rate_factor: 1.0,
+            target_rate: None,
+            bulk_send: false,
+            customer_share_percent: 50.0,
+            daily_headroom_percent: 10.0,
+        }
+    }
+}
+
+impl fmt::Debug for DispatchConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DispatchConfig")
+            .field("mode", &self.mode)
+            .field("db_path", &self.db_path)
+            .field("tag_prefix", &self.tag_prefix)
+            .field("node_id", &self.node_id)
+            .field("slot", &self.slot)
+            .field(
+                "listen_postgres",
+                &self.listen_postgres.as_ref().map(|_| "[configured]"),
+            )
+            .field("partitions", &self.partitions)
+            .field("pull_batch", &self.pull_batch)
+            .field("claim_batch", &self.claim_batch)
+            .field("concurrency", &self.concurrency)
+            .field("read_conns", &self.read_conns)
+            .field("lease_ttl_ms", &self.lease_ttl_ms)
+            .field("poll_active_ms", &self.poll_active_ms)
+            .field("poll_idle_ms", &self.poll_idle_ms)
+            .field("rate_factor", &self.rate_factor)
+            .field("target_rate", &self.target_rate)
+            .field("bulk_send", &self.bulk_send)
+            .field("customer_share_percent", &self.customer_share_percent)
+            .field("daily_headroom_percent", &self.daily_headroom_percent)
+            .finish()
+    }
+}
+
+impl PartialEq for DispatchConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.mode == other.mode
+            && self.db_path == other.db_path
+            && self.tag_prefix == other.tag_prefix
+            && self.node_id == other.node_id
+            && self.slot == other.slot
+            && self.listen_postgres == other.listen_postgres
+            && self.partitions == other.partitions
+            && self.pull_batch == other.pull_batch
+            && self.claim_batch == other.claim_batch
+            && self.concurrency == other.concurrency
+            && self.read_conns == other.read_conns
+            && self.lease_ttl_ms == other.lease_ttl_ms
+            && self.poll_active_ms == other.poll_active_ms
+            && self.poll_idle_ms == other.poll_idle_ms
+            && self.rate_factor.to_bits() == other.rate_factor.to_bits()
+            && self.target_rate == other.target_rate
+            && self.bulk_send == other.bulk_send
+            && self.customer_share_percent.to_bits() == other.customer_share_percent.to_bits()
+            && self.daily_headroom_percent.to_bits() == other.daily_headroom_percent.to_bits()
+    }
+}
+
+impl Eq for DispatchConfig {}
 
 /// `JEV_SCREEN_MODE` (`api/src/config.ts:255`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -739,8 +926,12 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
     let mut connection = Connection::load_unbounded(&env)?;
     let sends = sends(&env, connection.is_some())?;
     let hosted_sends = parse_hosted_send_mode(&env)?;
+    let dispatch_mode = parse_dispatch_mode(&env)?;
+    let fallback_listen = connection
+        .as_ref()
+        .and_then(|c| (!c.postgres.get_ports().contains(&6432)).then(|| c.postgres.clone()));
     if let Some(connection) = connection.as_mut() {
-        let timeout = if sends || hosted_sends.is_enabled() {
+        let timeout = if sends || hosted_sends.is_enabled() || dispatch_mode.is_enabled() {
             crate::db::SEND_STATEMENT_TIMEOUT
         } else {
             crate::db::READ_STATEMENT_TIMEOUT
@@ -865,6 +1056,17 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
     )?;
     let r7 = load_r7_config(&env);
     let hosted_sends_extended = parse_hosted_send_extended(&env, hosted_sends)?;
+    let dispatch = load_dispatch_config(
+        &env,
+        dispatch_mode,
+        sends,
+        connection.is_some(),
+        multi_tenant,
+        live_enabled,
+        aws_credentials.is_some(),
+        daily_headroom_percent.as_deref(),
+        fallback_listen,
+    )?;
     Ok(connection.map(|connection| Owned {
         connection,
         rate_limit,
@@ -922,6 +1124,8 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         screen_campaign_limit_bytes: r7.screen_campaign_limit_bytes,
         r7_config_ambiguous: r7.ambiguous,
         hosted_sends_extended,
+        dispatch_mode,
+        dispatch,
     }))
 }
 
@@ -2447,6 +2651,272 @@ fn load_hosted_send_config(
         has_ramp_lines: env("NIGHTMAIL_RAMP").is_some(),
     }))
 }
+const RS_DISPATCH: &str = "NIGHTMAIL_RS_DISPATCH";
+
+fn parse_dispatch_mode(env: &impl Fn(&str) -> Option<OsString>) -> Result<DispatchMode, Invalid> {
+    match env(RS_DISPATCH) {
+        None => Ok(DispatchMode::Off),
+        Some(raw) => match raw.to_str() {
+            Some("off") => Ok(DispatchMode::Off),
+            Some("shadow") => Ok(DispatchMode::Shadow),
+            Some("on") => Ok(DispatchMode::On),
+            _ => Err(Invalid(RS_DISPATCH)),
+        },
+    }
+}
+
+fn parse_dispatch_usize(
+    env: &impl Fn(&str) -> Option<OsString>,
+    name: &'static str,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> Result<usize, Invalid> {
+    match env(name) {
+        None => Ok(default),
+        Some(raw) => raw
+            .to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|v| (min..=max).contains(v))
+            .ok_or(Invalid(name)),
+    }
+}
+
+fn parse_dispatch_u64(
+    env: &impl Fn(&str) -> Option<OsString>,
+    name: &'static str,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> Result<u64, Invalid> {
+    match env(name) {
+        None => Ok(default),
+        Some(raw) => raw
+            .to_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|v| (min..=max).contains(v))
+            .ok_or(Invalid(name)),
+    }
+}
+
+fn parse_dispatch_f64(
+    env: &impl Fn(&str) -> Option<OsString>,
+    name: &'static str,
+    default: f64,
+    min: f64,
+    max: f64,
+) -> Result<f64, Invalid> {
+    match env(name) {
+        None => Ok(default),
+        Some(raw) => raw
+            .to_str()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && (min..=max).contains(v))
+            .ok_or(Invalid(name)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_dispatch_config(
+    env: &impl Fn(&str) -> Option<OsString>,
+    mode: DispatchMode,
+    sends: bool,
+    database: bool,
+    multi_tenant: bool,
+    live_enabled: Option<bool>,
+    aws_credentials: bool,
+    daily_headroom_raw: Option<&str>,
+    fallback_listen: Option<tokio_postgres::Config>,
+) -> Result<Option<DispatchConfig>, Invalid> {
+    if !mode.is_enabled() {
+        return Ok(None);
+    }
+    if sends {
+        return Err(Invalid(RS_DISPATCH));
+    }
+    if !database {
+        return Err(Invalid("DATABASE_URL"));
+    }
+    if !multi_tenant {
+        return Err(Invalid("MULTI_TENANT"));
+    }
+    if live_enabled != Some(true) {
+        return Err(Invalid("ENABLE_LIVE_SES"));
+    }
+    if let Some(origin_mode) = env("NIGHTMAIL_ORIGIN_MODE")
+        && matches!(origin_mode.to_str(), Some("reads" | "shadow") | None)
+    {
+        return Err(Invalid(RS_DISPATCH));
+    }
+    if !aws_credentials {
+        if env("AWS_RUNTIME_CREDENTIALS").is_some_and(|v| !v.is_empty()) {
+            return Err(Invalid("AWS_RUNTIME_CREDENTIALS"));
+        }
+        return Err(Invalid("AWS_ACCESS_KEY_ID"));
+    }
+    let db_path_raw = env("NIGHTMAIL_DISPATCH_DB_PATH")
+        .and_then(|v| v.into_string().ok())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 1024
+                && !s.ends_with('/')
+                && !s.bytes().any(|b| b.is_ascii_control())
+                && Path::new(s).is_absolute()
+                && Path::new(s).file_name().is_some()
+                && !Path::new(s)
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+        })
+        .ok_or(Invalid("NIGHTMAIL_DISPATCH_DB_PATH"))?;
+    let tag_prefix = match env("NIGHTMAIL_DISPATCH_TAG_PREFIX")
+        .as_deref()
+        .and_then(OsStr::to_str)
+    {
+        Some("nightmail") => DispatchTagPrefix::Nightmail,
+        Some("bane") => DispatchTagPrefix::Bane,
+        _ => return Err(Invalid("NIGHTMAIL_DISPATCH_TAG_PREFIX")),
+    };
+    let node_id = match env("NIGHTMAIL_DISPATCH_NODE_ID") {
+        None => None,
+        Some(raw) => {
+            let s = raw
+                .into_string()
+                .ok()
+                .filter(|s| {
+                    (1..=128).contains(&s.len())
+                        && s.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')
+                        })
+                })
+                .ok_or(Invalid("NIGHTMAIL_DISPATCH_NODE_ID"))?;
+            Some(s)
+        }
+    };
+    let slot = match env("NIGHTMAIL_DISPATCH_SLOT") {
+        None => DispatchSlot::Blue,
+        Some(raw) => match raw.to_str() {
+            Some("blue") => DispatchSlot::Blue,
+            Some("green") => DispatchSlot::Green,
+            _ => return Err(Invalid("NIGHTMAIL_DISPATCH_SLOT")),
+        },
+    };
+    let listen_postgres = match env("NIGHTMAIL_DISPATCH_DIRECT_DATABASE_URL") {
+        None => fallback_listen,
+        Some(raw) => {
+            let url = raw
+                .into_string()
+                .ok()
+                .filter(|s| !s.is_empty())
+                .ok_or(Invalid("NIGHTMAIL_DISPATCH_DIRECT_DATABASE_URL"))?;
+            let cfg = postgres(&url)
+                .filter(|cfg| !cfg.get_ports().contains(&6432))
+                .ok_or(Invalid("NIGHTMAIL_DISPATCH_DIRECT_DATABASE_URL"))?;
+            Some(cfg)
+        }
+    };
+    let mut partitions = Vec::new();
+    if let Some(raw) = env("NIGHTMAIL_DISPATCH_PARTITIONS") {
+        let text = raw
+            .into_string()
+            .map_err(|_| Invalid("NIGHTMAIL_DISPATCH_PARTITIONS"))?;
+        if text.trim().is_empty() {
+            return Err(Invalid("NIGHTMAIL_DISPATCH_PARTITIONS"));
+        }
+        let mut base_shards: HashMap<String, Option<u16>> = HashMap::new();
+        for item in text.split(',') {
+            let trimmed = item.trim();
+            let parsed = crate::dispatch::PartitionKey::parse(trimmed)
+                .ok_or(Invalid("NIGHTMAIL_DISPATCH_PARTITIONS"))?;
+            let shard_count = parsed.shard().map(|s| s.count);
+            if let Some(prev) = base_shards.insert(parsed.base_key().to_owned(), shard_count)
+                && prev != shard_count
+            {
+                return Err(Invalid("NIGHTMAIL_DISPATCH_PARTITIONS"));
+            }
+            if !partitions
+                .iter()
+                .any(|existing| existing == parsed.as_str())
+            {
+                if partitions.len() >= 64 {
+                    return Err(Invalid("NIGHTMAIL_DISPATCH_PARTITIONS"));
+                }
+                partitions.push(parsed.as_str().to_owned());
+            }
+        }
+    }
+    let pull_batch = parse_dispatch_usize(env, "NIGHTMAIL_DISPATCH_PULL_BATCH", 500, 1, 1_000)?;
+    let claim_batch = parse_dispatch_usize(env, "NIGHTMAIL_DISPATCH_CLAIM_BATCH", 32, 1, 100)?;
+    let concurrency = parse_dispatch_usize(env, "NIGHTMAIL_DISPATCH_CONCURRENCY", 64, 1, 512)?;
+    let read_conns = parse_dispatch_usize(env, "NIGHTMAIL_DISPATCH_READ_CONNS", 2, 1, 4)?;
+    let lease_ttl_ms = parse_dispatch_u64(
+        env,
+        "NIGHTMAIL_DISPATCH_LEASE_TTL_MS",
+        15_000,
+        5_000,
+        60_000,
+    )?;
+    let poll_active_ms =
+        parse_dispatch_u64(env, "NIGHTMAIL_DISPATCH_POLL_ACTIVE_MS", 250, 50, 5_000)?;
+    let poll_idle_ms =
+        parse_dispatch_u64(env, "NIGHTMAIL_DISPATCH_POLL_IDLE_MS", 2_000, 100, 30_000)?;
+    if poll_active_ms > poll_idle_ms {
+        return Err(Invalid("NIGHTMAIL_DISPATCH_POLL_ACTIVE_MS"));
+    }
+    let rate_factor = parse_dispatch_f64(env, "DISPATCH_RATE_FACTOR", 1.0, 0.1, 10.0)?;
+    let target_rate = match env("DISPATCH_TARGET_RATE") {
+        None => None,
+        Some(raw) => {
+            let s = raw.to_str().ok_or(Invalid("DISPATCH_TARGET_RATE"))?;
+            if s.is_empty() {
+                None
+            } else {
+                let parsed = s
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|v| (1..=100_000).contains(v))
+                    .ok_or(Invalid("DISPATCH_TARGET_RATE"))?;
+                Some(parsed)
+            }
+        }
+    };
+    let bulk_send = match env("DISPATCH_BULK_SEND") {
+        None => false,
+        Some(raw) => match raw.to_str() {
+            Some("off") => false,
+            Some("on") => true,
+            _ => return Err(Invalid("DISPATCH_BULK_SEND")),
+        },
+    };
+    let customer_share_percent =
+        parse_dispatch_f64(env, "HOSTED_CUSTOMER_SHARE_PERCENT", 50.0, 0.0, 100.0)?;
+    let daily_headroom_percent = daily_headroom_raw
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
+        .ok_or(Invalid("DISPATCH_DAILY_HEADROOM_PERCENT"))?;
+
+    Ok(Some(DispatchConfig {
+        mode,
+        db_path: PathBuf::from(db_path_raw),
+        tag_prefix,
+        node_id,
+        slot,
+        listen_postgres,
+        partitions,
+        pull_batch,
+        claim_batch,
+        concurrency,
+        read_conns,
+        lease_ttl_ms,
+        poll_active_ms,
+        poll_idle_ms,
+        rate_factor,
+        target_rate,
+        bulk_send,
+        customer_share_percent,
+        daily_headroom_percent,
+    }))
+}
+
 const SENDS: &str = "NIGHTMAIL_RS_SENDS";
 
 /// NIGHTMAIL_RS_SENDS: unset, every send passes through and nothing below is read. "self-hosted-simulated" needs the
@@ -3876,5 +4346,299 @@ mod tests {
                 "{origin_mode}"
             );
         }
+    }
+
+    #[test]
+    fn dispatch_defaults_off_and_fails_closed() {
+        let base = |extra: &[(&str, &str)]| {
+            let mut vars = vec![
+                UPSTREAM,
+                LOCAL,
+                ("MULTI_TENANT", "true"),
+                ("ENABLE_LIVE_SES", "true"),
+                ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+                (
+                    "AWS_SECRET_ACCESS_KEY",
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                ),
+                (
+                    "NIGHTMAIL_DISPATCH_DB_PATH",
+                    "/var/lib/nightmail-dispatch/queue.db",
+                ),
+                ("NIGHTMAIL_DISPATCH_TAG_PREFIX", "nightmail"),
+            ];
+            vars.retain(|(k, _)| !extra.iter().any(|(ek, _)| ek == k));
+            vars.extend_from_slice(extra);
+            load(&vars)
+        };
+
+        let off = load(&[UPSTREAM, LOCAL]).unwrap().owned.unwrap();
+        assert_eq!(off.dispatch_mode, DispatchMode::Off);
+        assert!(off.dispatch.is_none());
+
+        let explicit_off = load(&[UPSTREAM, LOCAL, ("NIGHTMAIL_RS_DISPATCH", "off")])
+            .unwrap()
+            .owned
+            .unwrap();
+        assert_eq!(explicit_off.dispatch_mode, DispatchMode::Off);
+        assert!(explicit_off.dispatch.is_none());
+
+        assert_eq!(
+            load(&[UPSTREAM, ("NIGHTMAIL_RS_DISPATCH", "bogus")]),
+            Err(Invalid("NIGHTMAIL_RS_DISPATCH"))
+        );
+
+        for mode in ["shadow", "on"] {
+            assert_eq!(
+                load(&[UPSTREAM, ("NIGHTMAIL_RS_DISPATCH", mode)]),
+                Err(Invalid("DATABASE_URL"))
+            );
+            assert_eq!(
+                load(&[UPSTREAM, LOCAL, ("NIGHTMAIL_RS_DISPATCH", mode)]),
+                Err(Invalid("MULTI_TENANT"))
+            );
+            assert_eq!(
+                load(&[
+                    UPSTREAM,
+                    LOCAL,
+                    ("MULTI_TENANT", "true"),
+                    ("NIGHTMAIL_RS_DISPATCH", mode),
+                ]),
+                Err(Invalid("ENABLE_LIVE_SES"))
+            );
+            assert_eq!(
+                load(&[
+                    UPSTREAM,
+                    LOCAL,
+                    ("MULTI_TENANT", "true"),
+                    ("ENABLE_LIVE_SES", "true"),
+                    ("NIGHTMAIL_RS_DISPATCH", mode),
+                ]),
+                Err(Invalid("AWS_ACCESS_KEY_ID"))
+            );
+            assert_eq!(
+                load(&[
+                    UPSTREAM,
+                    LOCAL,
+                    ("MULTI_TENANT", "true"),
+                    ("ENABLE_LIVE_SES", "true"),
+                    ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+                    ("AWS_SECRET_ACCESS_KEY", "secret"),
+                    ("NIGHTMAIL_RS_DISPATCH", mode),
+                ]),
+                Err(Invalid("NIGHTMAIL_DISPATCH_DB_PATH"))
+            );
+            assert_eq!(
+                load(&[
+                    UPSTREAM,
+                    LOCAL,
+                    ("MULTI_TENANT", "true"),
+                    ("ENABLE_LIVE_SES", "true"),
+                    ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+                    ("AWS_SECRET_ACCESS_KEY", "secret"),
+                    ("NIGHTMAIL_RS_DISPATCH", mode),
+                    (
+                        "NIGHTMAIL_DISPATCH_DB_PATH",
+                        "/var/lib/nightmail-dispatch/queue.db",
+                    ),
+                ]),
+                Err(Invalid("NIGHTMAIL_DISPATCH_TAG_PREFIX"))
+            );
+            for bad_prefix in ["", "NIGHTMAIL", "Bane", " nightmail ", "other"] {
+                assert_eq!(
+                    base(&[
+                        ("NIGHTMAIL_RS_DISPATCH", mode),
+                        ("NIGHTMAIL_DISPATCH_TAG_PREFIX", bad_prefix),
+                    ]),
+                    Err(Invalid("NIGHTMAIL_DISPATCH_TAG_PREFIX")),
+                    "{mode}/{bad_prefix:?}"
+                );
+            }
+            for origin_mode in ["reads", "shadow"] {
+                assert_eq!(
+                    base(&[
+                        ("NIGHTMAIL_RS_DISPATCH", mode),
+                        ("NIGHTMAIL_ORIGIN_MODE", origin_mode),
+                    ]),
+                    Err(Invalid("NIGHTMAIL_RS_DISPATCH")),
+                    "{mode}/{origin_mode}"
+                );
+            }
+            let loaded = base(&[("NIGHTMAIL_RS_DISPATCH", mode)])
+                .unwrap()
+                .owned
+                .unwrap();
+            let d = loaded.dispatch.as_ref().unwrap();
+            assert_eq!(d.mode.as_str(), mode);
+            assert_eq!(d.tag_prefix, DispatchTagPrefix::Nightmail);
+            assert_eq!(d.slot, DispatchSlot::Blue);
+            assert_eq!(d.pull_batch, 500);
+            assert_eq!(d.claim_batch, 32);
+            assert_eq!(d.concurrency, 64);
+            assert!(d.listen_postgres.is_some());
+        }
+
+        // Relative, traversal, trailing-slash, and control-char DB paths are rejected.
+        for bad_path in [
+            "",
+            "queue.db",
+            ":memory:",
+            "/tmp/../queue.db",
+            "/tmp/",
+            "/tmp/a\nb",
+        ] {
+            assert_eq!(
+                load(&[
+                    UPSTREAM,
+                    LOCAL,
+                    ("MULTI_TENANT", "true"),
+                    ("ENABLE_LIVE_SES", "true"),
+                    ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+                    ("AWS_SECRET_ACCESS_KEY", "secret"),
+                    ("NIGHTMAIL_RS_DISPATCH", "on"),
+                    ("NIGHTMAIL_DISPATCH_DB_PATH", bad_path),
+                ]),
+                Err(Invalid("NIGHTMAIL_DISPATCH_DB_PATH")),
+                "{bad_path:?}"
+            );
+        }
+
+        // Pooled port 6432 disables fallback LISTEN and is refused when passed explicitly.
+        let pooled = load(&[
+            UPSTREAM,
+            ("DATABASE_URL", "postgres://api:pw@127.0.0.1:6432/nightmail"),
+            ("MULTI_TENANT", "true"),
+            ("ENABLE_LIVE_SES", "true"),
+            ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+            ("AWS_SECRET_ACCESS_KEY", "secret"),
+            ("NIGHTMAIL_RS_DISPATCH", "on"),
+            (
+                "NIGHTMAIL_DISPATCH_DB_PATH",
+                "/var/lib/nightmail-dispatch/queue.db",
+            ),
+            ("NIGHTMAIL_DISPATCH_TAG_PREFIX", "nightmail"),
+        ])
+        .unwrap()
+        .owned
+        .unwrap();
+        assert!(pooled.dispatch.as_ref().unwrap().listen_postgres.is_none());
+
+        assert_eq!(
+            base(&[
+                ("NIGHTMAIL_RS_DISPATCH", "on"),
+                (
+                    "NIGHTMAIL_DISPATCH_DIRECT_DATABASE_URL",
+                    "postgres://api:pw@127.0.0.1:6432/nightmail",
+                ),
+            ]),
+            Err(Invalid("NIGHTMAIL_DISPATCH_DIRECT_DATABASE_URL"))
+        );
+
+        // Explicit direct URL is parsed and redacted in Debug; slot/node/partitions validated.
+        let full = base(&[
+            ("NIGHTMAIL_RS_DISPATCH", "on"),
+            ("NIGHTMAIL_ORIGIN_MODE", "owned"),
+            ("NIGHTMAIL_DISPATCH_TAG_PREFIX", "bane"),
+            ("NIGHTMAIL_DISPATCH_NODE_ID", "dispatch-1"),
+            ("NIGHTMAIL_DISPATCH_SLOT", "green"),
+            (
+                "NIGHTMAIL_DISPATCH_DIRECT_DATABASE_URL",
+                "postgres://api:super-secret@127.0.0.1:5432/nightmail",
+            ),
+            (
+                "NIGHTMAIL_DISPATCH_PARTITIONS",
+                "123456789012:us-east-1:0/2, 123456789012:us-east-2, 123456789012:us-east-1:0/2",
+            ),
+            ("NIGHTMAIL_DISPATCH_PULL_BATCH", "250"),
+            ("NIGHTMAIL_DISPATCH_CLAIM_BATCH", "50"),
+            ("NIGHTMAIL_DISPATCH_CONCURRENCY", "128"),
+            ("NIGHTMAIL_DISPATCH_READ_CONNS", "4"),
+            ("DISPATCH_BULK_SEND", "on"),
+        ])
+        .unwrap()
+        .owned
+        .unwrap();
+        let d = full.dispatch.as_ref().unwrap();
+        assert_eq!(d.tag_prefix, DispatchTagPrefix::Bane);
+        assert_eq!(d.node_id.as_deref(), Some("dispatch-1"));
+        assert_eq!(d.slot, DispatchSlot::Green);
+        assert_eq!(
+            d.partitions,
+            vec!["123456789012:us-east-1:0/2", "123456789012:us-east-2"]
+        );
+        assert!(d.bulk_send);
+        let debug = format!("{d:?}");
+        assert!(!debug.contains("super-secret"));
+        assert!(debug.contains("[configured]"));
+        assert!(
+            d.listen_postgres
+                .as_ref()
+                .unwrap()
+                .get_options()
+                .is_none_or(|o| !o.contains("statement_timeout"))
+        );
+
+        // Bounds and poll ordering fail closed.
+        for (k, v) in [
+            ("NIGHTMAIL_DISPATCH_SLOT", "red"),
+            ("NIGHTMAIL_DISPATCH_NODE_ID", "bad host"),
+            ("NIGHTMAIL_DISPATCH_PARTITIONS", "not-a-partition"),
+            ("NIGHTMAIL_DISPATCH_PULL_BATCH", "0"),
+            ("NIGHTMAIL_DISPATCH_PULL_BATCH", "1001"),
+            ("NIGHTMAIL_DISPATCH_CLAIM_BATCH", "101"),
+            ("NIGHTMAIL_DISPATCH_CONCURRENCY", "513"),
+            ("NIGHTMAIL_DISPATCH_READ_CONNS", "5"),
+            ("NIGHTMAIL_DISPATCH_LEASE_TTL_MS", "4999"),
+            ("NIGHTMAIL_DISPATCH_POLL_ACTIVE_MS", "3000"),
+            ("DISPATCH_RATE_FACTOR", "0.05"),
+            ("DISPATCH_TARGET_RATE", "100001"),
+            ("DISPATCH_BULK_SEND", "yes"),
+            ("HOSTED_CUSTOMER_SHARE_PERCENT", "101"),
+        ] {
+            assert_eq!(
+                base(&[("NIGHTMAIL_RS_DISPATCH", "on"), (k, v)]),
+                Err(Invalid(k)),
+                "{k}={v}"
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_partitions_reject_mixed_shard_layouts() {
+        let with_partitions = |value: &str| {
+            load(&[
+                UPSTREAM,
+                LOCAL,
+                ("MULTI_TENANT", "true"),
+                ("ENABLE_LIVE_SES", "true"),
+                ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+                ("AWS_SECRET_ACCESS_KEY", "secret"),
+                ("NIGHTMAIL_RS_DISPATCH", "on"),
+                (
+                    "NIGHTMAIL_DISPATCH_DB_PATH",
+                    "/var/lib/nightmail-dispatch/queue.db",
+                ),
+                ("NIGHTMAIL_DISPATCH_TAG_PREFIX", "nightmail"),
+                ("NIGHTMAIL_DISPATCH_PARTITIONS", value),
+            ])
+        };
+        for mixed in [
+            "123456789012:us-east-1,123456789012:us-east-1:0/2",
+            "123456789012:us-east-1:0/2,123456789012:us-east-1",
+            "123456789012:us-east-1:0/2,123456789012:us-east-1:1/4",
+        ] {
+            assert_eq!(
+                with_partitions(mixed),
+                Err(Invalid("NIGHTMAIL_DISPATCH_PARTITIONS")),
+                "{mixed}"
+            );
+        }
+        let ok = with_partitions(
+            "123456789012:us-east-1:0/2,123456789012:us-east-1:1/2,123456789012:us-east-2",
+        )
+        .unwrap()
+        .owned
+        .unwrap();
+        assert_eq!(ok.dispatch.unwrap().partitions.len(), 3);
     }
 }

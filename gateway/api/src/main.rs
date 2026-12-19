@@ -7,6 +7,7 @@ mod cdp;
 mod clock;
 mod config;
 mod db;
+mod dispatch;
 mod emails;
 mod guard;
 mod health;
@@ -131,6 +132,9 @@ fn origin_upstream(
     if settings.hosted_sends.is_enabled() && (origin.reads_only() || origin.is_shadow()) {
         return Err(config::Invalid("NIGHTMAIL_RS_HOSTED_SENDS"));
     }
+    if settings.dispatch_mode.is_enabled() && (origin.reads_only() || origin.is_shadow()) {
+        return Err(config::Invalid("NIGHTMAIL_RS_DISPATCH"));
+    }
     // No DNS or IPv6 zone identifiers: the HTTP connector must see the same loopback literal.
     let authority = config.upstream.as_str();
     let upstream = authority
@@ -172,8 +176,21 @@ async fn run(config: config::Config, limits: server::Limits) -> Result<(), Stopp
     if upstream == Some(address) {
         return Err(config::Invalid("NIGHTMAIL_TS_UPSTREAM").into());
     }
-    tracing::info!(code = "API_READY", port = address.port());
     let (stopping, shutdown) = watch::channel(());
+    let dispatcher = match owned.as_ref().and_then(|o| {
+        o.settings
+            .dispatch
+            .as_ref()
+            .map(|cfg| (Arc::clone(o), cfg.clone()))
+    }) {
+        Some((owned, cfg)) => Some(
+            dispatch::DispatchRuntime::start(owned, cfg, shutdown.clone())
+                .await
+                .map_err(|_| Stopped::from("STARTUP_FAILED"))?,
+        ),
+        None => None,
+    };
+    tracing::info!(code = "API_READY", port = address.port());
     let mut end = Instant::now();
     let stop = async {
         tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} }
@@ -199,6 +216,9 @@ async fn run(config: config::Config, limits: server::Limits) -> Result<(), Stopp
         owned.db.sweep_every(shutdown.clone()),
         health::flush_every(&owned, shutdown),
     );
+    if let Some(dispatcher) = dispatcher {
+        dispatcher.shutdown(end).await;
+    }
     if let Some(task) = jit {
         task.abort();
         if let Ok(Err(error)) = timeout_at(end, task).await

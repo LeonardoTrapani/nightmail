@@ -445,6 +445,7 @@ pub fn statements() -> Vec<&'static Statement> {
     all.extend(crate::reads::statements());
     all.extend(crate::writes::statements());
     all.extend(crate::sends::statements());
+    all.extend(crate::dispatch::statements());
     all
 }
 
@@ -1304,6 +1305,12 @@ impl Database {
 
 /// The server's chain verified against `roots` and its host name always, no client certificate, on the crypto provider
 /// installed at start (main).
+/// Shared rustls client config trusting only built-in webpki roots (reused by direct `LISTEN` sessions).
+pub(crate) fn tls_config() -> Option<ClientConfig> {
+    let roots = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
+    tls(roots)
+}
+
 fn tls(roots: RootCertStore) -> Option<ClientConfig> {
     let provider = CryptoProvider::get_default()?.clone();
     let config = ClientConfig::builder_with_provider(provider)

@@ -2258,6 +2258,8 @@ pub(crate) mod tests {
             screen_campaign_limit_bytes: 128 * 1024,
             r7_config_ambiguous: false,
             hosted_sends_extended: false,
+            dispatch_mode: config::DispatchMode::Off,
+            dispatch: None,
         };
         let config = config::Config {
             listen: "127.0.0.1:0".parse().unwrap(),

@@ -6,10 +6,8 @@
 //! errors, timeouts, `5xx`, missing `MessageId`, or bulk entry count mismatches return
 //! `SesOutcome::AcceptanceUnknown` (`SES_ACCEPTANCE_UNKNOWN`, never auto-replayed).
 //!
-//! Stage 2 worker `w3` owns this file exclusively. Performs zero Postgres I/O (`statements()` is empty).
-//! Do not change the public (`pub(crate)`) types or function signatures below without updating
-//! callers in Stage 3. Nothing here is called until the dispatcher lands, so every frozen item
-//! carries its own `#[allow(dead_code)]`.
+//! Performs zero Postgres I/O (`statements()` is empty). Items not yet called directly by
+//! `dispatch::worker` retain targeted `#[allow(dead_code)]`.
 //!
 //! Never logged: AWS credentials, addresses, subjects, bodies, AWS's own error text. A log line
 //! carries IDs, the region, the denied IAM action and AWS's request ID only.
@@ -24,32 +22,22 @@ use crate::db::Statement;
 use crate::outbound::{self, AwsAuth, HttpResponse, OutboundError, ParsedUrl};
 use crate::respond::Failure;
 
-#[allow(dead_code)]
 pub(crate) const SES_TIMEOUT: Duration = Duration::from_secs(15);
-#[allow(dead_code)]
 pub(crate) const SES_MAX_RESPONSE_BYTES: usize = 256 * 1024;
-#[allow(dead_code)]
 pub(crate) const SES_MAX_ENCODED_BODY_BYTES: usize = 40_000_000;
-#[allow(dead_code)]
 pub(crate) const BULK_MAX_ENTRIES: usize = 50;
-#[allow(dead_code)]
 pub(crate) const THROTTLE_MS: u64 = 2_000;
-#[allow(dead_code)]
 pub(crate) const THROTTLE_MAX_MS: u64 = 300_000;
-#[allow(dead_code)]
 pub(crate) const ACCOUNT_PAUSE_MAX_MS: i64 = 86_400_000;
-#[allow(dead_code)]
 pub(crate) const ACCOUNT_PAUSE_REQUEUE_MS: i64 = 300_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum SesEmailKind {
     Transactional,
     Marketing,
 }
 
 impl SesEmailKind {
-    #[allow(dead_code)]
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Transactional => "transactional",
@@ -59,12 +47,12 @@ impl SesEmailKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum SesEndpoint<'a> {
     Aws {
         region: &'a str,
     },
     /// Explicit base URL (e.g. `http://127.0.0.1:<port>`) for local tests; still `Trust::Configured`.
+    #[allow(dead_code)]
     Override {
         base_url: &'a str,
         region: &'a str,
@@ -89,14 +77,12 @@ impl ConfigurationSets {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct SesTag {
     pub(crate) name: &'static str,
     pub(crate) value: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct SesDestination<'a> {
     pub(crate) to: &'a [&'a str],
     pub(crate) cc: &'a [&'a str],
@@ -104,14 +90,12 @@ pub(crate) struct SesDestination<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct SesHeader<'a> {
     pub(crate) name: &'a str,
     pub(crate) value: &'a str,
 }
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub(crate) struct SesAttachment<'a> {
     pub(crate) filename: &'a str,
     pub(crate) content_type: &'a str,
@@ -121,7 +105,6 @@ pub(crate) struct SesAttachment<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub(crate) struct SesSimpleContent<'a> {
     pub(crate) subject: &'a str,
     pub(crate) text: Option<&'a str>,
@@ -131,21 +114,19 @@ pub(crate) struct SesSimpleContent<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub(crate) enum SesContent<'a> {
     Simple(SesSimpleContent<'a>),
+    #[allow(dead_code)]
     Raw(&'a [u8]),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct SesTrackingOverrides {
     pub(crate) open_tracking_enabled: bool,
     pub(crate) click_tracking_enabled: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub(crate) struct SendEmailRequest<'a> {
     pub(crate) email_id: &'a str,
     pub(crate) workspace_id: &'a str,
@@ -164,7 +145,6 @@ pub(crate) struct SendEmailRequest<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub(crate) struct SendBulkEntry<'a> {
     pub(crate) email_id: &'a str,
     pub(crate) workspace_id: &'a str,
@@ -177,7 +157,6 @@ pub(crate) struct SendBulkEntry<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub(crate) struct SendBulkEmailRequest<'a> {
     pub(crate) workspace_id: &'a str,
     pub(crate) kind: SesEmailKind,
@@ -195,7 +174,6 @@ pub(crate) struct SendBulkEmailRequest<'a> {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct SesDiagnostics {
     pub(crate) aws_request_id: Option<String>,
     pub(crate) denied_action: Option<String>,
@@ -204,13 +182,11 @@ pub(crate) struct SesDiagnostics {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct SesBodyError {
     pub(crate) message: &'static str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(dead_code)]
 pub(crate) struct ClassifyContext {
     pub(crate) has_tenant: bool,
     pub(crate) bulk: bool,
@@ -223,7 +199,6 @@ pub(crate) struct ClassifyContext {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum SesOutcome {
     Accepted {
         provider_id: String,
@@ -254,7 +229,6 @@ pub(crate) enum SesOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
 pub(crate) struct SesAccountInfo {
     pub(crate) sending_enabled: bool,
     pub(crate) enforcement_status: Option<String>,
@@ -267,7 +241,6 @@ pub(crate) struct SesAccountInfo {
 // ── Attribution ──────────────────────────────────────────────────────────────────────────────
 
 /// `bulk.ts emailTags`: the tags SNS feedback is matched back to an email by.
-#[allow(dead_code)]
 pub(crate) fn email_tags(email_id: &str, workspace_id: &str, kind: SesEmailKind) -> [SesTag; 3] {
     [
         SesTag {
@@ -289,7 +262,6 @@ pub(crate) fn email_tags(email_id: &str, workspace_id: &str, kind: SesEmailKind)
 /// pool tenant, else `bane-<workspace>` (`setup.ts mxResourceName`; a managed tenant and an
 /// unmanaged one have the same name). `None` when the workspace ID cannot name a tenant: a shared
 /// connection's caller must then refuse the send, never send it without `TenantName`.
-#[allow(dead_code)]
 pub(crate) fn tenant_name(
     pool_tenant_name: Option<&str>,
     _managed_tenant: bool,
@@ -651,7 +623,6 @@ fn send_email_body_within(
 
 /// The `SendEmail` request body (`dispatcher.ts sendOne`), with each attachment and raw message
 /// written into it as base64 once. An error means SES was never called.
-#[allow(dead_code)]
 pub(crate) fn build_send_email_body(req: &SendEmailRequest<'_>) -> Result<Vec<u8>, SesBodyError> {
     send_email_body_within(req, SES_MAX_ENCODED_BODY_BYTES)
 }
@@ -720,7 +691,6 @@ fn write_send_bulk_email(
 }
 
 /// The `SendBulkEmail` request body (`bulk.ts bulkRequest`) for `1..=BULK_MAX_ENTRIES` entries.
-#[allow(dead_code)]
 pub(crate) fn build_send_bulk_email_body(
     req: &SendBulkEmailRequest<'_>,
 ) -> Result<Vec<u8>, SesBodyError> {
@@ -1053,7 +1023,6 @@ fn is_request_id(id: &str) -> bool {
 /// `claim.ts redactDenial` with `errors.ts awsDenialFacts`: what an email's event may keep of an
 /// AWS refusal. AWS's request ID for any answer; the denied action, resource and redacted message
 /// only for an `AccessDeniedException`.
-#[allow(dead_code)]
 pub(crate) fn redact_denial(
     creds: &AwsCredentials,
     error_name: Option<&str>,
@@ -1283,7 +1252,6 @@ fn bulk_refused(refusal: &str, diagnostics: SesDiagnostics, ctx: &ClassifyContex
 /// HTTP status SES answered with, nothing when no answer came. Only a status of `400..=499` proves
 /// that SES did not accept the message: without one, or with any other, the outcome is
 /// `SES_ACCEPTANCE_UNKNOWN`, which is never sent again.
-#[allow(dead_code)]
 pub(crate) fn classify_error(
     status: Option<u16>,
     error_name: Option<&str>,
@@ -1349,7 +1317,6 @@ pub(crate) fn classify_error(
 
 /// `dispatcher.ts entryOutcome`: one `SendBulkEmail` entry's result. `SUCCESS` with a message ID
 /// is the email's acceptance; a message ID on anything else is ambiguous and never replayed.
-#[allow(dead_code)]
 pub(crate) fn classify_bulk_entry(
     status: Option<&str>,
     message_id: Option<&str>,
@@ -1604,7 +1571,6 @@ async fn send_email_within(
 ///
 /// The caller passes `account_pause_started_at_ms` only for an email whose `error_code` is
 /// `SES_ACCOUNT_SENDING_PAUSED` (`dispatcher.ts pauseExpiry`).
-#[allow(dead_code)]
 pub(crate) async fn send_email(
     creds: &AwsCredentials,
     endpoint: SesEndpoint<'_>,
@@ -1784,7 +1750,6 @@ async fn send_bulk_email_within(
 /// call, however many are left. TypeScript sends a single remaining entry as a `SendEmail`, which
 /// needs the rendered message this request does not carry: the dispatcher sends a call of one
 /// with [`send_email`] itself.
-#[allow(dead_code)]
 pub(crate) async fn send_bulk_email(
     creds: &AwsCredentials,
     endpoint: SesEndpoint<'_>,
@@ -1821,7 +1786,6 @@ fn unavailable(code: &'static str, message: &'static str) -> Failure {
 /// `GetAccount` (`quota.ts fetchQuota`): the account's sending state and regional quota. An answer
 /// without the three quota numbers is `503 SES_SENDING_NOT_READY`; the caller refuses the same
 /// way an account whose `sending_enabled` is false or whose `max_send_rate` is not above zero.
-#[allow(dead_code)]
 pub(crate) async fn get_account(
     creds: &AwsCredentials,
     endpoint: SesEndpoint<'_>,

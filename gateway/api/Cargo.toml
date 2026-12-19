@@ -22,6 +22,9 @@ regex = "1"
 # Already compiled into this crate via tokio-rustls (ring 0.17 in gateway/Cargo.lock); used directly
 # for HKDF-SHA256 root-secret derivation, AES-256-GCM decryption, and RFC 6455 handshake SHA-1/CSPRNG.
 ring = { version = "0.17", default-features = false }
+# Bundled SQLite WAL queue for the local dispatcher (default-off). Statically links
+# sqlite3.c via cc for distroless cc-debian12:nonroot (no libsqlite3.so); omits ffi-sqlite-wasm-rs.
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache", "wal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
