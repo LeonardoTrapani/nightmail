@@ -16,9 +16,41 @@ import type { DbExecutor, Runtime } from '../core/types.js';
 import { log } from '../log.js';
 import type { ClassifierMode, ContentRulesMode, ScreenPolicyOverrides } from '../sending/mime.js';
 import type { ReadyConnection } from '../ses/byo/credentials.js';
+import { regionPattern } from '../ses/region-state.js';
 
 export type ClassifierTarget = 'auto' | 'primary' | 'secondary';
 export type StandingAutoPauseMode = 'on' | 'monitor_only';
+export type DispatchOwner = 'worker' | 'rust';
+
+// Matches gateway/api/src/dispatch/leases.rs MAX_EXPIRES_AT_MS (2^53 ms, exact in float8).
+const MAX_DISPATCH_EXPIRES_AT_MS = 9_007_199_254_740_992;
+
+/**
+ * Parses a canonical dispatch partition key matching gateway/api/src/dispatch/mod.rs PartitionKey::parse:
+ * `<12-digit-account>:<region>` or `<12-digit-account>:<region>:<index>/<count>` (1 <= count <= 256, index < count).
+ */
+export function parseDispatchPartitionKey(raw: string): { raw: string; baseKey: string } | null {
+  if (raw.length === 0 || raw.length > 128) return null;
+  const parts = raw.split(':');
+  if (parts.length !== 2 && parts.length !== 3) return null;
+  const [account, region, shard] = parts;
+  if (!/^\d{12}$/.test(account!) || region!.length > 32 || !regionPattern.test(region!)) return null;
+  if (shard !== undefined) {
+    const slash = shard.indexOf('/');
+    if (slash <= 0 || shard.indexOf('/', slash + 1) !== -1) return null;
+    const idxStr = shard.slice(0, slash), countStr = shard.slice(slash + 1);
+    if (!/^(?:0|[1-9]\d*)$/.test(idxStr) || !/^(?:0|[1-9]\d*)$/.test(countStr)) return null;
+    const index = Number(idxStr), count = Number(countStr);
+    if (!Number.isSafeInteger(index) || !Number.isSafeInteger(count) || count < 1 || count > 256 || index >= count) return null;
+  }
+  return { raw, baseKey: `${account}:${region}` };
+}
+
+/** Formats a canonical dispatch partition key, or undefined if accountId/region/shard is not canonical. */
+export function dispatchPartitionKey(region: string, accountId?: string, shard?: { index: number; count: number }): string | undefined {
+  if (!accountId) return undefined;
+  return parseDispatchPartitionKey(shard ? `${accountId}:${region}:${shard.index}/${shard.count}` : `${accountId}:${region}`)?.raw;
+}
 
 export const OVERRIDE_KEYS = [
   'screen.classifier',
@@ -26,6 +58,7 @@ export const OVERRIDE_KEYS = [
   'screen.classifier_target',
   'standing.auto_pause',
   'origin.read_sample_rate',
+  'dispatch.owner',
 ] as const;
 export type OverrideKey = (typeof OVERRIDE_KEYS)[number];
 
@@ -34,6 +67,15 @@ export const OverrideScopeSchema = z.object({
   source: z.string().trim().min(1).max(64).optional(),
 }).strict();
 export type OverrideScope = z.infer<typeof OverrideScopeSchema>;
+
+// Strictly `{"partition": "<canonical key>"}` (no trim, no empty object) to match leases.rs parse_owner_scope.
+export const DispatchOwnerScopeSchema = z.object({
+  partition: z.string().min(1).max(128).refine(value => parseDispatchPartitionKey(value) !== null, {
+    message: 'Expected a canonical partition key (<12-digit-account>:<region> or <12-digit-account>:<region>:<index>/<count>).',
+  }),
+}).strict();
+export type DispatchOwnerScope = z.infer<typeof DispatchOwnerScopeSchema>;
+export type AnyOverrideScope = OverrideScope | DispatchOwnerScope;
 
 const OverrideReason = z.string().trim().min(10).max(1000).describe('Why, for hosted_operator_audit (at least 10 characters). Never logged.');
 const OverrideTicketRef = z.string().trim().min(1).max(200).optional().describe('Incident or ticket reference.');
@@ -46,6 +88,7 @@ export const OverrideValueSchemas = {
   'screen.classifier_target': z.enum(['auto', 'primary', 'secondary']),
   'standing.auto_pause': z.enum(['on', 'monitor_only']),
   'origin.read_sample_rate': z.number().finite().min(0).max(1),
+  'dispatch.owner': z.enum(['worker', 'rust']),
 } as const;
 
 export const RuntimeOverrideInput = z.discriminatedUnion('key', [
@@ -54,6 +97,7 @@ export const RuntimeOverrideInput = z.discriminatedUnion('key', [
   z.object({ key: z.literal('screen.classifier_target'), value: OverrideValueSchemas['screen.classifier_target'], scope: OverrideScopeSchema.optional(), ...common }).strict(),
   z.object({ key: z.literal('standing.auto_pause'), value: OverrideValueSchemas['standing.auto_pause'], scope: OverrideScopeSchema.optional(), ...common }).strict(),
   z.object({ key: z.literal('origin.read_sample_rate'), value: OverrideValueSchemas['origin.read_sample_rate'], ...common }).strict(),
+  z.object({ key: z.literal('dispatch.owner'), value: OverrideValueSchemas['dispatch.owner'], scope: DispatchOwnerScopeSchema.nullable().optional(), ...common }).strict(),
 ]);
 export type RuntimeOverrideInput = z.infer<typeof RuntimeOverrideInput>;
 
@@ -77,7 +121,7 @@ export const RuntimeOverrideSchema = z.object({
   id: z.string(),
   key: z.enum(OVERRIDE_KEYS),
   value: z.unknown(),
-  scope: OverrideScopeSchema.nullable(),
+  scope: z.union([OverrideScopeSchema, DispatchOwnerScopeSchema]).nullable(),
   reason: z.string(),
   ticketRef: z.string().nullable(),
   createdBy: z.string(),
@@ -101,16 +145,20 @@ export type CachedOverride = {
   id: string;
   key: OverrideKey;
   value: string | number;
-  scope: OverrideScope | null;
+  scope: AnyOverrideScope | null;
   expiresAtMs: number;
   version: number;
 };
 
 const CACHE_TTL_MS = 15_000;
+const LEASE_CACHE_TTL_MS = 10_000;
+const LEASE_CACHE_MAX = 1024;
 const FAIL_BACKOFF_MS = 15_000;
 const REFRESH_LEASE_MS = 20_000;
 const LOAD_WARN_COOLDOWN_MS = 30_000;
+type CachedLease = { live: boolean; expiresAt: number };
 const cache = new WeakMap<object, { rows: CachedOverride[]; fetchedAt: number }>();
+const leaseCache = new WeakMap<object, Map<string, CachedLease>>();
 const retryAfter = new WeakMap<object, number>();
 const failedExecutors = new WeakSet<object>();
 const refreshReserved = new WeakMap<object, { token: number; until: number }>();
@@ -128,17 +176,39 @@ function syncOriginOverride(publicUrl: string | undefined, rows: CachedOverride[
   setOriginSampleRateOverride(publicUrl, globalRate ? Number(globalRate.value) : undefined, globalRate?.expiresAtMs ?? 0);
 }
 
+// Matches gateway/api/src/dispatch/leases.rs parse_owner_scope: null/undefined = global,
+// otherwise strictly `{"partition": "<canonical key>"}` (empty `{}` and unknown keys are dropped).
+function parseDispatchOwnerScope(raw: unknown): { ok: true; scope: DispatchOwnerScope | null } | { ok: false } {
+  if (raw === null || raw === undefined) return { ok: true, scope: null };
+  if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false };
+  const keys = Object.keys(raw);
+  if (keys.length !== 1 || keys[0] !== 'partition') return { ok: false };
+  const partition = (raw as { partition?: unknown }).partition;
+  if (typeof partition !== 'string' || !parseDispatchPartitionKey(partition)) return { ok: false };
+  return { ok: true, scope: { partition } };
+}
+
 function parseCachedRow(row: { id: string; key: string; value: unknown; scope: unknown; expiresAtMs: number; version: number }): CachedOverride | null {
   if (!Object.hasOwn(OverrideValueSchemas, row.key)) return null;
   const key = row.key as OverrideKey;
   const value = OverrideValueSchemas[key].safeParse(row.value);
   if (!value.success) return null;
-  let scope: OverrideScope | null = null;
+  let scope: AnyOverrideScope | null = null;
   if (row.scope !== null && row.scope !== undefined) {
     if (key === 'origin.read_sample_rate') return null;
-    const parsedScope = OverrideScopeSchema.safeParse(row.scope);
-    if (!parsedScope.success) return null;
-    if (parsedScope.data.workspaceId || parsedScope.data.source) scope = parsedScope.data;
+    if (key === 'dispatch.owner') {
+      const parsedScope = parseDispatchOwnerScope(row.scope);
+      if (!parsedScope.ok) return null;
+      scope = parsedScope.scope;
+    } else {
+      const parsedScope = OverrideScopeSchema.safeParse(row.scope);
+      if (!parsedScope.success) return null;
+      if (parsedScope.data.workspaceId || parsedScope.data.source) scope = parsedScope.data;
+    }
+  }
+  if (key === 'dispatch.owner') {
+    if (typeof row.expiresAtMs !== 'number' || !Number.isFinite(row.expiresAtMs) || row.expiresAtMs < 0 || row.expiresAtMs > MAX_DISPATCH_EXPIRES_AT_MS) return null;
+    return { id: row.id, key, value: value.data, scope, expiresAtMs: Math.ceil(row.expiresAtMs), version: Number(row.version) };
   }
   const expiresAtMs = Number(row.expiresAtMs);
   if (!Number.isFinite(expiresAtMs)) return null;
@@ -251,6 +321,57 @@ export function peekRuntimeOverrides(runtime: Pick<OverrideRuntime, 'db' | 'conf
   return hit ? activeOnly(hit.rows) : [];
 }
 
+/** Synchronous view of unexpired `dispatch.owner` overrides cached for `scope` within `CACHE_TTL_MS` (empty on cold or stale cache). Never touches `runtime.db`. */
+export function peekDispatchOwnerOverrides(scope: object | undefined, now = Date.now()): CachedOverride[] {
+  if (!scope) return [];
+  const hit = cache.get(scope);
+  if (!hit || now - hit.fetchedAt >= CACHE_TTL_MS) return [];
+  return activeOnly(hit.rows, now).filter(r => r.key === 'dispatch.owner');
+}
+
+/** Synchronous view of whether `partitionKey` (or its base `<account>:<region>`) has a freshly cached live row in
+ *  `dispatch_partition_leases` within `LEASE_CACHE_TTL_MS`. Cold or stale entries fail closed to `false`. */
+export function peekLiveDispatchLease(scope: object | undefined, partitionKey: string, now = Date.now()): boolean {
+  if (!scope) return false;
+  const parsed = parseDispatchPartitionKey(partitionKey);
+  const map = parsed ? leaseCache.get(scope) : undefined;
+  if (!parsed || !map) return false;
+  const fresh = (entry: CachedLease | undefined) => (entry && entry.expiresAt > now ? entry : undefined);
+  const rawHit = fresh(map.get(parsed.raw));
+  if (rawHit?.live) return true;
+  const baseHit = parsed.baseKey === parsed.raw ? undefined : fresh(map.get(parsed.baseKey));
+  return Boolean(baseHit?.live && (!rawHit || baseHit.expiresAt > rawHit.expiresAt));
+}
+
+/** Checks whether `dispatch_partition_leases` holds a live lease (`lease_until > clock_timestamp()`) for
+ *  `partitionKey` or its base `<account>:<region>` key, caching the result for `LEASE_CACHE_TTL_MS` per isolate scope.
+ *  Call only after confirming `kind === 'shared'` and `resolveDispatchOwner(...) === 'rust'`. Fails closed to `false`. */
+export async function hasLiveDispatchLease(runtime: OverrideRuntime, partitionKey: string): Promise<boolean> {
+  if (!runtime.config.multiTenant || !runtime.db || typeof runtime.db.execute !== 'function') return false;
+  const parsed = parseDispatchPartitionKey(partitionKey);
+  if (!parsed) return false;
+  const scope = scopeOf(runtime);
+  const now = Date.now();
+  const map = leaseCache.get(scope);
+  const cached = map?.get(parsed.raw);
+  if (cached && cached.expiresAt > now) return cached.live;
+  try {
+    const { rows } = await runtime.db.execute(sql`
+      SELECT 1 FROM dispatch_partition_leases
+      WHERE partition_key IN (${parsed.raw}, ${parsed.baseKey})
+        AND lease_until > clock_timestamp()
+      LIMIT 1`);
+    const live = rows.length > 0;
+    let target = map;
+    if (!target) { target = new Map(); leaseCache.set(scope, target); }
+    else if (target.size >= LEASE_CACHE_MAX) target.clear();
+    target.set(parsed.raw, { live, expiresAt: Date.now() + LEASE_CACHE_TTL_MS });
+    return live;
+  } catch {
+    return false;
+  }
+}
+
 /** Seeds the isolate cache (used by offline fixture generators and tests). */
 export function seedRuntimeOverrides(runtime: OverrideRuntime, rows: CachedOverride[] = []) {
   if (!runtime.db) return;
@@ -258,13 +379,14 @@ export function seedRuntimeOverrides(runtime: OverrideRuntime, rows: CachedOverr
   syncOriginOverride(runtime.config.publicUrl, activeOnly(rows));
 }
 
-/** Clears this isolate's cached overrides (for tests). */
+/** Clears this isolate's cached overrides and dispatch leases (for tests). */
 export function clearRuntimeOverridesCache(runtime?: OverrideRuntime) {
   if (runtime?.db) {
     const key = scopeOf(runtime);
     cache.delete(key);
     retryAfter.delete(key);
     refreshReserved.delete(key);
+    leaseCache.delete(key);
   }
   setOriginSampleRateOverride(runtime?.config.publicUrl ?? '', undefined);
 }
@@ -275,6 +397,7 @@ function matchOverride(rows: CachedOverride[], key: OverrideKey, ctx?: { workspa
     if (row.key !== key) continue;
     let score = 0;
     if (row.scope) {
+      if ('partition' in row.scope) continue;
       if (row.scope.workspaceId) {
         if (row.scope.workspaceId !== ctx?.workspaceId) continue;
         score += 2;
@@ -315,6 +438,33 @@ export function getStandingAutoPauseMode(runtime: OverrideRuntime, workspaceId?:
   return match ? (match.value as StandingAutoPauseMode) : 'on';
 }
 
+/**
+ * Resolves the active `dispatch.owner` for `partitionKey`, matching gateway/api/src/dispatch/leases.rs:
+ * whole partition key > base `<account>:<region>` key > global (`null`/`undefined`) scope, newest row first on ties.
+ * Empty object `{}`, unknown scope keys, non-canonical partition keys, invalid values/expiries, and expired/missing
+ * rows are dropped and fail closed to `'worker'`.
+ */
+export function resolveDispatchOwner(overrides: readonly CachedOverride[], partitionKey: string, now = Date.now()): DispatchOwner {
+  const parsedKey = parseDispatchPartitionKey(partitionKey);
+  if (!parsedKey) return 'worker';
+  let best: DispatchOwner = 'worker', bestScore = -1;
+  for (const row of overrides) {
+    if (row.key !== 'dispatch.owner') continue;
+    if (row.value !== 'worker' && row.value !== 'rust') continue;
+    if (typeof row.expiresAtMs !== 'number' || !Number.isFinite(row.expiresAtMs) || row.expiresAtMs < 0 || row.expiresAtMs > MAX_DISPATCH_EXPIRES_AT_MS) continue;
+    if (Math.ceil(row.expiresAtMs) <= now) continue;
+    const parsedScope = parseDispatchOwnerScope(row.scope);
+    if (!parsedScope.ok) continue;
+    let score: number;
+    if (parsedScope.scope === null) score = 0;
+    else if (parsedScope.scope.partition === parsedKey.raw) score = 2;
+    else if (parsedScope.scope.partition === parsedKey.baseKey) score = 1;
+    else continue;
+    if (score > bestScore) { bestScore = score; best = row.value; }
+  }
+  return best;
+}
+
 export const overrideSeverity = (key: string, value: unknown): 'warning' | 'critical' =>
   key === 'screen.classifier' && value === 'bypass_all' ? 'critical' : 'warning';
 
@@ -339,7 +489,13 @@ export async function listRuntimeOverrides(db: DbExecutor, includeEnded = false)
 
 export async function setRuntimeOverride(tx: DbExecutor, input: RuntimeOverrideInput, actor: string) {
   const rawScope = 'scope' in input ? input.scope : undefined;
-  const scope = rawScope && (rawScope.workspaceId || rawScope.source) ? rawScope : null;
+  const scope = rawScope
+    ? 'partition' in rawScope
+      ? { partition: rawScope.partition }
+      : rawScope.workspaceId || rawScope.source
+        ? rawScope
+        : null
+    : null;
   const scopeJson = scope ? JSON.stringify(scope) : null;
   await lockOverrides(tx);
   const { rows: prior } = await tx.execute<{ id: string; value: unknown; version: number }>(sql`

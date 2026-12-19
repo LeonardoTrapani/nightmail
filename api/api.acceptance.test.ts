@@ -1109,7 +1109,8 @@ test('origin edge strips wake/shadow headers, fires 202 wakes, uses 20s send tim
     assert.equal(prevFallback.status, 200);
     assert.equal(previewLocalCalls, 1);
 
-    const previewUrl = `${site}/v1/preview-images/abc.def`;
+    const previewTag = '0xiDIE3fbBfVH10e9dyp5HT1fnAHQlRR2kMtQavZWr8';
+    const previewUrl = `${site}/v1/preview-images/abc.${previewTag}`;
     const preview303Env = makeEnv((async () => Response.json({ url: previewUrl, expiresAt: '2026-12-19T17:00:00.000Z', mimeType: 'image/png' }, {
       status: 303, headers: { 'x-request-id': reqId, location: previewUrl, 'cache-control': 'no-store' },
     })) as unknown as Fetcher['fetch'], 'owned');
@@ -1153,9 +1154,431 @@ test('origin edge strips wake/shadow headers, fires 202 wakes, uses 20s send tim
     const html303 = await originOrLocal(fwd('/v1/campaigns/cmp_1/preview-image', {}, html303Env)!, html303Env, performance.now(), async () => new Response());
     assert.equal(html303.status, 503);
     assert.equal(((await html303.json()) as { error: { code: string } }).error.code, 'ORIGIN_UNAVAILABLE');
+
+    for (const status of [302, 307] as const) {
+      now += 11_000;
+      const okRedirEnv = makeEnv((async () => new Response(null, { status, headers: { 'x-request-id': reqId, location: previewUrl } })) as unknown as Fetcher['fetch'], 'owned');
+      const okRedir = workerResponse(await originOrLocal(fwd('/v1/campaigns/cmp_1/preview-image', {}, okRedirEnv)!, okRedirEnv, performance.now(), async () => new Response()), 1, 2, true);
+      assert.equal(okRedir.status, status);
+      assert.equal(okRedir.headers.get('location'), previewUrl);
+    }
+
+    for (const [status, badLocation] of [
+      [303, 'javascript:alert(1)'],
+      [303, 'https://evil.example/v1/preview-images/abc.def'],
+      [303, `${site}.evil.example/v1/preview-images/abc.def`],
+      [303, '/v1/preview-images/abc.def'],
+      [303, '//evil.example/v1/preview-images/abc.def'],
+      [303, `${site}/v1/preview-images/`],
+      [303, `${site}/v1/preview-images/../../etc/passwd`],
+      [303, `${site}/v1/preview-images/abc..def`],
+      [303, `${site}/v1/preview-images/abc.def, https://evil.example/x`],
+      [303, `${site}/v1/preview-images/abc.def?next=https://evil.example`],
+      [303, `${site}/v1/preview-images/abc.def`],
+      [303, `${site}/v1/preview-images/abc`],
+      [303, `${site}/v1/preview-images/abc.${previewTag}.extra`],
+      [303, `${site}/v1/preview-images/${'a'.repeat(981)}.${previewTag}`],
+      [302, 'https://evil.example/v1/preview-images/abc.def'],
+      [307, 'javascript:alert(1)'],
+    ] as const) {
+      now += 11_000;
+      let localCalled = 0;
+      const badLocEnv = makeEnv((async () => new Response(null, { status, headers: { 'x-request-id': reqId, location: badLocation } })) as unknown as Fetcher['fetch'], 'owned');
+      const badLoc = await originOrLocal(fwd('/v1/campaigns/cmp_1/preview-image', {}, badLocEnv)!, badLocEnv, performance.now(), async () => { localCalled++; return new Response(); });
+      assert.equal(badLoc.status, 503, `${status} ${badLocation}`);
+      assert.equal(((await badLoc.json()) as { error: { code: string } }).error.code, 'ORIGIN_UNAVAILABLE', `${status} ${badLocation}`);
+      assert.equal(localCalled, 0, `must not replay after origin answered ${status} ${badLocation}`);
+    }
   } finally {
     setOriginSampleRateOverride(site, undefined);
     Date.now = realNow;
+  }
+});
+
+test('dispatch.owner runtime override: schema parity with leases.rs, precedence, expiry, fail-closed worker, and dispatcher/DO skip behavior', async t => {
+  const {
+    OVERRIDE_KEYS,
+    RuntimeOverrideInput,
+    clearRuntimeOverridesCache,
+    dispatchPartitionKey,
+    hasLiveDispatchLease,
+    loadRuntimeOverrides,
+    parseDispatchPartitionKey,
+    peekDispatchOwnerOverrides,
+    peekLiveDispatchLease,
+    resolveDispatchOwner,
+    seedRuntimeOverrides,
+    setRuntimeOverride,
+  } = await import('./src/operator/overrides.js');
+  const { runDispatcher } = await import('./src/sending/dispatcher.js');
+  type CachedOverride = import('./src/operator/overrides.js').CachedOverride;
+  type Runtime = import('./src/core/types.js').Runtime;
+  type DbExecutor = import('./src/core/types.js').DbExecutor;
+
+  const BASE = '123456789012:us-east-1';
+  const SHARD = '123456789012:us-east-1:0/4';
+  const OTHER_SHARD = '123456789012:us-east-1:1/4';
+  const ELSEWHERE = '999999999999:us-west-2';
+  const NOW = 1_800_000_000_000;
+  const FAR = NOW + 3_600_000;
+  const reason = 'Shift partition dispatch owner during R9 cutover test';
+  const row = (value: string | number, scope: CachedOverride['scope'], expiresAtMs = FAR, version = 1): CachedOverride => ({
+    id: `ovr_${version}`, key: 'dispatch.owner', value, scope, expiresAtMs, version,
+  });
+
+  // 1. Key registration, canonical partition key parsing, and operator input schema.
+  assert.ok(OVERRIDE_KEYS.includes('dispatch.owner'));
+  assert.deepEqual(parseDispatchPartitionKey(BASE), { raw: BASE, baseKey: BASE });
+  assert.deepEqual(parseDispatchPartitionKey(SHARD), { raw: SHARD, baseKey: BASE });
+  assert.deepEqual(parseDispatchPartitionKey('123456789012:us-east-1:0/1'), { raw: '123456789012:us-east-1:0/1', baseKey: BASE });
+  assert.deepEqual(parseDispatchPartitionKey('123456789012:us-gov-west-1:255/256'), { raw: '123456789012:us-gov-west-1:255/256', baseKey: '123456789012:us-gov-west-1' });
+  assert.equal(dispatchPartitionKey('us-east-1', '123456789012'), BASE);
+  assert.equal(dispatchPartitionKey('us-east-1', '123456789012', { index: 0, count: 4 }), SHARD);
+  assert.equal(dispatchPartitionKey('us-east-1'), undefined);
+  assert.equal(dispatchPartitionKey('us-east-1', '123456789012', { index: 4, count: 4 }), undefined);
+
+  for (const input of [
+    { key: 'dispatch.owner', value: 'rust', minutes: 60, reason },
+    { key: 'dispatch.owner', value: 'worker', scope: null, minutes: 1, reason },
+    { key: 'dispatch.owner', value: 'rust', scope: { partition: BASE }, minutes: 1440, reason },
+    { key: 'dispatch.owner', value: 'rust', scope: { partition: SHARD }, minutes: 30, reason },
+  ]) {
+    assert.equal(RuntimeOverrideInput.safeParse(input).success, true, JSON.stringify(input));
+  }
+  for (const badValue of ['both', 'RUST', 'Worker', '', 1, true, null, { owner: 'rust' }]) {
+    assert.equal(RuntimeOverrideInput.safeParse({ key: 'dispatch.owner', value: badValue, minutes: 10, reason }).success, false, String(badValue));
+  }
+  const badScopes: unknown[] = [
+    {},
+    { partition: '' },
+    { partition: 'us-east-1' },
+    { partition: ` ${BASE}` },
+    { partition: `${BASE} ` },
+    { partition: '12345:us-east-1' },
+    { partition: '123456789012:US-EAST-1' },
+    { partition: `123456789012:${'aa-' + 'b'.repeat(28) + '-1'}` },
+    { partition: '123456789012:us-east-1:4/4' },
+    { partition: '123456789012:us-east-1:0/0' },
+    { partition: '123456789012:us-east-1:0/257' },
+    { partition: '123456789012:us-east-1:01/4' },
+    { partition: '123456789012:us-east-1:0/04' },
+    { partition: '123456789012:us-east-1:0/2/3' },
+    { partition: '123456789012:us-east-1:' },
+    { partition: 7 },
+    { partition: null },
+    { workspaceId: 'ws_1' },
+    { source: 'api' },
+    { partition: BASE, workspaceId: 'ws_1' },
+    { Partition: BASE },
+    BASE,
+    [BASE],
+    true,
+    0,
+  ];
+  for (const badScope of badScopes) {
+    assert.equal(RuntimeOverrideInput.safeParse({ key: 'dispatch.owner', value: 'rust', scope: badScope, minutes: 10, reason }).success, false, JSON.stringify(badScope));
+  }
+
+  // 2. Precedence (whole key > base key > global), newest-first tie-break, expiry, and fail-closed on invalid rows.
+  assert.equal(resolveDispatchOwner([], BASE, NOW), 'worker');
+  for (const target of [BASE, SHARD, ELSEWHERE]) {
+    assert.equal(resolveDispatchOwner([row('rust', null)], target, NOW), 'rust');
+    assert.equal(resolveDispatchOwner([row('rust', undefined as unknown as null)], target, NOW), 'rust');
+  }
+  for (const badTarget of ['', ':us-east-1', 'us-east-1', ` ${BASE}`, '123456789012:us-east-1:4/4']) {
+    assert.equal(resolveDispatchOwner([row('rust', null)], badTarget, NOW), 'worker');
+  }
+  assert.equal(resolveDispatchOwner([row('rust', { partition: BASE })], BASE, NOW), 'rust');
+  assert.equal(resolveDispatchOwner([row('rust', { partition: BASE })], SHARD, NOW), 'rust');
+  assert.equal(resolveDispatchOwner([row('rust', { partition: BASE })], OTHER_SHARD, NOW), 'rust');
+  assert.equal(resolveDispatchOwner([row('rust', { partition: BASE })], ELSEWHERE, NOW), 'worker');
+  assert.equal(resolveDispatchOwner([row('rust', { partition: SHARD })], SHARD, NOW), 'rust');
+  assert.equal(resolveDispatchOwner([row('rust', { partition: SHARD })], OTHER_SHARD, NOW), 'worker');
+  assert.equal(resolveDispatchOwner([row('rust', { partition: SHARD })], BASE, NOW), 'worker');
+
+  const layered = [row('rust', null, FAR, 3), row('worker', { partition: BASE }, FAR, 2), row('rust', { partition: SHARD }, FAR, 1)];
+  assert.equal(resolveDispatchOwner(layered, SHARD, NOW), 'rust');
+  assert.equal(resolveDispatchOwner(layered, OTHER_SHARD, NOW), 'worker');
+  assert.equal(resolveDispatchOwner(layered, BASE, NOW), 'worker');
+  assert.equal(resolveDispatchOwner(layered, ELSEWHERE, NOW), 'rust');
+
+  const pulledBack = [row('worker', { partition: SHARD }, FAR, 3), row('rust', { partition: BASE }, FAR, 2), row('rust', null, FAR, 1)];
+  assert.equal(resolveDispatchOwner(pulledBack, SHARD, NOW), 'worker');
+  assert.equal(resolveDispatchOwner(pulledBack, OTHER_SHARD, NOW), 'rust');
+
+  assert.equal(resolveDispatchOwner([row('worker', null, FAR, 2), row('rust', null, FAR, 1)], BASE, NOW), 'worker');
+  assert.equal(resolveDispatchOwner([row('rust', null, FAR, 2), row('worker', null, FAR, 1)], BASE, NOW), 'rust');
+  assert.equal(resolveDispatchOwner([row('rust', { partition: BASE }, NOW)], BASE, NOW), 'worker');
+  assert.equal(resolveDispatchOwner([row('worker', { partition: BASE }, NOW), row('rust', null, FAR)], BASE, NOW), 'rust');
+  assert.equal(resolveDispatchOwner([row('rust', null, NOW + 0.25)], BASE, NOW), 'rust');
+  assert.equal(resolveDispatchOwner([row('rust', null, NOW + 1)], BASE, NOW), 'rust');
+  for (const badScope of badScopes) {
+    assert.equal(resolveDispatchOwner([row('rust', badScope as CachedOverride['scope'])], BASE, NOW), 'worker');
+  }
+  assert.equal(resolveDispatchOwner([row('bogus', null), row('rust', null, -1), row('rust', null, Number.NaN), row('rust', null, 9_007_199_254_740_992 * 2)], BASE, NOW), 'worker');
+
+  // 3. loadRuntimeOverrides drops invalid rows and rounds fractional expiresAtMs up; setRuntimeOverride serializes scope.
+  const scopeToken = {};
+  const liveFuture = Date.now() + 300_000;
+  const makeRuntime = (execute: (query: unknown) => Promise<{ rows: unknown[] }>, overrides?: Partial<Runtime['config']>, scope: object = {}): Runtime => ({
+    db: { execute } as unknown as Runtime['db'],
+    jwksCacheScope: scope,
+    config: {
+      multiTenant: true,
+      liveEnabled: true,
+      aws: { accessKeyId: 'AKIAEXAMPLE', secretAccessKey: 'secret' },
+      publicUrl: 'https://dispatch-owner.example',
+      dispatch: { rateFactor: 1, dailyHeadroomPercent: 10, customerSharePercent: 50, bulk: false },
+      ...overrides,
+    } as Runtime['config'],
+  } as Runtime);
+
+  const parseRt = makeRuntime(async () => ({
+    rows: [
+      { id: 'ovr_bad_empty', key: 'dispatch.owner', value: 'rust', scope: {}, expiresAtMs: liveFuture, version: 9 },
+      { id: 'ovr_bad_ws', key: 'dispatch.owner', value: 'rust', scope: { workspaceId: 'ws_1' }, expiresAtMs: liveFuture, version: 8 },
+      { id: 'ovr_bad_val', key: 'dispatch.owner', value: 'invalid', scope: null, expiresAtMs: liveFuture, version: 7 },
+      { id: 'ovr_bad_exp', key: 'dispatch.owner', value: 'rust', scope: null, expiresAtMs: 9_007_199_254_740_992 * 2, version: 6 },
+      { id: 'ovr_bad_str_exp', key: 'dispatch.owner', value: 'rust', scope: null, expiresAtMs: String(liveFuture), version: 5 },
+      { id: 'ovr_ok_global', key: 'dispatch.owner', value: 'rust', scope: null, expiresAtMs: liveFuture + 0.25, version: 4 },
+      { id: 'ovr_ok_shard', key: 'dispatch.owner', value: 'worker', scope: { partition: SHARD }, expiresAtMs: liveFuture, version: 3 },
+    ],
+  }), undefined, scopeToken);
+  try {
+    const loaded = await loadRuntimeOverrides(parseRt, { force: true });
+    const afterLoad = Date.now();
+    assert.deepEqual(loaded.map(r => r.id), ['ovr_ok_global', 'ovr_ok_shard']);
+    assert.equal(loaded[0]!.expiresAtMs, Math.ceil(liveFuture + 0.25));
+    assert.equal(peekDispatchOwnerOverrides(scopeToken).length, 2);
+    assert.equal(peekDispatchOwnerOverrides(scopeToken, afterLoad + 15_000).length, 0, 'stale override cache returns empty');
+    assert.equal(peekDispatchOwnerOverrides(undefined).length, 0);
+    assert.equal(resolveDispatchOwner(loaded, BASE), 'rust');
+    assert.equal(resolveDispatchOwner(loaded, SHARD), 'worker');
+  } finally {
+    clearRuntimeOverridesCache(parseRt);
+  }
+
+  const seenScopeParams: unknown[] = [];
+  const fakeTx: DbExecutor = {
+    execute: async (query: { queryChunks?: unknown[] }) => {
+      const chunks = query.queryChunks ?? [];
+      if (chunks.some(c => typeof c === 'object' && c !== null && 'value' in c && String((c as { value: unknown }).value).includes('max(version)'))) return { rows: [{ v: 1 }] };
+      const rendered = chunks.map(c => (typeof c === 'object' && c !== null && 'value' in c ? String((c as { value: unknown }).value) : '')).join('');
+      if (rendered.includes('INSERT INTO runtime_overrides')) {
+        const params = chunks.filter(c => c === null || typeof c === 'string' || typeof c === 'number');
+        seenScopeParams.push(params[3]); // (id, key, value, scope, reason, ticketRef, actor, minutes, version)
+        return { rows: [{ id: 'ovr_1', key: 'dispatch.owner', value: 'rust', scope: null, reason, ticketRef: null, createdBy: 'op', createdAt: '', expiresAt: '', endedAt: null, endedBy: null, version: 1, active: true }] };
+      }
+      return { rows: [] };
+    },
+  } as unknown as DbExecutor;
+  await setRuntimeOverride(fakeTx, { key: 'dispatch.owner', value: 'rust', scope: null, minutes: 10, reason }, 'op');
+  await setRuntimeOverride(fakeTx, { key: 'dispatch.owner', value: 'rust', scope: { partition: BASE }, minutes: 10, reason }, 'op');
+  assert.deepEqual(seenScopeParams, [null, JSON.stringify({ partition: BASE })]);
+
+  // 4. runDispatcher skips only for 'shared' partitions when rust-owned AND holding a live dispatch_partition_leases row.
+  const logs: Array<Record<string, unknown>> = [];
+  t.mock.method(console, 'info', (line: string) => { try { logs.push(JSON.parse(line)); } catch {} });
+  t.mock.method(console, 'warn', () => {});
+  const sqlText = (query: unknown) => JSON.stringify(query);
+  const queryParams = (query: unknown) => ((query as { queryChunks?: unknown[] }).queryChunks ?? []).filter((c): c is string => typeof c === 'string');
+  const queries: string[] = [];
+  const rustScope = {};
+  const liveLeaseKeys = new Map<string, number>([[BASE, Date.now() + 30_000]]);
+  let leaseQueryCount = 0;
+  let leaseQueryError = false;
+  let ownerRowsForRun: Array<Record<string, unknown>> = [{ id: 'ovr_r', key: 'dispatch.owner', value: 'rust', scope: { partition: SHARD }, expiresAtMs: liveFuture, version: 1 }];
+  const rustRt = makeRuntime(async query => {
+    const text = sqlText(query);
+    queries.push(text);
+    if (text.includes('runtime_overrides')) return { rows: ownerRowsForRun };
+    if (text.includes('dispatch_partition_leases')) {
+      leaseQueryCount++;
+      assert.ok(text.includes('lease_until > clock_timestamp()'), 'lease check must filter on clock_timestamp()');
+      if (leaseQueryError) throw new Error('LEASE_DB_DOWN');
+      const nowMs = Date.now();
+      const matched = queryParams(query).some(k => (liveLeaseKeys.get(k) ?? 0) > nowMs);
+      return { rows: matched ? [{ '?column?': 1 }] : [] };
+    }
+    throw new Error('LEASE_REACHED');
+  }, undefined, rustScope);
+  try {
+    // Shared shard owned by rust with a live base-key lease yields without calling leaseDue; caches stay warm.
+    assert.equal(peekLiveDispatchLease(rustScope, SHARD), false, 'cold lease cache fails closed');
+    const r1 = await runDispatcher(rustRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared', shard: { index: 0, count: 4 } });
+    assert.equal(r1.owner, 'rust');
+    assert.equal(r1.idle, true);
+    assert.equal(r1.claimed, 0);
+    assert.equal(queries.length, 2, '1 override query + 1 partition lease lookup');
+    assert.equal(leaseQueryCount, 1);
+    assert.equal(peekLiveDispatchLease(rustScope, SHARD), true);
+    assert.equal(peekLiveDispatchLease(rustScope, SHARD, Date.now() + 10_000), false, 'stale lease cache fails closed');
+    const r2 = await runDispatcher(rustRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared', shard: { index: 0, count: 4 } });
+    assert.equal(r2.owner, 'rust');
+    assert.equal(queries.length, 2, 'second call uses warm override and lease caches');
+    assert.equal(logs.filter(l => l.code === 'DISPATCH_OWNED_BY_RUST' && l.partition === SHARD).length, 1, 'skip log is throttled');
+    // Unmatched sibling shard resolves to 'worker': 0 extra lease queries and proceeds into leaseDue.
+    await assert.rejects(() => runDispatcher(rustRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared', shard: { index: 1, count: 4 } }), /LEASE_REACHED/);
+    assert.equal(leaseQueryCount, 1, 'worker-owned shard never queries dispatch_partition_leases');
+
+    // Global rust + live lease: BYO and omitted kind NEVER yield and NEVER query dispatch_partition_leases.
+    ownerRowsForRun = [{ id: 'ovr_g', key: 'dispatch.owner', value: 'rust', scope: null, expiresAtMs: liveFuture, version: 2 }];
+    liveLeaseKeys.set(ELSEWHERE, Date.now() + 30_000);
+    clearRuntimeOverridesCache(rustRt);
+    leaseQueryCount = 0;
+    await assert.rejects(() => runDispatcher(rustRt, { region: 'us-west-2', accountId: '999999999999', kind: 'byo' }), /LEASE_REACHED/, 'BYO partition never yields');
+    await assert.rejects(() => runDispatcher(rustRt, { region: 'us-west-2', accountId: '999999999999' }), /LEASE_REACHED/, 'unknown-kind partition never yields');
+    assert.equal(leaseQueryCount, 0, 'non-shared partitions never query dispatch_partition_leases');
+
+    // Base-key lease warms peekLiveDispatchLease for both base and shard keys.
+    assert.equal(await hasLiveDispatchLease(rustRt, BASE), true);
+    assert.equal(peekLiveDispatchLease(rustScope, BASE), true);
+    assert.equal(peekLiveDispatchLease(rustScope, SHARD), true);
+
+    // Shared + rust + missing lease, expired lease, or lease query error: keep dispatching.
+    liveLeaseKeys.clear();
+    clearRuntimeOverridesCache(rustRt);
+    await assert.rejects(() => runDispatcher(rustRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared' }), /LEASE_REACHED/, 'missing lease keeps worker dispatching');
+
+    liveLeaseKeys.set(BASE, Date.now() - 1000);
+    clearRuntimeOverridesCache(rustRt);
+    await assert.rejects(() => runDispatcher(rustRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared' }), /LEASE_REACHED/, 'expired lease keeps worker dispatching');
+
+    liveLeaseKeys.set(BASE, Date.now() + 30_000);
+    leaseQueryError = true;
+    clearRuntimeOverridesCache(rustRt);
+    await assert.rejects(() => runDispatcher(rustRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared' }), /LEASE_REACHED/, 'lease query failure fails closed to worker');
+  } finally {
+    clearRuntimeOverridesCache(rustRt);
+  }
+
+  const failRt = makeRuntime(async query => {
+    if (sqlText(query).includes('runtime_overrides')) throw new Error('DB_DOWN');
+    if (sqlText(query).includes('dispatch_partition_leases')) throw new Error('SHOULD_NOT_QUERY_LEASE_ON_OVERRIDE_FAILURE');
+    throw new Error('LEASE_REACHED');
+  }, undefined, {});
+  try {
+    await assert.rejects(() => runDispatcher(failRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared', shard: { index: 0, count: 4 } }), /LEASE_REACHED/, 'cold override failure fails closed to worker');
+  } finally {
+    clearRuntimeOverridesCache(failRt);
+  }
+
+  const simRt = makeRuntime(async query => {
+    if (sqlText(query).includes('runtime_overrides')) throw new Error('SHOULD_NOT_LOAD_OVERRIDES_IN_SIMULATED');
+    if (sqlText(query).includes('dispatch_partition_leases')) throw new Error('SHOULD_NOT_QUERY_LEASE_IN_SIMULATED');
+    throw new Error('LEASE_REACHED');
+  }, { liveEnabled: false }, {});
+  seedRuntimeOverrides(simRt, [row('rust', null, liveFuture)]);
+  try {
+    await assert.rejects(() => runDispatcher(simRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared' }), /LEASE_REACHED/, 'simulated SES never skips for rust owner');
+  } finally {
+    clearRuntimeOverridesCache(simRt);
+  }
+
+  // 5. DispatcherShard skips without leasing/persisting gate and schedules a 60s recheck alarm only when shared + rust + live lease.
+  const { registerHooks } = await import('node:module');
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      return specifier === 'cloudflare:workers'
+        ? { shortCircuit: true, url: 'data:text/javascript,export class DurableObject {constructor(ctx,env){this.ctx=ctx;this.env=env}} export class WorkerEntrypoint {constructor(ctx,env){this.ctx=ctx;this.env=env}}' }
+        : next(specifier, context);
+    },
+  });
+  const { DispatcherShard } = await import('./src/sending/dispatcher-do.js').finally(() => hook.deregister());
+  const stored = new Map<string, unknown>();
+  const pending: Promise<unknown>[] = [];
+  let alarm: number | null = null;
+  let gatePuts = 0;
+  let leaseAttempts = 0;
+  let doLeaseQueries = 0;
+  let doLeaseState: 'live' | 'none' | 'error' = 'live';
+  let activeOwnerRow: Array<Record<string, unknown>> = [{ id: 'ovr_do', key: 'dispatch.owner', value: 'rust', scope: null, expiresAtMs: liveFuture, version: 1 }];
+  const doScope = {};
+  const doRt = makeRuntime(async query => {
+    const text = sqlText(query);
+    if (text.includes('runtime_overrides')) return { rows: activeOwnerRow };
+    if (text.includes('dispatch_partition_leases')) {
+      doLeaseQueries++;
+      if (doLeaseState === 'error') throw new Error('LEASE_DB_DOWN');
+      return { rows: doLeaseState === 'live' ? [{ '?column?': 1 }] : [] };
+    }
+    leaseAttempts++;
+    throw new Error('LEASE_REACHED');
+  }, undefined, doScope);
+  const ctx = {
+    waitUntil: (p: Promise<unknown>) => pending.push(p),
+    storage: {
+      get: async (k: string) => stored.get(k),
+      put: async (k: string, v: unknown) => { if (k === 'gate') gatePuts++; stored.set(k, v); },
+      delete: async (k: string) => stored.delete(k),
+      getAlarm: async () => alarm,
+      setAlarm: async (at: number) => { alarm = at; },
+    },
+  };
+  const shard = new DispatcherShard(ctx as unknown as DurableObjectState, {} as Env);
+  Object.assign(shard, { runtime: async () => doRt, closePool: async () => {}, flushCounts: async () => {} });
+  t.mock.method(console, 'error', () => {});
+  try {
+    const wakeRes = await shard.fetch(new Request('https://dispatcher/wake?region=us-east-1&account=123456789012&kind=shared&shard=0&count=2'));
+    assert.equal(wakeRes.status, 200);
+    assert.ok(alarm !== null);
+    const before = Date.now();
+    alarm = null;
+    await shard.alarm();
+    assert.equal(leaseAttempts, 0);
+    assert.equal(gatePuts, 0);
+    assert.equal(doLeaseQueries, 1);
+    assert.ok(alarm !== null && alarm >= before + 59_000 && alarm <= Date.now() + 61_000, `expected ~60s recheck alarm, got ${alarm}`);
+
+    // A follow-up wake omitting kind preserves 'shared' on the same shard.
+    await shard.fetch(new Request('https://dispatcher/wake?region=us-east-1&account=123456789012&shard=0&count=2'));
+    alarm = null;
+    await shard.alarm();
+    assert.equal(leaseAttempts, 0);
+
+    // Without a live lease (e.g. Rust down or in shadow mode), the DO dispatches normally.
+    doLeaseState = 'none';
+    doLeaseQueries = 0;
+    clearRuntimeOverridesCache(doRt);
+    alarm = null;
+    await shard.alarm();
+    assert.equal(doLeaseQueries, 1, 'runDispatcher reuses cached false lease lookup');
+    assert.ok(leaseAttempts >= 1, 'dispatches when no live lease exists');
+
+    // Lease query failure fails closed and keeps dispatching.
+    doLeaseState = 'error';
+    leaseAttempts = 0;
+    clearRuntimeOverridesCache(doRt);
+    alarm = null;
+    await shard.alarm();
+    assert.ok(leaseAttempts >= 1, 'dispatches when lease lookup fails');
+
+    // Once the override expires, the DO dispatches without querying dispatch_partition_leases.
+    doLeaseState = 'live';
+    doLeaseQueries = 0;
+    leaseAttempts = 0;
+    activeOwnerRow = [{ id: 'ovr_do_exp', key: 'dispatch.owner', value: 'rust', scope: { partition: BASE }, expiresAtMs: Date.now() - 1000, version: 1 }];
+    clearRuntimeOverridesCache(doRt);
+    alarm = null;
+    await shard.alarm();
+    assert.equal(doLeaseQueries, 0, 'expired override does not query dispatch_partition_leases');
+    assert.ok(leaseAttempts >= 1, 'resumes dispatch once dispatch.owner expires');
+    assert.ok(alarm !== null, 're-arms after sentinel failure');
+
+    // BYO DO never yields and never queries dispatch_partition_leases even under global rust + live lease.
+    activeOwnerRow = [{ id: 'ovr_do_global', key: 'dispatch.owner', value: 'rust', scope: null, expiresAtMs: liveFuture, version: 2 }];
+    doLeaseState = 'live';
+    doLeaseQueries = 0;
+    leaseAttempts = 0;
+    clearRuntimeOverridesCache(doRt);
+    await shard.fetch(new Request('https://dispatcher/wake?region=us-west-2&account=999999999999&kind=byo&shard=0&count=1'));
+    alarm = null;
+    await shard.alarm();
+    assert.equal(doLeaseQueries, 0, 'BYO DO never queries dispatch_partition_leases');
+    assert.ok(leaseAttempts >= 1, 'BYO DO never yields');
+    await Promise.allSettled(pending);
+  } finally {
+    clearRuntimeOverridesCache(doRt);
   }
 });
 test('Cloudflare static files: build files and fonts get a lifetime, and a missing one is the Worker\'s 404',async()=>{

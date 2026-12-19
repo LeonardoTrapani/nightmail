@@ -175,10 +175,10 @@ export async function drain(runtime: Runtime, limit = 20, concurrency = 2, maxDu
   if (!partitions.length) return processed;
   const [{ initialGate }, { runDispatcher, dispatchWakeKey }] = await loadDispatcher();
   const lane = priorityWake instanceof PriorityLane ? priorityWake : undefined;
-  const dispatch = async ({ accountId, region }: Partition) => {
+  const dispatch = async ({ accountId, region, kind }: Partition) => {
     const key = dispatchWakeKey(region, accountId);
     const gate = lane ? await lane.gate(key) : gates.get(key) ?? initialGate(); gates.set(key, gate);
-    const run = () => runDispatcher(runtime, { accountId, region, gate, priorityWake, lanes: 1, until: Date.now() + Math.max(1, maxDurationMs) });
+    const run = () => runDispatcher(runtime, { accountId, region, kind, gate, priorityWake, lanes: 1, until: Date.now() + Math.max(1, maxDurationMs) });
     try { return (await (lane ? lane.exclusive(key, run) : run())).claimed; }
     catch (error) {
       log('warn', { code: error instanceof ApiError ? error.code : 'DISPATCHER_RUN_FAILED', accountId, region }); // Retried on the next cycle.

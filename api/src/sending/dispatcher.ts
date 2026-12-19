@@ -2,6 +2,8 @@ import { sql } from 'drizzle-orm';
 import type { SESv2Client, SendEmailCommandInput, BulkEmailEntryResult } from '@aws-sdk/client-sesv2';
 import { ModuleLoadError, ApiError, logError, databaseCodeOf } from '../core/errors.js';
 import { isSimulatedSes } from '../core/ses.js';
+import { dispatchPartitionKey, hasLiveDispatchLease, loadRuntimeOverrides, resolveDispatchOwner, type DispatchOwner } from '../operator/overrides.js';
+import type { ReadyConnection } from '../ses/byo/credentials.js';
 import { log } from '../log.js';
 import type { Runtime, DbExecutor } from '../core/types.js';
 import type { EmailSnapshot, EmailStatus } from '../db/sending.js';
@@ -25,6 +27,8 @@ import { redactDenial, type DeferredStream, type CampaignRef, batchAttachments, 
 
 export interface DispatcherOptions {
   region: string; accountId?: string;
+  /** Pool kind (`'shared'` or `'byo'`). Only `'shared'` partitions may yield to the Rust dispatcher. */
+  kind?: ReadyConnection['kind'];
   /** Emails claimed per database round trip. */
   batchSize?: number;
   /** Provider requests in flight per loop; Workers allow six connections awaiting headers. */
@@ -52,7 +56,7 @@ export interface DispatcherOptions {
    *  the shard, so its classifier calls go to a follow-up run). */
   stop?: () => boolean;
 }
-export interface DispatcherReport { claimed: number; sent: number; deferred: number; skipped: number; batches: number; idle: boolean; durationMs: number; timings: Record<string, number>; statements: number; quotaRetryAt?: number; paceRetryAt?: number }
+export interface DispatcherReport { claimed: number; sent: number; deferred: number; skipped: number; batches: number; idle: boolean; durationMs: number; timings: Record<string, number>; statements: number; quotaRetryAt?: number; paceRetryAt?: number; owner?: DispatchOwner }
 
 // An account pause (SES_ACCOUNT_SENDING_PAUSED) holds mail for at most a day from when it began; then it is rejected.
 const pauseExpiry = (mail: Mail) => mail.errorCode==='SES_ACCOUNT_SENDING_PAUSED' && mail.accountPauseStartedAt ? Date.parse(mail.accountPauseStartedAt)+86400000 : Infinity;
@@ -619,11 +623,43 @@ async function flushFinishing(runtime: Runtime, lane: Lane) {
  * Drains due mail for one account/region until the queue is empty or `until` passes.
  * Safe to run concurrently in several processes/shards: leases and claims are row-level.
  */
+const OWNER_SKIP_LOG_COOLDOWN_MS = 60_000;
+const ownerSkipLoggedAt = new Map<string, number>();
+/** Logs a throttled info line when a partition is skipped because `dispatch.owner` is `'rust'`. */
+export function logDispatchOwnerSkipped(partition: string) {
+  const now = Date.now();
+  if ((ownerSkipLoggedAt.get(partition) ?? 0) + OWNER_SKIP_LOG_COOLDOWN_MS > now) return;
+  if (ownerSkipLoggedAt.size >= 256) ownerSkipLoggedAt.clear();
+  ownerSkipLoggedAt.set(partition, now);
+  log('info', { code: 'DISPATCH_OWNED_BY_RUST', partition });
+}
+
+/** Returns true only for `'shared'` partitions whose `dispatch.owner` resolves to `'rust'` and that currently hold a
+ *  live row in `dispatch_partition_leases`. Fails closed to `false` so BYO, shadow/off, and down-host mail never stalls. */
+export async function isDispatchOwnedByRust(runtime: Runtime, partition: string | undefined, kind: ReadyConnection['kind'] | undefined): Promise<boolean> {
+  if (kind !== 'shared' || !partition) return false;
+  const rows = await loadRuntimeOverrides(runtime).catch(() => []);
+  if (resolveDispatchOwner(rows, partition) !== 'rust') return false;
+  return hasLiveDispatchLease(runtime, partition);
+}
+
 export async function runDispatcher(runtime: Runtime, options: DispatcherOptions): Promise<DispatcherReport> {
   if (runtime.config.multiTenant && !/^\d{12}$/.test(options.accountId ?? '')) throw new ApiError(500, 'DISPATCH_ACCOUNT_REQUIRED', 'An MX dispatcher must be scoped to an AWS account.');
+  const started = Date.now();
+  const ownerPartition = options.kind === 'shared' && runtime.config.multiTenant && !isSimulatedSes(runtime)
+    ? dispatchPartitionKey(options.region, options.accountId, options.shard)
+    : undefined;
+  // Re-checked before leasing (0 DB calls while the override and lease caches are warm); fails closed to 'worker'.
+  const ownedByRust = async () => {
+    if (!ownerPartition || !await isDispatchOwnedByRust(runtime, ownerPartition, options.kind)) return false;
+    logDispatchOwnerSkipped(ownerPartition);
+    return true;
+  };
+  if (await ownedByRust()) {
+    return { claimed: 0, sent: 0, deferred: 0, skipped: 0, batches: 0, idle: true, durationMs: Date.now() - started, timings: {}, statements: 0, owner: 'rust' };
+  }
   // Resolve every transport module before leasing or transitioning any row to attempting.
   const transport = await loadDispatchTransport(runtime);
-  const started = Date.now();
   const gate = options.gate ?? initialGate();
   const counters: DispatcherReport = { claimed: 0, sent: 0, deferred: 0, skipped: 0, batches: 0, idle: true, durationMs: 0, timings: {}, statements: 0 };
   const phase = async <T>(name: string, work: () => Promise<T>): Promise<T> => {
@@ -656,7 +692,8 @@ export async function runDispatcher(runtime: Runtime, options: DispatcherOptions
   const tighter = (now: Allowance | undefined, before: Allowance | undefined) => !!now && (!before || now.marketing < before.marketing || now.transactional < before.transactional || now.customer < before.customer);
   const leaseAllowance = new WeakMap<Leased[], Allowance | undefined>();
   const lease = async (priorityOnly = !!options.priorityOnly, first = false) => {
-    if (options.stop?.()) return [];
+    if (options.stop?.() || counters.owner === 'rust') return [];
+    if (!first && await ownedByRust()) { counters.owner = 'rust'; return []; }
     const now = Date.now();
     const txAt = txReadyAt(gate, now);
     const mktAt = mktReadyAt(gate);
@@ -699,7 +736,7 @@ export async function runDispatcher(runtime: Runtime, options: DispatcherOptions
       // now skips what it could not afford. Whatever the batch size or owner count, end there.
       const stalled = batch.length > 0 && advanced === 0 && !gate.ownerCursor && !tighter(allowance(), caps);
       // A short batch means the queue is draining: settle completed campaigns before this lane stops.
-      if (blocked || stalled || batch.length < lane.options.batchSize && (!gate.ownerCursor || gate.nextAllowedAt>=Date.now()+MAX_PRE_SEND_MS || dailyRemaining(gate)<=0)) { await flushFinishing(runtime, lane); return; }
+      if (counters.owner === 'rust' || blocked || stalled || batch.length < lane.options.batchSize && (!gate.ownerCursor || gate.nextAllowedAt>=Date.now()+MAX_PRE_SEND_MS || dailyRemaining(gate)<=0)) { await flushFinishing(runtime, lane); return; }
       if (options.until !== undefined && Date.now() >= options.until || options.stop?.()) { counters.idle = false; await flushFinishing(runtime, lane); return; }
       batch = await lease();
     }
@@ -712,7 +749,7 @@ export async function runDispatcher(runtime: Runtime, options: DispatcherOptions
   options.priorityWake?.addEventListener(key, wake);
   const priority = async () => {
     if (!options.priorityWake) return;
-    while (!done && !blocked && !options.stop?.()) { // Keep serving priority wakes while the last normal batch drains past the lease budget.
+    while (!done && !blocked && counters.owner !== 'rust' && !options.stop?.()) { // Keep serving priority wakes while the last normal batch drains past the lease budget.
       if (!dirty) await new Promise<void>(resolve => { resume = resolve; });
       if (done || blocked) return;
       resume = undefined; dirty = false;
@@ -735,7 +772,7 @@ export async function runDispatcher(runtime: Runtime, options: DispatcherOptions
   const results = await Promise.allSettled([normal(), priority()]);
   for (const result of results) if (result.status === 'rejected') throw result.reason;
   await flushFinishing(runtime, lane);
-  if (blocked) counters.idle = true;
+  if (blocked || counters.owner === 'rust') counters.idle = true;
   const paceUntil = Math.max(gate.nextAllowedAt, gate.marketingAllowedAt ?? 0);
   // Paced far ahead: the run sleeps until the pace ends, or until an earlier retry (storage back, a busy claim's mail due)
   // if transactional mail could go by then.

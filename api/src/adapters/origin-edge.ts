@@ -524,16 +524,21 @@ async function fetchOrigin(origin: OriginForward, env: object): Promise<OriginOu
   }
 
   // Every routed API response carries a Nightmail request ID, even on refusal, and JSON unless 204.
-  // Preview-image GETs in owned mode also allow 302/303/307 redirects with Location (R7 emits 303 + JSON
-  // PreviewImageLink) and 200 image/png streams. A tunnel error page or unauthenticated redirect is rejected.
+  // Preview-image GETs in owned mode also allow 302/303/307 redirects whose Location targets
+  // `${PUBLIC_URL}/v1/preview-images/<token>` (R7 emits 303 + JSON PreviewImageLink) and 200 image/png streams.
   const validStatus = (status >= 200 && status < 300) || status >= 400;
   const hasReqId = /^req_[0-9a-f]{32}$/.test(requestId ?? '');
   const contentType = headers.get('content-type') ?? '';
   const isJson = Boolean(response.body) && /^application\/json(?:\s*;|$)/i.test(contentType);
   const isPreviewPng = origin.previewImage === true && status === 200 && Boolean(response.body) && /^image\/png(?:\s*;|$)/i.test(contentType);
+  const publicUrl = 'PUBLIC_URL' in env && typeof env.PUBLIC_URL === 'string' ? env.PUBLIC_URL.replace(/\/$/, '') : '';
+  const previewPrefix = publicUrl.startsWith('https://') ? `${publicUrl}/v1/preview-images/` : '';
+  const location = headers.get('location')?.trim() ?? '';
+  const previewToken = previewPrefix && location.startsWith(previewPrefix) ? location.slice(previewPrefix.length) : '';
   const isPreviewRedirect = origin.previewImage === true
     && (status === 302 || status === 303 || status === 307)
-    && Boolean(headers.get('location')?.trim())
+    && previewToken.length <= 1024
+    && /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/.test(previewToken)
     && (!response.body || isJson);
   if (hasReqId && ((validStatus && (status === 204 || isJson)) || isPreviewPng || isPreviewRedirect)) {
     return { kind: 'response', response };

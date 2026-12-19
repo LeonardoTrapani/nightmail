@@ -58,11 +58,20 @@ done
 
 [[ ${NIGHTMAIL_ORIGIN_MODE:-} =~ ^(reads|owned)$ ]] || die "Expected NIGHTMAIL_ORIGIN_MODE=reads or owned"
 [[ ${ENABLE_LIVE_SES:-} =~ ^(true|false)$ ]] || die "Select ENABLE_LIVE_SES=true or false to match the edge"
+dispatch=${ORIGIN_ENABLE_DISPATCH:-false}
+case $dispatch in
+  false) unset ORIGIN_DISPATCH_DIR ORIGIN_DISPATCH_SLOT ;;
+  true)
+    [[ $NIGHTMAIL_ORIGIN_MODE == owned ]] || die "ORIGIN_ENABLE_DISPATCH=true requires NIGHTMAIL_ORIGIN_MODE=owned"
+    compose_args+=(-f "$here/compose.dispatch.yaml")
+    export ORIGIN_DISPATCH_SLOT=$slot ;;
+  *) die "Expected ORIGIN_ENABLE_DISPATCH=true or false" ;;
+esac
 case ${ORIGIN_ENABLE_BROWSER:-false} in
   false) services=(rust gate) ;;
   true)
     [[ $NIGHTMAIL_ORIGIN_MODE == owned ]] || die "ORIGIN_ENABLE_BROWSER=true requires NIGHTMAIL_ORIGIN_MODE=owned"
-    compose_args=(--profile browser)
+    compose_args+=(--profile browser)
     services=(rust gate browser) ;;
   *) die "Expected ORIGIN_ENABLE_BROWSER=true or false" ;;
 esac
@@ -84,16 +93,25 @@ root=$(realpath "$here/../..")
 ORIGIN_ENV_DIR=$(realpath "$ORIGIN_ENV_DIR")
 [[ $ORIGIN_ENV_DIR/ != "$root/"* ]] || die "Store role files outside the checkout"
 export ORIGIN_ENV_DIR
+if [[ $dispatch == true ]]; then
+  [[ ${ORIGIN_DISPATCH_DIR:-} = /* ]] || die "Set ORIGIN_DISPATCH_DIR to an absolute slot-private directory (owned by 65532:65532, mode 0700)"
+  [[ -d $ORIGIN_DISPATCH_DIR && ! -L $ORIGIN_DISPATCH_DIR ]] || die "Missing or linked ORIGIN_DISPATCH_DIR (create with: install -d -m 0700 -o 65532 -g 65532 <dir>)"
+  ORIGIN_DISPATCH_DIR=$(realpath "$ORIGIN_DISPATCH_DIR")
+  [[ $ORIGIN_DISPATCH_DIR/ != "$root/"* ]] || die "Store the dispatch directory outside the checkout"
+  [[ $ORIGIN_DISPATCH_DIR != "$ORIGIN_ENV_DIR" && $ORIGIN_DISPATCH_DIR/ != "$ORIGIN_ENV_DIR/"* && $ORIGIN_ENV_DIR/ != "$ORIGIN_DISPATCH_DIR/"* ]] || die "ORIGIN_DISPATCH_DIR must be separate from ORIGIN_ENV_DIR"
+  export ORIGIN_DISPATCH_DIR
+fi
 # The raw role file may supply database access and one edge proof only; process
 # mode, upstream, listener and stage identity are fixed by the slot.
 role=$ORIGIN_ENV_DIR/rust.env
 [[ -f $role && -r $role && ! -L $role ]] || die "Missing or linked rust.env"
-awk -F= -v mode="$NIGHTMAIL_ORIGIN_MODE" '
+awk -F= -v mode="$NIGHTMAIL_ORIGIN_MODE" -v dispatch="$dispatch" -v slot="$slot" '
   BEGIN {
     fields="DATABASE_URL DEPLOY_SHA MULTI_TENANT AUTH_ALLOWED_SUBJECTS ACCOUNT_ISSUER API_RATE_LIMIT_PER_MINUTE NIGHTMAIL_ORIGIN_TOKEN NIGHTMAIL_SENDERS NIGHTMAIL_MAX_CONNECTIONS NIGHTMAIL_DB_POOL NIGHTMAIL_DB_IDLE_MS NIGHTMAIL_DB_LIFETIME_MS NIGHTMAIL_DB_STATEMENTS"
     if (mode == "owned") {
       fields=fields " PUBLIC_URL PREVIOUS_PUBLIC_URLS SES_FEEDBACK_URL OAUTH_SCOPE_PREFIX NIGHTMAIL_FLOWS NIGHTMAIL_LINK_HOST NIGHTMAIL_LINK_WARMUP NIGHTMAIL_BUILTIN_DOMAIN NIGHTMAIL_BUILTIN_SEND_SCOPE NIGHTMAIL_ROOT_SECRET PREVIOUS_NIGHTMAIL_ROOT_SECRET ENCRYPTION_KEY DISPATCH_DAILY_HEADROOM_PERCENT"
       fields=fields " NIGHTMAIL_DOH_URL NIGHTMAIL_DOH_FALLBACK_URL NIGHTMAIL_MAIL_BUCKET NIGHTMAIL_MAIL_STORE S3_BUCKET S3_ENDPOINT S3_REGION S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY STRIPE_SECRET_KEY STRIPE_WEBHOOK_SECRET STRIPE_AUTOMATIC_TAX STRIPE_API_BASE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION NIGHTMAIL_MX_INBOUND_REGION NIGHTMAIL_RECEIVING_MX NIGHTMAIL_RECEIVING_MX_HOST NIGHTMAIL_RS_WEBHOOKS NIGHTMAIL_RS_PUBLIC_IMAGE_IMPORT NIGHTMAIL_RS_SNS NIGHTMAIL_RS_HOSTED_SENDS NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED NIGHTMAIL_HOSTED_SCREEN NIGHTMAIL_BROWSER_CDP_URL JEVF_API_KEY JEVF_ENDPOINT JEVF_MODEL JEVF_SECONDARY_API_KEY JEVF_SECONDARY_ENDPOINT JEVF_SECONDARY_MODEL JEVF_SCREEN_THRESHOLD JEVF_DEADLINE_MS JEVF_MAX_CONCURRENCY NIGHTMAIL_PLATFORM_AWS_ACCOUNT NIGHTMAIL_CLAIM_FENCE"
+      fields=fields " NIGHTMAIL_RS_DISPATCH NIGHTMAIL_DISPATCH_DB_PATH NIGHTMAIL_DISPATCH_TAG_PREFIX NIGHTMAIL_DISPATCH_NODE_ID NIGHTMAIL_DISPATCH_SLOT NIGHTMAIL_DISPATCH_DIRECT_DATABASE_URL NIGHTMAIL_DISPATCH_PARTITIONS NIGHTMAIL_DISPATCH_PULL_BATCH NIGHTMAIL_DISPATCH_CLAIM_BATCH NIGHTMAIL_DISPATCH_CONCURRENCY NIGHTMAIL_DISPATCH_READ_CONNS NIGHTMAIL_DISPATCH_LEASE_TTL_MS NIGHTMAIL_DISPATCH_POLL_ACTIVE_MS NIGHTMAIL_DISPATCH_POLL_IDLE_MS DISPATCH_RATE_FACTOR DISPATCH_TARGET_RATE DISPATCH_BULK_SEND HOSTED_CUSTOMER_SHARE_PERCENT"
     }
     split(fields,keys," ")
     for (i in keys) allowed[keys[i]]=1
@@ -112,10 +130,35 @@ awk -F= -v mode="$NIGHTMAIL_ORIGIN_MODE" '
     if (length(proof) != 64 || proof ~ /[^a-f0-9]/) { print "Invalid edge proof"; exit 1 }
     if (v["DATABASE_URL"] !~ /^postgres(ql)?:\/\/[^\/[:space:]]+\/[^\/?[:space:]]+(\?[^[:space:]]+)?$/) { print "Missing PostgreSQL URL"; exit 1 }
     if (v["MULTI_TENANT"] != "true" || v["NIGHTMAIL_SENDERS"] !~ /^(on|off)$/ || !v["API_RATE_LIMIT_PER_MINUTE"]) { print "Missing hosted reader settings"; exit 1 }
+    if (dispatch != "true" && v["NIGHTMAIL_RS_DISPATCH"] ~ /^(shadow|on)$/) { print "NIGHTMAIL_RS_DISPATCH=" v["NIGHTMAIL_RS_DISPATCH"] " requires ORIGIN_ENABLE_DISPATCH=true"; exit 1 }
+    if (dispatch == "true" && v["NIGHTMAIL_DISPATCH_SLOT"] && v["NIGHTMAIL_DISPATCH_SLOT"] != slot) { print "NIGHTMAIL_DISPATCH_SLOT must match slot " slot; exit 1 }
+    dbp=v["NIGHTMAIL_DISPATCH_DB_PATH"]
+    if (dispatch == "true" && v["NIGHTMAIL_RS_DISPATCH"] ~ /^(shadow|on)$/) {
+      if (dbp == "") { print "NIGHTMAIL_RS_DISPATCH=" v["NIGHTMAIL_RS_DISPATCH"] " requires NIGHTMAIL_DISPATCH_DB_PATH"; exit 1 }
+      if (v["NIGHTMAIL_DISPATCH_TAG_PREFIX"] == "") { print "NIGHTMAIL_RS_DISPATCH=" v["NIGHTMAIL_RS_DISPATCH"] " requires NIGHTMAIL_DISPATCH_TAG_PREFIX"; exit 1 }
+    }
+    if (dispatch == "true" && dbp != "" && (dbp !~ /^\/var\/lib\/nightmail-dispatch\/[^\/].*$/ || dbp ~ /\/$/ || dbp ~ /(^|\/)\.\.?(\/|$)/)) { print "NIGHTMAIL_DISPATCH_DB_PATH must be a file under /var/lib/nightmail-dispatch/"; exit 1 }
   }
 ' "$role" >&2
 
 if [[ $action == config ]]; then compose config --quiet; exit; fi
+
+if [[ $dispatch == true ]]; then
+  if owner=$(stat -c '%u:%g' "$ORIGIN_DISPATCH_DIR" 2>/dev/null) && perm=$(stat -c '%a' "$ORIGIN_DISPATCH_DIR" 2>/dev/null); then
+    :
+  else
+    owner=$(stat -f '%u:%g' "$ORIGIN_DISPATCH_DIR")
+    perm=$(stat -f '%Lp' "$ORIGIN_DISPATCH_DIR")
+  fi
+  [[ $owner == 65532:65532 ]] || die "ORIGIN_DISPATCH_DIR must be owned by 65532:65532 (got $owner)"
+  [[ $perm =~ ^[0-7]{3,4}$ && $((8#$perm)) -eq $((0700)) ]] || die "ORIGIN_DISPATCH_DIR must be mode 0700 (got $perm)"
+  other=$([[ $slot == blue ]] && echo green || echo blue)
+  other_rust=$(docker ps -aq --filter "label=com.docker.compose.project=nightmail-origin-$other" --filter "label=com.docker.compose.service=rust")
+  for other_id in $other_rust; do
+    other_src=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/nightmail-dispatch"}}{{.Source}}{{end}}{{end}}' "$other_id")
+    [[ $other_src != "$ORIGIN_DISPATCH_DIR" ]] || die "ORIGIN_DISPATCH_DIR is mounted by the $other slot; each slot needs its own directory"
+  done
+fi
 
 # Never replace a serving process in place. Compose hashes cover the image,
 # resolved role file, live flag and listener ports.

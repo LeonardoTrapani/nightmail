@@ -98,7 +98,21 @@ let nextShard: number | undefined;
 let lastPriorityLagWrite = 0, lastPriorityLagHigh = false;
 const rateCache = new Map<string, { rate: number; until: number }>();
 const RATE_CACHE_MS = 60_000;
-async function wakeDispatchers(env: Env, region: string, accountId?: string, emails?: number, kind?: 'shared' | 'byo', priority = false, maxSendRate?: number, lookupRate?: (region: string, accountId?: string) => Promise<number | undefined>) {
+async function wakeDispatchers(env: Env, region: string, accountId?: string, emails?: number, kind?: 'shared' | 'byo', priority = false, maxSendRate?: number, lookupRate?: (region: string, accountId?: string) => Promise<number | undefined>, checkOwner = false) {
+  let ownerRows: readonly import('./operator/overrides.js').CachedOverride[] = [];
+  let ownerMod: Pick<typeof import('./operator/overrides.js'), 'dispatchPartitionKey' | 'resolveDispatchOwner' | 'peekLiveDispatchLease'> | undefined;
+  if (checkOwner && kind === 'shared' && accountId && env.HYPERDRIVE) {
+    const ov = await import('./operator/overrides.js').catch(() => undefined);
+    if (ov) {
+      ownerRows = ov.peekDispatchOwnerOverrides(env.HYPERDRIVE);
+      if (ownerRows.length) {
+        ownerMod = ov;
+        const base = ov.dispatchPartitionKey(region, accountId);
+        const hasShardRule = Boolean(base) && ownerRows.some(r => r.scope && 'partition' in r.scope && r.scope.partition.startsWith(`${base}:`));
+        if (base && !hasShardRule && ov.resolveDispatchOwner(ownerRows, base) === 'rust' && ov.peekLiveDispatchLease(env.HYPERDRIVE, base)) return;
+      }
+    }
+  }
   const cacheKey = `${accountId ?? ''}:${region}`, now = Date.now();
   let rate = typeof maxSendRate === 'number' && Number.isFinite(maxSendRate) && maxSendRate > 0 ? maxSendRate : undefined;
   if (rate !== undefined) {
@@ -118,13 +132,21 @@ async function wakeDispatchers(env: Env, region: string, accountId?: string, ema
   }
   const fallback = kind === 'byo' ? 1 : shardCount('DISPATCH_SHARDS' in env ? env.DISPATCH_SHARDS : undefined);
   const count = shardsForRate(rate, fallback);
+  let candidates = Array.from({ length: count }, (_, i) => i);
+  if (ownerRows.length && ownerMod && accountId && env.HYPERDRIVE) {
+    candidates = candidates.filter(index => {
+      const key = ownerMod.dispatchPartitionKey(region, accountId, { index, count });
+      return !key || ownerMod.resolveDispatchOwner(ownerRows, key) !== 'rust' || !ownerMod.peekLiveDispatchLease(env.HYPERDRIVE, key);
+    });
+    if (!candidates.length) return;
+  }
   nextShard ??= Math.floor(Math.random() * 0x100000000);
-  const indexes = emails !== undefined && emails <= 6 ? [nextShard++ % count] : Array.from({ length: count }, (_, i) => i);
+  const indexes = emails !== undefined && emails <= 6 ? [candidates[nextShard++ % candidates.length]!] : candidates;
   for (let i = 0; i < indexes.length; i += 4) {
     await Promise.all(indexes.slice(i, i + 4).map(async index => {
       const identity = { accountId, region, shard: { index, count }, autoScale: true };
       const stub = env.DISPATCHER.get(env.DISPATCHER.idFromName(dispatcherName(identity)), { locationHint: 'enam' });
-      const res = await stub.fetch(`https://dispatcher/wake?region=${encodeURIComponent(region)}&shard=${index}&count=${count}${accountId ? `&account=${encodeURIComponent(accountId)}` : ''}${priority ? '&priority=1' : ''}&auto=1`);
+      const res = await stub.fetch(`https://dispatcher/wake?region=${encodeURIComponent(region)}&shard=${index}&count=${count}${accountId ? `&account=${encodeURIComponent(accountId)}` : ''}${kind ? `&kind=${kind}` : ''}${priority ? '&priority=1' : ''}&auto=1`);
       await res.body?.cancel();
     }));
   }
@@ -374,7 +396,7 @@ async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, 
         ? sql`SELECT max_send_rate AS rate FROM provider_account_limits WHERE aws_account_id=${a} AND region=${r} AND max_send_rate>0`
         : sql`SELECT max(max_send_rate) AS rate FROM sending_region_limits WHERE region=${r} AND max_send_rate>0`);
       return typeof lim?.rate === 'number' && lim.rate > 0 ? lim.rate : undefined;
-    }), feedback: feedbackSink(env.FEEDBACK_QUEUE, config.authSecret, env.FEEDBACK_PRIORITY_QUEUE), renderHtmlImage: browserImageRenderer(env.BROWSER), importPublicImage: publicImageImporter() });
+    }, config.multiTenant && config.liveEnabled && Boolean(config.aws)), feedback: feedbackSink(env.FEEDBACK_QUEUE, config.authSecret, env.FEEDBACK_PRIORITY_QUEUE), renderHtmlImage: browserImageRenderer(env.BROWSER), importPublicImage: publicImageImporter() });
   } finally {
     if (client) {
       if (ctx) ctx.waitUntil(client.end().catch(() => {}));
@@ -803,7 +825,24 @@ export default {
       try { await (await core.wrapModuleLoad(() => import('./sending/held-screen.js'))).screenHeldMail(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'HELD_SCREEN_SWEEP_FAILED' }); }
       // Received mail queued for the refilling budget comes due within minutes; the drain below runs its release.
       try { await (await core.wrapModuleLoad(() => import('./mailbox/ingest/staging.js'))).scheduleHoldRelease(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'MAILBOX_HOLD_RELEASE_FAILED' }); }
-      try { await Promise.allSettled((await dispatchPartitions(runtime, true)).map(({ region, accountId, kind, maxSendRate }) => wakeDispatchers(env, region, accountId, undefined, kind, false, maxSendRate))); }
+      try {
+        const due = await dispatchPartitions(runtime, true);
+        const checkOwner = runtime.config.multiTenant && runtime.config.liveEnabled && Boolean(runtime.config.aws);
+        if (checkOwner && due.some(p => p.kind === 'shared')) {
+          const ov = await import('./operator/overrides.js');
+          const rows = await ov.loadRuntimeOverrides(runtime);
+          if (rows.some(r => r.key === 'dispatch.owner' && r.value === 'rust')) {
+            const bases = new Set<string>();
+            for (const { region, accountId, kind } of due) {
+              if (kind !== 'shared' || !accountId) continue;
+              const base = ov.dispatchPartitionKey(region, accountId);
+              if (base && !bases.has(base) && ov.resolveDispatchOwner(rows, base) === 'rust') bases.add(base);
+            }
+            if (bases.size) await Promise.allSettled([...bases].map(base => ov.hasLiveDispatchLease(runtime, base)));
+          }
+        }
+        await Promise.allSettled(due.map(({ region, accountId, kind, maxSendRate }) => wakeDispatchers(env, region, accountId, undefined, kind, false, maxSendRate, undefined, checkOwner)));
+      }
       catch (error) { core.logError(error, { code: 'DISPATCH_PARTITIONS_FAILED' }); }
       } finally {
         // Health (src/operator/health/routes.ts), once dispatch recovery has run or failed: what is falling behind, on the Health page and as
