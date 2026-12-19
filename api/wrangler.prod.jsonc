@@ -27,7 +27,7 @@
     "NIGHTMAIL_ORIGIN_MODE": "owned",
     "NIGHTMAIL_ORIGIN_TRAFFIC": "canary",
     "NIGHTMAIL_BACKGROUND_OWNER": "worker",
-    "NIGHTMAIL_ORIGIN_SAMPLE_RATE": "0.50",
+    "NIGHTMAIL_ORIGIN_SAMPLE_RATE": "1.00",
     "NIGHTMAIL_MAIL_BUCKET": "nightmail-prod-mail",
     "BYO_STACK_PREFIX": "Nightmail",
     // Connected AWS accounts' SNS topics and stacks report here, and their role allows only this host.
