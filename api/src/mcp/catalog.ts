@@ -93,17 +93,17 @@ export const EMAIL_SEND_ROUTING = 'Use sendEmail for one-off sends to 50 or fewe
 export const FEEDBACK_INSTRUCTIONS = `If something in ${productName} gets in your way while you do a task, tell us with sendFeedback: what happened and what would have made it easier. Include the request ID if you have one. One report per distinct problem, then carry on: a question is answered by email to a person, never through the tool.`;
 export const EMAIL_SEND_CONFIRMATION = 'Before sending or scheduling any email, including campaign tests, present the recipients or audience, message content or reviewed campaign revision, and send time, then obtain explicit user confirmation. OAuth access, a request to prepare a draft, or setting confirm=true is not confirmation. Ask again if the recipients, content, or timing changes.';
 const METHODS = new Set(['get', 'post', 'put', 'patch', 'delete']);
-// Listings must not offer what REST refuses. These mirror the handlers' permission checks where
-// they differ from the method default (reads need read, writes need manage): actor(c, 'send')
-// for email, attachment and campaign work, read-only delegation (a read grant may mint a read
-// agent token; it still needs confirm=true), and manageKeys() reads.
-const SEND_LEVEL = new Set(['sendEmail', 'sendEmailBatch', 'cancelEmail', 'rescheduleEmail', 'uploadAttachment', 'deleteAttachment', 'createCampaign', 'updateCampaign', 'setCampaignArchived', 'deleteCampaign', 'testCampaign', 'sendFlowTestEmail', 'sendCampaign', 'scheduleCampaign', 'cancelCampaign', 'unscheduleCampaign', 'rescheduleCampaign', 'pauseCampaign', 'resumeCampaign', 'setCampaignPacing', 'renderCampaignPreviewImage', 'renderCampaignTemplatePreviewImage']);
-const READ_LEVEL_WRITES = new Set(['createAgentToken', 'sendFeedback']);
 /** Listed for every connection that may call them, whatever toolsets it asked for: an agent reports friction wherever it is. */
 export const ALWAYS_LISTED = new Set(['sendFeedback']);
-const MANAGE_LEVEL_READS = new Set(['listApiKeys', 'listApiKeyChanges', 'listAgentTokens', 'listAppPasswords', 'listBillingLedger', 'listBillingPayments', 'getBillingPayment', 'listActivity']);
-// No permission check in REST: GET /v1/me reads c.get('actor'), so a send-only grant may call it.
-const ANY_AUTHENTICATED = new Set(['getCurrentIdentity']);
+/**
+ * Listings must not offer what REST refuses. The permission a workspace credential needs comes from the operation's row
+ * (operation-permissions.ts), which the acceptance test "permission table" holds to REST's answers, never from the HTTP
+ * method: any credential of the workspace for access any (GET /v1/me reads only the actor), send for Send email, manage
+ * for a write level (key administration and billing reads included) and read for a read level (a read grant mints a read
+ * agent token, with confirm=true). A row without a level keeps the method default: reads need read, writes manage.
+ */
+const credentialPermission = (row: ReturnType<typeof permissionOf>, write: boolean): McpOperation['permission'] =>
+  row?.access === 'any' ? 'any' : row?.permission === 'sendEmail' ? 'send' : row?.level === 'write' ? 'manage' : row?.level === 'read' ? 'read' : write ? 'manage' : 'read';
 const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
 function invalid(message: string): never { throw new Error(`Invalid MCP catalog: ${message}`); }
 function object(value: unknown): value is ObjectValue { return value !== null && typeof value === 'object' && !Array.isArray(value); }
@@ -440,12 +440,12 @@ export function buildMcpCatalog(app: App, senders = true): ReadonlyMap<string, M
       const tool: Tool = { name, description: descriptionFor(name, operation), inputSchema: input, outputSchema, annotations: { readOnlyHint: !write, destructiveHint: write && (method === 'delete' || /^(?:delete|remove|revoke|cancel|disable|rotate|restore|apply|release)/.test(name)), idempotentHint: !write || method === 'put', openWorldHint: true } };
       freeze(tool);
       // The path guards are REST's own predicates (core/access.ts). On a mailbox path mailboxAuth, not a permission, decides.
-      const mailbox = mailboxRoute(path);
-      const permission = ANY_AUTHENTICATED.has(name) || mailbox ? 'any' : MANAGE_LEVEL_READS.has(name) ? 'manage' : SEND_LEVEL.has(name) ? 'send' : READ_LEVEL_WRITES.has(name) ? 'read' : write ? 'manage' : 'read';
+      const mailbox = mailboxRoute(path), requires = permissionOf(name);
+      const permission = mailbox ? 'any' : credentialPermission(requires, write);
       const ownerOnly = receiving || ownerRoute(method, path);
       operations.set(name, Object.freeze({ tool, method, path, queryParameters, write, confirm, apiArgs, pollPage, toolset, receiving, inbound: receiving || toolset === 'inboxes', inbox: INBOX_PERMISSIONS[name], untrustedContent: UNTRUSTED_READS.has(name), permission, ownerOnly, mailbox,
         receivingConsent: receivingConsentRoute(path), unrestricted: unrestrictedRoute(path), keyAdmin: keyAdminRoute(method, path), agentTokenMint: agentTokenMintRoute(method, path),
-        receivingAdmin: receivingAdminRoute(path), lasting: lastingRoute(method, path), selfHostedOnly: SELF_HOSTED_ONLY.has(name), memberAdmin: memberAdminRoute(method, path), view: invitations?.view, requires: permissionOf(name), validate: validator(input), checkOutput, validateOutput,
+        receivingAdmin: receivingAdminRoute(path), lasting: lastingRoute(method, path), selfHostedOnly: SELF_HOSTED_ONLY.has(name), memberAdmin: memberAdminRoute(method, path), view: invitations?.view, requires, validate: validator(input), checkOutput, validateOutput,
         ...(flowsRoute(method, path) ? { feature: 'flows' as const } : sendersRoute(path) ? { feature: 'senders' as const } : {}) }));
     }
   }
