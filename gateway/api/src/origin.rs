@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use axum::body::HttpBody;
 use axum::extract::Request;
-use axum::http::header::{CONNECTION, CONTENT_LENGTH};
+use axum::http::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use sha2::{Digest, Sha256, digest::CtOutput};
@@ -22,10 +22,19 @@ const LIVE: &str = "ENABLE_LIVE_SES";
 const EDGE_HEADER: &str = "x-nightmail-origin-token";
 const FRONT_HEADER: &str = "x-nightmail-front-token";
 const LIVE_HEADER: &str = "x-nightmail-origin-live";
+const KEY_HASH_HEADER: &str = "x-nightmail-key-hash";
 
 /// Carried across native routing without leaving a client-controlled header on the request.
 #[derive(Clone)]
 struct ClientNetwork(HeaderValue);
+
+/// Pre-hashed bearer API key carried across native routing on a no-upstream hop.
+#[derive(Clone)]
+struct KeyHash(String);
+
+pub fn key_hash(request: &Request) -> Option<&str> {
+    request.extensions().get::<KeyHash>().map(|k| k.0.as_str())
+}
 
 pub struct Origin {
     edge: CtOutput<Sha256>,
@@ -118,6 +127,7 @@ impl Origin {
         let headers = request.headers();
         let probe = !headers.contains_key(EDGE_HEADER)
             && matches!(request.uri().path(), "/health" | "/readyz");
+        let mut key_hash = None;
         let client = if probe {
             // A local probe never gets to choose its address or network.
             peer
@@ -129,6 +139,16 @@ impl Origin {
                 && single(headers, LIVE_HEADER).is_none_or(|value| value != self.live)
             {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            if !self.has_upstream() && headers.contains_key(KEY_HASH_HEADER) {
+                if headers.contains_key(AUTHORIZATION) {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                let value = single(headers, KEY_HASH_HEADER)
+                    .filter(|value| is_hex64(value.as_bytes()))
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or(StatusCode::FORBIDDEN)?;
+                key_hash = Some(value.to_owned());
             }
             if headers.contains_key(CLIENT_NETWORK) {
                 let network = single(headers, CLIENT_NETWORK)
@@ -170,6 +190,9 @@ impl Origin {
         if (self.shadow || probe) && !read_only(request) {
             return Err(StatusCode::FORBIDDEN);
         }
+        if let Some(hash) = key_hash {
+            request.extensions_mut().insert(KeyHash(hash));
+        }
         Ok(client)
     }
 
@@ -193,17 +216,17 @@ impl Origin {
     }
 }
 
+fn is_hex64(bytes: &[u8]) -> bool {
+    bytes.len() == 64
+        && bytes
+            .iter()
+            .all(|&b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Only the public wire format is checked with ordinary comparisons. RustCrypto's CtOutput
 /// compares the full digest in constant time. The incoming secret itself need never be retained.
 fn token_hash(bytes: &[u8]) -> Option<CtOutput<Sha256>> {
-    if bytes.len() != 64
-        || !bytes
-            .iter()
-            .all(|&b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return None;
-    }
-    Some(CtOutput::new(Sha256::digest(bytes)))
+    is_hex64(bytes).then(|| CtOutput::new(Sha256::digest(bytes)))
 }
 
 fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a HeaderValue> {
@@ -309,6 +332,7 @@ pub fn private(name: &str) -> bool {
             EDGE_HEADER
                 | LIVE_HEADER
                 | FRONT_HEADER
+                | KEY_HASH_HEADER
                 | "x-nightmail-origin-unowned"
                 | "forwarded"
                 | "forwarded-for"
@@ -487,5 +511,135 @@ mod tests {
             origin.authorize(peer, &mut wrong_live),
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
+    }
+
+    #[test]
+    fn key_hash_header_rules() {
+        const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(private(KEY_HASH_HEADER));
+
+        let peer = loopback();
+        let expected_client: SocketAddr = "198.51.100.7:43210".parse().unwrap();
+
+        for (mode, method, uri) in [
+            ("owned", Method::GET, "/v1/me"),
+            ("owned", Method::POST, "/v1/contacts"),
+            ("reads", Method::GET, "/v1/me"),
+        ] {
+            let origin = load(mode, "true", None).unwrap().unwrap();
+            let mut req = edge_request(method, uri, Body::empty());
+            req.headers_mut()
+                .insert(KEY_HASH_HEADER, HeaderValue::from_static(HASH));
+            assert_eq!(
+                origin.authorize(peer, &mut req),
+                Ok(expected_client),
+                "{mode}"
+            );
+            assert_eq!(key_hash(&req), Some(HASH), "{mode}");
+            assert!(!req.headers().contains_key(KEY_HASH_HEADER), "{mode}");
+        }
+
+        let upper = HASH.to_ascii_uppercase();
+        let short = &HASH[..63];
+        let long = format!("{HASH}0");
+        let non_hex = format!("{}g", &HASH[..63]);
+        let invalid_utf8 = HeaderValue::from_bytes(&[0x80; 64]).unwrap();
+
+        for mode in ["owned", "reads"] {
+            let origin = load(mode, "true", None).unwrap().unwrap();
+            for bad in [
+                HeaderValue::from_static(""),
+                HeaderValue::from_str(&upper).unwrap(),
+                HeaderValue::from_str(short).unwrap(),
+                HeaderValue::from_str(&long).unwrap(),
+                HeaderValue::from_str(&non_hex).unwrap(),
+                invalid_utf8.clone(),
+            ] {
+                let mut req = edge_request(Method::GET, "/v1/me", Body::empty());
+                req.headers_mut().insert(KEY_HASH_HEADER, bad);
+                assert_eq!(origin.authorize(peer, &mut req), Err(StatusCode::FORBIDDEN));
+                assert_eq!(key_hash(&req), None);
+            }
+
+            let mut dup = edge_request(Method::GET, "/v1/me", Body::empty());
+            dup.headers_mut()
+                .append(KEY_HASH_HEADER, HeaderValue::from_static(HASH));
+            dup.headers_mut()
+                .append(KEY_HASH_HEADER, HeaderValue::from_static(HASH));
+            assert_eq!(origin.authorize(peer, &mut dup), Err(StatusCode::FORBIDDEN));
+            assert_eq!(key_hash(&dup), None);
+
+            let mut both = edge_request(Method::GET, "/v1/me", Body::empty());
+            both.headers_mut()
+                .insert(KEY_HASH_HEADER, HeaderValue::from_static(HASH));
+            both.headers_mut()
+                .insert(AUTHORIZATION, HeaderValue::from_static("Bearer nm_test"));
+            assert_eq!(
+                origin.authorize(peer, &mut both),
+                Err(StatusCode::FORBIDDEN)
+            );
+            assert_eq!(key_hash(&both), None);
+        }
+
+        // Later authorization failure still strips the header and leaves no key hash.
+        let reads = load("reads", "true", None).unwrap().unwrap();
+        let mut disallowed = edge_request(Method::POST, "/v1/contacts", Body::empty());
+        disallowed
+            .headers_mut()
+            .insert(KEY_HASH_HEADER, HeaderValue::from_static(HASH));
+        assert_eq!(
+            reads.authorize(peer, &mut disallowed),
+            Err(StatusCode::FORBIDDEN)
+        );
+        assert!(!disallowed.headers().contains_key(KEY_HASH_HEADER));
+        assert_eq!(key_hash(&disallowed), None);
+
+        // Upstream-backed modes (active/shadow) never trust x-nightmail-key-hash and strip it.
+        for (mode, live) in [("active", "true"), ("shadow", "false")] {
+            let origin = load(mode, live, Some(FRONT_TOKEN)).unwrap().unwrap();
+            let mut req = Request::builder()
+                .method(Method::GET)
+                .uri("/v1/me")
+                .header(EDGE_HEADER, EDGE_TOKEN)
+                .header(LIVE_HEADER, live)
+                .header(CLIENT_IP, "198.51.100.7")
+                .header(KEY_HASH_HEADER, HASH)
+                .header(AUTHORIZATION, "Bearer nm_test")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                origin.authorize(peer, &mut req),
+                Ok(expected_client),
+                "{mode}"
+            );
+            assert!(!req.headers().contains_key(KEY_HASH_HEADER), "{mode}");
+            assert_eq!(key_hash(&req), None, "{mode}");
+        }
+
+        // Local probes strip the header and never populate key_hash.
+        for mode in ["owned", "reads"] {
+            let origin = load(mode, "true", None).unwrap().unwrap();
+            let mut probe = Request::builder()
+                .method(Method::GET)
+                .uri("/readyz")
+                .header(KEY_HASH_HEADER, HASH)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(origin.authorize(peer, &mut probe), Ok(peer), "{mode}");
+            assert!(!probe.headers().contains_key(KEY_HASH_HEADER), "{mode}");
+            assert_eq!(key_hash(&probe), None, "{mode}");
+        }
+
+        // Reverse-proxy stripping removes all occurrences and leaves key_hash unset.
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/me")
+            .header(KEY_HASH_HEADER, HASH)
+            .header(KEY_HASH_HEADER, HASH)
+            .body(Body::empty())
+            .unwrap();
+        strip_private(req.headers_mut());
+        assert!(!req.headers().contains_key(KEY_HASH_HEADER));
+        assert_eq!(key_hash(&req), None);
     }
 }

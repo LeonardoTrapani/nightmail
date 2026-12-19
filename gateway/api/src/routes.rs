@@ -367,7 +367,11 @@ where
     F: FnOnce(Arc<Owned>, oneshot::Receiver<()>) -> Fut + std::marker::Send + 'static,
     Fut: Future<Output = emails::Read> + std::marker::Send + 'static,
 {
-    let lane = failure_lane(request.uri().path(), request.headers());
+    let path = request.uri().path();
+    let lane = failure_lane(path, request.headers()).or_else(|| {
+        ((path == "/v1" || path.starts_with("/v1/")) && crate::origin::key_hash(&request).is_some())
+            .then_some(Lane::Auth)
+    });
     let verdict = match guard.verdict(owned, lane) {
         Ok(verdict) => verdict,
         Err(refused) => return *refused,
@@ -986,6 +990,13 @@ fn plain_head(request: &Request) -> Option<&str> {
 /// The hash of the bearer key of a request whose head this server may answer.
 fn credential(request: &Request) -> Option<String> {
     let _host = plain_head(request)?;
+    if let Some(hash) = crate::origin::key_hash(request) {
+        return request
+            .headers()
+            .get(AUTHORIZATION)
+            .is_none()
+            .then(|| hash.to_owned());
+    }
     Some(digest(bearer_key(only(request, AUTHORIZATION)?)?))
 }
 
@@ -1073,7 +1084,10 @@ fn write_head(request: &Request, settings: &config::Owned) -> Option<WriteHead> 
     };
     let key_hash = if target.is_public() {
         let _host = plain_head(request)?;
-        if request.headers().contains_key(AUTHORIZATION) || request.headers().contains_key(COOKIE) {
+        if request.headers().contains_key(AUTHORIZATION)
+            || request.headers().contains_key(COOKIE)
+            || crate::origin::key_hash(request).is_some()
+        {
             return None;
         }
         None
@@ -2695,5 +2709,135 @@ pub(crate) mod tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         drop(leased);
         assert_eq!(server.owned.shared.import_usage("ws_1"), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn origin_key_hash_routes_without_authorization() {
+        let token = "a".repeat(64);
+        let hash = digest(KEY);
+        let loopback: SocketAddr = "127.0.0.1:43210".parse().unwrap();
+        let origin = crate::origin::Origin::load_from(|name| match name {
+            "NIGHTMAIL_ORIGIN_MODE" => Some("owned".into()),
+            "NIGHTMAIL_ORIGIN_TOKEN" => Some(token.clone().into()),
+            "ENABLE_LIVE_SES" => Some("true".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+
+        let mail = row(vec![key_cells("[\"read\"]", None), mail_cells()]);
+        let mut backend = serving_with(
+            vec![mail, nothing()],
+            Options {
+                sends: false,
+                ..Options::default()
+            },
+        )
+        .await;
+
+        let authorize_with_hash = |method: &str, uri: &str, extra: &[(&str, &str)]| {
+            let mut headers = vec![
+                ("host", "api.example"),
+                ("x-nightmail-origin-token", token.as_str()),
+                ("x-nightmail-origin-live", "true"),
+                ("x-nightmail-client-ip", "198.51.100.7"),
+                ("x-nightmail-key-hash", hash.as_str()),
+            ];
+            headers.extend_from_slice(extra);
+            let mut req = request(method, uri, &headers);
+            origin.authorize(loopback, &mut req).unwrap();
+            req
+        };
+
+        let mut email_req = authorize_with_hash("GET", &format!("/v1/emails/{ID}"), &[]);
+        assert_eq!(
+            get_email_target(&email_req),
+            Some(Target {
+                id: ID.into(),
+                key_hash: hash.clone(),
+            })
+        );
+        email_req
+            .headers_mut()
+            .insert(AUTHORIZATION, HeaderValue::from_str(&bearer()).unwrap());
+        assert_eq!(credential(&email_req), None);
+
+        let me_req = authorize_with_hash("GET", "/v1/me", &[]);
+        assert_eq!(
+            read_target(&me_req).map(|(_, key_hash)| key_hash),
+            Some(hash.clone())
+        );
+
+        let del_req = authorize_with_hash("DELETE", "/v1/contacts/cnt_1", &[]);
+        assert_eq!(
+            write_head(&del_req, &backend.owned.settings).and_then(|head| head.key_hash),
+            Some(hash.clone())
+        );
+
+        let bare_public = request(
+            "POST",
+            "/v1/agent/device",
+            &[
+                ("host", "api.example"),
+                ("content-type", "application/json"),
+                ("content-length", "2"),
+            ],
+        );
+        assert!(write_head(&bare_public, &backend.owned.settings).is_some());
+        let hashed_public = authorize_with_hash(
+            "POST",
+            "/v1/agent/device",
+            &[
+                ("content-type", "application/json"),
+                ("content-length", "2"),
+            ],
+        );
+        assert_eq!(write_head(&hashed_public, &backend.owned.settings), None);
+
+        let config = config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upstream: "127.0.0.1:9".parse().unwrap(),
+            header_timeout: WAIT,
+            owned: None,
+        };
+        let router = router(
+            Proxy::new(&config).with_origin(Some(origin)),
+            Some(backend.owned.clone()),
+        );
+        let listener = TcpListener::bind(config.listen).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            crate::server::serve(
+                listener,
+                router,
+                std::future::pending(),
+                Duration::ZERO,
+                crate::server::Limits::new(16),
+            )
+            .await;
+        });
+
+        let raw = format!(
+            "GET /v1/emails/{ID} HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nx-nightmail-origin-token: {token}\r\nx-nightmail-origin-live: true\r\nx-nightmail-client-ip: 198.51.100.7\r\nx-nightmail-key-hash: {hash}\r\n\r\n"
+        );
+        let answer = exchange(address, &raw).await;
+        let (status, _, body) = read(&answer);
+        assert_eq!((status, body), (200, TRANSACTIONAL));
+        sent_as(&KEY_GET_EMAIL, &backend.statements.recv().await.unwrap());
+
+        let peer = digest("198.51.100.7");
+        let answer = exchange(address, &raw).await;
+        let (status, _, _) = read(&answer);
+        assert_eq!(status, 401);
+        assert_eq!(backend.owned.failures.count_in(Lane::Auth, &peer), 1);
+        assert!(backend.statements.recv().await.is_some());
+        for _ in 1..40 {
+            backend.owned.failures.failed(7, Lane::Auth, &peer);
+        }
+        let answer = exchange(address, &raw).await;
+        let (status, _, body) = read(&answer);
+        assert_eq!(status, 429, "{body}");
+        assert!(body.contains("\"PUBLIC_RATE_LIMITED\""), "{body}");
+        assert!(backend.statements.try_recv().is_err());
     }
 }
