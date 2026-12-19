@@ -9,7 +9,7 @@ import { Link, useLocation, useNavigate, type LinkProps } from 'react-router';
 import { label as formatLabel } from '../../lib/format';
 import { ApiError, errorText, permissionCodes, tooBroadCode, tryAgain } from '../../data/types';
 import { PrivateAddress } from '../PrivateAddress';
-import { TOUCH, matches, usePhone, useTouch } from '../../lib/media';
+import { usePhone, useTouch } from '../../lib/media';
 import { Tooltip } from './tooltip';
 import { SkeletonText, PaginationSkeleton, ControlSkeleton } from './skeleton';
 import { Sheet, SheetOpenEffects, useSheetDrag } from './sheet';
@@ -47,8 +47,12 @@ export const IconButton = forwardRef<HTMLButtonElement, ButtonProps & { label: s
   const button = <Button data-component="IconButton" {...props} ref={ref} variant={variant} loading={loading} aria-label={label} title={native ? props.title ?? label : undefined} className={cx('ui-icon-button', className)}>{loading ? null : children}</Button>;
   return native ? button : <Tooltip content={label} describe={false}>{button}</Tooltip>;
 });
-export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement>>(function Input({ className, ...props }, ref) {
-  return <input data-component="Input" {...props} ref={ref} className={cx('ui-input', className)} />;
+// Inside a dialog on a touch screen a field never focuses itself (Dialog provides false): its autoFocus would raise the
+// keyboard over the sheet as it opens, which is what Dialog's own first focus avoids there (DIALOG_FIELD).
+const FieldAutoFocus = createContext(true);
+export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement>>(function Input({ className, autoFocus, ...props }, ref) {
+  const focusable = useContext(FieldAutoFocus);
+  return <input data-component="Input" {...props} autoFocus={autoFocus && focusable} ref={ref} className={cx('ui-input', className)} />;
 });
 // A field for a secret or a write-only capability (an endpoint URL with its token, a header value): marked so staff UI
 // notes refuse it and black it out (features/ui-notes), and kept out of autofill.
@@ -59,8 +63,9 @@ export const SecretInput = forwardRef<HTMLInputElement, InputHTMLAttributes<HTML
 export const SearchField = forwardRef<HTMLInputElement, Omit<InputHTMLAttributes<HTMLInputElement>, 'type'>>(function SearchField({ className, ...props }, ref) {
   return <div data-component="SearchField" className={cx('search-box', className)}><Icon icon={Search} size="md" /><Input {...props} ref={ref} type="search" /></div>;
 });
-export const Textarea = forwardRef<HTMLTextAreaElement, TextareaHTMLAttributes<HTMLTextAreaElement>>(function Textarea({ className, ...props }, ref) {
-  return <textarea data-component="Textarea" {...props} ref={ref} className={cx('ui-input', 'ui-textarea', className)} />;
+export const Textarea = forwardRef<HTMLTextAreaElement, TextareaHTMLAttributes<HTMLTextAreaElement>>(function Textarea({ className, autoFocus, ...props }, ref) {
+  const focusable = useContext(FieldAutoFocus);
+  return <textarea data-component="Textarea" {...props} autoFocus={autoFocus && focusable} ref={ref} className={cx('ui-input', 'ui-textarea', className)} />;
 });
 /** `errorCode`: which rule refused it, for analytics (a constant, never the value). `pulse`: bump it to flash the error again,
  *  as when a form is submitted unchanged and its error would otherwise just sit there. */
@@ -206,10 +211,10 @@ export function Dialog({ open, onOpenChange, title, description, children, foote
   const returnFocus = useRef<HTMLElement | null>(null);
   const descriptionId = useId();
   // On a phone the dialog is a bottom sheet: in thumb reach, above the keyboard, swiped down to close.
-  const sheet = usePhone();
+  const sheet = usePhone(), touch = useTouch();
   const drag = useSheetDrag(() => onOpenChange(false), sheet && dismissible);
   // Native input autofocus can precede Radix's callback; retain the external opener, not the mounted input.
-  return <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}><DialogPrimitive.Portal><DialogPrimitive.Overlay className="ui-dialog-overlay" /><DialogPrimitive.Content data-component="Dialog" data-sensitive={sensitive || undefined} {...drag} onEscapeKeyDown={dismissible ? undefined : event => event.preventDefault()} onInteractOutside={dismissible ? undefined : event => event.preventDefault()} className={cx('ui-dialog', size === 'lg' && 'ui-dialog--lg', sheet && 'ui-dialog--sheet', className)} aria-describedby={description ? descriptionId : undefined} onFocusCapture={event => { const previous = event.relatedTarget; if (previous instanceof HTMLElement && previous !== document.body && !event.currentTarget.contains(previous)) returnFocus.current = previous; }} onOpenAutoFocus={event => { const focused = document.activeElement; const dialog = event.target; if (focused instanceof HTMLElement && (!(dialog instanceof HTMLElement) || !dialog.contains(focused))) returnFocus.current = focused; if (dialog instanceof HTMLElement && !dialog.contains(focused)) { event.preventDefault(); (matches(TOUCH) ? null : dialog.querySelector<HTMLElement>(DIALOG_FIELD))?.focus(); if (!dialog.contains(document.activeElement)) dialog.focus(); } }} onCloseAutoFocus={event => { const target = returnTo?.current?.isConnected ? returnTo.current : returnFocus.current; if (target?.isConnected) { event.preventDefault(); target.focus(); } }}>{sheet && <><SheetOpenEffects /><div className="ui-sheet__grab" aria-hidden="true"><span /></div></>}<div className="ui-dialog__header"><div className="ui-dialog__heading">{status}<DialogPrimitive.Title className="ui-dialog__title">{title}</DialogPrimitive.Title></div>{actions && <div className="ui-dialog__actions">{actions}</div>}<DialogPrimitive.Close asChild><IconButton label="Close dialog"><Icon icon={X} size="md" /></IconButton></DialogPrimitive.Close></div>{description && <DialogPrimitive.Description id={descriptionId} className="ui-dialog__description">{description}</DialogPrimitive.Description>}<div className="ui-dialog__body">{children}</div>{footer && <div className="ui-dialog__footer">{footer}</div>}</DialogPrimitive.Content></DialogPrimitive.Portal></DialogPrimitive.Root>;
+  return <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}><DialogPrimitive.Portal><DialogPrimitive.Overlay className="ui-dialog-overlay" /><DialogPrimitive.Content data-component="Dialog" data-sensitive={sensitive || undefined} {...drag} onEscapeKeyDown={dismissible ? undefined : event => event.preventDefault()} onInteractOutside={dismissible ? undefined : event => event.preventDefault()} className={cx('ui-dialog', size === 'lg' && 'ui-dialog--lg', sheet && 'ui-dialog--sheet', className)} aria-describedby={description ? descriptionId : undefined} onFocusCapture={event => { const previous = event.relatedTarget; if (previous instanceof HTMLElement && previous !== document.body && !event.currentTarget.contains(previous)) returnFocus.current = previous; }} onOpenAutoFocus={event => { const focused = document.activeElement; const dialog = event.target; if (focused instanceof HTMLElement && (!(dialog instanceof HTMLElement) || !dialog.contains(focused))) returnFocus.current = focused; if (dialog instanceof HTMLElement && !dialog.contains(focused)) { event.preventDefault(); (touch ? null : dialog.querySelector<HTMLElement>(DIALOG_FIELD))?.focus(); if (!dialog.contains(document.activeElement)) dialog.focus(); } }} onCloseAutoFocus={event => { const target = returnTo?.current?.isConnected ? returnTo.current : returnFocus.current; if (target?.isConnected) { event.preventDefault(); target.focus(); } }}>{sheet && <><SheetOpenEffects /><div className="ui-sheet__grab" aria-hidden="true"><span /></div></>}<div className="ui-dialog__header"><div className="ui-dialog__heading">{status}<DialogPrimitive.Title className="ui-dialog__title">{title}</DialogPrimitive.Title></div>{actions && <div className="ui-dialog__actions">{actions}</div>}<DialogPrimitive.Close asChild><IconButton label="Close dialog"><Icon icon={X} size="md" /></IconButton></DialogPrimitive.Close></div>{description && <DialogPrimitive.Description id={descriptionId} className="ui-dialog__description">{description}</DialogPrimitive.Description>}<FieldAutoFocus.Provider value={!touch}><div className="ui-dialog__body">{children}</div>{footer && <div className="ui-dialog__footer">{footer}</div>}</FieldAutoFocus.Provider></DialogPrimitive.Content></DialogPrimitive.Portal></DialogPrimitive.Root>;
 }
 const actionFailed = 'Couldn’t complete the action. Try again.';
 export function ConfirmDialog({ open, onOpenChange, title, description, confirmLabel = 'Confirm', onConfirm, pending, danger = false, className, returnFocus }: { open: boolean; onOpenChange: (open: boolean) => void; title: string; description: ReactNode; confirmLabel?: string; onConfirm: () => void | Promise<unknown>; pending?: boolean; danger?: boolean; className?: string; returnFocus?: RefObject<HTMLElement | null> }) {

@@ -44,20 +44,36 @@ export function useSheetDrag(close: () => void, enabled = true) {
   }
 }
 
-// Keeps a CSS variable at the on-screen keyboard's height, so a sheet anchored to the bottom rises above it.
+// Keeps a CSS variable at the on-screen keyboard's height, so a sheet anchored to the bottom rises above it: how far the
+// bottom of the box fixed elements are placed in (a probe, which `bottom: 0` measures against) lies below the bottom of
+// what is visible. Safari on iOS moves that box up with the keyboard itself, and for a moment visualViewport.offsetTop
+// still says it hasn't (no viewport event fires until it does): measured as innerHeight less the visual viewport, a sheet
+// kept the keyboard's height as its inset over a box already raised by it and sat off the top of the screen (an overlay
+// and no dialog). The probe's own place is read instead; WebKit counts the raise in client coordinates, Chromium only in
+// offsetTop, so offsetTop counts for what the probe doesn't show. The document's scroll, which carries the raise, is
+// listened to as well.
 export function useKeyboardInset() {
   useEffect(() => {
     const viewport = window.visualViewport
     if (!viewport) return
     const root = document.documentElement
-    const update = () => { frame = 0; const inset = Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop); root.style.setProperty('--keyboard-inset', `${Math.round(inset)}px`) }
+    const probe = document.body.appendChild(document.createElement('div'))
+    probe.setAttribute('aria-hidden', 'true')
+    probe.style.cssText = 'position: fixed; top: 0; bottom: 0; left: 0; width: 0; visibility: hidden; pointer-events: none'
+    const update = () => {
+      frame = 0
+      const box = probe.getBoundingClientRect()
+      const inset = Math.max(0, box.bottom - viewport.height - Math.max(0, viewport.offsetTop + box.top))
+      root.style.setProperty('--keyboard-inset', `${Math.round(inset)}px`)
+    }
     // iOS fires resize and scroll many times a frame while the keyboard moves: one write per frame, read when it's drawn.
     let frame = 0
     const schedule = () => { if (!frame) frame = requestAnimationFrame(update) }
     update()
     viewport.addEventListener('resize', schedule, { passive: true })
     viewport.addEventListener('scroll', schedule, { passive: true })
-    return () => { cancelAnimationFrame(frame); viewport.removeEventListener('resize', schedule); viewport.removeEventListener('scroll', schedule); root.style.removeProperty('--keyboard-inset') }
+    window.addEventListener('scroll', schedule, { passive: true })
+    return () => { cancelAnimationFrame(frame); probe.remove(); viewport.removeEventListener('resize', schedule); viewport.removeEventListener('scroll', schedule); window.removeEventListener('scroll', schedule); root.style.removeProperty('--keyboard-inset') }
   }, [])
 }
 
