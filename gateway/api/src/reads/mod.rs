@@ -3,10 +3,11 @@
 //! unauthenticated public routes: `getPublicStats` and `unsubscribeByLink`).
 //!
 //! All 85 routes (18 R1 + 21 R2 + 27 R3 + 19 R4) run in reverse-proxy mode (`!proxy.reads_only()`).
-//! In dedicated read-slot mode (`NIGHTMAIL_ORIGIN_MODE=reads`), only routes whose columns are already
-//! granted to the restricted reader role in `api/scripts/grant-origin-reads.ts` are enabled
-//! (`listEmails`, which shares `getEmail`'s granted tables); the other 84 stay gated to reverse-proxy
-//! mode until their grants land.
+//! In dedicated read-slot mode (`NIGHTMAIL_ORIGIN_MODE=reads`), only the 69 routes whose every column
+//! `api/scripts/grant-origin-reads.ts` grants to the restricted reader role are enabled
+//! (`Target::reads_slot_eligible`, `PublicTarget::reads_slot_eligible`); the 16 it defers (approval or
+//! identity tables, ungranted attachment links, encrypted webhook headers and targets, `token_hash`,
+//! or statements that write) stay gated to reverse-proxy mode.
 //!
 //! Sender-bound keys (`sender_id IS NOT NULL`) and MCP-approval-backed keys (`grant_id IS NOT NULL`)
 //! are left uncharged, untouched and unread in SQL, and returned as `Read::Unowned` so the caller
@@ -995,7 +996,7 @@ pub(crate) const ROUTES: [Route; 85] = [
         operation_id: "listEmailEvents",
         method: "GET",
         path: "/v1/emails/{id}/events",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional valid bound cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional valid bound cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getAttachment",
@@ -1007,13 +1008,13 @@ pub(crate) const ROUTES: [Route; 85] = [
         operation_id: "getWorkspaceSettings",
         method: "GET",
         path: "/v1/settings/workspace",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listAgentTokens",
         method: "GET",
         path: "/v1/agent-tokens",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100 and includeInactive, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100 and includeInactive, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listApiKeyChanges",
@@ -1025,75 +1026,75 @@ pub(crate) const ROUTES: [Route; 85] = [
         operation_id: "listWebhookDeliveries",
         method: "GET",
         path: "/v1/webhooks/{id}/deliveries",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional valid bound cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional valid bound cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getWebhookDelivery",
         method: "GET",
         path: "/v1/webhooks/{id}/deliveries/{deliveryId}",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), IDs of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), IDs of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listContacts",
         method: "GET",
         path: "/v1/contacts",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100, consent, suppressed and risky=true (no search, email or listId), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100, consent, suppressed and risky=true (no search, email or listId), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getContact",
         method: "GET",
         path: "/v1/contacts/{id}",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listContactConsentEvents",
         method: "GET",
         path: "/v1/contacts/{id}/consent",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional canonical cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional canonical cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listContactLists",
         method: "GET",
         path: "/v1/lists",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100 and counts (no search), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100 and counts (no search), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getContactList",
         method: "GET",
         path: "/v1/lists/{id}",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listTopics",
         method: "GET",
         path: "/v1/topics",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100, archived and counts=false (counts=true passes through), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100, archived and counts=false (counts=true passes through), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listSegments",
         method: "GET",
         path: "/v1/segments",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor and limit 1..=100 (no search), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor and limit 1..=100 (no search), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getSegment",
         method: "GET",
         path: "/v1/segments/{id}",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getTemplateAsset",
         method: "GET",
         path: "/v1/template-assets/{id}",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getCampaignState",
         method: "GET",
         path: "/v1/campaigns/{id}/state",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
-    // --- R2 (21 routes; all gated to reverse-proxy mode only until grant-origin-reads.ts adds grants) ---
+    // --- R2 (21 routes; read-slot eligibility per `Target::reads_slot_eligible`) ---
     Route {
         operation_id: "getBilling",
         method: "GET",
@@ -1104,49 +1105,49 @@ pub(crate) const ROUTES: [Route; 85] = [
         operation_id: "getBillingUsage",
         method: "GET",
         path: "/v1/billing/usage",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical from/to YYYY-MM-DD (1970..=9999), granularity (hour, day, month) and meter, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), optional canonical from/to YYYY-MM-DD (1970..=9999), granularity (hour, day, month) and meter, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listBillingLedger",
         method: "GET",
         path: "/v1/billing/ledger",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional unsigned 64-bit integer cursor (1..=19 digits) and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), optional unsigned 64-bit integer cursor (1..=19 digits) and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listBillingPayments",
         method: "GET",
         path: "/v1/billing/payments",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical base64url at-and-id cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), optional canonical base64url at-and-id cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getBillingPayment",
         method: "GET",
         path: "/v1/billing/payments/{id}",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 100 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 100 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getUsage",
         method: "GET",
         path: "/v1/usage",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), canonical ENABLE_LIVE_SES/AWS/DISPATCH_DAILY_HEADROOM_PERCENT settings when hosted, ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), canonical ENABLE_LIVE_SES/AWS/DISPATCH_DAILY_HEADROOM_PERCENT settings when hosted, ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listActivity",
         method: "GET",
         path: "/v1/activity",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query (returns 404 self-hosted or 403 DASHBOARD_AUTH_REQUIRED hosted), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), no query (returns 404 self-hosted or 403 DASHBOARD_AUTH_REQUIRED hosted), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listWorkspaceInvitations",
         method: "GET",
         path: "/v1/workspaces/current/invitations",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query (returns 404 self-hosted or 403 DASHBOARD_AUTH_REQUIRED hosted), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), no query (returns 404 self-hosted or 403 DASHBOARD_AUTH_REQUIRED hosted), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listWorkspaceMembers",
         method: "GET",
         path: "/v1/workspaces/current/members",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query (returns 404 self-hosted or 403 DASHBOARD_AUTH_REQUIRED hosted), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), no query (returns 404 self-hosted or 403 DASHBOARD_AUTH_REQUIRED hosted), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listApiKeys",
@@ -1158,230 +1159,230 @@ pub(crate) const ROUTES: [Route; 85] = [
         operation_id: "listAppPasswords",
         method: "GET",
         path: "/v1/app-passwords",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query (inboxId passes through to mailboxAuth), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), no query (inboxId passes through to mailboxAuth), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listRegions",
         method: "GET",
         path: "/v1/regions",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set and static AWS credentials or none (no AWS_RUNTIME_CREDENTIALS), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), PUBLIC_URL set and static AWS credentials or none (no AWS_RUNTIME_CREDENTIALS), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getCurrentIdentity",
         method: "GET",
         path: "/v1/me",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set without MAILGW_API_TOKEN or hosted built-in domain, ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), PUBLIC_URL set without MAILGW_API_TOKEN or hosted built-in domain, ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getCampaignContentGuide",
         method: "GET",
         path: "/v1/campaign-content-guide",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listCampaignTemplates",
         method: "GET",
         path: "/v1/templates",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), optional canonical base64url template cursor, limit 1..=100, archived and publishedOnly (no search), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), optional canonical base64url template cursor, limit 1..=100, archived and publishedOnly (no search), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getCampaignTemplate",
         method: "GET",
         path: "/v1/templates/{id}",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listNewsletters",
         method: "GET",
         path: "/v1/newsletters",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), optional canonical bound cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), optional canonical bound cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listContactImports",
         method: "GET",
         path: "/v1/contact-imports",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listListMembers",
         method: "GET",
         path: "/v1/lists/{id}/members",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional canonical cursor, limit 1..=100, consent, suppressed and risky=true (no search or email), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional canonical cursor, limit 1..=100, consent, suppressed and risky=true (no search or email), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getMetrics",
         method: "GET",
         path: "/v1/metrics",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical UTC ISO from/to (1970..=9999), stream, granularity (day, hour, 10m) and include (previous, streams) without region, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), optional canonical UTC ISO from/to (1970..=9999), stream, granularity (day, hour, 10m) and include (previous, streams) without region, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listLogs",
         method: "GET",
         path: "/v1/logs",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100, direction, status, kind, campaignId, UTC ISO from/to (from < to, 1970..=9999) and counts=false (no region, search or counts=true), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100, direction, status, kind, campaignId, UTC ISO from/to (from < to, 1970..=9999) and counts=false (no region, search or counts=true), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     // R3 (27)
     Route {
         operation_id: "getInboundScanPolicy",
         method: "GET",
         path: "/v1/inbound/policy",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listInboundWebhookDeliveries",
         method: "GET",
         path: "/v1/inbound/webhooks/{id}/deliveries",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional valid bound cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional valid bound cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listInboundDomains",
         method: "GET",
         path: "/v1/inbound/domains",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), canonical NIGHTMAIL_REGIONAL_SENDING and no hosted NIGHTMAIL_MX_INBOUND_REGION, ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), canonical NIGHTMAIL_REGIONAL_SENDING and no hosted NIGHTMAIL_MX_INBOUND_REGION, ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getInboundDomain",
         method: "GET",
         path: "/v1/inbound/domains/{id}",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), canonical NIGHTMAIL_REGIONAL_SENDING and no hosted NIGHTMAIL_MX_INBOUND_REGION, ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), canonical NIGHTMAIL_REGIONAL_SENDING and no hosted NIGHTMAIL_MX_INBOUND_REGION, ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listReceivingHosts",
         method: "GET",
         path: "/v1/inbound/domains/{id}/hosts",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listInboundSubdomains",
         method: "GET",
         path: "/v1/inbound/domains/{id}/subdomains",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional status (active, disabled, all), canonical host cursor (1 to 200 chars) and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, optional status (active, disabled, all), canonical host cursor (1 to 200 chars) and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getInboundSubdomain",
         method: "GET",
         path: "/v1/inbound/domains/{id}/subdomains/{subdomainId}",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), IDs of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), IDs of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listInboundAddresses",
         method: "GET",
         path: "/v1/inbound/addresses",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical domain, origin, kind, permanent=true, cursor and limit 1..=100 (no q), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical domain, origin, kind, permanent=true, cursor and limit 1..=100 (no q), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getInboundAddress",
         method: "GET",
         path: "/v1/inbound/addresses/{addressId}",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listInboxes",
         method: "GET",
         path: "/v1/inboxes",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical type, status, cursor and limit 1..=100 (no q), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical type, status, cursor and limit 1..=100 (no q), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getInbox",
         method: "GET",
         path: "/v1/inboxes/{id}",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listInboxFolders",
         method: "GET",
         path: "/v1/inboxes/{id}/folders",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getInboxChanges",
         method: "GET",
         path: "/v1/inboxes/{id}/changes",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, required canonical non-negative integer since (0 to 999999999999999999), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, required canonical non-negative integer since (0 to 999999999999999999), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listInboundThreads",
         method: "GET",
         path: "/v1/inbound/threads",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (including sender-domain-limited read/manage keys via domainMailAccess; not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical addressId, view, base64url cursor and limit 1..=100 (no q), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), PUBLIC_URL set, ordinary bearer API key (including sender-domain-limited read/manage keys via domainMailAccess; not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical addressId, view, base64url cursor and limit 1..=100 (no q), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listInboundMessages",
         method: "GET",
         path: "/v1/inbound/messages",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (including sender-domain-limited read/manage keys via domainMailAccess; not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical addressId, includeDelivery, region, threadId, direction, base64url cursor and limit 1..=100 (no q), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), PUBLIC_URL set, ordinary bearer API key (including sender-domain-limited read/manage keys via domainMailAccess; not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical addressId, includeDelivery, region, threadId, direction, base64url cursor and limit 1..=100 (no q), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getRouting",
         method: "GET",
         path: "/v1/routing",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query or format=config, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), no query or format=config, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listRoutes",
         method: "GET",
         path: "/v1/routing/routes",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical match cursor (1 to 254 chars) and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), optional canonical match cursor (1 to 254 chars) and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getRoute",
         method: "GET",
         path: "/v1/routing/routes/{id}",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID or key of 1 to 128 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), ID or key of 1 to 128 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getRoutingAudit",
         method: "GET",
         path: "/v1/routing/audit",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical resource, actor, UTC ISO since (1970..=9999), version:resourceId cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), optional canonical resource, actor, UTC ISO since (1970..=9999), version:resourceId cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listRoutingVersions",
         method: "GET",
         path: "/v1/routing/versions",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical numeric cursor (0 to 999999999) and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), optional canonical numeric cursor (0 to 999999999) and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getRoutingVersion",
         method: "GET",
         path: "/v1/routing/versions/{v}",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), non-negative integer v (0 to 999999999), optional canonical offset cursor (0 to 99999) and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), non-negative integer v (0 to 999999999), optional canonical offset cursor (0 to 99999) and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getRules",
         method: "GET",
         path: "/v1/rules",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional positive 32-bit integer version, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), optional positive 32-bit integer version, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getRule",
         method: "GET",
         path: "/v1/rules/scripts/{key}",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), rule key of 1 to 63 lowercase letters, digits or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), rule key of 1 to 63 lowercase letters, digits or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listRuleVersions",
         method: "GET",
         path: "/v1/rules/history",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional positive 32-bit integer cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), optional positive 32-bit integer cursor and limit 1..=100, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listRuleRecipes",
         method: "GET",
         path: "/v1/rules/recipes",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listRuleTemplates",
         method: "GET",
         path: "/v1/rules/templates",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getRuleTypings",
         method: "GET",
         path: "/v1/rules/typings",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     // R4 Worker 1: webhooks & endpoints (7, AES-256-GCM via ring)
     Route {
@@ -1431,13 +1432,13 @@ pub(crate) const ROUTES: [Route; 85] = [
         operation_id: "listDomains",
         method: "GET",
         path: "/v1/domains",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), hosted (MULTI_TENANT=true) with PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=10 and refresh (no region; self-hosted passes through for AWS SES/DNS), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), hosted (MULTI_TENANT=true) with PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=10 and refresh (no region; self-hosted passes through for AWS SES/DNS), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getDomain",
         method: "GET",
         path: "/v1/domains/{id}",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), hosted (MULTI_TENANT=true) with PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query (self-hosted passes through for AWS SES/DNS), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), hosted (MULTI_TENANT=true) with PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query (self-hosted passes through for AWS SES/DNS), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getOverviewSetup",
@@ -1449,7 +1450,7 @@ pub(crate) const ROUTES: [Route; 85] = [
         operation_id: "listCampaigns",
         method: "GET",
         path: "/v1/campaigns",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100, archived, state and newsletter (no region, search or listId), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100, archived, state and newsletter (no region, search or listId), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getCampaignStats",
@@ -1461,14 +1462,14 @@ pub(crate) const ROUTES: [Route; 85] = [
         operation_id: "getContactImport",
         method: "GET",
         path: "/v1/contact-imports/{id}",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, bounded concurrency lease (IMPORT_CONCURRENCY_LIMIT), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, bounded concurrency lease (IMPORT_CONCURRENCY_LIMIT), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     // R4 Worker 3: public reads, retiring app passwords, immediate polling & sender score (6)
     Route {
         operation_id: "getPublicStats",
         method: "GET",
         path: "/v1/public/stats",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, unauthenticated (security: []), no query, 60 s in-process cache emitting x-nightmail-stats-cache hit/miss, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), PUBLIC_URL set, unauthenticated (security: []), no query, 60 s in-process cache emitting x-nightmail-stats-cache hit/miss, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "unsubscribeByLink",
@@ -1486,7 +1487,7 @@ pub(crate) const ROUTES: [Route; 85] = [
         operation_id: "listInboundEvents",
         method: "GET",
         path: "/v1/inbound/events",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), wait omitted or 0 (wait 1..=30 passes through for long-poll), optional canonical after (0..=9007199254740991), limit 1..=100, types and either addressId or addressIds, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), PUBLIC_URL set, ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), wait omitted or 0 (wait 1..=30 passes through for long-poll), optional canonical after (0..=9007199254740991), limit 1..=100, types and either addressId or addressIds, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getRuleVersion",
@@ -1498,7 +1499,7 @@ pub(crate) const ROUTES: [Route; 85] = [
         operation_id: "getSenderScore",
         method: "GET",
         path: "/v1/sender-score",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
 ];
 
@@ -2079,8 +2080,7 @@ pub(crate) enum Target {
     GetSenderScore,
 }
 
-/// A matched unauthenticated (`security: []`) canonical R4 read request (never eligible for
-/// `NIGHTMAIL_ORIGIN_MODE=reads`).
+/// A matched unauthenticated (`security: []`) canonical R4 read request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PublicTarget {
     GetPublicStats,
@@ -2092,6 +2092,15 @@ pub(crate) enum PublicTarget {
 }
 
 impl PublicTarget {
+    /// `getPublicStats` reads only the granted `public_stats` columns; `unsubscribeByLink` reads
+    /// `token_hash` and writes, so it stays in reverse-proxy mode.
+    pub(crate) fn reads_slot_eligible(&self) -> bool {
+        match self {
+            Self::GetPublicStats => true,
+            Self::UnsubscribeByLink { .. } => false,
+        }
+    }
+
     pub(crate) fn supported_by(&self, settings: &Owned) -> bool {
         match self {
             Self::GetPublicStats => settings.public_url.is_some(),
@@ -2111,16 +2120,275 @@ impl PublicTarget {
 
 /// Whether a request URI is eligible for `NIGHTMAIL_ORIGIN_MODE=reads` under today's
 /// `api/scripts/grant-origin-reads.ts` column grants (used by `origin::Origin::authorize`).
+/// The public routes' host and Accept header never change which route matches.
 pub(crate) fn is_reads_slot_target(path: &str, query: Option<&str>) -> bool {
     match_route(path, query).is_some_and(|target| target.reads_slot_eligible())
+        || match_public_route(path, query, "", None)
+            .is_some_and(|target| target.reads_slot_eligible())
 }
 
+/// The routes deferred from the read slot because `api/scripts/grant-origin-reads.ts` does not grant
+/// every column they read (all but `getAttachment` are named in its comment).
+#[cfg(test)]
+pub(crate) const READS_SLOT_DEFERRED: [&str; 16] = [
+    "listApiKeys",
+    "listApiKeyChanges",
+    "getRuleVersion",
+    "getOverviewSetup",
+    "getBilling",
+    "getAttachment",
+    "listWebhooks",
+    "getWebhook",
+    "listInboundWebhooks",
+    "getInboundWebhook",
+    "listEndpoints",
+    "getEndpoint",
+    "getEndpointReplyForwarding",
+    "unsubscribeByLink",
+    "getCampaignStats",
+    "listInboxAppPasswords",
+];
+
+/// One canonical request per `ROUTES` entry, in the same order.
+#[cfg(test)]
+pub(crate) const READ_SAMPLES: [(&str, &str, Option<&str>); 85] = [
+    ("listEmails", "/v1/emails", None),
+    ("listEmailEvents", "/v1/emails/em_1/events", None),
+    ("getAttachment", "/v1/attachments/att_1", None),
+    ("getWorkspaceSettings", "/v1/settings/workspace", None),
+    ("listAgentTokens", "/v1/agent-tokens", None),
+    ("listApiKeyChanges", "/v1/api-keys/key_1/changes", None),
+    (
+        "listWebhookDeliveries",
+        "/v1/webhooks/wh_1/deliveries",
+        None,
+    ),
+    (
+        "getWebhookDelivery",
+        "/v1/webhooks/wh_1/deliveries/whd_1",
+        None,
+    ),
+    ("listContacts", "/v1/contacts", None),
+    ("getContact", "/v1/contacts/con_1", None),
+    (
+        "listContactConsentEvents",
+        "/v1/contacts/con_1/consent",
+        None,
+    ),
+    ("listContactLists", "/v1/lists", None),
+    ("getContactList", "/v1/lists/lst_1", None),
+    ("listTopics", "/v1/topics", None),
+    ("listSegments", "/v1/segments", None),
+    ("getSegment", "/v1/segments/seg_1", None),
+    ("getTemplateAsset", "/v1/template-assets/tasset_1", None),
+    ("getCampaignState", "/v1/campaigns/cmp_1/state", None),
+    ("getBilling", "/v1/billing", None),
+    ("getBillingUsage", "/v1/billing/usage", None),
+    ("listBillingLedger", "/v1/billing/ledger", None),
+    ("listBillingPayments", "/v1/billing/payments", None),
+    ("getBillingPayment", "/v1/billing/payments/bpa_1", None),
+    ("getUsage", "/v1/usage", None),
+    ("listActivity", "/v1/activity", None),
+    (
+        "listWorkspaceInvitations",
+        "/v1/workspaces/current/invitations",
+        None,
+    ),
+    (
+        "listWorkspaceMembers",
+        "/v1/workspaces/current/members",
+        None,
+    ),
+    ("listApiKeys", "/v1/api-keys", None),
+    ("listAppPasswords", "/v1/app-passwords", None),
+    ("listRegions", "/v1/regions", None),
+    ("getCurrentIdentity", "/v1/me", None),
+    (
+        "getCampaignContentGuide",
+        "/v1/campaign-content-guide",
+        None,
+    ),
+    ("listCampaignTemplates", "/v1/templates", None),
+    ("getCampaignTemplate", "/v1/templates/tpl_1", None),
+    ("listNewsletters", "/v1/newsletters", None),
+    ("listContactImports", "/v1/contact-imports", None),
+    ("listListMembers", "/v1/lists/lst_1/members", None),
+    ("getMetrics", "/v1/metrics", None),
+    ("listLogs", "/v1/logs", None),
+    ("getInboundScanPolicy", "/v1/inbound/policy", None),
+    (
+        "listInboundWebhookDeliveries",
+        "/v1/inbound/webhooks/mwh_1/deliveries",
+        None,
+    ),
+    ("listInboundDomains", "/v1/inbound/domains", None),
+    ("getInboundDomain", "/v1/inbound/domains/dom_1", None),
+    (
+        "listReceivingHosts",
+        "/v1/inbound/domains/dom_1/hosts",
+        None,
+    ),
+    (
+        "listInboundSubdomains",
+        "/v1/inbound/domains/dom_1/subdomains",
+        None,
+    ),
+    (
+        "getInboundSubdomain",
+        "/v1/inbound/domains/dom_1/subdomains/mdom_1",
+        None,
+    ),
+    ("listInboundAddresses", "/v1/inbound/addresses", None),
+    ("getInboundAddress", "/v1/inbound/addresses/mbx_1", None),
+    ("listInboxes", "/v1/inboxes", None),
+    ("getInbox", "/v1/inboxes/mbx_1", None),
+    ("listInboxFolders", "/v1/inboxes/mbx_1/folders", None),
+    (
+        "getInboxChanges",
+        "/v1/inboxes/mbx_1/changes",
+        Some("since=0"),
+    ),
+    ("listInboundThreads", "/v1/inbound/threads", None),
+    ("listInboundMessages", "/v1/inbound/messages", None),
+    ("getRouting", "/v1/routing", None),
+    ("listRoutes", "/v1/routing/routes", None),
+    ("getRoute", "/v1/routing/routes/rte_1", None),
+    ("getRoutingAudit", "/v1/routing/audit", None),
+    ("listRoutingVersions", "/v1/routing/versions", None),
+    ("getRoutingVersion", "/v1/routing/versions/0", None),
+    ("getRules", "/v1/rules", None),
+    ("getRule", "/v1/rules/scripts/my-rule", None),
+    ("listRuleVersions", "/v1/rules/history", None),
+    ("listRuleRecipes", "/v1/rules/recipes", None),
+    ("listRuleTemplates", "/v1/rules/templates", None),
+    ("getRuleTypings", "/v1/rules/typings", None),
+    ("listWebhooks", "/v1/webhooks", None),
+    ("getWebhook", "/v1/webhooks/wh_1", None),
+    ("listInboundWebhooks", "/v1/inbound/webhooks", None),
+    ("getInboundWebhook", "/v1/inbound/webhooks/mwh_1", None),
+    ("listEndpoints", "/v1/endpoints", None),
+    ("getEndpoint", "/v1/endpoints/ops", None),
+    (
+        "getEndpointReplyForwarding",
+        "/v1/endpoints/ops/reply-forwarding",
+        None,
+    ),
+    ("listDomains", "/v1/domains", None),
+    ("getDomain", "/v1/domains/dom_1", None),
+    ("getOverviewSetup", "/v1/overview/setup", None),
+    ("listCampaigns", "/v1/campaigns", None),
+    ("getCampaignStats", "/v1/campaigns/cmp_1/stats", None),
+    ("getContactImport", "/v1/contact-imports/imp_1", None),
+    ("getPublicStats", "/v1/public/stats", None),
+    (
+        "unsubscribeByLink",
+        "/unsubscribe/u_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        None,
+    ),
+    (
+        "listInboxAppPasswords",
+        "/v1/inboxes/mbx_1/app-passwords",
+        None,
+    ),
+    ("listInboundEvents", "/v1/inbound/events", None),
+    ("getRuleVersion", "/v1/rules/version", None),
+    ("getSenderScore", "/v1/sender-score", None),
+];
+
 impl Target {
-    /// Whether `api/scripts/grant-origin-reads.ts` already grants the restricted read-slot role
-    /// every column this route reads (`listEmails` shares `getEmail`'s exact granted tables).
-    /// Must remain strictly `ListEmails` until new column grants are deployed.
+    /// Whether `api/scripts/grant-origin-reads.ts` grants the restricted read-slot role every column
+    /// this route's statements (and the SQL functions they call) read. No wildcard: a new route stays
+    /// out of the read slot until its grants are deployed and it is listed here.
     pub(crate) fn reads_slot_eligible(&self) -> bool {
-        matches!(self, Self::ListEmails(_))
+        match self {
+            Self::ListEmails(_)
+            | Self::ListEmailEvents { .. }
+            | Self::GetWorkspaceSettings
+            | Self::ListAgentTokens(_)
+            | Self::ListWebhookDeliveries { .. }
+            | Self::GetWebhookDelivery { .. }
+            | Self::ListContacts(_)
+            | Self::GetContact(_)
+            | Self::ListContactConsentEvents { .. }
+            | Self::ListContactLists(_)
+            | Self::GetContactList(_)
+            | Self::ListTopics(_)
+            | Self::ListSegments(_)
+            | Self::GetSegment(_)
+            | Self::GetTemplateAsset(_)
+            | Self::GetCampaignState(_)
+            | Self::GetBillingUsage(_)
+            | Self::ListBillingLedger(_)
+            | Self::ListBillingPayments(_)
+            | Self::GetBillingPayment(_)
+            | Self::GetUsage
+            | Self::ListActivity
+            | Self::ListWorkspaceInvitations
+            | Self::ListWorkspaceMembers
+            | Self::ListAppPasswords
+            | Self::ListRegions
+            | Self::GetCurrentIdentity
+            | Self::GetCampaignContentGuide
+            | Self::ListCampaignTemplates(_)
+            | Self::GetCampaignTemplate(_)
+            | Self::ListNewsletters(_)
+            | Self::ListContactImports(_)
+            | Self::ListListMembers { .. }
+            | Self::GetMetrics(_)
+            | Self::ListLogs(_)
+            | Self::GetInboundScanPolicy
+            | Self::ListInboundWebhookDeliveries { .. }
+            | Self::ListInboundDomains
+            | Self::GetInboundDomain(_)
+            | Self::ListReceivingHosts(_)
+            | Self::ListInboundSubdomains { .. }
+            | Self::GetInboundSubdomain { .. }
+            | Self::ListInboundAddresses(_)
+            | Self::GetInboundAddress(_)
+            | Self::ListInboxes(_)
+            | Self::GetInbox(_)
+            | Self::ListInboxFolders(_)
+            | Self::GetInboxChanges { .. }
+            | Self::ListInboundThreads(_)
+            | Self::ListInboundMessages(_)
+            | Self::GetRouting { .. }
+            | Self::ListRoutes(_)
+            | Self::GetRoute(_)
+            | Self::GetRoutingAudit(_)
+            | Self::ListRoutingVersions(_)
+            | Self::GetRoutingVersion { .. }
+            | Self::GetRules { .. }
+            | Self::GetRule(_)
+            | Self::ListRuleVersions(_)
+            | Self::ListRuleRecipes
+            | Self::ListRuleTemplates
+            | Self::GetRuleTypings
+            | Self::ListDomains(_)
+            | Self::GetDomain(_)
+            | Self::ListCampaigns(_)
+            | Self::GetContactImport(_)
+            | Self::ListInboundEvents(_)
+            | Self::GetSenderScore => true,
+            // Approval or identity tables.
+            Self::ListApiKeys(_)
+            | Self::ListApiKeyChanges { .. }
+            | Self::GetRuleVersion(_)
+            | Self::GetOverviewSetup
+            | Self::GetBilling
+            // Domain-scoped attachment checks read `sending_attachment_links`, which has no grant.
+            | Self::GetAttachment(_)
+            // Encrypted webhook headers and targets.
+            | Self::ListWebhooks(_)
+            | Self::GetWebhook(_)
+            | Self::ListInboundWebhooks(_)
+            | Self::GetInboundWebhook(_)
+            | Self::ListEndpoints(_)
+            | Self::GetEndpoint(_)
+            | Self::GetEndpointReplyForwarding(_)
+            // They write (jobs, deprecated_call_days).
+            | Self::GetCampaignStats(_)
+            | Self::ListInboxAppPasswords(_) => false,
+        }
     }
 
     /// Whether the process configuration carries every setting required to answer this route
@@ -5135,7 +5403,32 @@ mod tests {
 
     #[test]
     fn reads_slot_eligibility_is_limited_to_granted_tables() {
-        assert!(is_reads_slot_target("/v1/emails", None));
+        let mut eligible = 0;
+        for (route, (operation_id, path, query)) in ROUTES.iter().zip(READ_SAMPLES) {
+            assert_eq!(route.operation_id, operation_id);
+            assert!(
+                match_route(path, query).is_some()
+                    || match_public_route(path, query, "api.example", None).is_some(),
+                "{operation_id}"
+            );
+            let granted = !READS_SLOT_DEFERRED.contains(&operation_id);
+            assert_eq!(is_reads_slot_target(path, query), granted, "{operation_id}");
+            assert_eq!(
+                route
+                    .shape
+                    .starts_with("reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads"),
+                granted,
+                "{operation_id}"
+            );
+            eligible += usize::from(granted);
+        }
+        assert_eq!(eligible, 69);
+        for deferred in READS_SLOT_DEFERRED {
+            assert!(
+                ROUTES.iter().any(|route| route.operation_id == deferred),
+                "{deferred}"
+            );
+        }
         assert!(is_reads_slot_target(
             "/v1/emails",
             Some("limit=10&status=sent")
@@ -5145,97 +5438,8 @@ mod tests {
             Some("region=us-east-1")
         ));
         assert!(!is_reads_slot_target("/v1/emails", Some("limit=0")));
-        for ungranted in [
-            "/v1/emails/em_1/events",
-            "/v1/attachments/att_1",
-            "/v1/settings/workspace",
-            "/v1/agent-tokens",
-            "/v1/api-keys/key_1/changes",
-            "/v1/webhooks/wh_1/deliveries",
-            "/v1/webhooks/wh_1/deliveries/whd_1",
-            "/v1/contacts",
-            "/v1/contacts/con_1",
-            "/v1/contacts/con_1/consent",
-            "/v1/lists",
-            "/v1/lists/lst_1",
-            "/v1/topics",
-            "/v1/segments",
-            "/v1/segments/seg_1",
-            "/v1/template-assets/tasset_1",
-            "/v1/campaigns/cmp_1/state",
-            "/v1/billing",
-            "/v1/billing/usage",
-            "/v1/billing/ledger",
-            "/v1/billing/payments",
-            "/v1/billing/payments/bpa_1",
-            "/v1/usage",
-            "/v1/activity",
-            "/v1/workspaces/current/invitations",
-            "/v1/workspaces/current/members",
-            "/v1/api-keys",
-            "/v1/app-passwords",
-            "/v1/regions",
-            "/v1/me",
-            "/v1/campaign-content-guide",
-            "/v1/templates",
-            "/v1/templates/tpl_1",
-            "/v1/newsletters",
-            "/v1/contact-imports",
-            "/v1/lists/lst_1/members",
-            "/v1/metrics",
-            "/v1/logs",
-            "/v1/inbound/policy",
-            "/v1/inbound/webhooks/mwh_1/deliveries",
-            "/v1/inbound/domains",
-            "/v1/inbound/domains/dom_1",
-            "/v1/inbound/domains/dom_1/hosts",
-            "/v1/inbound/domains/dom_1/subdomains",
-            "/v1/inbound/domains/dom_1/subdomains/mdom_1",
-            "/v1/inbound/addresses",
-            "/v1/inbound/addresses/mbx_1",
-            "/v1/inboxes",
-            "/v1/inboxes/mbx_1",
-            "/v1/inboxes/mbx_1/folders",
-            "/v1/inbound/threads",
-            "/v1/inbound/messages",
-            "/v1/routing",
-            "/v1/routing/routes",
-            "/v1/routing/routes/rte_1",
-            "/v1/routing/audit",
-            "/v1/routing/versions",
-            "/v1/routing/versions/0",
-            "/v1/rules",
-            "/v1/rules/scripts/my-rule",
-            "/v1/rules/history",
-            "/v1/rules/recipes",
-            "/v1/rules/templates",
-            "/v1/rules/typings",
-            "/v1/webhooks",
-            "/v1/webhooks/wh_1",
-            "/v1/inbound/webhooks",
-            "/v1/inbound/webhooks/mwh_1",
-            "/v1/endpoints",
-            "/v1/endpoints/ops",
-            "/v1/endpoints/ops/reply-forwarding",
-            "/v1/domains",
-            "/v1/domains/dom_1",
-            "/v1/overview/setup",
-            "/v1/campaigns",
-            "/v1/campaigns/cmp_1/stats",
-            "/v1/contact-imports/imp_1",
-            "/v1/public/stats",
-            "/unsubscribe/u_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "/v1/inboxes/mbx_1/app-passwords",
-            "/v1/inbound/events",
-            "/v1/rules/version",
-            "/v1/sender-score",
-        ] {
-            assert!(!is_reads_slot_target(ungranted, None), "{ungranted}");
-        }
-        assert!(!is_reads_slot_target(
-            "/v1/inboxes/mbx_1/changes",
-            Some("since=0")
-        ));
+        assert!(!is_reads_slot_target("/v1/public/stats", Some("x=1")));
+        assert!(!is_reads_slot_target("/v1/inboxes/mbx_1/changes", None));
     }
 
     #[test]

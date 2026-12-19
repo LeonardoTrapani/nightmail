@@ -301,11 +301,10 @@ async fn guarded(
         .await;
     }
     // Dedicated read-slot mode (NIGHTMAIL_ORIGIN_MODE=reads) uses a restricted database role whose
-    // grants (api/scripts/grant-origin-reads.ts) currently cover only GET /v1/emails/{id} and
-    // GET /v1/emails (listEmails). The other 17 R1 reads stay gated to reverse-proxy mode until
-    // their column grants land and `Target::reads_slot_eligible` expands.
-    if !proxy.reads_only()
-        && let Some(target) = public_read_target(&request)
+    // grants (api/scripts/grant-origin-reads.ts) cover getEmail and the 69 reads `reads_slot_eligible`
+    // names. The 16 reads it defers stay gated to reverse-proxy mode.
+    if let Some(target) = public_read_target(&request)
+        && (!proxy.reads_only() || target.reads_slot_eligible())
         && target.supported_by(&owned.settings)
     {
         let answering = target.answering();
@@ -1189,9 +1188,19 @@ pub fn ledger(openapi: &Value) -> String {
     let send_count = owned_count - read_count - write_count;
     let ts_count = ops.len() - owned_count;
     let total = ops.len();
+    let reads_slot = reads::ROUTES
+        .iter()
+        .filter(|route| {
+            route
+                .shape
+                .starts_with("reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads")
+        })
+        .count();
     format!(
-        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1–R4 reads [18 R1 + 21 R2 + 27 R3 + 19 R4], of which 2 — `getEmail` and `listEmails` — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a pure-Postgres writes in reverse-proxy mode only [11 audience + 9 keys/settings + 7 webhooks/endpoints + 8 mailbox/campaigns]; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
+        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1–R4 reads [18 R1 + 21 R2 + 27 R3 + 19 R4], of which {} — `getEmail` and {} R1–R4 reads whose columns `api/scripts/grant-origin-reads.ts` grants — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a pure-Postgres writes in reverse-proxy mode only [11 audience + 9 keys/settings + 7 webhooks/endpoints + 8 mailbox/campaigns]; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
         reads::ROUTES.len(),
+        reads_slot + 1,
+        reads_slot,
     )
 }
 
@@ -2234,47 +2243,36 @@ pub(crate) mod tests {
             assert_eq!(values(head, "content-length"), [body.len().to_string()]);
             assert!(body.contains("\"code\":\"ORIGIN_REFUSED\""), "{body}");
         }
-        let ok_list = format!(
-            "GET /v1/emails?limit=10 HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nx-nightmail-origin-token: {token}\r\nx-nightmail-client-ip: 198.51.100.1\r\nx-nightmail-origin-live: true\r\n\r\n"
-        );
-        let answer = exchange(address, &ok_list).await;
-        let (head, _) = answer.split_once("\r\n\r\n").unwrap();
-        assert_eq!(&head[9..12], "204", "{head}");
-        assert_eq!(values(head, "x-nightmail-origin-unowned"), ["1"]);
+        // Every granted read reaches the slot (unowned here: this test has no database); the 16
+        // deferred reads and every write are refused before routing.
+        let mut allowed = 0;
+        for (operation_id, path, query) in reads::READ_SAMPLES {
+            let target = query.map_or(path.to_owned(), |query| format!("{path}?{query}"));
+            let req = format!(
+                "GET {target} HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nx-nightmail-origin-token: {token}\r\nx-nightmail-client-ip: 198.51.100.1\r\nx-nightmail-origin-live: true\r\n\r\n"
+            );
+            let answer = exchange(address, &req).await;
+            let (head, _) = answer.split_once("\r\n\r\n").unwrap();
+            if reads::READS_SLOT_DEFERRED.contains(&operation_id) {
+                assert_eq!(&head[9..12], "403", "{operation_id}: {head}");
+                assert!(
+                    values(head, "x-request-id").is_empty(),
+                    "{operation_id}: {head}"
+                );
+            } else {
+                assert_eq!(&head[9..12], "204", "{operation_id}: {head}");
+                assert_eq!(values(head, "x-nightmail-origin-unowned"), ["1"]);
+                allowed += 1;
+            }
+        }
+        assert_eq!(allowed, 69);
         for blocked in [
             "/v1/emails?region=us-east-1",
             "/v1/emails?limit=0",
-            "/v1/contacts",
-            "/v1/settings/workspace",
-            "/v1/billing",
-            "/v1/me",
-            "/v1/logs",
-            "/v1/metrics",
-            "/v1/api-keys",
-            "/v1/templates",
-            "/v1/inbound/policy",
-            "/v1/inbound/domains",
-            "/v1/inbound/addresses",
-            "/v1/inboxes",
-            "/v1/inboxes/mbx_1/changes?since=0",
-            "/v1/inbound/threads",
-            "/v1/inbound/messages",
-            "/v1/routing",
-            "/v1/rules",
-            "/v1/webhooks",
-            "/v1/inbound/webhooks",
-            "/v1/endpoints",
-            "/v1/domains",
-            "/v1/overview/setup",
-            "/v1/campaigns",
-            "/v1/campaigns/cmp_1/stats",
-            "/v1/contact-imports/imp_1",
-            "/v1/public/stats",
-            "/unsubscribe/u_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "/v1/inboxes/mbx_1/app-passwords",
-            "/v1/inbound/events",
-            "/v1/rules/version",
-            "/v1/sender-score",
+            "/v1/public/stats?x=1",
+            "/v1/inboxes/mbx_1/changes",
+            "/v1/emails/send",
+            "/v1/unknown",
         ] {
             let req = format!(
                 "GET {blocked} HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nx-nightmail-origin-token: {token}\r\nx-nightmail-client-ip: 198.51.100.1\r\nx-nightmail-origin-live: true\r\n\r\n"
@@ -2284,25 +2282,33 @@ pub(crate) mod tests {
             assert_eq!(&head[9..12], "403", "{blocked}: {head}");
             assert!(values(head, "x-request-id").is_empty(), "{blocked}: {head}");
         }
-        // R5a writes must never execute in NIGHTMAIL_ORIGIN_MODE=reads.
-        for (method, blocked) in [
-            ("POST", "/v1/topics"),
-            ("PATCH", "/v1/lists/lst_1"),
-            ("DELETE", "/v1/lists/lst_1"),
-            ("POST", "/v1/api-keys"),
-            ("PATCH", "/v1/settings/workspace"),
-            ("DELETE", "/v1/webhooks/wh_1"),
-            ("DELETE", "/v1/endpoints/my-hook"),
-            ("POST", "/v1/templates"),
-            ("DELETE", "/v1/inboxes/mbx_1"),
-            ("POST", "/v1/inboxes/mbx_1/folders"),
-        ] {
+        // No write (35 R5a + 2 sends) ever executes in NIGHTMAIL_ORIGIN_MODE=reads.
+        let writes: Vec<_> = OWNED
+            .iter()
+            .chain(&crate::writes::ROUTES)
+            .filter(|route| route.method != "GET")
+            .collect();
+        assert_eq!(writes.len(), 37);
+        for route in writes {
+            let path = route
+                .path
+                .split('/')
+                .map(|segment| {
+                    if segment.starts_with('{') {
+                        "x_1"
+                    } else {
+                        segment
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/");
             let req = format!(
-                "{method} {blocked} HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nx-nightmail-origin-token: {token}\r\nx-nightmail-client-ip: 198.51.100.1\r\nx-nightmail-origin-live: true\r\n\r\n"
+                "{} {path} HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nx-nightmail-origin-token: {token}\r\nx-nightmail-client-ip: 198.51.100.1\r\nx-nightmail-origin-live: true\r\n\r\n",
+                route.method
             );
             let answer = exchange(address, &req).await;
             let (head, _) = answer.split_once("\r\n\r\n").unwrap();
-            assert_eq!(&head[9..12], "403", "{method} {blocked}: {head}");
+            assert_eq!(&head[9..12], "403", "{} {path}: {head}", route.operation_id);
             assert!(values(head, "x-request-id").is_empty(), "{head}");
         }
     }
