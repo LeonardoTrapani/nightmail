@@ -332,7 +332,50 @@ test('mail gateway: private admission binds the credential lane and append metad
   const response=await fetch(BASE+path,{method:'POST',body:'{}',redirect:'error'});
   assert.equal(response.status,403);
 });
-test('Cloudflare static files: build files and fonts get a lifetime, and a missing one is the Worker\'s 404',async()=>{
+test('origin edge forwards only the reads the read slot answers: its 70 granted reads, canonical queries, ordinary API keys',async()=>{
+  const { originRequest } = await import('./src/adapters/origin-edge.js');
+  const site = 'https://edge-reads.example', target = 'http://127.0.0.1:8789';
+  const env = { PUBLIC_URL: site, NIGHTMAIL_ORIGIN_TRAFFIC: 'canary', NIGHTMAIL_ORIGIN_SAMPLE_RATE: '1', NIGHTMAIL_ORIGIN_URL: target, NIGHTMAIL_ORIGIN_TOKEN: 'a'.repeat(64), NIGHTMAIL_ORIGIN_VPC: { fetch: async () => new Response() } };
+  const bearer = `Bearer nm_${'b'.repeat(64)}`;
+  const forwarded = (path: string, init: RequestInit = {}) => {
+    const request = new Request(site + path, { ...init, headers: { authorization: bearer, 'cf-connecting-ip': '203.0.113.10', ...init.headers as Record<string, string> } });
+    return originRequest(env, request, new URL(request.url), request.headers)?.request.url;
+  };
+  // gateway/api/src/reads/mod.rs reads_slot_eligible (PR #1396) plus getEmail. Everything else in the contract stays here.
+  const granted = new Set(['getEmail', 'listEmails', 'listEmailEvents', 'getWorkspaceSettings', 'listAgentTokens', 'listWebhookDeliveries', 'getWebhookDelivery',
+    'listContacts', 'getContact', 'listContactConsentEvents', 'listContactLists', 'getContactList', 'listTopics', 'listSegments', 'getSegment', 'getTemplateAsset',
+    'getCampaignState', 'getBillingUsage', 'listBillingLedger', 'listBillingPayments', 'getBillingPayment', 'getUsage', 'listActivity', 'listWorkspaceInvitations',
+    'listWorkspaceMembers', 'listAppPasswords', 'listRegions', 'getCurrentIdentity', 'getCampaignContentGuide', 'listCampaignTemplates', 'getCampaignTemplate',
+    'listNewsletters', 'listContactImports', 'listListMembers', 'getMetrics', 'listLogs', 'getInboundScanPolicy', 'listInboundWebhookDeliveries', 'listInboundDomains',
+    'getInboundDomain', 'listReceivingHosts', 'listInboundSubdomains', 'getInboundSubdomain', 'listInboundAddresses', 'getInboundAddress', 'listInboxes', 'getInbox',
+    'listInboxFolders', 'getInboxChanges', 'listInboundThreads', 'listInboundMessages', 'getRouting', 'listRoutes', 'getRoute', 'getRoutingAudit', 'listRoutingVersions',
+    'getRoutingVersion', 'getRules', 'getRule', 'listRuleVersions', 'listRuleRecipes', 'listRuleTemplates', 'getRuleTypings', 'listDomains', 'getDomain', 'listCampaigns',
+    'getContactImport', 'listInboundEvents', 'getSenderScore', 'getPublicStats']);
+  // Deferred in the read slot (ungranted columns, encrypted webhook targets, token hashes, or they write): it refuses them with a 403.
+  const deferred = ['listApiKeys', 'listApiKeyChanges', 'getRuleVersion', 'getOverviewSetup', 'getBilling', 'getAttachment', 'listWebhooks', 'getWebhook',
+    'listInboundWebhooks', 'getInboundWebhook', 'listEndpoints', 'getEndpoint', 'getEndpointReplyForwarding', 'unsubscribeByLink', 'getCampaignStats', 'listInboxAppPasswords'];
+  assert.equal(granted.size, 70);
+  const contract = JSON.parse(await readFile(new URL('./openapi.json', import.meta.url), 'utf8')) as { paths: Record<string, Record<string, { operationId: string }>> };
+  const reads = Object.entries(contract.paths).flatMap(([path, operations]) => operations.get ? [[operations.get.operationId, path] as const] : []);
+  const fill = (path: string) => path.replace(/\{(\w+)\}/g, (_, name: string) => name === 'v' ? '1' : name === 'key' || name === 'name' ? 'ops' : name === 'token' ? `u_${'0'.repeat(64)}` : `email_${'a'.repeat(32)}`);
+  const sample = (operationId: string, path: string) => fill(path) + (operationId === 'getInboxChanges' ? '?since=0' : '');
+  for (const [operationId, path] of reads) assert.equal(forwarded(sample(operationId, path)), granted.has(operationId) ? target + sample(operationId, path) : undefined, operationId);
+  assert.equal(reads.filter(([operationId]) => granted.has(operationId)).length, 70);
+  assert.deepEqual(deferred.filter(operationId => !reads.some(([id]) => id === operationId)), []);
+  // Queries the slot parses canonically go with the read; any it would refuse (or must decode) stay here.
+  for (const path of ['/v1/emails?limit=10&status=delivered&kind=marketing', '/v1/contacts?consent=subscribed&risky=true', '/v1/routing?format=config',
+    '/v1/inbound/events?wait=0&after=42', '/v1/logs?direction=received&status=spam', '/v1/inboxes/mbx_1/changes?since=7']) assert.equal(forwarded(path), target + path, path);
+  for (const path of ['/v1/emails?region=us-east-1', '/v1/emails?limit=0', '/v1/emails?limit=5&limit=5', '/v1/emails?cursor=abc', '/v1/emails?limit=%31',
+    '/v1/public/stats?x=1', '/v1/inboxes/mbx_1/changes', '/v1/inbound/events?wait=10', '/v1/logs?direction=received&kind=marketing', '/v1/routing?format=json',
+    '/v1/emails/send', '/v1/emails/email_x', '/v1/rules/scripts/Ops', '/v1/unknown']) assert.equal(forwarded(path), undefined, path);
+  // Only a plain GET with an ordinary API key: no other method, body, condition, cookie, environment or credential.
+  assert.equal(forwarded('/v1/contacts'), `${target}/v1/contacts`);
+  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']) assert.equal(forwarded('/v1/contacts', { method }), undefined, method);
+  assert.equal(forwarded('/v1/contacts', { method: 'POST', body: '{}' }), undefined);
+  for (const headers of <Record<string, string>[]>[{ 'if-none-match': '"etag"' }, { 'if-modified-since': 'Fri, 18 Dec 2026 00:00:00 GMT' }, { cookie: 'nightmail.session_token=x' },
+    { 'x-nightmail-environment': 'test' }, { upgrade: 'websocket' }, { authorization: 'Bearer session-jwt' }, { authorization: `Bearer nm_mbx_${'b'.repeat(64)}` }])
+    assert.equal(forwarded('/v1/contacts', { headers }), undefined, JSON.stringify(headers));
+});test('Cloudflare static files: build files and fonts get a lifetime, and a missing one is the Worker\'s 404',async()=>{
   // _headers applies only to files Workers Assets has: with not_found_handling none and these paths not run Worker-first,
   // a miss reaches the Worker, which answers 404 no-store (the cold isolates below), so a directory-wide lifetime keeps no shell.
   const source=await readFile(new URL('../app/public/_headers',import.meta.url),'utf8');

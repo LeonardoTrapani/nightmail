@@ -64,13 +64,134 @@ function originSampleRate(env: object): number {
   return Number.isFinite(rate) && rate >= 0 && rate <= 1 ? rate : 0;
 }
 
-// Only canonical API-key detail reads. Leave cookies, cross-environment requests,
-// WebSockets and other credentials to the ordinary API with their original headers.
+// The reads the dedicated read slot answers (NIGHTMAIL_ORIGIN_MODE=reads): getEmail plus every route
+// gateway/api/src/reads/mod.rs marks reads_slot_eligible. The slot refuses any other path or query with
+// a 403 the edge can't tell from a failure, so each entry accepts a subset of what its match_route arm
+// does. Parameters it has to decode (signed cursors, dates, comma lists) stay with the ordinary API.
+const segment = '[A-Za-z0-9_-]';
+const slotPath = (template: string) => new RegExp(`^${template
+  .replace(/\{id(\d*)\}/g, (_, max: string) => `${segment}{1,${max || 120}}`)
+  .replace('{key}', '[a-z0-9][a-z0-9-]{0,62}')
+  .replace('{version}', '(?:0|[1-9][0-9]{0,8})')}$`);
+const plain = (max: number) => new RegExp(`^${segment}{1,${max}}$`);
+const choice = (...values: string[]) => new RegExp(`^(?:${values.join('|')})$`);
+const limit = /^(?:[1-9][0-9]?|100)$/, flag = choice('true', 'false'), id120 = plain(120), id200 = plain(200);
+const stream = choice('transactional', 'marketing');
+const emailStatuses = ['queued', 'attempting', 'accepted', 'sent', 'delivered', 'bounced', 'complained', 'rejected',
+  'rendering_failed', 'delayed', 'suppressed', 'canceled', 'acceptance_unknown', 'simulated', 'scheduled'];
+const idPage = { cursor: id200, limit };
+const members = { ...idPage, consent: choice('unknown', 'subscribed', 'unsubscribed'), suppressed: flag, risky: /^true$/ };
+type SlotQuery = Readonly<Record<string, RegExp>>;
+type SlotRead<Path> = readonly [path: Path, query?: SlotQuery, refine?: (params: Map<string, string>) => boolean];
+const slotReads = ([
+  // getEmail (the only read this edge forwarded before) keeps its canonical ID.
+  ['/v1/emails/email_[a-z0-9]{32}'],
+  // R1
+  ['/v1/emails', { limit, campaignId: id120, status: choice(...emailStatuses), kind: stream }],
+  ['/v1/emails/{id}/events', { limit }],
+  ['/v1/settings/workspace'],
+  ['/v1/agent-tokens', { ...idPage, includeInactive: flag }],
+  ['/v1/webhooks/{id}/deliveries', { limit }],
+  ['/v1/webhooks/{id}/deliveries/{id}'],
+  ['/v1/contacts', members],
+  ['/v1/contacts/{id}'],
+  ['/v1/contacts/{id}/consent', idPage],
+  ['/v1/lists', { ...idPage, counts: flag }],
+  ['/v1/lists/{id}'],
+  ['/v1/topics', { ...idPage, archived: flag, counts: /^false$/ }],
+  ['/v1/segments', idPage],
+  ['/v1/segments/{id}'],
+  ['/v1/template-assets/{id}'],
+  ['/v1/campaigns/{id}/state'],
+  // R2
+  ['/v1/billing/usage', { granularity: choice('hour', 'day', 'month'), meter: choice('send', 'receive', 'omen', 'decision', 'storage', 'byo_send', 'byo_receive') }],
+  ['/v1/billing/ledger', { cursor: /^[0-9]{1,18}$/, limit }],
+  ['/v1/billing/payments', { limit }],
+  ['/v1/billing/payments/{id100}'],
+  ['/v1/usage'],
+  ['/v1/activity'],
+  ['/v1/workspaces/current/invitations'],
+  ['/v1/workspaces/current/members'],
+  ['/v1/app-passwords'],
+  ['/v1/regions'],
+  ['/v1/me'],
+  ['/v1/campaign-content-guide'],
+  ['/v1/templates', { limit, archived: flag, publishedOnly: flag }],
+  ['/v1/templates/{id}'],
+  ['/v1/newsletters', { limit }],
+  ['/v1/contact-imports', idPage],
+  ['/v1/lists/{id}/members', members],
+  ['/v1/metrics', { stream, granularity: choice('day', 'hour', '10m') }],
+  ['/v1/logs', { limit, direction: choice('all', 'sent', 'received'), status: choice(...emailStatuses, 'received', 'spam'), kind: stream, campaignId: id120, counts: /^false$/ },
+    // LogQuery's refinements: the slot refuses the combinations TypeScript answers with a 422.
+    params => {
+      const direction = params.get('direction'), status = params.get('status'), received = status === 'received' || status === 'spam';
+      const sending = params.has('kind') || params.has('campaignId');
+      return !(direction === 'received' && ((status && !received) || sending)) && !(received && (direction === 'sent' || sending));
+    }],
+  // R3
+  ['/v1/inbound/policy'],
+  ['/v1/inbound/webhooks/{id}/deliveries', { limit }],
+  ['/v1/inbound/domains'],
+  ['/v1/inbound/domains/{id}'],
+  ['/v1/inbound/domains/{id}/hosts'],
+  ['/v1/inbound/domains/{id}/subdomains', { status: choice('active', 'disabled', 'all'), cursor: /^[A-Za-z0-9._-]{1,200}$/, limit }],
+  ['/v1/inbound/domains/{id}/subdomains/{id}'],
+  ['/v1/inbound/addresses', { domain: /^[A-Za-z0-9.-]{1,200}$/, origin: choice('api', 'auto'), kind: choice('address', 'inbox'), permanent: /^true$/, cursor: id200, limit }],
+  ['/v1/inbound/addresses/{id}'],
+  ['/v1/inboxes', { type: choice('ephemeral', 'sandbox', 'persistent'), status: choice('active', 'expired', 'deleting'), cursor: id120, limit }],
+  ['/v1/inboxes/{id}'],
+  ['/v1/inboxes/{id}/folders'],
+  ['/v1/inboxes/{id}/changes', { since: /^(?:0|[1-9][0-9]{0,17})$/ }, params => params.has('since')],
+  ['/v1/inbound/threads', { addressId: id120, view: choice('all', 'inbox', 'archive', 'starred', 'trash', 'spam'), limit }],
+  ['/v1/inbound/messages', { addressId: id120, includeDelivery: flag, region: plain(40), threadId: id120, direction: choice('inbound', 'outbound'), limit }],
+  ['/v1/routing', { format: /^config$/ }],
+  ['/v1/routing/routes', { limit }],
+  ['/v1/routing/routes/{id128}'],
+  ['/v1/routing/audit', { resource: plain(128), limit }],
+  ['/v1/routing/versions', { cursor: /^(?:0|[1-9][0-9]{0,8})$/, limit }],
+  ['/v1/routing/versions/{version}', { cursor: /^(?:0|[1-9][0-9]{0,4})$/, limit }],
+  ['/v1/rules', { version: /^[1-9][0-9]{0,8}$/ }],
+  ['/v1/rules/scripts/{key}'],
+  ['/v1/rules/history', { cursor: /^[1-9][0-9]{0,8}$/, limit }],
+  ['/v1/rules/recipes'],
+  ['/v1/rules/templates'],
+  ['/v1/rules/typings'],
+  // R4
+  ['/v1/domains', { cursor: id200, limit: /^(?:[1-9]|10)$/, refresh: flag }],
+  ['/v1/domains/{id}'],
+  ['/v1/campaigns', { limit, archived: flag, state: choice('draft', 'preparing', 'scheduled', 'sending', 'paused', 'done', 'failed', 'canceled'), newsletter: flag }],
+  ['/v1/contact-imports/{id}'],
+  // Long polls (wait above 0) stay with the ordinary API.
+  ['/v1/inbound/events', { wait: /^0$/, after: /^(?:0|[1-9][0-9]{0,14})$/, limit, addressId: id120 }],
+  ['/v1/sender-score'],
+  ['/v1/public/stats'],
+] satisfies SlotRead<string>[]).map(([path, query, refine]): SlotRead<RegExp> => [slotPath(path), query, refine]);
+
+/** Whether the read slot answers this exact path and query rather than refusing it. */
+function slotRead(pathname: string, search: string) {
+  const read = slotReads.find(([path]) => path.test(pathname));
+  if (!read) return false;
+  const [, query = {}, refine] = read;
+  const params = new Map<string, string>();
+  for (const part of search ? search.slice(1).split('&') : []) {
+    const at = part.indexOf('='), name = part.slice(0, at), value = part.slice(at + 1);
+    if (at < 0 || !Object.hasOwn(query, name) || params.has(name) || !query[name]!.test(value)) return false;
+    params.set(name, value);
+  }
+  return !refine || refine(params);
+}
+
+// A conditional request may expect a 304 the read slot never sends.
+const conditional = ['if-none-match', 'if-modified-since', 'if-match', 'if-unmodified-since', 'if-range'];
+
+// Only canonical API-key reads the read slot answers. Leave cookies, cross-environment requests,
+// conditional requests, WebSockets and other credentials to the ordinary API with their original headers.
 export function originRequest(env: object, request: Request, url: URL, headers: Headers): OriginRead | undefined {
   if (setting(env, 'ORIGIN_TRAFFIC') !== 'canary' || request.method !== 'GET' || request.body ||
-      !('PUBLIC_URL' in env) || url.origin !== env.PUBLIC_URL || url.protocol !== 'https:' || url.search ||
-      !/^\/v1\/emails\/email_[a-z0-9]{32}$/.test(url.pathname) || headers.has('cookie') || headers.has('upgrade') ||
-      requestHeaderNames('environment').some(name => headers.has(name))) return;
+      !('PUBLIC_URL' in env) || url.origin !== env.PUBLIC_URL || url.protocol !== 'https:' ||
+      !slotRead(url.pathname, url.search) || headers.has('cookie') || headers.has('upgrade') ||
+      conditional.some(name => headers.has(name)) || requestHeaderNames('environment').some(name => headers.has(name))) return;
   const bearer = headers.get('authorization')?.match(/^Bearer (.+)$/i);
   if (!bearer?.[1] || !apiKeyBearer.test(bearer[1])) return;
   const rate = originSampleRate(env);
@@ -94,7 +215,7 @@ export function originRequest(env: object, request: Request, url: URL, headers: 
   outgoing.set(clientIpHeader, ip);
   outgoing.set('x-nightmail-origin-token', token);
   outgoing.set('x-nightmail-origin-live', 'ENABLE_LIVE_SES' in env && env.ENABLE_LIVE_SES === 'true' ? 'true' : 'false');
-  return { service, request: new Request(target + url.pathname, {
+  return { service, request: new Request(target + url.pathname + url.search, {
     headers: outgoing, redirect: 'manual', signal: request.signal, cache: 'no-store',
   }) };
 }
