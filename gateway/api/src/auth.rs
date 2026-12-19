@@ -266,6 +266,18 @@ pub fn agent_token_mint_refusal() -> Failure {
     failure
 }
 
+/// Refusal when a key created through agent setup tries to mint inbox keys or mail client passwords
+/// (`api/src/core/access.ts agentCredentialRefusal`).
+pub fn agent_credential_refusal() -> Failure {
+    let mut failure = Failure::new(
+        StatusCode::FORBIDDEN,
+        "PERMISSION_DENIED",
+        "A key an agent received at setup can't create inbox keys or mail client passwords: they would outlive it when it is revoked. An owner or admin does that in the dashboard.",
+    );
+    failure.required = Some(&PERSON_ADMIN);
+    failure
+}
+
 /// Refuses a sender-domain-restricted key on a workspace-wide route (api/src/app.ts unrestrictedRoute middleware).
 /// Call BEFORE `require_read` / `require_manage`, matching the middleware ordering in api/src/app.ts:465-469.
 pub fn require_unrestricted(

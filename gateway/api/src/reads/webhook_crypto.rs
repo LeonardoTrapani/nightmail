@@ -19,6 +19,7 @@ use crate::respond::Failure;
 
 const HKDF_SALT: &[u8] = b"opensend:keys:v1";
 const HKDF_INFO: &[u8] = b"webhook-encryption";
+const PROTOCOL_PASSWORD_INFO: &[u8] = b"bane:protocol-password:v1";
 const KEY_ROTATION_MESSAGE: &str = "The webhook secret cannot be decrypted with configured keys. Restore its encryption key or rotate the webhook secret.";
 
 struct KeyEntry {
@@ -68,7 +69,7 @@ impl KeyEntry {
     }
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &byte in bytes {
@@ -181,13 +182,62 @@ pub(crate) fn hmac_sha256_b64(secret: &str, value: &str) -> Result<String, Failu
     Ok(base64_encode(tag.as_ref()))
 }
 
+struct ProtocolKey {
+    fingerprint: [u8; 32],
+    hmac: hmac::Key,
+}
+
+impl ProtocolKey {
+    fn from_raw(raw: [u8; 32]) -> Self {
+        let digest = Sha256::digest(raw);
+        let mut fingerprint = [0u8; 32];
+        fingerprint.copy_from_slice(&digest);
+        Self {
+            fingerprint,
+            hmac: hmac::Key::new(hmac::HMAC_SHA256, &raw),
+        }
+    }
+}
+
+/// Constant-time comparison of two equal-length decoded hex strings (`ring::constant_time`).
+pub(crate) fn constant_time_eq_hex(stored_hex: Option<&str>, candidate_hex: &str) -> bool {
+    const MISSING: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+    let present = stored_hex.is_some();
+    let Some(left) = decode_hex(stored_hex.unwrap_or(MISSING)) else {
+        return false;
+    };
+    let Some(right) = decode_hex(candidate_hex) else {
+        return false;
+    };
+    if left.len() != 32 || right.len() != 32 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in left.iter().zip(&right) {
+        diff |= a ^ b;
+    }
+    std::hint::black_box(diff) == 0 && present
+}
+
+/// `api/src/mailbox/inboxes/passwords.ts passwordDigest` key derivation:
+/// `hkdfSync('sha256', pepper, '', 'bane:protocol-password:v1', 32)`.
+pub(crate) fn derive_protocol_password_key(secret: &[u8]) -> Option<[u8; 32]> {
+    let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"");
+    let prk = salt.extract(secret);
+    let okm = prk.expand(&[PROTOCOL_PASSWORD_INFO], KeyLen32).ok()?;
+    let mut out = [0u8; 32];
+    okm.fill(&mut out).ok()?;
+    Some(out)
+}
+
 /// Active and optional previous AES-256-GCM keys for decrypting stored webhook headers and
 /// endpoint targets (`operation_webhooks.encrypted_headers`, `mailbox_webhooks.encrypted_headers`,
-/// `mailbox_webhooks.encrypted_target`).
+/// `mailbox_webhooks.encrypted_target`), plus the HKDF-derived IMAP/SMTP app-password HMAC key.
 #[derive(Clone)]
 pub struct WebhookKeys {
     current: Arc<KeyEntry>,
     previous: Option<Arc<KeyEntry>>,
+    protocol_password: Option<Arc<ProtocolKey>>,
 }
 
 impl fmt::Debug for WebhookKeys {
@@ -195,6 +245,7 @@ impl fmt::Debug for WebhookKeys {
         f.debug_struct("WebhookKeys")
             .field("current_id", &self.current.id)
             .field("has_previous", &self.previous.is_some())
+            .field("has_protocol_password", &self.protocol_password.is_some())
             .finish()
     }
 }
@@ -204,6 +255,8 @@ impl PartialEq for WebhookKeys {
         self.current.fingerprint == other.current.fingerprint
             && self.previous.as_ref().map(|k| k.fingerprint)
                 == other.previous.as_ref().map(|k| k.fingerprint)
+            && self.protocol_password.as_ref().map(|k| k.fingerprint)
+                == other.protocol_password.as_ref().map(|k| k.fingerprint)
     }
 }
 
@@ -241,7 +294,35 @@ impl WebhookKeys {
             Some(raw) => Some(Arc::new(KeyEntry::from_raw(raw)?)),
             None => None,
         };
-        Some(Self { current, previous })
+        Some(Self {
+            current,
+            previous,
+            protocol_password: None,
+        })
+    }
+
+    pub(crate) fn with_protocol_password(mut self, raw: [u8; 32]) -> Self {
+        self.protocol_password = Some(Arc::new(ProtocolKey::from_raw(raw)));
+        self
+    }
+
+    pub(crate) fn has_protocol_password(&self) -> bool {
+        self.protocol_password.is_some()
+    }
+
+    /// Mirrors `api/src/mailbox/inboxes/passwords.ts passwordDigest`.
+    pub(crate) fn protocol_password_digest(&self, password: &str) -> Result<String, Failure> {
+        let key = self
+            .protocol_password
+            .as_deref()
+            .ok_or_else(Failure::internal)?;
+        let normalized: String = password
+            .bytes()
+            .filter(|b| !matches!(b, b' ' | b'-'))
+            .map(|b| b.to_ascii_lowercase() as char)
+            .collect();
+        let tag = hmac::sign(&key.hmac, normalized.as_bytes());
+        Ok(encode_hex(tag.as_ref()))
     }
 
     /// Mirrors `api/src/webhooks/crypto.ts encrypt`. Produces `v1.<id>.<iv_hex>.<ct_and_tag_hex>`
@@ -541,5 +622,23 @@ mod tests {
         let api_key = random_secret("nm_").unwrap();
         assert!(api_key.starts_with("nm_"));
         assert_eq!(api_key.len(), 67);
+
+        let proto = derive_protocol_password_key(b"test-root-secret-0123456789abcdef").unwrap();
+        let proto_keys = keys.with_protocol_password(proto);
+        assert_eq!(
+            proto_keys
+                .protocol_password_digest("0123-4567-89ab-cdef-0123-4567-89ab-cdef")
+                .unwrap(),
+            "6b456ceac69189ec12f71029cffec9cc94a630c03ed7e74dc74c058743e8dd2a"
+        );
+        assert!(constant_time_eq_hex(
+            Some(&"ab".repeat(32)),
+            &"ab".repeat(32)
+        ));
+        assert!(!constant_time_eq_hex(
+            Some(&"ab".repeat(32)),
+            &"cd".repeat(32)
+        ));
+        assert!(!constant_time_eq_hex(None, &"00".repeat(32)));
     }
 }

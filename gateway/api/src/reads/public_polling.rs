@@ -586,7 +586,7 @@ fn page_answer(
         workspace: None,
         timing,
         etag: None,
-        status,
+        status: status.map(|(code, reason)| (code, Some(reason))),
         content_type: Some("text/html; charset=UTF-8"),
         headers,
         lease: None,

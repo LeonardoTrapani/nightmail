@@ -407,7 +407,9 @@ fn first_raw_env(
 fn load_webhook_keys(
     env: &impl Fn(&str) -> Option<OsString>,
 ) -> Option<crate::reads::webhook_crypto::WebhookKeys> {
-    use crate::reads::webhook_crypto::{WebhookKeys, decode_hex_key, derive_hkdf};
+    use crate::reads::webhook_crypto::{
+        WebhookKeys, decode_hex_key, derive_hkdf, derive_protocol_password_key,
+    };
     let root = first_raw_env(
         env,
         &[
@@ -446,7 +448,8 @@ fn load_webhook_keys(
     } else {
         None
     };
-    WebhookKeys::from_raw(current, previous)
+    let proto = derive_protocol_password_key(root.as_bytes())?;
+    WebhookKeys::from_raw(current, previous).map(|keys| keys.with_protocol_password(proto))
 }
 
 fn is_domain_name(value: &str, max_len: usize) -> bool {

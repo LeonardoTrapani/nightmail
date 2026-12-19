@@ -612,13 +612,13 @@ struct RegionView<'a> {
 
 /// api/src/ses/region-state.ts discoveryTarget: `JSON.stringify([publicUrl, feedbackUrl])`, compared as text with what a
 /// discovery stored.
-fn discovery_target(public_url: &str, feedback_url: Option<&str>) -> Option<String> {
+pub(crate) fn discovery_target(public_url: &str, feedback_url: Option<&str>) -> Option<String> {
     let default = format!("{public_url}/v1/events/ses");
     let feedback_url = feedback_url.unwrap_or(default.as_str());
     serde_json::to_string(&[public_url, feedback_url]).ok()
 }
 
-fn region_settings_missing() -> Failure {
+pub(crate) fn region_settings_missing() -> Failure {
     Failure::known(
         StatusCode::SERVICE_UNAVAILABLE,
         "REGION_SETTINGS_NOT_INITIALIZED",
@@ -629,7 +629,7 @@ fn region_settings_missing() -> Failure {
 /// api/src/ses/region-state.ts regionCatalog over what the statement read: the enabled regions and those with a
 /// discovery, in JavaScript's sort order. lastDiscoveredAt stays as Postgres wrote it. A status outside Catalog's is the
 /// ZodError its parse throws.
-fn region_catalog(
+pub(crate) fn region_catalog(
     default_region: &str,
     enabled: Value,
     discoveries: Value,

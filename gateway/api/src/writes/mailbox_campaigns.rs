@@ -660,10 +660,7 @@ fn stored_order(replayed: WriteOk) -> WriteOk {
             js_json(&text)
         });
     match ordered {
-        Some(body) => WriteOk {
-            body,
-            headers: replayed.headers,
-        },
+        Some(body) => WriteOk { body, ..replayed },
         None => replayed,
     }
 }

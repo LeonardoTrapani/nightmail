@@ -1093,7 +1093,7 @@ fn replayed_create(stored: Value, path: &str) -> Result<WriteOk, Failure> {
     let body: Value = serde_json::from_str(&ok.body).map_err(|_| Failure::internal())?;
     Ok(WriteOk {
         body: stored_json(&body)?,
-        headers: ok.headers,
+        ..ok
     })
 }
 

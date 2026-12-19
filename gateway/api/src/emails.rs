@@ -50,8 +50,9 @@ pub struct Outcome {
     pub timing: Duration,
     /// Optional `ETag` response header emitted on success (e.g. `getRouting`, `getRules`).
     pub etag: Option<String>,
-    /// Optional status and logged failure code override on `Ok` (e.g. `unsubscribeByLink` HTML 404).
-    pub status: Option<(StatusCode, &'static str)>,
+    /// Optional status and optional logged failure code override on `Ok` (e.g. `unsubscribeByLink`
+    /// HTML 404, or `createInbox` `clientId` replay 200).
+    pub status: Option<(StatusCode, Option<&'static str>)>,
     /// Optional `Content-Type` override on `Ok` (defaults to `application/json`).
     pub content_type: Option<&'static str>,
     /// Extra headers applied to both `Ok` and `Err` responses (`append` for `link`, `insert` otherwise).

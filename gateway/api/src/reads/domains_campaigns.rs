@@ -686,7 +686,7 @@ pub(crate) async fn get_contact_import(
                 workspace: Some(workspace_id),
                 timing: auth_timing,
                 etag: None,
-                status: Some((status, "CLIENT_CLOSED")),
+                status: Some((status, Some("CLIENT_CLOSED"))),
                 content_type: None,
                 headers: Vec::new(),
                 lease: None,

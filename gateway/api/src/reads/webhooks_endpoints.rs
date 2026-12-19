@@ -413,7 +413,7 @@ pub(crate) async fn get_webhook(db: &Database, settings: &Owned, key_hash: &str,
 /// An inbound webhook's row without its signing secret.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawInboundWebhook {
+pub(crate) struct RawInboundWebhook {
     key: Option<String>,
     name: Option<String>,
     format: String,
@@ -435,7 +435,7 @@ struct RawInboundWebhook {
 
 /// api/src/webhooks/endpoints.ts webhookView. `admin` is mailboxAuth's access for the key (full access on every
 /// domain): only then do the header views carry hints.
-fn inbound_webhook_view(
+pub(crate) fn inbound_webhook_view(
     keys: &WebhookKeys,
     workspace_id: &str,
     admin: bool,
@@ -551,7 +551,7 @@ pub(crate) async fn get_inbound_webhook(
 /// api/src/webhooks/endpoints.ts EndpointRow, for what endpointView reads of it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawEndpoint {
+pub(crate) struct RawEndpoint {
     id: String,
     key: Option<String>,
     #[serde(rename = "type")]
@@ -778,7 +778,7 @@ fn endpoint_next_step(
 }
 
 /// api/src/webhooks/endpoints.ts endpointView, at `now_ms`.
-fn endpoint_view(
+pub(crate) fn endpoint_view(
     keys: &WebhookKeys,
     workspace_id: &str,
     raw: &RawEndpoint,
@@ -909,11 +909,11 @@ pub(crate) async fn get_endpoint(
 /// api/src/mailbox/relay/routes.ts Row, for what find and view read of it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawForwarding {
-    id: String,
+pub(crate) struct RawForwarding {
+    pub(crate) id: String,
     #[serde(rename = "type")]
-    kind: String,
-    encrypted_target: Option<String>,
+    pub(crate) kind: String,
+    pub(crate) encrypted_target: Option<String>,
     status: String,
     test_at: Option<String>,
     failure: Option<RawFailure>,
@@ -971,7 +971,7 @@ fn failure_message(code: &str, recipient: &str) -> String {
 }
 
 /// api/src/mailbox/relay/routes.ts view, for a forward whose recipient was decrypted.
-fn forwarding_view(raw: &RawForwarding, recipient: &str) -> Result<String, Failure> {
+pub(crate) fn forwarding_view(raw: &RawForwarding, recipient: &str) -> Result<String, Failure> {
     let failure = match &raw.failure {
         Some(failure) if raw.status != "on" => Some(ForwardingFailure {
             code: &failure.code,

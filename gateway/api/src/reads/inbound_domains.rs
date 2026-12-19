@@ -590,7 +590,7 @@ fn expected_mx<'a>(name: &'a str, region: &str, mx_host: Option<&'a str>) -> [Mx
     }]
 }
 
-fn removed(status: &str) -> bool {
+pub(crate) fn removed(status: &str) -> bool {
     matches!(status, "disabled" | "disabling")
 }
 
@@ -808,7 +808,7 @@ struct RawDomainHost {
 /// What domainViews reads for one domain, as `domain_view_json!` writes it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawDomain {
+pub(crate) struct RawDomain {
     id: String,
     name: String,
     fallback_region: String,
@@ -828,7 +828,7 @@ struct SubdomainsView<'a> {
 }
 
 /// api/src/mailbox/routes.ts domainViews for one domain.
-fn domain_view(raw: &RawDomain) -> Result<String, Failure> {
+pub(crate) fn domain_view(raw: &RawDomain) -> Result<String, Failure> {
     let host = raw.host.as_ref();
     // Until its own host routes, a domain whose setup was asked for shows that setup.
     let setup = match host {
@@ -963,7 +963,7 @@ pub(crate) async fn get_inbound_domain(
 /// What api/src/domains/hosted.ts hostedDomain reads of a hosted domain's claim, for hostView.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawClaim {
+pub(crate) struct RawClaim {
     receiving_state: String,
     receiving_host: Option<String>,
     receiving_lost_since: Option<String>,
@@ -977,7 +977,7 @@ struct RawClaim {
 /// One receiving host's row, as READ_LIST_RECEIVING_HOSTS writes it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawHost {
+pub(crate) struct RawHost {
     id: String,
     domain_id: String,
     name: String,
@@ -997,7 +997,7 @@ struct RawHost {
 
 /// api/src/domains/receiving/hosts.ts hostView. Hosted, the claim keeps the domain's own row's issue and the primary
 /// host's MX grace (states.ts hostGraceStart).
-fn host_view(raw: &RawHost, claim: Option<&RawClaim>) -> Result<String, Failure> {
+pub(crate) fn host_view(raw: &RawHost, claim: Option<&RawClaim>) -> Result<String, Failure> {
     let gone = removed(&raw.status);
     let issue = if gone {
         None
@@ -1098,15 +1098,15 @@ pub(crate) async fn list_receiving_hosts(
 
 /// The domain a subdomain read is about.
 #[derive(Deserialize)]
-struct RawParentDomain {
-    id: String,
-    name: String,
+pub(crate) struct RawParentDomain {
+    pub(crate) id: String,
+    pub(crate) name: String,
 }
 
 /// One host below a domain's own row, as `subdomain_json!` writes it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawSubdomain {
+pub(crate) struct RawSubdomain {
     id: String,
     name: String,
     cursor: String,
@@ -1120,14 +1120,14 @@ struct RawSubdomain {
 }
 
 /// What receivingParent found: the domain, its own row's region and, hosted, the claim's MX hostname.
-struct ReceivingParent {
-    domain: RawParentDomain,
-    region: String,
-    mx_host: Option<String>,
+pub(crate) struct ReceivingParent {
+    pub(crate) domain: RawParentDomain,
+    pub(crate) region: String,
+    pub(crate) mx_host: Option<String>,
 }
 
 /// api/src/mailbox/routes.ts receivingParent's answers: no such domain, or a domain whose own row doesn't receive.
-fn receiving_parent(row: &Row, multi_tenant: bool) -> Result<ReceivingParent, Failure> {
+pub(crate) fn receiving_parent(row: &Row, multi_tenant: bool) -> Result<ReceivingParent, Failure> {
     let Some(domain) = found::<RawParentDomain>(row, "parent_domain")? else {
         return Err(not_found("Domain"));
     };
@@ -1142,7 +1142,7 @@ fn receiving_parent(row: &Row, multi_tenant: bool) -> Result<ReceivingParent, Fa
     })
 }
 
-fn receiving_not_enabled(domain: &RawParentDomain, multi_tenant: bool) -> Failure {
+pub(crate) fn receiving_not_enabled(domain: &RawParentDomain, multi_tenant: bool) -> Failure {
     let (name, id) = (&domain.name, &domain.id);
     let message = if multi_tenant {
         format!(
@@ -1157,7 +1157,10 @@ fn receiving_not_enabled(domain: &RawParentDomain, multi_tenant: bool) -> Failur
 }
 
 /// api/src/mailbox/routes.ts subdomainViews for one host: active until it is removed, on the parent's MX record.
-fn subdomain_view(raw: &RawSubdomain, parent: &ReceivingParent) -> Result<String, Failure> {
+pub(crate) fn subdomain_view(
+    raw: &RawSubdomain,
+    parent: &ReceivingParent,
+) -> Result<String, Failure> {
     let mut view = Object::open();
     member(&mut view, "id", &raw.id)?;
     member(&mut view, "name", &raw.name)?;
@@ -1265,7 +1268,7 @@ pub(crate) async fn get_inbound_subdomain(
 /// each stored send limit stay Postgres's text of the JSON.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawMailbox {
+pub(crate) struct RawMailbox {
     id: String,
     key: Option<String>,
     address: String,
@@ -1341,7 +1344,7 @@ fn send_limits(raw: &RawMailbox) -> Result<String, Failure> {
 }
 
 /// api/src/mailbox/routes.ts mailboxView.
-fn mailbox_view(raw: &RawMailbox) -> Result<String, Failure> {
+pub(crate) fn mailbox_view(raw: &RawMailbox) -> Result<String, Failure> {
     // Array.prototype.sort's default order: by UTF-16 code unit.
     let mut aliases: Vec<&str> = raw.aliases.iter().map(String::as_str).collect();
     aliases.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
