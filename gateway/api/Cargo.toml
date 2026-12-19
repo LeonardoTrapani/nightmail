@@ -6,8 +6,12 @@ publish = false
 
 [dependencies]
 axum = { version = "0.8", default-features = false }
+# Already locked in gateway/Cargo.lock (via tokio-postgres); used by sends::hosted_direct for Numeric ToSql.
+bytes = "1"
 deadpool-postgres = "0.14"
 hyper = { version = "1", features = ["http1", "server"] }
+# Already locked in gateway/Cargo.lock (via mailgw); reuses the shared ring + webpki-roots TLS_CONFIG for pooled SESv2/JevF HTTP/1.1 keep-alive.
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "server", "service", "tokio"] }
 # Already compiled into this crate via tokio-rustls (ring 0.17 in gateway/Cargo.lock); used directly
 # for HKDF-SHA256 root-secret derivation and AES-256-GCM decryption of webhook headers and targets.
@@ -22,6 +26,9 @@ tokio-postgres-rustls = "0.13"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+# Already locked in gateway/Cargo.lock; used by sends::jevf for NFKC normalization and Cf/Mn stripping.
+unicode-normalization = "0.1"
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "1"
 

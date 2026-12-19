@@ -127,8 +127,215 @@ pub struct Owned {
     pub r6_config_ambiguous: bool,
     /// True when hosted MX inbound / receiving-MX env vars cannot be verified without full ring validation.
     pub r6_mx_config_ambiguous: bool,
+    /// `NIGHTMAIL_RS_HOSTED_SENDS=off|shadow|on` (default `Off`). Strictly separate from `sends`.
+    pub hosted_sends: HostedSendMode,
+    /// Validated hosted live-sending settings (`Some` when `hosted_sends` is `Shadow` or `On`).
+    pub hosted_send: Option<HostedSendConfig>,
 }
 
+/// `NIGHTMAIL_RS_HOSTED_SENDS`: live hosted screened direct/batch sends (`off` default).
+/// Strictly independent of `NIGHTMAIL_RS_SENDS=self-hosted-simulated`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HostedSendMode {
+    #[default]
+    Off,
+    /// Dry-run parity comparison for authenticated edge `x-nightmail-shadow-send: 1` copies only.
+    Shadow,
+    /// Live hosted screened accept path for owned plain-text sends.
+    On,
+}
+
+impl HostedSendMode {
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub fn is_shadow(self) -> bool {
+        matches!(self, Self::Shadow)
+    }
+
+    pub fn is_on(self) -> bool {
+        matches!(self, Self::On)
+    }
+}
+
+/// `JEV_SCREEN_MODE` (`api/src/config.ts:255`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenMode {
+    Reject,
+    Flag,
+}
+
+/// Primary JevF classifier endpoint settings with redacted `Debug` and fingerprint equality.
+#[derive(Clone)]
+pub struct JevfEndpointConfig {
+    api_key: Arc<str>,
+    key_fingerprint: String,
+    pub endpoint: String,
+    pub model: String,
+    pub threshold: f64,
+    pub deadline_ms: u32,
+    pub max_concurrency: u32,
+}
+
+impl JevfEndpointConfig {
+    fn new(
+        api_key: String,
+        endpoint: String,
+        model: String,
+        threshold: f64,
+        deadline_ms: u32,
+        max_concurrency: u32,
+    ) -> Self {
+        let key_fingerprint = crate::auth::digest(&api_key);
+        Self {
+            api_key: Arc::from(api_key),
+            key_fingerprint,
+            endpoint,
+            model,
+            threshold,
+            deadline_ms,
+            max_concurrency,
+        }
+    }
+
+    pub(crate) fn api_key(&self) -> &str {
+        &self.api_key
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        api_key: &str,
+        endpoint: &str,
+        model: &str,
+        threshold: f64,
+        deadline_ms: u32,
+    ) -> Self {
+        Self::new(
+            api_key.to_owned(),
+            endpoint.to_owned(),
+            model.to_owned(),
+            threshold,
+            deadline_ms,
+            8,
+        )
+    }
+}
+
+impl fmt::Debug for JevfEndpointConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JevfEndpointConfig")
+            .field("api_key", &"[redacted]")
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("threshold", &self.threshold)
+            .field("deadline_ms", &self.deadline_ms)
+            .field("max_concurrency", &self.max_concurrency)
+            .finish()
+    }
+}
+
+impl PartialEq for JevfEndpointConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_fingerprint == other.key_fingerprint
+            && self.endpoint == other.endpoint
+            && self.model == other.model
+            && self.threshold.to_bits() == other.threshold.to_bits()
+            && self.deadline_ms == other.deadline_ms
+            && self.max_concurrency == other.max_concurrency
+    }
+}
+
+/// Optional failover JevF classifier endpoint (`JEVF_SECONDARY_*`) with redacted `Debug`.
+#[derive(Clone)]
+pub struct JevfSecondaryConfig {
+    api_key: Arc<str>,
+    key_fingerprint: String,
+    pub endpoint: String,
+    pub model: String,
+}
+
+impl JevfSecondaryConfig {
+    fn new(api_key: String, endpoint: String, model: String) -> Self {
+        let key_fingerprint = crate::auth::digest(&api_key);
+        Self {
+            api_key: Arc::from(api_key),
+            key_fingerprint,
+            endpoint,
+            model,
+        }
+    }
+
+    pub(crate) fn api_key(&self) -> &str {
+        &self.api_key
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(api_key: &str, endpoint: &str, model: &str) -> Self {
+        Self::new(api_key.to_owned(), endpoint.to_owned(), model.to_owned())
+    }
+}
+
+impl fmt::Debug for JevfSecondaryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JevfSecondaryConfig")
+            .field("api_key", &"[redacted]")
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
+impl PartialEq for JevfSecondaryConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_fingerprint == other.key_fingerprint
+            && self.endpoint == other.endpoint
+            && self.model == other.model
+    }
+}
+
+/// `api/src/config.ts Config['screen']`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScreenConfig {
+    pub mode: ScreenMode,
+    pub jevf: JevfEndpointConfig,
+    pub secondary: Option<JevfSecondaryConfig>,
+}
+
+/// `api/src/config.ts Config['screenLimits']`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenLimits {
+    pub message_bytes: usize,
+    pub campaign_bytes: usize,
+}
+
+impl Default for ScreenLimits {
+    fn default() -> Self {
+        Self {
+            message_bytes: 65_536,
+            campaign_bytes: 131_072,
+        }
+    }
+}
+
+/// Validated hosted live-sending settings, populated only when `NIGHTMAIL_RS_HOSTED_SENDS` is `shadow` or `on`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostedSendConfig {
+    pub screen: ScreenConfig,
+    pub screen_limits: ScreenLimits,
+    /// `MULTI_TENANT=true && NIGHTMAIL_HOSTED_SCREEN=true` (required true to activate R8a).
+    pub hosted_screen: bool,
+    /// `MULTI_TENANT=true && NIGHTMAIL_REGIONAL_SENDING=true && NIGHTMAIL_TRUSTED_POOL=true`.
+    pub trusted_pool: bool,
+    /// `MULTI_TENANT=true && (NIGHTMAIL_REQUIRE_DMARC_FOR_BULK ?? ENABLE_LIVE_SES) == 'true'`.
+    pub require_dmarc_for_bulk: bool,
+    /// Validated `NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE` (`ws_<32 lower hex>`), if configured.
+    pub platform_domain_workspace: Option<String>,
+    /// True when `OPERATOR_SLACK_WEBHOOK_URL` is a valid Slack webhook URL (secret not retained).
+    pub operator_slack_configured: bool,
+    /// `NIGHTMAIL_RS_SHADOW_JEVF=on`: optionally sample JevF calls in `shadow` mode without mutating live breaker/cache.
+    pub shadow_jevf: bool,
+}
 /// Static AWS credentials with redacted `Debug` and SHA-256 fingerprint equality.
 #[derive(Clone)]
 pub struct AwsCredentials {
@@ -418,8 +625,9 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
     }
     let mut connection = Connection::load_unbounded(&env)?;
     let sends = sends(&env, connection.is_some())?;
+    let hosted_sends = parse_hosted_send_mode(&env)?;
     if let Some(connection) = connection.as_mut() {
-        let timeout = if sends {
+        let timeout = if sends || hosted_sends.is_enabled() {
             crate::db::SEND_STATEMENT_TIMEOUT
         } else {
             crate::db::READ_STATEMENT_TIMEOUT
@@ -531,6 +739,17 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         },
     };
     let r6 = load_r6_config(&env, multi_tenant, public_url.as_deref());
+    let hosted_send = load_hosted_send_config(
+        &env,
+        hosted_sends,
+        sends,
+        connection.is_some(),
+        multi_tenant,
+        live_enabled,
+        public_url.as_deref(),
+        aws_credentials.is_some(),
+        regional_sending,
+    )?;
     Ok(connection.map(|connection| Owned {
         connection,
         rate_limit,
@@ -579,6 +798,8 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         byo_v2: r6.byo_v2,
         r6_config_ambiguous: r6.ambiguous,
         r6_mx_config_ambiguous: r6.mx_ambiguous,
+        hosted_sends,
+        hosted_send,
     }))
 }
 
@@ -1555,6 +1776,296 @@ fn parse_headroom_percent(raw: &str) -> Option<String> {
     (value.is_finite() && (0.0..=100.0).contains(&value)).then(|| trimmed.to_owned())
 }
 
+const HOSTED_SENDS: &str = "NIGHTMAIL_RS_HOSTED_SENDS";
+const DEFAULT_JEVF_ENDPOINT: &str = "https://jevf-inference.opencode.ai/v1/systemone";
+const DEFAULT_JEVF_MODEL: &str = "jevf";
+
+fn valid_jevf_api_key(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+fn valid_jevf_endpoint(raw: &str) -> bool {
+    if raw.len() > 2048 {
+        return false;
+    }
+    let Ok(parsed) = crate::outbound::ParsedUrl::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme != crate::outbound::Scheme::Https {
+        return false;
+    }
+    let host = parsed.host.trim_end_matches('.');
+    !host.is_empty()
+        && host != "opencode.ai"
+        && host != "typesafe.ai"
+        && !host.ends_with(".typesafe.ai")
+}
+
+fn parse_jevf_model(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let chars = trimmed.chars().count();
+    (1..=100).contains(&chars).then(|| trimmed.to_owned())
+}
+
+fn valid_workspace_id(value: &str) -> bool {
+    value.strip_prefix("ws_").is_some_and(|hex| {
+        hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn parse_hosted_send_mode(
+    env: &impl Fn(&str) -> Option<OsString>,
+) -> Result<HostedSendMode, Invalid> {
+    match env(HOSTED_SENDS) {
+        None => Ok(HostedSendMode::Off),
+        Some(raw) => match raw.to_str() {
+            Some("off") => Ok(HostedSendMode::Off),
+            Some("shadow") => Ok(HostedSendMode::Shadow),
+            Some("on") => Ok(HostedSendMode::On),
+            _ => Err(Invalid(HOSTED_SENDS)),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_hosted_send_config(
+    env: &impl Fn(&str) -> Option<OsString>,
+    mode: HostedSendMode,
+    sends: bool,
+    database: bool,
+    multi_tenant: bool,
+    live_enabled: Option<bool>,
+    public_url: Option<&str>,
+    aws_credentials: bool,
+    regional_sending: Option<bool>,
+) -> Result<Option<HostedSendConfig>, Invalid> {
+    if !mode.is_enabled() {
+        return Ok(None);
+    }
+    if sends {
+        return Err(Invalid(HOSTED_SENDS));
+    }
+    if !database {
+        return Err(Invalid("DATABASE_URL"));
+    }
+    if !multi_tenant {
+        return Err(Invalid("MULTI_TENANT"));
+    }
+    if live_enabled != Some(true) {
+        return Err(Invalid("ENABLE_LIVE_SES"));
+    }
+    if !public_url.is_some_and(|url| url.starts_with("https://")) {
+        return Err(Invalid("PUBLIC_URL"));
+    }
+    if let Some(origin_mode) = env("NIGHTMAIL_ORIGIN_MODE")
+        && matches!(origin_mode.to_str(), Some("reads" | "shadow") | None)
+    {
+        return Err(Invalid(HOSTED_SENDS));
+    }
+    if !aws_credentials {
+        if env("AWS_RUNTIME_CREDENTIALS").is_some_and(|v| !v.is_empty()) {
+            return Err(Invalid("AWS_RUNTIME_CREDENTIALS"));
+        }
+        return Err(Invalid("AWS_ACCESS_KEY_ID"));
+    }
+    let hosted_screen = match env("NIGHTMAIL_HOSTED_SCREEN") {
+        None => true,
+        Some(raw) => match raw.to_str() {
+            Some("true") => true,
+            _ => return Err(Invalid("NIGHTMAIL_HOSTED_SCREEN")),
+        },
+    };
+    let Some(regional) = regional_sending else {
+        return Err(Invalid("NIGHTMAIL_REGIONAL_SENDING"));
+    };
+    let trusted_pool_raw = first_raw_env(
+        env,
+        &[
+            "NIGHTMAIL_TRUSTED_POOL",
+            "BANE_TRUSTED_POOL",
+            "MX_TRUSTED_POOL",
+        ],
+    )
+    .map_err(|()| Invalid("NIGHTMAIL_TRUSTED_POOL"))?;
+    let trusted_pool = regional
+        && match trusted_pool_raw.as_deref() {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => return Err(Invalid("NIGHTMAIL_TRUSTED_POOL")),
+        };
+    let dmarc_raw = first_raw_env(
+        env,
+        &[
+            "NIGHTMAIL_REQUIRE_DMARC_FOR_BULK",
+            "BANE_REQUIRE_DMARC_FOR_BULK",
+            "MX_REQUIRE_DMARC_FOR_BULK",
+        ],
+    )
+    .map_err(|()| Invalid("NIGHTMAIL_REQUIRE_DMARC_FOR_BULK"))?;
+    let require_dmarc_for_bulk = match dmarc_raw.as_deref() {
+        None | Some("true") => true,
+        Some("false") => false,
+        Some(_) => return Err(Invalid("NIGHTMAIL_REQUIRE_DMARC_FOR_BULK")),
+    };
+    let platform_ws_raw = first_raw_env(
+        env,
+        &[
+            "NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE",
+            "BANE_PLATFORM_DOMAIN_WORKSPACE",
+            "MX_PLATFORM_DOMAIN_WORKSPACE",
+        ],
+    )
+    .map_err(|()| Invalid("NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE"))?;
+    let platform_domain_workspace = match platform_ws_raw.as_deref() {
+        None | Some("") => None,
+        Some(ws) if valid_workspace_id(ws) => Some(ws.to_owned()),
+        Some(_) => return Err(Invalid("NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE")),
+    };
+    let api_key = opt_nonempty_env(env, "JEVF_API_KEY")
+        .map_err(|()| Invalid("JEVF_API_KEY"))?
+        .filter(|value| valid_jevf_api_key(value))
+        .ok_or(Invalid("JEVF_API_KEY"))?;
+    let endpoint = opt_nonempty_env(env, "JEVF_ENDPOINT")
+        .map_err(|()| Invalid("JEVF_ENDPOINT"))?
+        .unwrap_or_else(|| DEFAULT_JEVF_ENDPOINT.to_owned());
+    if !valid_jevf_endpoint(&endpoint) {
+        return Err(Invalid("JEVF_ENDPOINT"));
+    }
+    let model = match opt_nonempty_env(env, "JEVF_MODEL").map_err(|()| Invalid("JEVF_MODEL"))? {
+        None => DEFAULT_JEVF_MODEL.to_owned(),
+        Some(raw) => parse_jevf_model(&raw).ok_or(Invalid("JEVF_MODEL"))?,
+    };
+    let threshold = match opt_nonempty_env(env, "JEVF_SCREEN_THRESHOLD")
+        .map_err(|()| Invalid("JEVF_SCREEN_THRESHOLD"))?
+    {
+        None => 0.50,
+        Some(raw) => raw
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            .ok_or(Invalid("JEVF_SCREEN_THRESHOLD"))?,
+    };
+    let screen_mode =
+        match opt_nonempty_env(env, "JEV_SCREEN_MODE").map_err(|()| Invalid("JEV_SCREEN_MODE"))? {
+            None => ScreenMode::Reject,
+            Some(raw) if raw == "reject" => ScreenMode::Reject,
+            Some(raw) if raw == "flag" => ScreenMode::Flag,
+            Some(_) => return Err(Invalid("JEV_SCREEN_MODE")),
+        };
+    let deadline_ms = match opt_nonempty_env(env, "JEVF_DEADLINE_MS")
+        .map_err(|()| Invalid("JEVF_DEADLINE_MS"))?
+    {
+        None => 5_000,
+        Some(raw) => raw
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|v| (100..=30_000).contains(v))
+            .ok_or(Invalid("JEVF_DEADLINE_MS"))?,
+    };
+    let max_concurrency = match opt_nonempty_env(env, "JEVF_MAX_CONCURRENCY")
+        .map_err(|()| Invalid("JEVF_MAX_CONCURRENCY"))?
+    {
+        None => 8,
+        Some(raw) => raw
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|v| (1..=64).contains(v))
+            .ok_or(Invalid("JEVF_MAX_CONCURRENCY"))?,
+    };
+    let message_bytes = match opt_nonempty_env(env, "JEV_MESSAGE_LIMIT_BYTES")
+        .map_err(|()| Invalid("JEV_MESSAGE_LIMIT_BYTES"))?
+    {
+        None => 65_536,
+        Some(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|v| (4_096..=262_144).contains(v))
+            .ok_or(Invalid("JEV_MESSAGE_LIMIT_BYTES"))?,
+    };
+    let campaign_bytes = match opt_nonempty_env(env, "JEV_CAMPAIGN_LIMIT_BYTES")
+        .map_err(|()| Invalid("JEV_CAMPAIGN_LIMIT_BYTES"))?
+    {
+        None => 131_072,
+        Some(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|v| (4_096..=262_144).contains(v))
+            .ok_or(Invalid("JEV_CAMPAIGN_LIMIT_BYTES"))?,
+    };
+    let sec_endpoint = opt_nonempty_env(env, "JEVF_SECONDARY_ENDPOINT")
+        .map_err(|()| Invalid("JEVF_SECONDARY_ENDPOINT"))?;
+    let sec_key = opt_nonempty_env(env, "JEVF_SECONDARY_API_KEY")
+        .map_err(|()| Invalid("JEVF_SECONDARY_API_KEY"))?;
+    let sec_model = match opt_nonempty_env(env, "JEVF_SECONDARY_MODEL")
+        .map_err(|()| Invalid("JEVF_SECONDARY_MODEL"))?
+    {
+        None => None,
+        Some(raw) => Some(parse_jevf_model(&raw).ok_or(Invalid("JEVF_SECONDARY_MODEL"))?),
+    };
+    let secondary = match (sec_endpoint, sec_key) {
+        (None, None) => None,
+        (Some(_), None) => return Err(Invalid("JEVF_SECONDARY_API_KEY")),
+        (None, Some(_)) => return Err(Invalid("JEVF_SECONDARY_ENDPOINT")),
+        (Some(ep), Some(key)) => {
+            if !valid_jevf_endpoint(&ep) {
+                return Err(Invalid("JEVF_SECONDARY_ENDPOINT"));
+            }
+            if !valid_jevf_api_key(&key) {
+                return Err(Invalid("JEVF_SECONDARY_API_KEY"));
+            }
+            Some(JevfSecondaryConfig::new(
+                key,
+                ep,
+                sec_model.unwrap_or_else(|| model.clone()),
+            ))
+        }
+    };
+    let operator_slack_configured = opt_nonempty_env(env, "OPERATOR_SLACK_WEBHOOK_URL")
+        .ok()
+        .flatten()
+        .is_some_and(|raw| {
+            raw.len() <= 2048
+                && raw.starts_with("https://hooks.slack.com/")
+                && crate::outbound::ParsedUrl::parse(&raw).is_ok()
+        });
+    let shadow_jevf = match opt_nonempty_env(env, "NIGHTMAIL_RS_SHADOW_JEVF")
+        .map_err(|()| Invalid("NIGHTMAIL_RS_SHADOW_JEVF"))?
+    {
+        None => false,
+        Some(raw) if raw == "off" => false,
+        Some(raw) if raw == "on" => true,
+        Some(_) => return Err(Invalid("NIGHTMAIL_RS_SHADOW_JEVF")),
+    };
+    Ok(Some(HostedSendConfig {
+        screen: ScreenConfig {
+            mode: screen_mode,
+            jevf: JevfEndpointConfig::new(
+                api_key,
+                endpoint,
+                model,
+                threshold,
+                deadline_ms,
+                max_concurrency,
+            ),
+            secondary,
+        },
+        screen_limits: ScreenLimits {
+            message_bytes,
+            campaign_bytes,
+        },
+        hosted_screen,
+        trusted_pool,
+        require_dmarc_for_bulk,
+        platform_domain_workspace,
+        operator_slack_configured,
+        shadow_jevf,
+    }))
+}
 const SENDS: &str = "NIGHTMAIL_RS_SENDS";
 
 /// NIGHTMAIL_RS_SENDS: unset, every send passes through and nothing below is read. "self-hosted-simulated" needs the
@@ -2568,5 +3079,171 @@ mod tests {
             .unwrap();
         assert!(bad_sns.r6_config_ambiguous);
         assert!(!bad_sns.sns_ingress);
+    }
+
+    #[test]
+    fn hosted_sends_gate_and_redaction() {
+        let base = |extra: &[(&str, &str)]| {
+            let mut vars: Vec<(&str, &str)> = vec![
+                UPSTREAM,
+                LOCAL,
+                ("MULTI_TENANT", "true"),
+                ("ENABLE_LIVE_SES", "true"),
+                ("PUBLIC_URL", "https://nightmail.dev"),
+                ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+                (
+                    "AWS_SECRET_ACCESS_KEY",
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                ),
+                ("JEVF_API_KEY", "jevf-secret-primary-123"),
+            ];
+            vars.retain(|(k, _)| !extra.iter().any(|(ek, _)| ek == k));
+            vars.extend_from_slice(extra);
+            load(&vars)
+        };
+
+        // Default off: loads even without hosted vars.
+        let off = load(&[UPSTREAM, LOCAL]).unwrap().owned.unwrap();
+        assert_eq!(off.hosted_sends, HostedSendMode::Off);
+        assert!(off.hosted_send.is_none());
+        let explicit_off = load(&[UPSTREAM, LOCAL, ("NIGHTMAIL_RS_HOSTED_SENDS", "off")])
+            .unwrap()
+            .owned
+            .unwrap();
+        assert_eq!(explicit_off.hosted_sends, HostedSendMode::Off);
+        assert!(explicit_off.hosted_send.is_none());
+
+        // Invalid values rejected.
+        for bad in ["", "true", "1", "self-hosted-simulated", "ON"] {
+            assert_eq!(
+                base(&[("NIGHTMAIL_RS_HOSTED_SENDS", bad)]),
+                Err(Invalid("NIGHTMAIL_RS_HOSTED_SENDS")),
+                "{bad}"
+            );
+        }
+
+        // Valid on & shadow modes apply SEND_STATEMENT_TIMEOUT and redact secrets.
+        for (raw, expected) in [
+            ("shadow", HostedSendMode::Shadow),
+            ("on", HostedSendMode::On),
+        ] {
+            let loaded = base(&[
+                ("NIGHTMAIL_RS_HOSTED_SENDS", raw),
+                ("JEVF_SECONDARY_ENDPOINT", "https://backup.example/v1/one"),
+                ("JEVF_SECONDARY_API_KEY", "jevf-secret-secondary-456"),
+                ("NIGHTMAIL_REGIONAL_SENDING", "true"),
+                ("NIGHTMAIL_TRUSTED_POOL", "true"),
+                (
+                    "NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE",
+                    "ws_0123456789abcdef0123456789abcdef",
+                ),
+                (
+                    "OPERATOR_SLACK_WEBHOOK_URL",
+                    "https://hooks.slack.com/services/T0/B0/SECRET",
+                ),
+                ("NIGHTMAIL_ORIGIN_MODE", "owned"),
+            ])
+            .unwrap()
+            .owned
+            .unwrap();
+            assert_eq!(loaded.hosted_sends, expected);
+            let hs = loaded.hosted_send.as_ref().unwrap();
+            assert!(hs.hosted_screen);
+            assert!(hs.trusted_pool);
+            assert!(hs.require_dmarc_for_bulk);
+            assert!(hs.operator_slack_configured);
+            assert_eq!(hs.screen.mode, ScreenMode::Reject);
+            assert_eq!(hs.screen.jevf.model, "jevf");
+            assert_eq!(hs.screen.jevf.deadline_ms, 5_000);
+            assert_eq!(hs.screen.secondary.as_ref().unwrap().model, "jevf");
+            assert!(
+                loaded
+                    .connection
+                    .postgres
+                    .get_options()
+                    .unwrap_or_default()
+                    .contains("statement_timeout=14000")
+            );
+            let dbg = format!("{hs:?}");
+            assert!(!dbg.contains("jevf-secret-primary-123"));
+            assert!(!dbg.contains("jevf-secret-secondary-456"));
+            assert!(!dbg.contains("hooks.slack.com"));
+        }
+
+        // Preconditions rejected for both shadow and on.
+        for mode in ["shadow", "on"] {
+            let m = ("NIGHTMAIL_RS_HOSTED_SENDS", mode);
+            assert_eq!(load(&[UPSTREAM, m]), Err(Invalid("DATABASE_URL")));
+            assert_eq!(
+                load(&[UPSTREAM, LOCAL, m, ("ENABLE_LIVE_SES", "true")]),
+                Err(Invalid("MULTI_TENANT"))
+            );
+            assert_eq!(
+                load(&[UPSTREAM, LOCAL, m, ("MULTI_TENANT", "true")]),
+                Err(Invalid("ENABLE_LIVE_SES"))
+            );
+            assert_eq!(
+                load(&[
+                    UPSTREAM,
+                    LOCAL,
+                    m,
+                    ("MULTI_TENANT", "true"),
+                    ("ENABLE_LIVE_SES", "true"),
+                    ("PUBLIC_URL", "http://localhost:8787"),
+                ]),
+                Err(Invalid("PUBLIC_URL"))
+            );
+            assert_eq!(
+                load(&[
+                    UPSTREAM,
+                    LOCAL,
+                    m,
+                    ("MULTI_TENANT", "true"),
+                    ("ENABLE_LIVE_SES", "true"),
+                    ("PUBLIC_URL", "https://nightmail.dev"),
+                ]),
+                Err(Invalid("AWS_ACCESS_KEY_ID"))
+            );
+            assert_eq!(
+                base(&[m, ("AWS_RUNTIME_CREDENTIALS", "1")]),
+                Err(Invalid("AWS_RUNTIME_CREDENTIALS"))
+            );
+            assert_eq!(
+                base(&[m, ("NIGHTMAIL_HOSTED_SCREEN", "false")]),
+                Err(Invalid("NIGHTMAIL_HOSTED_SCREEN"))
+            );
+            assert_eq!(
+                base(&[m, ("JEVF_API_KEY", "")]),
+                Err(Invalid("JEVF_API_KEY"))
+            );
+            assert_eq!(
+                base(&[m, ("JEVF_ENDPOINT", "http://example.com/v1")]),
+                Err(Invalid("JEVF_ENDPOINT"))
+            );
+            assert_eq!(
+                base(&[m, ("JEVF_ENDPOINT", "https://opencode.ai/v1")]),
+                Err(Invalid("JEVF_ENDPOINT"))
+            );
+            assert_eq!(
+                base(&[m, ("JEVF_ENDPOINT", "https://api.typesafe.ai/v1")]),
+                Err(Invalid("JEVF_ENDPOINT"))
+            );
+            assert_eq!(
+                base(&[m, ("JEVF_SECONDARY_ENDPOINT", "https://backup.example/v1")]),
+                Err(Invalid("JEVF_SECONDARY_API_KEY"))
+            );
+            assert_eq!(
+                base(&[m, ("JEVF_SECONDARY_API_KEY", "sec-key")]),
+                Err(Invalid("JEVF_SECONDARY_ENDPOINT"))
+            );
+            assert_eq!(
+                base(&[m, ("NIGHTMAIL_ORIGIN_MODE", "reads")]),
+                Err(Invalid("NIGHTMAIL_RS_HOSTED_SENDS"))
+            );
+            assert_eq!(
+                base(&[m, ("NIGHTMAIL_ORIGIN_MODE", "shadow")]),
+                Err(Invalid("NIGHTMAIL_RS_HOSTED_SENDS"))
+            );
+        }
     }
 }

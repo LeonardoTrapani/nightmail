@@ -18,6 +18,7 @@ mod reads;
 mod respond;
 mod routes;
 mod send;
+mod sends;
 mod server;
 mod writes;
 
@@ -114,13 +115,19 @@ fn parity_ledger() -> Result<(), Stopped> {
 }
 
 /// Validate the authority the connector will use, including the configured port before bind.
-fn origin_upstream(config: &config::Config) -> Result<SocketAddr, config::Invalid> {
+fn origin_upstream(
+    config: &config::Config,
+    origin: &origin::Origin,
+) -> Result<SocketAddr, config::Invalid> {
     let settings = config
         .owned
         .as_ref()
         .ok_or(config::Invalid("DATABASE_URL"))?;
     if settings.sends {
         return Err(config::Invalid("NIGHTMAIL_RS_SENDS"));
+    }
+    if settings.hosted_sends.is_enabled() && (origin.reads_only() || origin.is_shadow()) {
+        return Err(config::Invalid("NIGHTMAIL_RS_HOSTED_SENDS"));
     }
     // No DNS or IPv6 zone identifiers: the HTTP connector must see the same loopback literal.
     let authority = config.upstream.as_str();
@@ -139,7 +146,7 @@ async fn run(config: config::Config, limits: server::Limits) -> Result<(), Stopp
     let origin = origin::Origin::load()?;
     let upstream = origin
         .as_ref()
-        .map(|_| origin_upstream(&config))
+        .map(|origin| origin_upstream(&config, origin))
         .transpose()?;
     // In the hosted slot let a send already at Node finish its response before replacing
     // the front. Bound the total below the slot's three-minute stop grace.

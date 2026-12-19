@@ -81,6 +81,10 @@ impl Proxy {
         self.origin.as_ref().is_some_and(Origin::reads_only)
     }
 
+    pub fn is_shadow(&self) -> bool {
+        self.origin.as_ref().is_some_and(Origin::is_shadow)
+    }
+
     pub fn has_upstream(&self) -> bool {
         self.origin.as_ref().is_none_or(Origin::has_upstream)
     }

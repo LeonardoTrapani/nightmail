@@ -71,6 +71,21 @@ impl Statement {
             admits_send: false,
         }
     }
+
+    /// A send-admission write statement (bounded by `STATEMENT_DEADLINE`; timeout or lost
+    /// connection yields `SEND_RESULT_UNKNOWN`, never retried).
+    pub const fn send_write(
+        name: &'static str,
+        params: &'static [Type],
+        sql: &'static str,
+    ) -> Self {
+        Self {
+            name,
+            sql,
+            params,
+            admits_send: true,
+        }
+    }
 }
 
 /// The one email of an ID that a key may see: api/src/sending/schemas.ts mailWhere over api/src/campaigns/views.ts emailColumns.
@@ -245,6 +260,19 @@ fn fixture_sql(file: &'static str) -> &'static str {
     file.split_once('\n').map_or("", |(_, sql)| sql)
 }
 
+/// Strips all leading `--` comment lines and blank lines from a generated hosted fixture SQL file.
+pub(crate) fn hosted_fixture_sql(mut file: &'static str) -> &'static str {
+    while let Some((line, rest)) = file.split_once('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with("--") {
+            file = rest;
+        } else {
+            break;
+        }
+    }
+    file
+}
+
 /// S1's head: the lock deadline, the key and its charge (credentialCtes and apiKeyRow of api/src/auth/keys.ts, as getEmail
 /// has them, so the row says why a key did not work), then principal as TypeScript's one-statement path names it.
 ///
@@ -416,6 +444,7 @@ pub fn statements() -> Vec<&'static Statement> {
     ];
     all.extend(crate::reads::statements());
     all.extend(crate::writes::statements());
+    all.extend(crate::sends::statements());
     all
 }
 
@@ -684,6 +713,78 @@ impl WriteTx<'_> {
                 }
                 Err(DbError::from_pg(&error))
             }
+        }
+    }
+
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    pub(crate) async fn savepoint(&mut self, name: &'static str) -> Result<(), DbError> {
+        self.exec_savepoint("SAVEPOINT", name).await
+    }
+
+    pub(crate) async fn release_savepoint(&mut self, name: &'static str) -> Result<(), DbError> {
+        self.exec_savepoint("RELEASE SAVEPOINT", name).await
+    }
+
+    pub(crate) async fn rollback_savepoint(&mut self, name: &'static str) -> Result<(), DbError> {
+        self.exec_savepoint("ROLLBACK TO SAVEPOINT", name).await
+    }
+
+    async fn exec_savepoint(
+        &mut self,
+        verb: &'static str,
+        name: &'static str,
+    ) -> Result<(), DbError> {
+        if self.poisoned
+            || name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(DbError::from_failure(Failure::internal()));
+        }
+        let sql = format!("{verb} {name}");
+        let Ok(res) = timeout_at(self.deadline, self.tx.batch_execute(&sql)).await else {
+            self.poisoned = true;
+            tracing::warn!(code = "DATABASE_STATEMENT_DEADLINE", statement = name);
+            return Err(DbError::from_failure(unavailable()));
+        };
+        match res {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let reusable = error.code().is_some_and(|code| {
+                    code != &SqlState::INVALID_SQL_STATEMENT_NAME && !code.code().starts_with("08")
+                });
+                if !reusable {
+                    self.poisoned = true;
+                }
+                Err(DbError::from_pg(&error))
+            }
+        }
+    }
+
+    /// Commits a transaction that executed send admission. Any timeout or ambiguous connection
+    /// failure (`None`, `08003`, `08006`, `08007`, `40003`) returns `SEND_RESULT_UNKNOWN`.
+    pub(crate) async fn commit_send(self) -> Result<(), Failure> {
+        if self.poisoned {
+            return Err(Failure::internal());
+        }
+        match timeout_at(self.deadline, self.tx.commit()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                let code = error.code().map(SqlState::code);
+                if matches!(code, None | Some("08003" | "08006" | "08007" | "40003")) {
+                    Err(Failure {
+                        database_code: code.map(str::to_owned),
+                        ..Failure::send_result_unknown()
+                    })
+                } else {
+                    Err(failure(&error))
+                }
+            }
+            Err(_) => Err(Failure::send_result_unknown()),
         }
     }
 

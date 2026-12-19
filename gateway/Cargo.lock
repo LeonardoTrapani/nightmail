@@ -2161,8 +2161,10 @@ name = "nightmail-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "bytes",
  "deadpool-postgres",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
  "rcgen",
  "ring",
@@ -2175,6 +2177,8 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
+ "unicode-properties",
  "uuid",
  "webpki-roots",
 ]

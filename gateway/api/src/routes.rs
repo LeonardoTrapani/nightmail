@@ -56,13 +56,13 @@ const SEND_EMAIL: Route = Route {
     operation_id: "sendEmail",
     method: "POST",
     path: "/v1/emails/send",
-    shape: "only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated mail): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a text-only transactional single send (no html, attachments, template, marketing, schedule, reply IDs, topicId, screen: true, In-Reply-To or \"Name <address>\" sender; at most 15 headers counting 2 for unsubscribe; strict JSON), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    shape: "only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated mail) or NIGHTMAIL_RS_HOSTED_SENDS=shadow or on (default off; live hosted screened plain-text mode, where shadow compares authenticated edge copies read-only and returns 204): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a text-only transactional single send (no html, attachments, template, marketing, schedule, reply IDs, topicId, screen: true, In-Reply-To or \"Name <address>\" sender; at most 15 headers counting 2 for unsubscribe; strict JSON; in hosted mode HTML, BYO connections, built-in domains, and sender-bound or approval-backed keys pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
 };
 const SEND_EMAIL_BATCH: Route = Route {
     operation_id: "sendEmailBatch",
     method: "POST",
     path: "/v1/emails/batch",
-    shape: "only with NIGHTMAIL_RS_SENDS=self-hosted-simulated: the head sendEmail owns, and a body of exactly {\"emails\": [1 to 100 items]} whose every item is the single send sendEmail owns; admitted all or nothing by one statement (a body over 65,536 bytes passes through)",
+    shape: "only with NIGHTMAIL_RS_SENDS=self-hosted-simulated or NIGHTMAIL_RS_HOSTED_SENDS=shadow or on (default off; live hosted screened plain-text mode): the head sendEmail owns, and a body of exactly {\"emails\": [1 to 100 items]} whose every item is the single send sendEmail owns; admitted all or nothing by one statement (a body over 65,536 bytes, and in hosted mode HTML, BYO connections, built-in domains, and sender-bound or approval-backed keys, pass through uncharged)",
 };
 pub const OWNED: [Route; 3] = [GET_EMAIL, SEND_EMAIL, SEND_EMAIL_BATCH];
 
@@ -200,8 +200,7 @@ impl Owned {
     /// start-up.
     pub fn start(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<Option<&'static str>>> {
         let owned = self.clone();
-        self.settings
-            .sends
+        (self.settings.sends || self.settings.hosted_sends.is_enabled())
             .then(|| tokio::spawn(async move { admit::check_jit(&owned.db).await }))
     }
 }
@@ -266,10 +265,23 @@ async fn guarded(
         admitted,
         peer_hash,
     };
+    if crate::origin::shadow_send(&request).is_some() && !owned.settings.hosted_sends.is_shadow() {
+        return shadow_noop(&RequestId::new());
+    }
     if owned.settings.sends
         && let Some(head) = send_head(&request)
     {
         return send_email(proxy, owned, peer, started, guard, head, request).await;
+    }
+    if !proxy.reads_only()
+        && !proxy.is_shadow()
+        && owned.settings.hosted_sends.is_enabled()
+        && let Some(head) = send_head(&request)
+    {
+        return send_hosted(proxy, owned, peer, started, guard, head, request).await;
+    }
+    if crate::origin::shadow_send(&request).is_some() {
+        return shadow_noop(&RequestId::new());
     }
     // Pure-Postgres R5a/R5b writes run strictly in reverse-proxy mode (never NIGHTMAIL_ORIGIN_MODE=reads).
     if !proxy.reads_only()
@@ -527,6 +539,131 @@ async fn send_email(
     }
 }
 
+fn shadow_noop(request_id: &RequestId) -> Response {
+    let mut response = respond(StatusCode::NO_CONTENT, request_id, String::new());
+    response.headers_mut().remove(CONTENT_TYPE);
+    response
+}
+
+/// POST /v1/emails/send or /v1/emails/batch under `NIGHTMAIL_RS_HOSTED_SENDS=shadow|on`.
+/// Strictly separate from `NIGHTMAIL_RS_SENDS=self-hosted-simulated` (`send_email`).
+/// Any unowned request shape (including `html` needing unported R7 `readHtml`/`screened-html`)
+/// returns `Unowned` uncharged before any admission or mutation. Shadow-tagged requests
+/// (`x-nightmail-shadow-send: 1` from an authenticated edge hop) always end in 204 and are never
+/// forwarded to an upstream Node server.
+#[allow(clippy::too_many_arguments)]
+async fn send_hosted(
+    proxy: &Proxy,
+    owned: &Arc<Owned>,
+    peer: SocketAddr,
+    started: Instant,
+    guard: Guard,
+    head: SendHead,
+    request: Request,
+) -> Response {
+    use crate::sends::hosted_direct::{self, HostedSent, SendKind};
+
+    let shadow = crate::origin::shadow_send(&request);
+    let is_shadow = shadow.is_some();
+    let mode = owned.settings.hosted_sends;
+    if mode.is_shadow() && !is_shadow {
+        return pass_through(proxy, owned, peer, &guard, request).await;
+    }
+    if mode.is_on() && is_shadow {
+        return shadow_noop(&RequestId::new());
+    }
+    let has_origin = proxy.has_origin();
+    let run_pg_notify = !has_origin || proxy.has_upstream();
+    let (parts, body) = request.into_parts();
+    let bytes = match read_whole(body, head.length, owned.body_deadline).await {
+        Ok(bytes) => bytes,
+        Err(rest) => {
+            if is_shadow {
+                return shadow_noop(&RequestId::new());
+            }
+            return pass_through(proxy, owned, peer, &guard, Request::from_parts(parts, rest))
+                .await;
+        }
+    };
+    let kind = match head.sending {
+        Sending::One => SendKind::Single,
+        Sending::Many => SendKind::Batch,
+    };
+    let answers = head.sending.answers();
+    let Some(prepared) = hosted_direct::prepare(kind, &bytes, head.idempotency_key.as_deref())
+    else {
+        if is_shadow {
+            return shadow_noop(&RequestId::new());
+        }
+        return pass_through(proxy, owned, peer, &guard, buffered(parts, bytes)).await;
+    };
+    let verdict = if is_shadow {
+        None
+    } else {
+        match guard.verdict(owned, Some(Lane::Auth)) {
+            Ok(verdict) => Some(verdict),
+            Err(refused) => return *refused,
+        }
+    };
+    let request_id = RequestId::new();
+    let answer = {
+        let (owned, peer_hash, key_hash) = (owned.clone(), guard.peer_hash.clone(), head.key_hash);
+        async move {
+            match hosted_direct::execute(
+                &owned.db,
+                &owned.settings,
+                &owned.shared,
+                &key_hash,
+                prepared,
+                request_id,
+                shadow,
+            )
+            .await
+            {
+                HostedSent::Unowned => None,
+                HostedSent::ShadowDone => Some(shadow_noop(&request_id)),
+                HostedSent::Answered {
+                    outcome,
+                    wake_keys,
+                    wake_header,
+                } => {
+                    let unauthorized = matches!(
+                        &outcome.result,
+                        Err(failure) if failure.status == StatusCode::UNAUTHORIZED
+                    );
+                    if unauthorized && verdict == Some(Verdict::Counted) {
+                        owned
+                            .failures
+                            .failed((owned.clock)(), Lane::Auth, &peer_hash);
+                    }
+                    let mut response =
+                        finish(answers, &request_id, started, Some(*outcome), &owned.health);
+                    if response.status() == StatusCode::ACCEPTED {
+                        if has_origin
+                            && let Some(raw_wake) = wake_header
+                            && let Ok(val) = HeaderValue::from_str(&raw_wake)
+                        {
+                            response
+                                .headers_mut()
+                                .insert(crate::sends::DISPATCH_WAKE_HEADER, val);
+                        }
+                        if run_pg_notify && !wake_keys.is_empty() {
+                            tokio::spawn(wake_dispatcher(owned.clone(), wake_keys, request_id));
+                        }
+                    }
+                    Some(response)
+                }
+            }
+        }
+    };
+    match tokio::spawn(answer).await {
+        Ok(Some(response)) => response,
+        Ok(None) if is_shadow => shadow_noop(&request_id),
+        Ok(None) => pass_through(proxy, owned, peer, &guard, buffered(parts, bytes)).await,
+        Err(_) if is_shadow => shadow_noop(&request_id),
+        Err(_) => finish(answers, &request_id, started, None, &owned.health),
+    }
+}
 /// An owned R5a write route: read any bounded JSON body, parse/validate via `writes::prepare`
 /// before admission-failure verdict or DB access, then authenticate and execute in its own task.
 /// Unowned bodies and sender/approval-backed keys pass through unchanged with the buffered bytes.
@@ -1345,7 +1482,7 @@ pub fn ledger(openapi: &Value) -> String {
         })
         .count();
     format!(
-        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1–R6b reads [18 R1 + 21 R2 + 27 R3 + 19 R4 + 8 R5c + 4 R5d + 6 R6a + 4 R6b], of which {} — `getEmail` and {} R1–R4 reads whose columns `api/scripts/grant-origin-reads.ts` grants — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a–R6b writes behind `!proxy.reads_only()` [35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b: 2 sns_aws_r6b + 3 rules_domain_r6b + 1 campaigns_sends_r6b]; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
+        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1–R6b reads [18 R1 + 21 R2 + 27 R3 + 19 R4 + 8 R5c + 4 R5d + 6 R6a + 4 R6b], of which {} — `getEmail` and {} R1–R4 reads whose columns `api/scripts/grant-origin-reads.ts` grants — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a–R6b writes behind `!proxy.reads_only()` [35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b: 2 sns_aws_r6b + 3 rules_domain_r6b + 1 campaigns_sends_r6b]; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated` or `NIGHTMAIL_RS_HOSTED_SENDS=shadow`/`on`, default off). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
         reads::ROUTES.len(),
         reads_slot + 1,
         reads_slot,
@@ -1418,6 +1555,12 @@ self-hosted simulated mode only:
   process answers before it has loaded the large hygiene lists.
 - The statement's lock waits end after 5 seconds with 503 DATABASE_UNAVAILABLE, where TypeScript waits for as long as
   the lock is held.
+
+Behind `NIGHTMAIL_RS_HOSTED_SENDS=shadow` or `on` (default off, Milestone R8a; mutually exclusive with
+`NIGHTMAIL_RS_SENDS`), `sendEmail` and `sendEmailBatch` run the live hosted screened plain-text accept path
+(`sends/`) without calling AWS SESv2 synchronously on accept. HTML, ready BYO connections, built-in domains, and
+sender-bound or approval-backed keys pass through uncharged; `shadow` handles only authenticated edge shadow copies
+read-only (always returning 204, never forwarding upstream).
 
 Remaining public GET operations intentionally proxied to TypeScript after Milestone R6b (2 of 110 public GETs):
 - Headless browser preview rendering (2): `renderCampaignPreviewImage` (`GET /v1/campaigns/{id}/preview-image`), `renderCampaignTemplatePreviewImage` (`GET /v1/templates/{id}/preview-image`).
@@ -1874,6 +2017,8 @@ pub(crate) mod tests {
             byo_v2: Some(false),
             r6_config_ambiguous: false,
             r6_mx_config_ambiguous: false,
+            hosted_sends: config::HostedSendMode::Off,
+            hosted_send: None,
         };
         let config = config::Config {
             listen: "127.0.0.1:0".parse().unwrap(),

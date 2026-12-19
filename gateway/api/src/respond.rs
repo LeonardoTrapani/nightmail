@@ -506,6 +506,27 @@ pub enum Details {
     Json(Value),
     /// RECIPIENT_INELIGIBLE's recipients (front-door.ts recipientIneligibleError), keys in TypeScript's order.
     Recipients(Vec<Recipient>),
+    /// CONTENT_TOO_LARGE_TO_SCREEN's entry (screening/classifier.ts refused), keys in TypeScript's order.
+    ScreenLimit(Vec<ScreenLimit>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum ScreenLimit {
+    #[serde(rename_all = "camelCase")]
+    Bytes {
+        screened_bytes: usize,
+        limit_bytes: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Hosts {
+        link_hosts: usize,
+        link_host_limit: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

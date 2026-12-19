@@ -24,7 +24,8 @@ use std::time::Duration;
 use axum::body::{Body, HttpBody as _};
 use axum::http::header::{ACCEPT, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, RANGE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request};
-use hyper_util::rt::TokioIo;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use ring::hmac;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -360,6 +361,251 @@ fn tls_connector() -> Result<TlsConnector, OutboundError> {
         .ok_or(OutboundError::TlsFailed)
 }
 
+/// HTTP/1.1 keep-alive idle timeout for the pooled `Trust::Configured` client (SESv2 / JevF).
+pub(crate) const POOLED_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Which exchange phase a pooled outbound failure occurred in (for JevF `CONTENT_SCREEN_CALL` logs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HttpPhase {
+    Headers,
+    Body,
+}
+
+#[derive(Debug)]
+pub(crate) struct PooledResponse {
+    pub(crate) response: HttpResponse,
+    pub(crate) headers_elapsed: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PooledError {
+    pub(crate) error: OutboundError,
+    pub(crate) phase: HttpPhase,
+    pub(crate) http_status: Option<u16>,
+    pub(crate) headers_elapsed: Option<Duration>,
+    pub(crate) response_bytes: usize,
+}
+
+type PooledClient =
+    hyper_util::client::legacy::Client<hyper_rustls::HttpsConnector<HttpConnector>, Body>;
+
+static POOLED_CLIENT: LazyLock<Option<PooledClient>> = LazyLock::new(|| {
+    let cfg = TLS_CONFIG.as_ref()?.as_ref().clone();
+    let mut http = HttpConnector::new();
+    http.set_nodelay(true);
+    http.set_connect_timeout(Some(DEFAULT_CONNECT_TIMEOUT));
+    http.enforce_http(false);
+    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(cfg)
+        .https_or_http()
+        .enable_http1()
+        .wrap_connector(http);
+    Some(
+        hyper_util::client::legacy::Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(POOLED_IDLE_TIMEOUT)
+            // Strictly single-attempt (maxAttempts = 1): never silently replay a POST on a pooled socket.
+            .retry_canceled_requests(false)
+            .build(connector),
+    )
+});
+
+/// Sends one HTTP/1.1 keep-alive request to a strictly operator-configured endpoint
+/// (`Trust::Configured` only — never pass user-supplied URLs). Never follows redirects and never
+/// retries canceled requests (`maxAttempts = 1`).
+#[allow(dead_code)]
+pub(crate) async fn send_pooled(
+    method: Method,
+    url: &str,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    timeout: Duration,
+    max_response_bytes: usize,
+) -> Result<HttpResponse, OutboundError> {
+    send_pooled_detailed(
+        method,
+        url,
+        headers,
+        body,
+        timeout,
+        max_response_bytes,
+        true,
+    )
+    .await
+    .map(|ok| ok.response)
+    .map_err(|err| err.error)
+}
+
+/// Like [`send_pooled`], returning header latency and failure phase. When `read_non_2xx_body` is
+/// `false`, non-2xx responses return `Ok` immediately with an empty body without reading or
+/// enforcing `max_response_bytes` (matching `api/src/screening/classifier.ts jevQuestions`).
+pub(crate) async fn send_pooled_detailed(
+    method: Method,
+    url: &str,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    timeout: Duration,
+    max_response_bytes: usize,
+    read_non_2xx_body: bool,
+) -> Result<PooledResponse, PooledError> {
+    let parsed = ParsedUrl::parse(url).map_err(|error| PooledError {
+        error,
+        phase: HttpPhase::Headers,
+        http_status: None,
+        headers_elapsed: None,
+        response_bytes: 0,
+    })?;
+    send_pooled_parsed(
+        &parsed,
+        method,
+        headers,
+        body,
+        timeout,
+        max_response_bytes,
+        read_non_2xx_body,
+    )
+    .await
+}
+
+async fn send_pooled_parsed(
+    parsed: &ParsedUrl,
+    method: Method,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    timeout: Duration,
+    max_response_bytes: usize,
+    read_non_2xx_body: bool,
+) -> Result<PooledResponse, PooledError> {
+    let head_err = |error| PooledError {
+        error,
+        phase: HttpPhase::Headers,
+        http_status: None,
+        headers_elapsed: None,
+        response_bytes: 0,
+    };
+    let client = POOLED_CLIENT
+        .as_ref()
+        .ok_or_else(|| head_err(OutboundError::TlsFailed))?;
+    let uri_str = format!("{}{}", parsed.origin(), parsed.path_and_query());
+    let uri = uri_str
+        .parse::<axum::http::Uri>()
+        .map_err(|_| head_err(OutboundError::InvalidUrl("uri")))?;
+    let mut builder = Request::builder().method(method.clone()).uri(uri);
+    let host_val = HeaderValue::from_str(&parsed.host_header)
+        .map_err(|_| head_err(OutboundError::InvalidUrl("host")))?;
+    builder = builder.header(HOST, host_val);
+    let mut has_content_length = false;
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("connection") {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            has_content_length = true;
+        }
+        let hn = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| head_err(OutboundError::InvalidUrl("header")))?;
+        let hv = HeaderValue::from_str(&value)
+            .map_err(|_| head_err(OutboundError::InvalidUrl("header")))?;
+        builder = builder.header(hn, hv);
+    }
+    if !has_content_length
+        && (!body.is_empty() || matches!(method, Method::POST | Method::PUT | Method::PATCH))
+    {
+        builder = builder.header(CONTENT_LENGTH, HeaderValue::from(body.len()));
+    }
+    let request = builder
+        .body(Body::from(body))
+        .map_err(|_| head_err(OutboundError::HttpFailed))?;
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let response = match timeout_at(deadline, client.request(request)).await {
+        Err(_) => return Err(head_err(OutboundError::Timeout)),
+        Ok(Err(err)) => {
+            let kind = if err.is_connect() {
+                OutboundError::ConnectFailed
+            } else {
+                OutboundError::HttpFailed
+            };
+            return Err(head_err(kind));
+        }
+        Ok(Ok(response)) => response,
+    };
+    let headers_elapsed = started.elapsed();
+    let status = response.status().as_u16();
+    let resp_headers = response.headers().clone();
+    if max_response_bytes == 0 || (!read_non_2xx_body && !(200..300).contains(&status)) {
+        return Ok(PooledResponse {
+            response: HttpResponse {
+                status,
+                headers: resp_headers,
+                body: Vec::new(),
+            },
+            headers_elapsed,
+        });
+    }
+    if let Some(len) = resp_headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        && len > max_response_bytes
+    {
+        return Err(PooledError {
+            error: OutboundError::ResponseTooLarge,
+            phase: HttpPhase::Body,
+            http_status: Some(status),
+            headers_elapsed: Some(headers_elapsed),
+            response_bytes: len,
+        });
+    }
+    let mut incoming = response.into_body();
+    let mut out = Vec::new();
+    while let Some(frame) = match timeout_at(
+        deadline,
+        poll_fn(|cx| Pin::new(&mut incoming).poll_frame(cx)),
+    )
+    .await
+    {
+        Ok(frame) => frame,
+        Err(_) => {
+            return Err(PooledError {
+                error: OutboundError::Timeout,
+                phase: HttpPhase::Body,
+                http_status: Some(status),
+                headers_elapsed: Some(headers_elapsed),
+                response_bytes: out.len(),
+            });
+        }
+    } {
+        let frame = frame.map_err(|_| PooledError {
+            error: OutboundError::HttpFailed,
+            phase: HttpPhase::Body,
+            http_status: Some(status),
+            headers_elapsed: Some(headers_elapsed),
+            response_bytes: out.len(),
+        })?;
+        if let Ok(data) = frame.into_data() {
+            let next_len = out.len().saturating_add(data.len());
+            if next_len > max_response_bytes {
+                return Err(PooledError {
+                    error: OutboundError::ResponseTooLarge,
+                    phase: HttpPhase::Body,
+                    http_status: Some(status),
+                    headers_elapsed: Some(headers_elapsed),
+                    response_bytes: next_len,
+                });
+            }
+            out.extend_from_slice(&data);
+        }
+    }
+    Ok(PooledResponse {
+        response: HttpResponse {
+            status,
+            headers: resp_headers,
+            body: out,
+        },
+        headers_elapsed,
+    })
+}
 /// Validates `url` under `trust`, connects with `connect_timeout`, and completes one HTTP/1.1
 /// request/response exchange within `timeout` without following redirects.
 pub(crate) async fn send(req: HttpRequest<'_>) -> Result<HttpResponse, OutboundError> {
@@ -1003,6 +1249,40 @@ pub(crate) async fn aws_signed_request(
     .await
 }
 
+/// Sends a SigV4-signed HTTP/1.1 keep-alive request over [`POOLED_CLIENT`] (`Trust::Configured`,
+/// strictly `maxAttempts = 1`, no redirects). Used by `sends::sesv2`.
+pub(crate) async fn aws_signed_request_pooled(
+    auth: &AwsAuth<'_>,
+    method: Method,
+    url: &str,
+    extra_headers: &[(String, String)],
+    body: Vec<u8>,
+    timeout: Duration,
+    max_response_bytes: usize,
+) -> Result<HttpResponse, OutboundError> {
+    let parsed = ParsedUrl::parse(url)?;
+    let payload_hash = sha256_hex(&body);
+    let signed = sigv4_sign_headers(
+        auth,
+        method.as_str(),
+        &parsed,
+        extra_headers,
+        &payload_hash,
+        now_unix_secs(),
+    )?;
+    send_pooled_parsed(
+        &parsed,
+        method,
+        signed,
+        body,
+        timeout,
+        max_response_bytes,
+        true,
+    )
+    .await
+    .map(|ok| ok.response)
+    .map_err(|err| err.error)
+}
 // ── S3 / R2 helpers ──────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug)]

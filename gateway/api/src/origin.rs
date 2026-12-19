@@ -23,6 +23,11 @@ const EDGE_HEADER: &str = "x-nightmail-origin-token";
 const FRONT_HEADER: &str = "x-nightmail-front-token";
 const LIVE_HEADER: &str = "x-nightmail-origin-live";
 const KEY_HASH_HEADER: &str = "x-nightmail-key-hash";
+const SHADOW_SEND_HEADER: &str = "x-nightmail-shadow-send";
+const TS_STATUS_HEADER: &str = "x-nightmail-ts-status";
+const TS_CODE_HEADER: &str = "x-nightmail-ts-code";
+const TS_SCREEN_HEADER: &str = "x-nightmail-ts-screen";
+const TS_HASH_HEADER: &str = "x-nightmail-ts-hash";
 
 /// Carried across native routing without leaving a client-controlled header on the request.
 #[derive(Clone)]
@@ -32,8 +37,21 @@ struct ClientNetwork(HeaderValue);
 #[derive(Clone)]
 struct KeyHash(String);
 
+/// Decision digest attached by an authenticated edge hop on `x-nightmail-shadow-send: 1`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ShadowDigest {
+    pub(crate) status: Option<u16>,
+    pub(crate) code: Option<String>,
+    pub(crate) screen: Option<String>,
+    pub(crate) hash: Option<String>,
+}
+
 pub fn key_hash(request: &Request) -> Option<&str> {
     request.extensions().get::<KeyHash>().map(|k| k.0.as_str())
+}
+
+pub(crate) fn shadow_send(request: &Request) -> Option<ShadowDigest> {
+    request.extensions().get::<ShadowDigest>().cloned()
 }
 
 pub struct Origin {
@@ -112,6 +130,10 @@ impl Origin {
         self.reads_only
     }
 
+    pub fn is_shadow(&self) -> bool {
+        self.shadow
+    }
+
     pub fn has_upstream(&self) -> bool {
         self.front.is_some()
     }
@@ -128,6 +150,7 @@ impl Origin {
         let probe = !headers.contains_key(EDGE_HEADER)
             && matches!(request.uri().path(), "/health" | "/readyz");
         let mut key_hash = None;
+        let mut shadow_digest = None;
         let client = if probe {
             // A local probe never gets to choose its address or network.
             peer
@@ -149,6 +172,16 @@ impl Origin {
                     .and_then(|value| value.to_str().ok())
                     .ok_or(StatusCode::FORBIDDEN)?;
                 key_hash = Some(value.to_owned());
+            }
+            if headers.contains_key(SHADOW_SEND_HEADER) {
+                if self.reads_only || self.shadow || request.method() != Method::POST {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                single(headers, SHADOW_SEND_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|&v| v == "1")
+                    .ok_or(StatusCode::FORBIDDEN)?;
+                shadow_digest = Some(parse_shadow_digest(headers));
             }
             if headers.contains_key(CLIENT_NETWORK) {
                 let network = single(headers, CLIENT_NETWORK)
@@ -193,6 +226,9 @@ impl Origin {
         if let Some(hash) = key_hash {
             request.extensions_mut().insert(KeyHash(hash));
         }
+        if let Some(digest) = shadow_digest {
+            request.extensions_mut().insert(digest);
+        }
         Ok(client)
     }
 
@@ -213,6 +249,28 @@ impl Origin {
             request.headers.insert(CLIENT_NETWORK, network);
         }
         Some(())
+    }
+}
+
+fn parse_shadow_digest(headers: &HeaderMap) -> ShadowDigest {
+    let ascii_token = |name: &str, max: usize| {
+        single(headers, name)
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| {
+                (1..=max).contains(&s.len()) && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+            })
+            .map(str::to_owned)
+    };
+    ShadowDigest {
+        status: single(headers, TS_STATUS_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u16>().ok()),
+        code: ascii_token(TS_CODE_HEADER, 80),
+        screen: ascii_token(TS_SCREEN_HEADER, 40),
+        hash: single(headers, TS_HASH_HEADER)
+            .filter(|v| is_hex64(v.as_bytes()))
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned),
     }
 }
 
@@ -333,6 +391,13 @@ pub fn private(name: &str) -> bool {
                 | LIVE_HEADER
                 | FRONT_HEADER
                 | KEY_HASH_HEADER
+                | SHADOW_SEND_HEADER
+                | TS_STATUS_HEADER
+                | TS_CODE_HEADER
+                | TS_SCREEN_HEADER
+                | TS_HASH_HEADER
+                | "x-nightmail-dispatch-wake"
+                | "x-nightmail-job-wake"
                 | "x-nightmail-origin-unowned"
                 | "forwarded"
                 | "forwarded-for"
@@ -641,5 +706,62 @@ mod tests {
         strip_private(req.headers_mut());
         assert!(!req.headers().contains_key(KEY_HASH_HEADER));
         assert_eq!(key_hash(&req), None);
+    }
+
+    #[test]
+    fn shadow_send_and_wake_headers_are_private_and_validated() {
+        for name in [
+            SHADOW_SEND_HEADER,
+            TS_STATUS_HEADER,
+            TS_CODE_HEADER,
+            TS_SCREEN_HEADER,
+            TS_HASH_HEADER,
+            "x-nightmail-dispatch-wake",
+            "x-nightmail-job-wake",
+        ] {
+            assert!(private(name), "{name}");
+        }
+        const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let owned = load("owned", "true", None).unwrap().unwrap();
+        let peer = loopback();
+        let mut req = edge_request(Method::POST, "/v1/emails/send", Body::empty());
+        req.headers_mut()
+            .insert(SHADOW_SEND_HEADER, HeaderValue::from_static("1"));
+        req.headers_mut()
+            .insert(TS_STATUS_HEADER, HeaderValue::from_static("202"));
+        req.headers_mut()
+            .insert(TS_CODE_HEADER, HeaderValue::from_static("OK"));
+        req.headers_mut()
+            .insert(TS_SCREEN_HEADER, HeaderValue::from_static("passed"));
+        req.headers_mut()
+            .insert(TS_HASH_HEADER, HeaderValue::from_static(HASH));
+        assert!(owned.authorize(peer, &mut req).is_ok());
+        assert!(!req.headers().contains_key(SHADOW_SEND_HEADER));
+        assert!(!req.headers().contains_key(TS_STATUS_HEADER));
+        assert_eq!(
+            shadow_send(&req),
+            Some(ShadowDigest {
+                status: Some(202),
+                code: Some("OK".into()),
+                screen: Some("passed".into()),
+                hash: Some(HASH.into()),
+            })
+        );
+        // Bad value, non-POST, and reads/shadow modes rejected.
+        let mut bad = edge_request(Method::POST, "/v1/emails/send", Body::empty());
+        bad.headers_mut()
+            .insert(SHADOW_SEND_HEADER, HeaderValue::from_static("2"));
+        assert_eq!(owned.authorize(peer, &mut bad), Err(StatusCode::FORBIDDEN));
+
+        let mut get = edge_request(Method::GET, "/v1/emails/send", Body::empty());
+        get.headers_mut()
+            .insert(SHADOW_SEND_HEADER, HeaderValue::from_static("1"));
+        assert_eq!(owned.authorize(peer, &mut get), Err(StatusCode::FORBIDDEN));
+
+        let reads = load("reads", "true", None).unwrap().unwrap();
+        let mut r = edge_request(Method::POST, "/v1/emails/send", Body::empty());
+        r.headers_mut()
+            .insert(SHADOW_SEND_HEADER, HeaderValue::from_static("1"));
+        assert_eq!(reads.authorize(peer, &mut r), Err(StatusCode::FORBIDDEN));
     }
 }

@@ -17,6 +17,7 @@ RUN --mount=type=cache,id=nightmail-cargo-registry,target=/usr/local/cargo/regis
     cargo build --release --locked --package nightmail-api --bin nightmail-api
 COPY api/src api/src
 COPY api/fixtures/send api/fixtures/send
+COPY api/fixtures/hosted api/fixtures/hosted
 RUN --mount=type=cache,id=nightmail-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=nightmail-api-target-${TARGETARCH},target=/src/target \
     rm -rf target/release/nightmail-api target/release/deps/nightmail_api* target/release/.fingerprint/nightmail-api-* \

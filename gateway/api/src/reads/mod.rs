@@ -1007,6 +1007,8 @@ pub(crate) struct SharedState {
     public_stats: Mutex<Option<(Instant, String)>>,
     imports: Arc<Mutex<ImportBudget>>,
     hygiene: Mutex<Option<CachedHygiene>>,
+    pub(crate) overrides: Arc<crate::sends::overrides::OverridesCache>,
+    pub(crate) jevf: Arc<crate::sends::jevf::JevfState>,
 }
 
 /// Releases one `getContactImport` reservation on drop (including on cancellation or panic).
@@ -1064,6 +1066,8 @@ impl SharedState {
                 ..ImportBudget::default()
             })),
             hygiene: Mutex::new(None),
+            overrides: Arc::default(),
+            jevf: Arc::default(),
         }
     }
 
