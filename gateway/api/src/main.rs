@@ -11,6 +11,7 @@ mod guard;
 mod health;
 mod log;
 mod origin;
+mod outbound;
 mod proxy;
 mod readiness;
 mod reads;

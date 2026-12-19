@@ -627,6 +627,7 @@ pub(crate) mod public_polling;
 pub(crate) mod remaining_pg;
 pub(crate) mod remaining_r5d;
 pub(crate) mod routing_rules;
+pub(crate) mod storage_r6a;
 pub(crate) mod webhook_crypto;
 pub(crate) mod webhooks_endpoints;
 pub(crate) mod workspace_identity;
@@ -1230,11 +1231,12 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
     all.extend(public_polling::statements());
     all.extend(remaining_pg::statements());
     all.extend(remaining_r5d::statements());
+    all.extend(storage_r6a::statements());
     all
 }
 
 /// Parity-ledger entries for all 93 R1 (18) + R2 (21) + R3 (27) + R4 (19) + R5c (8) read routes (none may contain `|`).
-pub(crate) const ROUTES: [Route; 97] = [
+pub(crate) const ROUTES: [Route; 103] = [
     Route {
         operation_id: "listEmails",
         method: "GET",
@@ -1823,6 +1825,43 @@ pub(crate) const ROUTES: [Route; 97] = [
         path: "/v1/inboxes/{id}/messages/{messageId}",
         shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary unrestricted bearer API key (not nm_mbx_ inbox key, domain-restricted, sender-bound or approval-backed), inbox and message IDs 1..=120, optional includeHtml=false query param (includeHtml=true or extract pass through), message has html NULL, zero attachments and text of at most 262,144 bytes (HTML, attachments or oversized text pass through uncharged), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
+    // R6a external-I/O reads (6; all reads_slot_eligible() == false, gated by config credentials).
+    Route {
+        operation_id: "getSesSettings",
+        method: "GET",
+        path: "/v1/settings/ses",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), ENABLE_LIVE_SES=true, static AWS credentials (no AWS_RUNTIME_CREDENTIALS) and DEFAULT_SES_REGION set, ordinary unrestricted bearer API key (not sender-bound or approval-backed), optional canonical AWS region query param, self-hosted SESv2 GetAccount or hosted shared-pool 403 SHARED_ACCOUNT_PRIVATE (hosted BYO connections pass through uncharged), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getAttachmentContent",
+        method: "GET",
+        path: "/v1/attachments/{id}/content",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), S3_BUCKET/S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY set, ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, private attachment up to 25 MiB decoded returned as canonical base64 JSON after SHA-256 verification, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getTemplateAssetContent",
+        method: "GET",
+        path: "/v1/template-assets/{id}/content",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), S3_BUCKET/S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY set, ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, private template asset up to 8 MiB decoded returned as canonical base64 JSON after SHA-256 verification, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getInboundAttachment",
+        method: "GET",
+        path: "/v1/inbound/messages/{messageId}/attachments/{attachmentId}",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, static AWS credentials (for S3 buckets) or hosted NIGHTMAIL_MAIL_BUCKET with NIGHTMAIL_ROOT_SECRET (for r2: mail-object links), ordinary unrestricted bearer API key (not nm_mbx_ inbox key, domain-restricted, sender-bound or approval-backed), message and attachment IDs 1..=120, optional canonical addressId query param, source_attachment_id NULL and canonical workspaces/<wid>/att/ S3 key (legacy copy-on-read, pending archive, local: sandbox, and hosted BYO buckets pass through uncharged), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "downloadInboundAttachment",
+        method: "GET",
+        path: "/v1/inbound/messages/{messageId}/parts/{attachmentId}",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, static AWS credentials (for S3 buckets) or hosted NIGHTMAIL_MAIL_BUCKET with NIGHTMAIL_ROOT_SECRET (for r2: mail-object links), ordinary unrestricted bearer API key (not nm_mbx_ inbox key, domain-restricted, sender-bound or approval-backed), message and attachment IDs 1..=120, optional canonical addressId query param, 307 redirect with Location header and JSON url/expiresAt, source_attachment_id NULL and canonical workspaces/<wid>/att/ S3 key (legacy copy-on-read, pending archive, local: sandbox, and hosted BYO buckets pass through uncharged), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getInboxAttachment",
+        method: "GET",
+        path: "/v1/inboxes/{id}/messages/{messageId}/attachments/{attachmentId}",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, static AWS credentials (for S3 buckets) or hosted NIGHTMAIL_MAIL_BUCKET with NIGHTMAIL_ROOT_SECRET (for r2: mail-object links without inline preview), ordinary unrestricted bearer API key (not nm_mbx_ inbox key, domain-restricted, sender-bound or approval-backed), inbox/message/attachment IDs 1..=120, no query, source_attachment_id NULL and canonical S3 key (r2: inline text/image previews, legacy keys, local: sandbox, and hosted BYO buckets pass through uncharged), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
 ];
 
 const fn get_answers(route: &'static str, health: &'static str) -> Answering {
@@ -2016,6 +2055,27 @@ const ANS_GET_INBOUND_MESSAGE: Answering = get_answers(
 const ANS_GET_INBOX_MESSAGE: Answering = get_answers(
     "/v1/inboxes/:id/messages/:messageId",
     "GET /v1/inboxes/:id/messages/:messageId",
+);
+const ANS_GET_SES_SETTINGS: Answering = get_answers("/v1/settings/ses", "GET /v1/settings/ses");
+const ANS_GET_ATTACHMENT_CONTENT: Answering = get_answers(
+    "/v1/attachments/:id/content",
+    "GET /v1/attachments/:id/content",
+);
+const ANS_GET_TEMPLATE_ASSET_CONTENT: Answering = get_answers(
+    "/v1/template-assets/:id/content",
+    "GET /v1/template-assets/:id/content",
+);
+const ANS_GET_INBOUND_ATTACHMENT: Answering = get_answers(
+    "/v1/inbound/messages/:messageId/attachments/:attachmentId",
+    "GET /v1/inbound/messages/:messageId/attachments/:attachmentId",
+);
+const ANS_DOWNLOAD_INBOUND_ATTACHMENT: Answering = get_answers(
+    "/v1/inbound/messages/:messageId/parts/:attachmentId",
+    "GET /v1/inbound/messages/:messageId/parts/:attachmentId",
+);
+const ANS_GET_INBOX_ATTACHMENT: Answering = get_answers(
+    "/v1/inboxes/:id/messages/:messageId/attachments/:attachmentId",
+    "GET /v1/inboxes/:id/messages/:messageId/attachments/:attachmentId",
 );
 
 /// Decoded `(created_at, id, binding)` cursor (`api/src/core/http.ts readCursor`).
@@ -2506,6 +2566,27 @@ pub(crate) enum Target {
         message_id: String,
         query: InboxMessageQuery,
     },
+    // R6a external-I/O reads (6; all reads_slot_eligible() == false)
+    GetSesSettings {
+        region: Option<String>,
+    },
+    GetAttachmentContent(String),
+    GetTemplateAssetContent(String),
+    GetInboundAttachment {
+        message_id: String,
+        attachment_id: String,
+        address_id: Option<String>,
+    },
+    DownloadInboundAttachment {
+        message_id: String,
+        attachment_id: String,
+        address_id: Option<String>,
+    },
+    GetInboxAttachment {
+        id: String,
+        message_id: String,
+        attachment_id: String,
+    },
 }
 
 /// A matched unauthenticated (`security: []`) canonical R4 read request.
@@ -2558,7 +2639,7 @@ pub(crate) fn is_reads_slot_target(path: &str, query: Option<&str>) -> bool {
 /// The routes deferred from the read slot because `api/scripts/grant-origin-reads.ts` does not grant
 /// every column they read (all but `getAttachment` are named in its comment).
 #[cfg(test)]
-pub(crate) const READS_SLOT_DEFERRED: [&str; 28] = [
+pub(crate) const READS_SLOT_DEFERRED: [&str; 34] = [
     "listApiKeys",
     "listApiKeyChanges",
     "getRuleVersion",
@@ -2589,11 +2670,18 @@ pub(crate) const READS_SLOT_DEFERRED: [&str; 28] = [
     "getEmailContent",
     "getInboundMessage",
     "getInboxMessage",
+    // R6a external-I/O reads (stay off NIGHTMAIL_ORIGIN_MODE=reads; #1396 surface untouched).
+    "getSesSettings",
+    "getAttachmentContent",
+    "getTemplateAssetContent",
+    "getInboundAttachment",
+    "downloadInboundAttachment",
+    "getInboxAttachment",
 ];
 
 /// One canonical request per `ROUTES` entry, in the same order.
 #[cfg(test)]
-pub(crate) const READ_SAMPLES: [(&str, &str, Option<&str>); 97] = [
+pub(crate) const READ_SAMPLES: [(&str, &str, Option<&str>); 103] = [
     ("listEmails", "/v1/emails", None),
     ("listEmailEvents", "/v1/emails/em_1/events", None),
     ("getAttachment", "/v1/attachments/att_1", None),
@@ -2751,6 +2839,32 @@ pub(crate) const READ_SAMPLES: [(&str, &str, Option<&str>); 97] = [
     ("getEmailContent", "/v1/emails/em_1/content", None),
     ("getInboundMessage", "/v1/inbound/messages/msg_1", None),
     ("getInboxMessage", "/v1/inboxes/mbx_1/messages/msg_1", None),
+    ("getSesSettings", "/v1/settings/ses", None),
+    (
+        "getAttachmentContent",
+        "/v1/attachments/attachment_1/content",
+        None,
+    ),
+    (
+        "getTemplateAssetContent",
+        "/v1/template-assets/tasset_1/content",
+        None,
+    ),
+    (
+        "getInboundAttachment",
+        "/v1/inbound/messages/msg_1/attachments/matt_1",
+        None,
+    ),
+    (
+        "downloadInboundAttachment",
+        "/v1/inbound/messages/msg_1/parts/matt_1",
+        None,
+    ),
+    (
+        "getInboxAttachment",
+        "/v1/inboxes/mbx_1/messages/msg_1/attachments/matt_1",
+        None,
+    ),
 ];
 
 impl Target {
@@ -2859,7 +2973,14 @@ impl Target {
             | Self::GetInboundOverview(_)
             | Self::GetEmailContent(_)
             | Self::GetInboundMessage { .. }
-            | Self::GetInboxMessage { .. } => false,
+            | Self::GetInboxMessage { .. }
+            // R6a external-I/O reads stay off NIGHTMAIL_ORIGIN_MODE=reads (#1396 surface untouched).
+            | Self::GetSesSettings { .. }
+            | Self::GetAttachmentContent(_)
+            | Self::GetTemplateAssetContent(_)
+            | Self::GetInboundAttachment { .. }
+            | Self::DownloadInboundAttachment { .. }
+            | Self::GetInboxAttachment { .. } => false,
         }
     }
 
@@ -2939,6 +3060,28 @@ impl Target {
             }
             Self::GetInboundMessage { .. } | Self::GetInboxMessage { .. } => {
                 settings.public_url.is_some()
+            }
+            Self::GetSesSettings { .. } => {
+                settings.live_enabled == Some(true)
+                    && settings.aws_credentials.is_some()
+                    && settings.default_ses_region.is_some()
+                    && !settings.r6_config_ambiguous
+            }
+            Self::GetAttachmentContent(_) | Self::GetTemplateAssetContent(_) => {
+                settings.s3.is_some() && !settings.r6_config_ambiguous
+            }
+            Self::GetInboundAttachment { .. }
+            | Self::DownloadInboundAttachment { .. }
+            | Self::GetInboxAttachment { .. } => {
+                !settings.r6_config_ambiguous
+                    && settings.public_url.is_some()
+                    && (settings.aws_credentials.is_some()
+                        || (settings.multi_tenant
+                            && settings.mail_bucket.is_some()
+                            && settings
+                                .webhook_keys
+                                .as_ref()
+                                .is_some_and(webhook_crypto::WebhookKeys::has_mail_object)))
             }
             _ => true,
         }
@@ -3041,6 +3184,12 @@ impl Target {
             Self::GetEmailContent(_) => &ANS_GET_EMAIL_CONTENT,
             Self::GetInboundMessage { .. } => &ANS_GET_INBOUND_MESSAGE,
             Self::GetInboxMessage { .. } => &ANS_GET_INBOX_MESSAGE,
+            Self::GetSesSettings { .. } => &ANS_GET_SES_SETTINGS,
+            Self::GetAttachmentContent(_) => &ANS_GET_ATTACHMENT_CONTENT,
+            Self::GetTemplateAssetContent(_) => &ANS_GET_TEMPLATE_ASSET_CONTENT,
+            Self::GetInboundAttachment { .. } => &ANS_GET_INBOUND_ATTACHMENT,
+            Self::DownloadInboundAttachment { .. } => &ANS_DOWNLOAD_INBOUND_ATTACHMENT,
+            Self::GetInboxAttachment { .. } => &ANS_GET_INBOX_ATTACHMENT,
         }
     }
 }
@@ -4372,6 +4521,87 @@ pub(crate) fn match_route(path: &str, query: Option<&str>) -> Option<Target> {
                 query: InboxMessageQuery {},
             })
         }
+        ["", "v1", "settings", "ses"] => {
+            let mut params = parse_query(query)?;
+            let region = match take_param(&mut params, "region") {
+                Some(raw) if crate::writes::is_region_name(raw) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            params
+                .is_empty()
+                .then_some(Target::GetSesSettings { region })
+        }
+        ["", "v1", "attachments", id, "content"] if query.is_none() && plain_id(id, 120) => {
+            Some(Target::GetAttachmentContent((*id).to_owned()))
+        }
+        ["", "v1", "template-assets", id, "content"] if query.is_none() && plain_id(id, 120) => {
+            Some(Target::GetTemplateAssetContent((*id).to_owned()))
+        }
+        [
+            "",
+            "v1",
+            "inbound",
+            "messages",
+            message_id,
+            "attachments",
+            attachment_id,
+        ] if plain_id(message_id, 120) && plain_id(attachment_id, 120) => {
+            let mut params = parse_query(query)?;
+            let address_id = match take_param(&mut params, "addressId") {
+                Some(raw) if plain_id(raw, 120) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            params.is_empty().then_some(Target::GetInboundAttachment {
+                message_id: (*message_id).to_owned(),
+                attachment_id: (*attachment_id).to_owned(),
+                address_id,
+            })
+        }
+        [
+            "",
+            "v1",
+            "inbound",
+            "messages",
+            message_id,
+            "parts",
+            attachment_id,
+        ] if plain_id(message_id, 120) && plain_id(attachment_id, 120) => {
+            let mut params = parse_query(query)?;
+            let address_id = match take_param(&mut params, "addressId") {
+                Some(raw) if plain_id(raw, 120) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            params
+                .is_empty()
+                .then_some(Target::DownloadInboundAttachment {
+                    message_id: (*message_id).to_owned(),
+                    attachment_id: (*attachment_id).to_owned(),
+                    address_id,
+                })
+        }
+        [
+            "",
+            "v1",
+            "inboxes",
+            id,
+            "messages",
+            message_id,
+            "attachments",
+            attachment_id,
+        ] if query.is_none()
+            && plain_id(id, 120)
+            && plain_id(message_id, 120)
+            && plain_id(attachment_id, 120) =>
+        {
+            Some(Target::GetInboxAttachment {
+                id: (*id).to_owned(),
+                message_id: (*message_id).to_owned(),
+                attachment_id: (*attachment_id).to_owned(),
+            })
+        }
         _ => None,
     }
 }
@@ -4679,6 +4909,66 @@ pub(crate) async fn execute(
             query,
         } => {
             remaining_r5d::get_inbox_message(db, settings, key_hash, &id, &message_id, &query).await
+        }
+        Target::GetSesSettings { region } => {
+            crate::writes::aws_ses_domains::get_ses_settings(
+                db,
+                settings,
+                key_hash,
+                region.as_deref(),
+            )
+            .await
+        }
+        Target::GetAttachmentContent(id) => {
+            storage_r6a::get_attachment_content(db, settings, key_hash, &id).await
+        }
+        Target::GetTemplateAssetContent(id) => {
+            storage_r6a::get_template_asset_content(db, settings, key_hash, &id).await
+        }
+        Target::GetInboundAttachment {
+            message_id,
+            attachment_id,
+            address_id,
+        } => {
+            storage_r6a::get_inbound_attachment(
+                db,
+                settings,
+                key_hash,
+                &message_id,
+                &attachment_id,
+                address_id.as_deref(),
+            )
+            .await
+        }
+        Target::DownloadInboundAttachment {
+            message_id,
+            attachment_id,
+            address_id,
+        } => {
+            storage_r6a::download_inbound_attachment(
+                db,
+                settings,
+                key_hash,
+                &message_id,
+                &attachment_id,
+                address_id.as_deref(),
+            )
+            .await
+        }
+        Target::GetInboxAttachment {
+            id,
+            message_id,
+            attachment_id,
+        } => {
+            storage_r6a::get_inbox_attachment(
+                db,
+                settings,
+                key_hash,
+                &id,
+                &message_id,
+                &attachment_id,
+            )
+            .await
         }
     }
 }
@@ -6313,7 +6603,7 @@ mod tests {
 
     #[test]
     fn route_shapes_have_no_pipes() {
-        assert_eq!(ROUTES.len(), 97);
+        assert_eq!(ROUTES.len(), 103);
         assert!(
             match_route(
                 "/v1/inbound/overview",
@@ -6873,5 +7163,78 @@ mod tests {
                 .contains("declare const endpoints:")
         );
         assert!(!typings["baseCompletions"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn r6a_reads_require_explicit_external_config_and_stay_off_reads_slot() {
+        use std::ffi::OsString;
+        let load = |vars: &[(&str, &str)]| {
+            crate::config::Config::load(|name| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| OsString::from(v))
+            })
+            .unwrap()
+            .owned
+            .unwrap()
+        };
+        let base = [
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+        ];
+        let unconfigured = load(&base);
+        // Hosted-like config without R6a credentials/opt-in flags.
+        let root = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let hosted_minimal = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+            ("MULTI_TENANT", "true"),
+            ("PUBLIC_URL", "https://nightmail.dev"),
+            ("NIGHTMAIL_ROOT_SECRET", root),
+            ("ENABLE_LIVE_SES", "true"),
+        ]);
+        let r6a_paths = [
+            ("/v1/settings/ses", None),
+            ("/v1/settings/ses", Some("region=us-east-2")),
+            ("/v1/attachments/attachment_1/content", None),
+            ("/v1/template-assets/tasset_1/content", None),
+            ("/v1/inbound/messages/msg_1/attachments/matt_1", None),
+            (
+                "/v1/inbound/messages/msg_1/parts/matt_1",
+                Some("addressId=mbx_1"),
+            ),
+            ("/v1/inboxes/mbx_1/messages/msg_1/attachments/matt_1", None),
+        ];
+        for (path, query) in r6a_paths {
+            let target = match_route(path, query).expect(path);
+            assert!(!target.reads_slot_eligible(), "{path}");
+            assert!(!target.supported_by(&unconfigured), "unconfigured {path}");
+            assert!(
+                !target.supported_by(&hosted_minimal),
+                "hosted_minimal {path}"
+            );
+        }
+        let aws_no_public = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+            ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+            (
+                "AWS_SECRET_ACCESS_KEY",
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            ),
+        ]);
+        for path in [
+            "/v1/inbound/messages/msg_1/attachments/matt_1",
+            "/v1/inbound/messages/msg_1/parts/matt_1",
+            "/v1/inboxes/mbx_1/messages/msg_1/attachments/matt_1",
+        ] {
+            assert!(
+                !match_route(path, None)
+                    .unwrap()
+                    .supported_by(&aws_no_public),
+                "missing PUBLIC_URL {path}"
+            );
+        }
+        assert!(match_route("/v1/settings/ses", Some("region=BAD")).is_none());
     }
 }

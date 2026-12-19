@@ -27,7 +27,7 @@ use tokio_postgres::types::{Json, ToSql, Type};
 use crate::auth::{self, KeyRow};
 use crate::clock;
 use crate::config::{LinkHosts, LinkWarmup, Owned};
-use crate::db::{Database, Statement, column};
+use crate::db::{Database, Statement, WriteTx, column};
 use crate::emails::{Outcome, Read};
 use crate::reads::audience_campaigns::{Object, js_json, js_number};
 use crate::reads::content_analytics::StoredImport;
@@ -458,7 +458,51 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
         &READ_CAMPAIGN_LINK_BUDGET,
         &READ_CAMPAIGN_OWN_LINK_HOSTS,
         &READ_CAMPAIGN_MAY_LINK,
+        &READ_HOSTED_DOMAIN_BY_ID,
     ]
+}
+
+const READ_HOSTED_DOMAIN_BY_ID_PARAMS: &[Type] = &[Type::TEXT, Type::TEXT, Type::BOOL];
+
+static READ_HOSTED_DOMAIN_BY_ID: Statement = Statement::read(
+    "read_r6a_hosted_domain_by_id",
+    READ_HOSTED_DOMAIN_BY_ID_PARAMS,
+    concat!(
+        "SELECT ",
+        domain_object!("dc.dns_first", "$3"),
+        " AS item
+FROM operation_domains d
+JOIN domain_claims dc ON dc.name = d.name AND dc.workspace_id = d.workspace_id
+JOIN domain_sending_bindings b ON b.domain_id = d.id AND b.connection_id = dc.connection_id AND b.region = d.region
+JOIN regional_connections pc ON pc.id = b.connection_id AND pc.workspace_id = dc.workspace_id
+  AND pc.region = b.region AND pc.state = 'ready'
+WHERE d.workspace_id = $1::text AND d.id = $2::text
+LIMIT 1"
+    ),
+);
+
+/// Reads and renders one hosted domain via `domain_object!` + `domain_json` inside an active
+/// transaction (reused by R6a `chooseReceivingHost` and `configure/removeDomainMailFrom`).
+pub(crate) async fn read_hosted_domain_json(
+    tx: &mut WriteTx<'_>,
+    workspace_id: &str,
+    domain_id: &str,
+    settings: &Owned,
+) -> Result<Option<String>, Failure> {
+    let links_flag = settings.link_hosts.is_some();
+    let params: [&(dyn ToSql + Sync); 3] = [&workspace_id, &domain_id, &links_flag];
+    let rows = tx
+        .query(&READ_HOSTED_DOMAIN_BY_ID, &params)
+        .await
+        .map_err(|err| *err.failure)?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let Some(Json(found)) = column::<Option<Json<RawDomain>>>(row, "item")? else {
+        return Ok(None);
+    };
+    let links = own_link_hosts(settings, workspace_id);
+    domain_json(&found, settings, links, clock::unix_ms()).map(Some)
 }
 
 pub(crate) async fn list_domains(

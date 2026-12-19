@@ -20,6 +20,7 @@ use crate::respond::Failure;
 const HKDF_SALT: &[u8] = b"opensend:keys:v1";
 const HKDF_INFO: &[u8] = b"webhook-encryption";
 const PROTOCOL_PASSWORD_INFO: &[u8] = b"bane:protocol-password:v1";
+const MAIL_OBJECT_INFO: &[u8] = b"bane:mail-object:v1";
 const KEY_ROTATION_MESSAGE: &str = "The webhook secret cannot be decrypted with configured keys. Restore its encryption key or rotate the webhook secret.";
 
 struct KeyEntry {
@@ -79,7 +80,7 @@ pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn base64_encode(input: &[u8]) -> String {
+pub(crate) fn base64_encode(input: &[u8]) -> String {
     const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -230,14 +231,27 @@ pub(crate) fn derive_protocol_password_key(secret: &[u8]) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// `api/src/mailbox/object-route.ts` key derivation:
+/// `hkdfSync('sha256', secret, '', 'bane:mail-object:v1', 32)`.
+pub(crate) fn derive_mail_object_key(secret: &[u8]) -> Option<[u8; 32]> {
+    let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"");
+    let prk = salt.extract(secret);
+    let okm = prk.expand(&[MAIL_OBJECT_INFO], KeyLen32).ok()?;
+    let mut out = [0u8; 32];
+    okm.fill(&mut out).ok()?;
+    Some(out)
+}
+
 /// Active and optional previous AES-256-GCM keys for decrypting stored webhook headers and
 /// endpoint targets (`operation_webhooks.encrypted_headers`, `mailbox_webhooks.encrypted_headers`,
-/// `mailbox_webhooks.encrypted_target`), plus the HKDF-derived IMAP/SMTP app-password HMAC key.
+/// `mailbox_webhooks.encrypted_target`), plus HKDF-derived IMAP/SMTP app-password and
+/// signed mail-object URL HMAC keys.
 #[derive(Clone)]
 pub struct WebhookKeys {
     current: Arc<KeyEntry>,
     previous: Option<Arc<KeyEntry>>,
     protocol_password: Option<Arc<ProtocolKey>>,
+    mail_object: Option<Arc<ProtocolKey>>,
 }
 
 impl fmt::Debug for WebhookKeys {
@@ -246,6 +260,7 @@ impl fmt::Debug for WebhookKeys {
             .field("current_id", &self.current.id)
             .field("has_previous", &self.previous.is_some())
             .field("has_protocol_password", &self.protocol_password.is_some())
+            .field("has_mail_object", &self.mail_object.is_some())
             .finish()
     }
 }
@@ -257,6 +272,8 @@ impl PartialEq for WebhookKeys {
                 == other.previous.as_ref().map(|k| k.fingerprint)
             && self.protocol_password.as_ref().map(|k| k.fingerprint)
                 == other.protocol_password.as_ref().map(|k| k.fingerprint)
+            && self.mail_object.as_ref().map(|k| k.fingerprint)
+                == other.mail_object.as_ref().map(|k| k.fingerprint)
     }
 }
 
@@ -298,6 +315,7 @@ impl WebhookKeys {
             current,
             previous,
             protocol_password: None,
+            mail_object: None,
         })
     }
 
@@ -308,6 +326,22 @@ impl WebhookKeys {
 
     pub(crate) fn has_protocol_password(&self) -> bool {
         self.protocol_password.is_some()
+    }
+
+    pub(crate) fn with_mail_object(mut self, raw: [u8; 32]) -> Self {
+        self.mail_object = Some(Arc::new(ProtocolKey::from_raw(raw)));
+        self
+    }
+
+    pub(crate) fn has_mail_object(&self) -> bool {
+        self.mail_object.is_some()
+    }
+
+    /// Mirrors `api/src/mailbox/object-route.ts tag`: 43-char base64url HMAC-SHA256.
+    pub(crate) fn mail_object_tag(&self, data: &str) -> Result<String, Failure> {
+        let key = self.mail_object.as_deref().ok_or_else(Failure::internal)?;
+        let tag = hmac::sign(&key.hmac, data.as_bytes());
+        Ok(crate::reads::base64url_encode(tag.as_ref()))
     }
 
     /// Mirrors `api/src/mailbox/inboxes/passwords.ts passwordDigest`.
@@ -640,5 +674,15 @@ mod tests {
             &"cd".repeat(32)
         ));
         assert!(!constant_time_eq_hex(None, &"00".repeat(32)));
+
+        let mail_key = derive_mail_object_key(b"test-root-secret-0123456789abcdef").unwrap();
+        let mail_keys = proto_keys.with_mail_object(mail_key);
+        assert!(mail_keys.has_mail_object());
+        let tag = mail_keys.mail_object_tag("eyJ3Ijoid3NfMSJ9").unwrap();
+        assert_eq!(tag.len(), 43);
+        assert!(
+            tag.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        );
     }
 }

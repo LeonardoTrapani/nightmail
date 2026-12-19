@@ -22,8 +22,10 @@
 
 pub(crate) mod audience;
 pub(crate) mod audience_query;
+pub(crate) mod aws_ses_domains;
 pub(crate) mod campaigns_lifecycle;
 pub(crate) mod contacts_audience;
+pub(crate) mod dns_hosts;
 pub(crate) mod domains_org;
 pub(crate) mod endpoints_hooks;
 pub(crate) mod inbound_admin;
@@ -31,6 +33,7 @@ pub(crate) mod inbound_extra;
 pub(crate) mod keys_settings;
 pub(crate) mod mailbox_campaigns;
 pub(crate) mod mailbox_extra;
+pub(crate) mod outbound_http;
 pub(crate) mod routing;
 pub(crate) mod rules;
 pub(crate) mod webhooks_endpoints;
@@ -63,6 +66,8 @@ use crate::routes::{Answering, Route};
 /// Maximum JSON request body accepted natively by R5a write routes (64 KiB, matching `send.rs`).
 /// Larger bodies pass through to TypeScript (which enforces `BODY_LIMITS` / 12 MiB).
 pub(crate) const MAX_BODY: usize = 65_536;
+/// `api/src/core/request-body.ts boundRequestBody` default (12 MiB) for base64 JSON attachment/asset uploads.
+pub(crate) const MAX_ATTACHMENT_JSON_BODY: usize = 12 * 1024 * 1024;
 
 /// Maximum UTF-8 serialized byte length stored in `sending_idempotency.result`
 /// (`api/src/core/idempotency.ts MAX_IDEMPOTENT_RESULT_BYTES`).
@@ -190,6 +195,10 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
     all.extend(rules::statements());
     all.extend(audience_query::statements());
     all.extend(inbound_admin::statements());
+    all.extend(dns_hosts::statements());
+    all.extend(outbound_http::statements());
+    all.extend(aws_ses_domains::statements());
+    // Note: crate::reads::storage_r6a::statements() (including its 3 writes) is registered once via reads::statements().
     all
 }
 
@@ -2033,6 +2042,38 @@ pub(crate) enum InboundAdminTarget {
 }
 
 #[derive(Debug, PartialEq)]
+pub(crate) enum DnsHostsTarget {
+    CheckInboundDomain(String),
+    EnableInboundDomain(String),
+    AddReceivingHost(String),
+    ChooseReceivingHost(String),
+    CreateInboundSubdomain(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum OutboundHttpTarget {
+    CreateBillingTopUpLink,
+    TestEndpoint(String),
+    TestInboundWebhook(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum AwsSesDomainsTarget {
+    ConfigureRegionAutoValidation(String),
+    CreateDomain,
+    DeleteDomain(String),
+    ConfigureDomainMailFrom(String),
+    RemoveDomainMailFrom(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum StorageWriteTarget {
+    UploadAttachment,
+    UploadTemplateAsset,
+    ImportTemplateImage,
+}
+
+#[derive(Debug, PartialEq)]
 pub(crate) enum Target {
     Audience(AudienceTarget),
     KeysSettings(KeysSettingsTarget),
@@ -2048,6 +2089,10 @@ pub(crate) enum Target {
     Rules(RulesTarget),
     AudienceQuery(AudienceQueryTarget),
     InboundAdmin(InboundAdminTarget),
+    DnsHosts(DnsHostsTarget),
+    OutboundHttp(OutboundHttpTarget),
+    AwsSesDomains(AwsSesDomainsTarget),
+    StorageR6a(StorageWriteTarget),
 }
 
 pub(crate) enum Prepared {
@@ -2068,6 +2113,10 @@ pub(crate) enum Prepared {
     Rules(rules::Command),
     AudienceQuery(audience_query::Command),
     InboundAdmin(inbound_admin::Command),
+    DnsHosts(dns_hosts::Command),
+    OutboundHttp(outbound_http::Command),
+    AwsSesDomains(aws_ses_domains::Command),
+    StorageR6a(crate::reads::storage_r6a::Command),
 }
 
 macro_rules! ans {
@@ -2902,6 +2951,136 @@ ans!(
     "POST /v1/feedback",
     StatusCode::CREATED
 );
+ans!(
+    ANS_CHECK_INBOUND_DOMAIN,
+    "/v1/inbound/domains/:id/check",
+    "POST",
+    "POST /v1/inbound/domains/:id/check",
+    StatusCode::OK
+);
+ans!(
+    ANS_ENABLE_INBOUND_DOMAIN,
+    "/v1/inbound/domains/:id/enable",
+    "POST",
+    "POST /v1/inbound/domains/:id/enable",
+    StatusCode::ACCEPTED
+);
+ans!(
+    ANS_ADD_RECEIVING_HOST,
+    "/v1/inbound/domains/:id/hosts",
+    "POST",
+    "POST /v1/inbound/domains/:id/hosts",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_CHOOSE_RECEIVING_HOST,
+    "/v1/domains/:id/receiving-host",
+    "POST",
+    "POST /v1/domains/:id/receiving-host",
+    StatusCode::OK
+);
+ans!(
+    ANS_CREATE_INBOUND_SUBDOMAIN,
+    "/v1/inbound/domains/:id/subdomains",
+    "POST",
+    "POST /v1/inbound/domains/:id/subdomains",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_CREATE_BILLING_TOP_UP_LINK,
+    "/v1/billing/top-up-links",
+    "POST",
+    "POST /v1/billing/top-up-links",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_TEST_ENDPOINT,
+    "/v1/endpoints/:name/test",
+    "POST",
+    "POST /v1/endpoints/:name/test",
+    StatusCode::OK
+);
+ans!(
+    ANS_TEST_INBOUND_WEBHOOK,
+    "/v1/inbound/webhooks/:id/test",
+    "POST",
+    "POST /v1/inbound/webhooks/:id/test",
+    StatusCode::OK
+);
+ans!(
+    ANS_CONFIGURE_REGION_AUTO_VALIDATION,
+    "/v1/regions/:region/auto-validation",
+    "PUT",
+    "PUT /v1/regions/:region/auto-validation",
+    StatusCode::OK
+);
+ans!(
+    ANS_CREATE_DOMAIN,
+    "/v1/domains",
+    "POST",
+    "POST /v1/domains",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_DELETE_DOMAIN,
+    "/v1/domains/:id",
+    "DELETE",
+    "DELETE /v1/domains/:id",
+    StatusCode::OK
+);
+ans!(
+    ANS_CONFIGURE_DOMAIN_MAIL_FROM,
+    "/v1/domains/:id/mail-from",
+    "POST",
+    "POST /v1/domains/:id/mail-from",
+    StatusCode::OK
+);
+ans!(
+    ANS_REMOVE_DOMAIN_MAIL_FROM,
+    "/v1/domains/:id/mail-from",
+    "DELETE",
+    "DELETE /v1/domains/:id/mail-from",
+    StatusCode::OK
+);
+ans!(
+    ANS_UPLOAD_ATTACHMENT,
+    "/v1/attachments",
+    "POST",
+    "POST /v1/attachments",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_UPLOAD_TEMPLATE_ASSET,
+    "/v1/template-assets",
+    "POST",
+    "POST /v1/template-assets",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_IMPORT_TEMPLATE_IMAGE,
+    "/v1/template-assets/import",
+    "POST",
+    "POST /v1/template-assets/import",
+    StatusCode::CREATED
+);
+
+fn has_dns_hosts_config(settings: &Owned) -> bool {
+    settings.doh_url.is_some()
+        && settings.regional_sending.is_some()
+        && !settings.r6_config_ambiguous
+        && !settings.r6_mx_config_ambiguous
+        && (!settings.multi_tenant
+            || (settings.public_url.is_some() && !settings.r4_config_ambiguous))
+}
+
+fn enable_inbound_supported(settings: &Owned, endpoints: aws_ses_domains::Endpoints) -> bool {
+    has_dns_hosts_config(settings)
+        && (settings.multi_tenant
+            || (settings.live_enabled == Some(true)
+                && settings.aws_credentials.is_some()
+                && !endpoints.configured
+                && !endpoints.variant))
+}
 
 fn has_webhook_write_config(settings: &Owned) -> bool {
     settings.webhook_keys.is_some()
@@ -3034,7 +3213,87 @@ impl Target {
                     && settings.live_enabled.is_some()
                     && settings.aws_fingerprint.is_some()
             }
+            // R6a w1: DoH / receiving-host writes (gated on explicit NIGHTMAIL_DOH_URL).
+            Self::DnsHosts(
+                DnsHostsTarget::CheckInboundDomain(_)
+                | DnsHostsTarget::AddReceivingHost(_)
+                | DnsHostsTarget::CreateInboundSubdomain(_),
+            ) => has_dns_hosts_config(settings),
+            Self::DnsHosts(DnsHostsTarget::EnableInboundDomain(_)) => {
+                enable_inbound_supported(settings, aws_ses_domains::endpoints())
+            }
+            Self::DnsHosts(DnsHostsTarget::ChooseReceivingHost(_)) => {
+                settings.multi_tenant && has_dns_hosts_config(settings)
+            }
+            // R6a w2: outbound HTTP writes.
+            Self::OutboundHttp(OutboundHttpTarget::CreateBillingTopUpLink) => {
+                settings.multi_tenant
+                    && settings.stripe.is_some()
+                    && settings.public_url.is_some()
+                    && !settings.r6_config_ambiguous
+            }
+            Self::OutboundHttp(
+                OutboundHttpTarget::TestEndpoint(_) | OutboundHttpTarget::TestInboundWebhook(_),
+            ) => {
+                settings.outbound_webhooks
+                    && has_webhook_write_config(settings)
+                    && !settings.r6_config_ambiguous
+            }
+            // R6a w3: AWS SESv2 & domain lifecycle writes.
+            Self::AwsSesDomains(AwsSesDomainsTarget::ConfigureRegionAutoValidation(_)) => {
+                !settings.multi_tenant
+                    && settings.live_enabled == Some(true)
+                    && settings.aws_credentials.is_some()
+                    && settings.public_url.is_some()
+                    && !settings.ses_feedback_url_invalid
+                    && settings.aws_fingerprint.is_some()
+                    && !settings.r6_config_ambiguous
+            }
+            Self::AwsSesDomains(AwsSesDomainsTarget::CreateDomain) => {
+                !settings.multi_tenant
+                    && settings.live_enabled == Some(true)
+                    && settings.aws_credentials.is_some()
+                    && settings.default_ses_region.is_some()
+                    && settings.link_hosts.is_none()
+                    && !settings.r6_config_ambiguous
+            }
+            Self::AwsSesDomains(AwsSesDomainsTarget::DeleteDomain(_)) => {
+                settings.multi_tenant
+                    && settings.live_enabled == Some(true)
+                    && settings.aws_credentials.is_some()
+                    && !settings.r6_config_ambiguous
+            }
+            Self::AwsSesDomains(
+                AwsSesDomainsTarget::ConfigureDomainMailFrom(_)
+                | AwsSesDomainsTarget::RemoveDomainMailFrom(_),
+            ) => {
+                settings.multi_tenant
+                    && settings.live_enabled == Some(true)
+                    && settings.aws_credentials.is_some()
+                    && settings.public_url.is_some()
+                    && !settings.r4_config_ambiguous
+                    && !settings.r6_config_ambiguous
+            }
+            // R6a w4: S3/R2 attachment & template-asset writes.
+            Self::StorageR6a(
+                StorageWriteTarget::UploadAttachment | StorageWriteTarget::UploadTemplateAsset,
+            ) => settings.s3.is_some() && !settings.r6_config_ambiguous,
+            Self::StorageR6a(StorageWriteTarget::ImportTemplateImage) => {
+                settings.public_image_import
+                    && settings.s3.is_some()
+                    && settings.public_url.is_some()
+                    && !settings.r6_config_ambiguous
+            }
             _ => true,
+        }
+    }
+
+    pub(crate) fn max_body(&self) -> usize {
+        match self {
+            Self::StorageR6a(
+                StorageWriteTarget::UploadAttachment | StorageWriteTarget::UploadTemplateAsset,
+            ) => MAX_ATTACHMENT_JSON_BODY,
+            _ => MAX_BODY,
         }
     }
 
@@ -3089,7 +3348,12 @@ impl Target {
                 | InboundExtraTarget::DeleteTemplateAsset(_),
             )
             | Self::Rules(RulesTarget::DeleteRule(_))
-            | Self::InboundAdmin(InboundAdminTarget::DeleteInboundAddress { .. }) => BodyMode::None,
+            | Self::InboundAdmin(InboundAdminTarget::DeleteInboundAddress { .. })
+            | Self::DnsHosts(DnsHostsTarget::CheckInboundDomain(_))
+            | Self::OutboundHttp(OutboundHttpTarget::TestEndpoint(_))
+            | Self::AwsSesDomains(
+                AwsSesDomainsTarget::DeleteDomain(_) | AwsSesDomainsTarget::RemoveDomainMailFrom(_),
+            ) => BodyMode::None,
             Self::DomainsOrg(DomainsOrgTarget::StartAgentDeviceAuthorization)
             | Self::AudienceQuery(AudienceQueryTarget::CommitContactImport(_)) => {
                 BodyMode::OptionalJson
@@ -3141,6 +3405,13 @@ impl Target {
                 )
                 | Self::InboundAdmin(
                     InboundAdminTarget::CreateInboundAddress | InboundAdminTarget::SendFeedback
+                )
+                | Self::DnsHosts(DnsHostsTarget::CreateInboundSubdomain(_))
+                | Self::OutboundHttp(OutboundHttpTarget::CreateBillingTopUpLink)
+                | Self::StorageR6a(
+                    StorageWriteTarget::UploadAttachment
+                        | StorageWriteTarget::UploadTemplateAsset
+                        | StorageWriteTarget::ImportTemplateImage
                 )
         )
     }
@@ -3333,6 +3604,32 @@ impl Target {
                 InboundAdminTarget::SetInboundAddressFlow(_) => &ANS_SET_INBOUND_ADDRESS_FLOW,
                 InboundAdminTarget::ProvisionRegion(_) => &ANS_PROVISION_REGION,
                 InboundAdminTarget::SendFeedback => &ANS_SEND_FEEDBACK,
+            },
+            Self::DnsHosts(t) => match t {
+                DnsHostsTarget::CheckInboundDomain(_) => &ANS_CHECK_INBOUND_DOMAIN,
+                DnsHostsTarget::EnableInboundDomain(_) => &ANS_ENABLE_INBOUND_DOMAIN,
+                DnsHostsTarget::AddReceivingHost(_) => &ANS_ADD_RECEIVING_HOST,
+                DnsHostsTarget::ChooseReceivingHost(_) => &ANS_CHOOSE_RECEIVING_HOST,
+                DnsHostsTarget::CreateInboundSubdomain(_) => &ANS_CREATE_INBOUND_SUBDOMAIN,
+            },
+            Self::OutboundHttp(t) => match t {
+                OutboundHttpTarget::CreateBillingTopUpLink => &ANS_CREATE_BILLING_TOP_UP_LINK,
+                OutboundHttpTarget::TestEndpoint(_) => &ANS_TEST_ENDPOINT,
+                OutboundHttpTarget::TestInboundWebhook(_) => &ANS_TEST_INBOUND_WEBHOOK,
+            },
+            Self::AwsSesDomains(t) => match t {
+                AwsSesDomainsTarget::ConfigureRegionAutoValidation(_) => {
+                    &ANS_CONFIGURE_REGION_AUTO_VALIDATION
+                }
+                AwsSesDomainsTarget::CreateDomain => &ANS_CREATE_DOMAIN,
+                AwsSesDomainsTarget::DeleteDomain(_) => &ANS_DELETE_DOMAIN,
+                AwsSesDomainsTarget::ConfigureDomainMailFrom(_) => &ANS_CONFIGURE_DOMAIN_MAIL_FROM,
+                AwsSesDomainsTarget::RemoveDomainMailFrom(_) => &ANS_REMOVE_DOMAIN_MAIL_FROM,
+            },
+            Self::StorageR6a(t) => match t {
+                StorageWriteTarget::UploadAttachment => &ANS_UPLOAD_ATTACHMENT,
+                StorageWriteTarget::UploadTemplateAsset => &ANS_UPLOAD_TEMPLATE_ASSET,
+                StorageWriteTarget::ImportTemplateImage => &ANS_IMPORT_TEMPLATE_IMAGE,
             },
         }
     }
@@ -3949,6 +4246,62 @@ pub(crate) fn match_route(method: &Method, path: &str, query: Option<&str>) -> O
         (&Method::POST, ["feedback"]) => {
             Some(Target::InboundAdmin(InboundAdminTarget::SendFeedback))
         }
+        // R6a w1: dns_hosts
+        (&Method::POST, ["inbound", "domains", id, "check"]) if plain_id(id, 120) => Some(
+            Target::DnsHosts(DnsHostsTarget::CheckInboundDomain((*id).to_owned())),
+        ),
+        (&Method::POST, ["inbound", "domains", id, "enable"]) if plain_id(id, 120) => Some(
+            Target::DnsHosts(DnsHostsTarget::EnableInboundDomain((*id).to_owned())),
+        ),
+        (&Method::POST, ["inbound", "domains", id, "hosts"]) if plain_id(id, 120) => Some(
+            Target::DnsHosts(DnsHostsTarget::AddReceivingHost((*id).to_owned())),
+        ),
+        (&Method::POST, ["domains", id, "receiving-host"]) if plain_id(id, 120) => Some(
+            Target::DnsHosts(DnsHostsTarget::ChooseReceivingHost((*id).to_owned())),
+        ),
+        (&Method::POST, ["inbound", "domains", id, "subdomains"]) if plain_id(id, 120) => Some(
+            Target::DnsHosts(DnsHostsTarget::CreateInboundSubdomain((*id).to_owned())),
+        ),
+        // R6a w2: outbound_http
+        (&Method::POST, ["billing", "top-up-links"]) => Some(Target::OutboundHttp(
+            OutboundHttpTarget::CreateBillingTopUpLink,
+        )),
+        (&Method::POST, ["endpoints", name, "test"]) if is_routing_key(name) => Some(
+            Target::OutboundHttp(OutboundHttpTarget::TestEndpoint((*name).to_owned())),
+        ),
+        (&Method::POST, ["inbound", "webhooks", id, "test"]) if plain_id(id, 120) => Some(
+            Target::OutboundHttp(OutboundHttpTarget::TestInboundWebhook((*id).to_owned())),
+        ),
+        // R6a w3: aws_ses_domains
+        (&Method::PUT, ["regions", region, "auto-validation"]) if is_region_name(region) => {
+            Some(Target::AwsSesDomains(
+                AwsSesDomainsTarget::ConfigureRegionAutoValidation((*region).to_owned()),
+            ))
+        }
+        (&Method::POST, ["domains"]) => {
+            Some(Target::AwsSesDomains(AwsSesDomainsTarget::CreateDomain))
+        }
+        (&Method::DELETE, ["domains", id]) if plain_id(id, 120) => Some(Target::AwsSesDomains(
+            AwsSesDomainsTarget::DeleteDomain((*id).to_owned()),
+        )),
+        (&Method::POST, ["domains", id, "mail-from"]) if plain_id(id, 120) => {
+            Some(Target::AwsSesDomains(
+                AwsSesDomainsTarget::ConfigureDomainMailFrom((*id).to_owned()),
+            ))
+        }
+        (&Method::DELETE, ["domains", id, "mail-from"]) if plain_id(id, 120) => Some(
+            Target::AwsSesDomains(AwsSesDomainsTarget::RemoveDomainMailFrom((*id).to_owned())),
+        ),
+        // R6a w4: storage_r6a writes
+        (&Method::POST, ["attachments"]) => {
+            Some(Target::StorageR6a(StorageWriteTarget::UploadAttachment))
+        }
+        (&Method::POST, ["template-assets"]) => {
+            Some(Target::StorageR6a(StorageWriteTarget::UploadTemplateAsset))
+        }
+        (&Method::POST, ["template-assets", "import"]) => {
+            Some(Target::StorageR6a(StorageWriteTarget::ImportTemplateImage))
+        }
         _ => None,
     }
 }
@@ -4005,6 +4358,19 @@ pub(crate) fn prepare(
             inbound_admin::prepare(t, body, idempotency_key, if_match, settings)
                 .map(Prepared::InboundAdmin)
         }
+        Target::DnsHosts(t) => {
+            dns_hosts::prepare(t, body, idempotency_key, settings).map(Prepared::DnsHosts)
+        }
+        Target::OutboundHttp(t) => {
+            outbound_http::prepare(t, body, idempotency_key, settings).map(Prepared::OutboundHttp)
+        }
+        Target::AwsSesDomains(t) => {
+            aws_ses_domains::prepare(t, body, settings).map(Prepared::AwsSesDomains)
+        }
+        Target::StorageR6a(t) => {
+            crate::reads::storage_r6a::prepare(t, body, idempotency_key, settings)
+                .map(Prepared::StorageR6a)
+        }
     }
 }
 
@@ -4053,6 +4419,30 @@ pub(crate) async fn execute(
                 return Read::Unowned;
             };
             return inbound_admin::execute(db, settings, hash, path, cmd, &audit).await;
+        }
+        Prepared::DnsHosts(cmd) => {
+            let Some(hash) = key_hash else {
+                return Read::Unowned;
+            };
+            return dns_hosts::execute(db, settings, hash, path, cmd, &audit).await;
+        }
+        Prepared::OutboundHttp(cmd) => {
+            let Some(hash) = key_hash else {
+                return Read::Unowned;
+            };
+            return outbound_http::execute(db, settings, hash, path, cmd, &audit).await;
+        }
+        Prepared::AwsSesDomains(cmd) => {
+            let Some(hash) = key_hash else {
+                return Read::Unowned;
+            };
+            return aws_ses_domains::execute(db, settings, hash, cmd, &audit).await;
+        }
+        Prepared::StorageR6a(cmd) => {
+            let Some(hash) = key_hash else {
+                return Read::Unowned;
+            };
+            return crate::reads::storage_r6a::execute(db, settings, hash, path, cmd, &audit).await;
         }
         _ => {}
     }
@@ -4133,7 +4523,7 @@ pub(crate) async fn execute(
 }
 
 /// Parity ledger entries for the 71 R5a+R5b write routes (35 R5a + 36 R5b).
-pub(crate) const ROUTES: [Route; 114] = [
+pub(crate) const ROUTES: [Route; 130] = [
     // w1: audience (11)
     Route {
         operation_id: "createTopic",
@@ -4828,6 +5218,106 @@ pub(crate) const ROUTES: [Route; 114] = [
         path: "/v1/feedback",
         shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, optional Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid Feedback JSON object with ASCII message and optional ASCII context/requestId/operation (unknown fields ignored; non-ASCII payload or filer names pass through uncharged for NFC parity), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
     },
+    // R6a w1: dns_hosts (5)
+    Route {
+        operation_id: "checkInboundDomain",
+        method: "POST",
+        path: "/v1/inbound/domains/{id}/check",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), NIGHTMAIL_DOH_URL set with unambiguous region/MX/link config (and PUBLIC_URL when hosted), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID 1..=120, no query, no body, DoH MX lookup preserving transition MX dual-accept including adopted claims and background domain.mx enqueue without mutating domain_claims.mx_host, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "enableInboundDomain",
+        method: "POST",
+        path: "/v1/inbound/domains/{id}/enable",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), NIGHTMAIL_DOH_URL set with unambiguous region/MX/link config (PUBLIC_URL when hosted; ENABLE_LIVE_SES=true, static AWS credentials and no AWS endpoint URL, FIPS or dual-stack override when self-hosted), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID 1..=120, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, strict EnableInboundDomain JSON (optional catchAll, optional force), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "addReceivingHost",
+        method: "POST",
+        path: "/v1/inbound/domains/{id}/hosts",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), NIGHTMAIL_DOH_URL set with unambiguous region/MX/link config (and PUBLIC_URL when hosted), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID 1..=120, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, strict AddReceivingHost JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "chooseReceivingHost",
+        method: "POST",
+        path: "/v1/domains/{id}/receiving-host",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), hosted only (MULTI_TENANT=true), NIGHTMAIL_DOH_URL and PUBLIC_URL set with unambiguous region/MX/link config, ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, strict ChooseReceivingHost JSON (host string or null, optional confirm), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "createInboundSubdomain",
+        method: "POST",
+        path: "/v1/inbound/domains/{id}/subdomains",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), NIGHTMAIL_DOH_URL set with unambiguous region/MX/link config (and PUBLIC_URL when hosted), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID 1..=120, no query, optional Idempotency-Key (1..=200 visible ASCII, safe JSON numbers), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, strict CreateInboundSubdomain JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    // R6a w2: outbound_http (3)
+    Route {
+        operation_id: "createBillingTopUpLink",
+        method: "POST",
+        path: "/v1/billing/top-up-links",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), hosted only (MULTI_TENANT=true), STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET and PUBLIC_URL set (optional STRIPE_AUTOMATIC_TAX and STRIPE_API_BASE), ordinary unrestricted manage bearer API key (not agent-setup, sender-bound or approval-backed), no query, optional Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, strict JSON amountCents integer 2000..=1000000, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "testEndpoint",
+        method: "POST",
+        path: "/v1/endpoints/{name}/test",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), NIGHTMAIL_RS_WEBHOOKS=on, NIGHTMAIL_ROOT_SECRET and PUBLIC_URL set, ordinary unrestricted manage bearer API key (not sender-bound or approval-backed), routing-key name, no query, no body, SSRF-guarded HTTPS POST with no redirects and per-endpoint timeout breaker, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "testInboundWebhook",
+        method: "POST",
+        path: "/v1/inbound/webhooks/{id}/test",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), NIGHTMAIL_RS_WEBHOOKS=on, NIGHTMAIL_ROOT_SECRET and PUBLIC_URL set, ordinary unrestricted manage bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID 1..=120, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, strict TestInboundWebhook JSON (optional format, optional overrideUrl), SSRF-guarded HTTPS POST with no redirects, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    // R6a w3: aws_ses_domains (5)
+    Route {
+        operation_id: "configureRegionAutoValidation",
+        method: "PUT",
+        path: "/v1/regions/{region}/auto-validation",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), self-hosted only (not MULTI_TENANT), ENABLE_LIVE_SES=true, static AWS credentials and PUBLIC_URL set, ordinary unrestricted manage bearer API key (not sender-bound or approval-backed), valid AWS region 1..=32, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, strict ConfigureSesAutoValidation JSON (stream, mode, confirm=true), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "createDomain",
+        method: "POST",
+        path: "/v1/domains",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), self-hosted only (not MULTI_TENANT; hosted PSL/regional claims pass through), ENABLE_LIVE_SES=true, static AWS credentials and DEFAULT_SES_REGION set, no link hosts configured, ordinary manage bearer API key (not sender-bound or approval-backed; domain-restricted keys whose domains omit the name pass through uncharged), no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, CreateDomain JSON (name, optional region), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "deleteDomain",
+        method: "DELETE",
+        path: "/v1/domains/{id}",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), hosted only (MULTI_TENANT=true), ENABLE_LIVE_SES=true and static AWS credentials set, ordinary manage bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, no body, detached/imported/shared-pool claims (BYO claims and pending Cloudflare SaaS link_hosts pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "configureDomainMailFrom",
+        method: "POST",
+        path: "/v1/domains/{id}/mail-from",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), hosted only (MULTI_TENANT=true; self-hosted passes through for PSL local DMARC), ENABLE_LIVE_SES=true, static AWS credentials and PUBLIC_URL set, ordinary manage bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, strict ConfigureDomainMailFrom JSON (hosted BYO passes through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "removeDomainMailFrom",
+        method: "DELETE",
+        path: "/v1/domains/{id}/mail-from",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), hosted only (MULTI_TENANT=true; self-hosted passes through for PSL local DMARC), ENABLE_LIVE_SES=true, static AWS credentials and PUBLIC_URL set, ordinary manage bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, no body (hosted BYO passes through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    // R6a w4: storage_r6a writes (3)
+    Route {
+        operation_id: "uploadAttachment",
+        method: "POST",
+        path: "/v1/attachments",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), S3_BUCKET/S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY set, ordinary send bearer API key (not sender-bound or approval-backed), no query, optional Idempotency-Key (1..=200 visible ASCII, safe JSON numbers), Content-Type application/json (or charset=utf-8), Content-Length 1..=12582912, strict AttachmentUpload JSON (base64 up to 8 MiB decoded), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "uploadTemplateAsset",
+        method: "POST",
+        path: "/v1/template-assets",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), S3_BUCKET/S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY set, ordinary unrestricted send/manage bearer API key (not sender-bound or approval-backed), no query, optional Idempotency-Key (1..=200 visible ASCII, safe JSON numbers), Content-Type application/json (or charset=utf-8), Content-Length 1..=12582912, strict TemplateAssetUpload JSON (base64 up to 8 MiB decoded), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "importTemplateImage",
+        method: "POST",
+        path: "/v1/template-assets/import",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), NIGHTMAIL_RS_PUBLIC_IMAGE_IMPORT=on, S3_BUCKET/S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY and PUBLIC_URL set, ordinary unrestricted send/manage bearer API key (not sender-bound or approval-backed), no query, optional Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, strict TemplateImageImport JSON (public HTTPS PNG/JPEG/GIF/WebP up to 8 MiB; own PUBLIC_URL /v1/objects links pass through), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
 ];
 
 #[cfg(test)]
@@ -4987,7 +5477,7 @@ mod tests {
 
     #[test]
     fn route_matching_covers_all_35_and_rejects_unowned() {
-        assert_eq!(ROUTES.len(), 114);
+        assert_eq!(ROUTES.len(), 130);
         for route in ROUTES {
             assert!(!route.shape.contains('|'), "{}", route.operation_id);
         }
@@ -5143,5 +5633,144 @@ mod tests {
             parse_metadata_json(&json!({"b": 1.0, "a": "ok"}), 4096).as_deref(),
             Some(r#"{"a":"ok","b":1}"#)
         );
+    }
+
+    #[test]
+    fn r6a_writes_require_explicit_external_config_and_defer_unconfigured() {
+        use std::ffi::OsString;
+        let load = |vars: &[(&str, &str)]| {
+            crate::config::Config::load(|name| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| OsString::from(v))
+            })
+            .unwrap()
+            .owned
+            .unwrap()
+        };
+        let unconfigured = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+        ]);
+        let root = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let hosted_minimal = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+            ("MULTI_TENANT", "true"),
+            ("PUBLIC_URL", "https://nightmail.dev"),
+            ("NIGHTMAIL_ROOT_SECRET", root),
+            ("ENABLE_LIVE_SES", "true"),
+        ]);
+        let cases = [
+            (Method::POST, "/v1/inbound/domains/dom_1/check"),
+            (Method::POST, "/v1/inbound/domains/dom_1/enable"),
+            (Method::POST, "/v1/inbound/domains/dom_1/hosts"),
+            (Method::POST, "/v1/domains/dom_1/receiving-host"),
+            (Method::POST, "/v1/inbound/domains/dom_1/subdomains"),
+            (Method::POST, "/v1/billing/top-up-links"),
+            (Method::POST, "/v1/endpoints/ops-alert/test"),
+            (Method::POST, "/v1/inbound/webhooks/mwh_1/test"),
+            (Method::PUT, "/v1/regions/us-east-2/auto-validation"),
+            (Method::POST, "/v1/domains"),
+            (Method::DELETE, "/v1/domains/dom_1"),
+            (Method::POST, "/v1/domains/dom_1/mail-from"),
+            (Method::DELETE, "/v1/domains/dom_1/mail-from"),
+            (Method::POST, "/v1/attachments"),
+            (Method::POST, "/v1/template-assets"),
+            (Method::POST, "/v1/template-assets/import"),
+        ];
+        for (method, path) in cases {
+            let target = match_route(&method, path, None).expect(path);
+            assert!(
+                !target.supported_by(&unconfigured),
+                "unconfigured {method} {path}"
+            );
+            assert!(
+                !target.supported_by(&hosted_minimal),
+                "hosted_minimal {method} {path}"
+            );
+        }
+        assert_eq!(
+            match_route(&Method::POST, "/v1/attachments", None)
+                .unwrap()
+                .max_body(),
+            MAX_ATTACHMENT_JSON_BODY
+        );
+        assert_eq!(
+            match_route(&Method::POST, "/v1/template-assets", None)
+                .unwrap()
+                .max_body(),
+            MAX_ATTACHMENT_JSON_BODY
+        );
+        assert_eq!(
+            match_route(&Method::POST, "/v1/billing/top-up-links", None)
+                .unwrap()
+                .max_body(),
+            MAX_BODY
+        );
+        let self_hosted_ses = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+            ("PUBLIC_URL", "https://mail.example"),
+            ("ENABLE_LIVE_SES", "true"),
+            ("DEFAULT_SES_REGION", "us-east-1"),
+            ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+            (
+                "AWS_SECRET_ACCESS_KEY",
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            ),
+            ("NIGHTMAIL_DOH_URL", "default"),
+        ]);
+        for (method, path) in [
+            (Method::POST, "/v1/domains/dom_1/mail-from"),
+            (Method::DELETE, "/v1/domains/dom_1/mail-from"),
+        ] {
+            assert!(
+                !match_route(&method, path, None)
+                    .unwrap()
+                    .supported_by(&self_hosted_ses),
+                "self-hosted mail-from deferred {method} {path}"
+            );
+        }
+        let default_endpoints = aws_ses_domains::Endpoints {
+            configured: false,
+            variant: false,
+        };
+        let configured_endpoint = aws_ses_domains::Endpoints {
+            configured: true,
+            variant: false,
+        };
+        let variant_endpoint = aws_ses_domains::Endpoints {
+            configured: false,
+            variant: true,
+        };
+        assert!(enable_inbound_supported(
+            &self_hosted_ses,
+            default_endpoints
+        ));
+        assert!(!enable_inbound_supported(
+            &self_hosted_ses,
+            configured_endpoint
+        ));
+        assert!(!enable_inbound_supported(
+            &self_hosted_ses,
+            variant_endpoint
+        ));
+        let hosted_doh = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+            ("MULTI_TENANT", "true"),
+            ("PUBLIC_URL", "https://nightmail.dev"),
+            ("NIGHTMAIL_DOH_URL", "default"),
+        ]);
+        assert!(enable_inbound_supported(
+            &hosted_doh,
+            aws_ses_domains::Endpoints {
+                configured: true,
+                variant: true,
+            }
+        ));
+        assert!(match_route(&Method::POST, "/v1/endpoints/Bad/test", None).is_none());
+        assert!(match_route(&Method::PUT, "/v1/regions/BAD/auto-validation", None).is_none());
     }
 }

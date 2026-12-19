@@ -1,7 +1,9 @@
 //! The environment, validated once at start. Anything invalid stops the process.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::uri::{Authority, Uri};
@@ -86,6 +88,149 @@ pub struct Owned {
     /// `NIGHTMAIL_HYGIENE_DNS`: `Some(false)` when `"off"`, `Some(multi_tenant)` when absent,
     /// `Some(true)` for a valid `https://` URL, or `None` when invalid/non-UTF-8 (raw URL not retained).
     pub hygiene_dns_enabled: Option<bool>,
+    /// R6a Stripe Billing config (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`,
+    /// `STRIPE_AUTOMATIC_TAX`, `STRIPE_API_BASE`), hosted only. `None` when absent/invalid.
+    pub stripe: Option<StripeConfig>,
+    /// R6a AWS static credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional
+    /// `AWS_SESSION_TOKEN`) when `AWS_RUNTIME_CREDENTIALS` is absent. `None` when unset.
+    pub aws_credentials: Option<AwsCredentials>,
+    /// `NIGHTMAIL_PLATFORM_AWS_ACCOUNT` (12 ASCII digits, excluding retired account).
+    pub platform_aws_account: Option<String>,
+    /// `NIGHTMAIL_CLAIM_FENCE == "on"` (legacy `BANE_` / `MX_` aliases).
+    pub claim_fence: bool,
+    /// R6a S3/R2 object storage (`S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`,
+    /// optional `S3_REGION` defaulting to `us-east-1`, optional `S3_ENDPOINT`).
+    pub s3: Option<S3Config>,
+    /// `NIGHTMAIL_MAIL_BUCKET` (legacy `BANE_` / `MX_` aliases) for `r2:<name>` mail-object links.
+    pub mail_bucket: Option<String>,
+    /// `NIGHTMAIL_DOH_URL` (`"default"` -> Cloudflare DoH, or explicit `http(s)://` URL).
+    /// `None` when unset so unconfigured instances defer DoH routes.
+    pub doh_url: Option<String>,
+    /// Optional fallback DoH URL (`NIGHTMAIL_DOH_FALLBACK_URL`, or `dns.google` when `doh_url` is default Cloudflare DoH).
+    pub doh_fallback_url: Option<String>,
+    /// Validated hosted `NIGHTMAIL_MX_INBOUND_REGION` when MX inbound auth env vars are present.
+    pub mx_inbound_region: Option<String>,
+    /// Validated hosted `NIGHTMAIL_RECEIVING_MX_HOST` when `NIGHTMAIL_RECEIVING_MX=on` and `mx_inbound_region` is active.
+    pub receiving_mx_host: Option<String>,
+    /// `NIGHTMAIL_RS_WEBHOOKS == "on"` opt-in for outbound SSRF-guarded webhook test routes.
+    pub outbound_webhooks: bool,
+    /// `NIGHTMAIL_RS_PUBLIC_IMAGE_IMPORT == "on"` opt-in for `POST /v1/template-assets/import`
+    /// (matches Worker's `importPublicImage`; Node defaults to unavailable 503).
+    pub public_image_import: bool,
+    /// True when an optional R6a external-I/O env var is non-UTF-8 or fails validation.
+    pub r6_config_ambiguous: bool,
+    /// True when hosted MX inbound / receiving-MX env vars cannot be verified without full ring validation.
+    pub r6_mx_config_ambiguous: bool,
+}
+
+/// Static AWS credentials with redacted `Debug` and SHA-256 fingerprint equality.
+#[derive(Clone)]
+pub struct AwsCredentials {
+    access_key_id: Arc<str>,
+    secret_access_key: Arc<str>,
+    session_token: Option<Arc<str>>,
+    fingerprint: String,
+}
+
+impl AwsCredentials {
+    fn new(
+        access_key_id: String,
+        secret_access_key: String,
+        session_token: Option<String>,
+    ) -> Self {
+        let payload =
+            serde_json::to_string(&(&access_key_id, &secret_access_key, session_token.as_deref()))
+                .unwrap_or_default();
+        let fingerprint = crate::auth::digest(&payload);
+        Self {
+            access_key_id: Arc::from(access_key_id),
+            secret_access_key: Arc::from(secret_access_key),
+            session_token: session_token.map(Arc::from),
+            fingerprint,
+        }
+    }
+
+    pub(crate) fn access_key_id(&self) -> &str {
+        &self.access_key_id
+    }
+
+    pub(crate) fn secret_access_key(&self) -> &str {
+        &self.secret_access_key
+    }
+
+    pub(crate) fn session_token(&self) -> Option<&str> {
+        self.session_token.as_deref()
+    }
+}
+
+impl fmt::Debug for AwsCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AwsCredentials")
+            .field("access_key_id", &"[redacted]")
+            .field("secret_access_key", &"[redacted]")
+            .field("has_session_token", &self.session_token.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for AwsCredentials {
+    fn eq(&self, other: &Self) -> bool {
+        self.fingerprint == other.fingerprint
+    }
+}
+
+impl Eq for AwsCredentials {}
+
+/// `api/src/config.ts` `billing.stripe` (webhook secret is validated at load and not retained).
+#[derive(Clone)]
+pub struct StripeConfig {
+    secret_key: Arc<str>,
+    key_fingerprint: String,
+    pub automatic_tax: bool,
+    pub api_base: String,
+    pub credit_product: &'static str,
+    pub tax_code: &'static str,
+}
+
+impl StripeConfig {
+    pub(crate) fn secret_key(&self) -> &str {
+        &self.secret_key
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.secret_key.starts_with("sk_live_") || self.secret_key.starts_with("rk_live_")
+    }
+}
+
+impl fmt::Debug for StripeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StripeConfig")
+            .field("secret_key", &"[redacted]")
+            .field("live", &self.is_live())
+            .field("automatic_tax", &self.automatic_tax)
+            .field("api_base", &self.api_base)
+            .finish()
+    }
+}
+
+impl PartialEq for StripeConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_fingerprint == other.key_fingerprint
+            && self.automatic_tax == other.automatic_tax
+            && self.api_base == other.api_base
+    }
+}
+
+impl Eq for StripeConfig {}
+
+/// `api/src/adapters/storage.ts s3Storage` settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S3Config {
+    pub bucket: String,
+    pub region: String,
+    /// When `Some`, path-style requests are used (`forcePathStyle: Boolean(env.S3_ENDPOINT)`).
+    pub endpoint: Option<String>,
+    pub credentials: AwsCredentials,
 }
 
 /// `api/src/domains/link-domains.ts LinkWarmup`.
@@ -292,7 +437,7 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
             _ => None,
         },
     };
-    let (aws_configured, aws_fingerprint) = aws_settings(&env);
+    let (aws_configured, aws_fingerprint, aws_credentials) = aws_settings(&env);
     let daily_headroom_percent = match env("DISPATCH_DAILY_HEADROOM_PERCENT") {
         None => Some("10".to_owned()),
         Some(raw) => raw.to_str().and_then(parse_headroom_percent),
@@ -379,6 +524,7 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
             None => None,
         },
     };
+    let r6 = load_r6_config(&env, multi_tenant, public_url.as_deref());
     Ok(connection.map(|connection| Owned {
         connection,
         rate_limit,
@@ -411,6 +557,20 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         builtin_scope,
         default_ses_region,
         hygiene_dns_enabled,
+        stripe: r6.stripe,
+        aws_credentials,
+        platform_aws_account: r6.platform_aws_account,
+        claim_fence: r6.claim_fence,
+        s3: r6.s3,
+        mail_bucket: r6.mail_bucket,
+        doh_url: r6.doh_url,
+        doh_fallback_url: r6.doh_fallback_url,
+        mx_inbound_region: r6.mx_inbound_region,
+        receiving_mx_host: r6.receiving_mx_host,
+        outbound_webhooks: r6.outbound_webhooks,
+        public_image_import: r6.public_image_import,
+        r6_config_ambiguous: r6.ambiguous,
+        r6_mx_config_ambiguous: r6.mx_ambiguous,
     }))
 }
 
@@ -438,7 +598,8 @@ fn load_webhook_keys(
     env: &impl Fn(&str) -> Option<OsString>,
 ) -> Option<crate::reads::webhook_crypto::WebhookKeys> {
     use crate::reads::webhook_crypto::{
-        WebhookKeys, decode_hex_key, derive_hkdf, derive_protocol_password_key,
+        WebhookKeys, decode_hex_key, derive_hkdf, derive_mail_object_key,
+        derive_protocol_password_key,
     };
     let root = first_raw_env(
         env,
@@ -479,7 +640,11 @@ fn load_webhook_keys(
         None
     };
     let proto = derive_protocol_password_key(root.as_bytes())?;
-    WebhookKeys::from_raw(current, previous).map(|keys| keys.with_protocol_password(proto))
+    let mail_obj = derive_mail_object_key(root.as_bytes())?;
+    WebhookKeys::from_raw(current, previous).map(|keys| {
+        keys.with_protocol_password(proto)
+            .with_mail_object(mail_obj)
+    })
 }
 
 fn is_domain_name(value: &str, max_len: usize) -> bool {
@@ -836,35 +1001,424 @@ fn first_env(env: &impl Fn(&str) -> Option<OsString>, names: &[&str]) -> Option<
     None
 }
 
-fn aws_settings(env: &impl Fn(&str) -> Option<OsString>) -> (bool, Option<String>) {
+fn aws_settings(
+    env: &impl Fn(&str) -> Option<OsString>,
+) -> (bool, Option<String>, Option<AwsCredentials>) {
     if env("AWS_RUNTIME_CREDENTIALS").is_some_and(|value| !value.is_empty()) {
-        return (false, None);
+        return (false, None, None);
     }
-    let opt = |name: &str| -> Result<Option<String>, ()> {
-        match env(name) {
-            None => Ok(None),
-            Some(raw) => match raw.into_string() {
-                Ok(value) if value.is_empty() => Ok(None),
-                Ok(value) => Ok(Some(value)),
-                Err(_) => Err(()),
-            },
-        }
-    };
     let (Ok(id), Ok(secret), Ok(token)) = (
-        opt("AWS_ACCESS_KEY_ID"),
-        opt("AWS_SECRET_ACCESS_KEY"),
-        opt("AWS_SESSION_TOKEN"),
+        opt_nonempty_env(env, "AWS_ACCESS_KEY_ID"),
+        opt_nonempty_env(env, "AWS_SECRET_ACCESS_KEY"),
+        opt_nonempty_env(env, "AWS_SESSION_TOKEN"),
     ) else {
-        return (false, None);
+        return (false, None, None);
     };
     match (id, secret) {
         (Some(id), Some(secret)) => {
             let Ok(payload) = serde_json::to_string(&(&id, &secret, token.as_deref())) else {
-                return (false, None);
+                return (false, None, None);
             };
-            (true, Some(crate::auth::digest(&payload)))
+            let fp = crate::auth::digest(&payload);
+            (true, Some(fp), Some(AwsCredentials::new(id, secret, token)))
         }
-        _ => (false, Some(crate::auth::digest("null"))),
+        _ => (false, Some(crate::auth::digest("null")), None),
+    }
+}
+
+fn opt_nonempty_env(
+    env: &impl Fn(&str) -> Option<OsString>,
+    name: &str,
+) -> Result<Option<String>, ()> {
+    match env(name) {
+        None => Ok(None),
+        Some(raw) => match raw.into_string() {
+            Ok(value) if value.is_empty() => Ok(None),
+            Ok(value) => Ok(Some(value)),
+            Err(_) => Err(()),
+        },
+    }
+}
+
+struct R6Config {
+    stripe: Option<StripeConfig>,
+    platform_aws_account: Option<String>,
+    claim_fence: bool,
+    s3: Option<S3Config>,
+    mail_bucket: Option<String>,
+    doh_url: Option<String>,
+    doh_fallback_url: Option<String>,
+    mx_inbound_region: Option<String>,
+    receiving_mx_host: Option<String>,
+    outbound_webhooks: bool,
+    public_image_import: bool,
+    ambiguous: bool,
+    mx_ambiguous: bool,
+}
+
+fn valid_stripe_secret(s: &str) -> bool {
+    let rest = s
+        .strip_prefix("sk_test_")
+        .or_else(|| s.strip_prefix("sk_live_"))
+        .or_else(|| s.strip_prefix("rk_test_"))
+        .or_else(|| s.strip_prefix("rk_live_"));
+    rest.is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+}
+
+fn valid_stripe_webhook_secret(s: &str) -> bool {
+    s.strip_prefix("whsec_")
+        .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+}
+
+fn valid_endpoint_url(raw: &str) -> Option<String> {
+    if raw.len() > 2048 || crate::outbound::ParsedUrl::parse(raw).is_err() {
+        return None;
+    }
+    Some(raw.trim_end_matches('/').to_owned())
+}
+
+fn load_r6_config(
+    env: &impl Fn(&str) -> Option<OsString>,
+    multi_tenant: bool,
+    public_url: Option<&str>,
+) -> R6Config {
+    let mut ambiguous = false;
+    let mut mx_ambiguous = false;
+
+    // Stripe (api/src/config.ts:187-190, 419, 560-561).
+    let stripe = match (
+        opt_nonempty_env(env, "STRIPE_SECRET_KEY"),
+        opt_nonempty_env(env, "STRIPE_WEBHOOK_SECRET"),
+        opt_nonempty_env(env, "STRIPE_AUTOMATIC_TAX"),
+        opt_nonempty_env(env, "STRIPE_API_BASE"),
+    ) {
+        (Ok(Some(sk)), Ok(Some(wh)), Ok(tax_raw), Ok(base_raw)) if multi_tenant => {
+            let tax = match tax_raw.as_deref() {
+                None | Some("false") => Some(false),
+                Some("true") => Some(true),
+                _ => None,
+            };
+            let base = match base_raw.as_deref() {
+                None => Some("https://api.stripe.com".to_owned()),
+                Some(raw) => valid_endpoint_url(raw),
+            };
+            match (
+                valid_stripe_secret(&sk),
+                valid_stripe_webhook_secret(&wh),
+                tax,
+                base,
+            ) {
+                (true, true, Some(automatic_tax), Some(api_base)) => {
+                    let key_fingerprint = crate::auth::digest(&sk);
+                    Some(StripeConfig {
+                        secret_key: Arc::from(sk),
+                        key_fingerprint,
+                        automatic_tax,
+                        api_base,
+                        credit_product: "nightmail_credit",
+                        tax_code: "txcd_10103001",
+                    })
+                }
+                _ => {
+                    ambiguous = true;
+                    None
+                }
+            }
+        }
+        (Ok(None), Ok(None), Ok(None), Ok(None)) => None,
+        (Ok(_), Ok(_), Ok(_), Ok(_)) => None,
+        _ => {
+            ambiguous = true;
+            None
+        }
+    };
+
+    // Platform AWS account (12 digits, excluding retired 438095551154).
+    let platform_aws_account = match first_raw_env(
+        env,
+        &[
+            "NIGHTMAIL_PLATFORM_AWS_ACCOUNT",
+            "BANE_PLATFORM_AWS_ACCOUNT",
+            "MX_PLATFORM_AWS_ACCOUNT",
+        ],
+    ) {
+        Ok(None) => None,
+        Ok(Some(v)) if v.is_empty() => None,
+        Ok(Some(v))
+            if v.len() == 12 && v.bytes().all(|b| b.is_ascii_digit()) && v != "438095551154" =>
+        {
+            Some(v)
+        }
+        _ => {
+            if multi_tenant {
+                ambiguous = true;
+            }
+            None
+        }
+    };
+
+    let claim_fence = match first_raw_env(
+        env,
+        &[
+            "NIGHTMAIL_CLAIM_FENCE",
+            "BANE_CLAIM_FENCE",
+            "MX_CLAIM_FENCE",
+        ],
+    ) {
+        Ok(None) | Ok(Some(_)) => {
+            first_env(
+                env,
+                &[
+                    "NIGHTMAIL_CLAIM_FENCE",
+                    "BANE_CLAIM_FENCE",
+                    "MX_CLAIM_FENCE",
+                ],
+            )
+            .as_deref()
+                == Some("on")
+        }
+        Err(()) => {
+            ambiguous = true;
+            false
+        }
+    };
+
+    // S3 / R2 object storage (api/src/adapters/storage.ts:32-37).
+    let s3 = match (
+        opt_nonempty_env(env, "S3_BUCKET"),
+        opt_nonempty_env(env, "S3_ACCESS_KEY_ID"),
+        opt_nonempty_env(env, "S3_SECRET_ACCESS_KEY"),
+        opt_nonempty_env(env, "S3_REGION"),
+        opt_nonempty_env(env, "S3_ENDPOINT"),
+    ) {
+        (Ok(Some(bucket)), Ok(Some(ak)), Ok(Some(sk)), Ok(region_raw), Ok(ep_raw)) => {
+            let bucket_ok = (1..=255).contains(&bucket.len())
+                && bucket.bytes().all(|b| {
+                    (0x21..=0x7e).contains(&b) && !matches!(b, b'/' | b'?' | b'#' | b'\\')
+                });
+            let region = region_raw.unwrap_or_else(|| "us-east-1".to_owned());
+            let region_ok = (1..=64).contains(&region.len())
+                && region
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            let endpoint = match ep_raw {
+                None => Ok(None),
+                Some(raw) => valid_endpoint_url(&raw).map(Some).ok_or(()),
+            };
+            match (bucket_ok, region_ok, endpoint) {
+                (true, true, Ok(endpoint)) => Some(S3Config {
+                    bucket,
+                    region,
+                    endpoint,
+                    credentials: AwsCredentials::new(ak, sk, None),
+                }),
+                _ => {
+                    ambiguous = true;
+                    None
+                }
+            }
+        }
+        (Ok(_), Ok(_), Ok(_), Ok(_), Ok(_)) => None,
+        _ => {
+            ambiguous = true;
+            None
+        }
+    };
+
+    // Hosted R2 mail bucket name (api/src/worker.ts:324).
+    let mail_bucket = match first_raw_env(
+        env,
+        &[
+            "NIGHTMAIL_MAIL_BUCKET",
+            "BANE_MAIL_BUCKET",
+            "MX_MAIL_BUCKET",
+        ],
+    ) {
+        Ok(None) => None,
+        Ok(Some(v)) if v.is_empty() => None,
+        Ok(Some(v))
+            if (1..=63).contains(&v.len())
+                && v.bytes()
+                    .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b':' | b'/')) =>
+        {
+            Some(v)
+        }
+        _ => {
+            ambiguous = true;
+            None
+        }
+    };
+
+    // DoH endpoint (explicit opt-in; unset -> None so unconfigured instances defer DoH routes).
+    let (doh_url, doh_fallback_url) = match (
+        opt_nonempty_env(env, "NIGHTMAIL_DOH_URL"),
+        opt_nonempty_env(env, "NIGHTMAIL_DOH_FALLBACK_URL"),
+    ) {
+        (Ok(None), Ok(None)) => (None, None),
+        (Ok(Some(raw)), Ok(fb_raw)) => {
+            let primary = if raw == "default" {
+                Some(crate::outbound::DEFAULT_DOH_PRIMARY.to_owned())
+            } else {
+                valid_endpoint_url(&raw)
+            };
+            let fallback = match (primary.as_deref(), fb_raw) {
+                (_, Some(fb)) => match valid_endpoint_url(&fb) {
+                    Some(u) => Some(u),
+                    None => {
+                        ambiguous = true;
+                        None
+                    }
+                },
+                (Some(p), None) if p == crate::outbound::DEFAULT_DOH_PRIMARY => {
+                    Some(crate::outbound::DEFAULT_DOH_FALLBACK.to_owned())
+                }
+                _ => None,
+            };
+            if primary.is_none() {
+                ambiguous = true;
+            }
+            (primary, fallback)
+        }
+        (Ok(None), Ok(Some(_))) => (None, None),
+        _ => {
+            ambiguous = true;
+            (None, None)
+        }
+    };
+
+    // Hosted MX inbound region + receiving MX host (api/src/config.ts:421-425, 531).
+    let (mx_inbound_region, receiving_mx_host) = if multi_tenant {
+        let region_res = first_raw_env(
+            env,
+            &[
+                "NIGHTMAIL_MX_INBOUND_REGION",
+                "BANE_MX_INBOUND_REGION",
+                "MX_MX_INBOUND_REGION",
+            ],
+        );
+        let keys_res = first_raw_env(
+            env,
+            &[
+                "NIGHTMAIL_MX_INBOUND_PUBLIC_KEYS",
+                "BANE_MX_INBOUND_PUBLIC_KEYS",
+                "MX_MX_INBOUND_PUBLIC_KEYS",
+            ],
+        );
+        let token_res = opt_nonempty_env(env, "MX_INBOUND_TOKEN");
+        let switch_res = first_raw_env(
+            env,
+            &[
+                "NIGHTMAIL_RECEIVING_MX",
+                "BANE_RECEIVING_MX",
+                "MX_RECEIVING_MX",
+            ],
+        );
+        let host_res = first_raw_env(
+            env,
+            &[
+                "NIGHTMAIL_RECEIVING_MX_HOST",
+                "BANE_RECEIVING_MX_HOST",
+                "MX_RECEIVING_MX_HOST",
+            ],
+        );
+        match (region_res, keys_res, token_res, switch_res, host_res) {
+            (Ok(reg_opt), Ok(keys_opt), Ok(tok_opt), Ok(sw_opt), Ok(host_opt)) => {
+                let reg = reg_opt.filter(|v| !v.is_empty());
+                let keys = keys_opt.filter(|v| !v.is_empty());
+                let has_auth = if let Some(ref k) = keys {
+                    // Check outer ring envelope audience matches PUBLIC_URL; full Ed25519 curve
+                    // validation stays in TypeScript, so if malformed mark mx_ambiguous.
+                    let ok = serde_json::from_str::<Value>(k).ok().is_some_and(|v| {
+                        v.get("audience").and_then(Value::as_str) == public_url
+                            && v.get("keys").and_then(Value::as_array).is_some()
+                    });
+                    if !ok {
+                        mx_ambiguous = true;
+                    }
+                    ok
+                } else {
+                    tok_opt.is_some()
+                };
+                let active_region = match reg {
+                    None => None,
+                    Some(r) if crate::writes::is_region_name(&r) && has_auth => Some(r),
+                    Some(_) => {
+                        mx_ambiguous = true;
+                        None
+                    }
+                };
+                let mx_on = match sw_opt.as_deref() {
+                    None | Some("") | Some("off") => false,
+                    Some("on") => true,
+                    Some(_) => {
+                        mx_ambiguous = true;
+                        false
+                    }
+                };
+                let mx_host = match (
+                    active_region.as_ref(),
+                    mx_on,
+                    host_opt.filter(|v| !v.is_empty()),
+                ) {
+                    (Some(_), true, Some(h)) => {
+                        let lower = h.trim().to_ascii_lowercase();
+                        if is_domain_name(&lower, 240) {
+                            Some(lower)
+                        } else {
+                            mx_ambiguous = true;
+                            None
+                        }
+                    }
+                    (Some(_), true, None) => {
+                        mx_ambiguous = true;
+                        None
+                    }
+                    _ => None,
+                };
+                (active_region, mx_host)
+            }
+            _ => {
+                mx_ambiguous = true;
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    let outbound_webhooks = match opt_nonempty_env(env, "NIGHTMAIL_RS_WEBHOOKS") {
+        Ok(None) => false,
+        Ok(Some(v)) if v == "off" => false,
+        Ok(Some(v)) if v == "on" => true,
+        _ => {
+            ambiguous = true;
+            false
+        }
+    };
+    let public_image_import = match opt_nonempty_env(env, "NIGHTMAIL_RS_PUBLIC_IMAGE_IMPORT") {
+        Ok(None) => false,
+        Ok(Some(v)) if v == "off" => false,
+        Ok(Some(v)) if v == "on" => true,
+        _ => {
+            ambiguous = true;
+            false
+        }
+    };
+
+    R6Config {
+        stripe,
+        platform_aws_account,
+        claim_fence,
+        s3,
+        mail_bucket,
+        doh_url,
+        doh_fallback_url,
+        mx_inbound_region,
+        receiving_mx_host,
+        outbound_webhooks,
+        public_image_import,
+        ambiguous,
+        mx_ambiguous,
     }
 }
 
@@ -1824,5 +2378,106 @@ mod tests {
         .owned
         .unwrap();
         assert_eq!(same_site.link_host, None);
+    }
+
+    #[test]
+    fn r6a_external_io_settings_default_none_and_redact_secrets() {
+        let empty = load(&[UPSTREAM, LOCAL]).unwrap().owned.unwrap();
+        assert!(empty.stripe.is_none());
+        assert!(empty.aws_credentials.is_none());
+        assert!(empty.platform_aws_account.is_none());
+        assert!(!empty.claim_fence);
+        assert!(empty.s3.is_none());
+        assert!(empty.mail_bucket.is_none());
+        assert!(empty.doh_url.is_none());
+        assert!(empty.doh_fallback_url.is_none());
+        assert!(empty.mx_inbound_region.is_none());
+        assert!(empty.receiving_mx_host.is_none());
+        assert!(!empty.outbound_webhooks);
+        assert!(!empty.public_image_import);
+        assert!(!empty.r6_config_ambiguous);
+        assert!(!empty.r6_mx_config_ambiguous);
+
+        let full = load(&[
+            UPSTREAM,
+            LOCAL,
+            ("MULTI_TENANT", "true"),
+            ("PUBLIC_URL", "https://nightmail.dev"),
+            ("ENABLE_LIVE_SES", "true"),
+            ("STRIPE_SECRET_KEY", "sk_test_supersecret123"),
+            ("STRIPE_WEBHOOK_SECRET", "whsec_supersecret456"),
+            ("STRIPE_AUTOMATIC_TAX", "true"),
+            ("STRIPE_API_BASE", "http://127.0.0.1:9999/"),
+            ("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE123"),
+            ("AWS_SECRET_ACCESS_KEY", "aws-secret-value-xyz"),
+            ("AWS_SESSION_TOKEN", "aws-session-tok-789"),
+            ("NIGHTMAIL_PLATFORM_AWS_ACCOUNT", "123456789012"),
+            ("NIGHTMAIL_CLAIM_FENCE", "on"),
+            ("S3_BUCKET", "fixture"),
+            ("S3_ACCESS_KEY_ID", "S3RVER"),
+            ("S3_SECRET_ACCESS_KEY", "s3-secret-value-000"),
+            ("S3_ENDPOINT", "http://127.0.0.1:4569/"),
+            ("NIGHTMAIL_MAIL_BUCKET", "nm-mail-prod"),
+            ("NIGHTMAIL_DOH_URL", "default"),
+            ("NIGHTMAIL_MX_INBOUND_REGION", "us-east-2"),
+            ("MX_INBOUND_TOKEN", "tok"),
+            ("NIGHTMAIL_RECEIVING_MX", "on"),
+            ("NIGHTMAIL_RECEIVING_MX_HOST", "inbound.mx.nightmail.dev"),
+            ("NIGHTMAIL_RS_WEBHOOKS", "on"),
+            ("NIGHTMAIL_RS_PUBLIC_IMAGE_IMPORT", "on"),
+        ])
+        .unwrap()
+        .owned
+        .unwrap();
+        assert!(!full.r6_config_ambiguous);
+        assert!(!full.r6_mx_config_ambiguous);
+        let stripe = full.stripe.as_ref().unwrap();
+        assert_eq!(stripe.api_base, "http://127.0.0.1:9999");
+        assert!(stripe.automatic_tax);
+        assert!(!stripe.is_live());
+        let s3 = full.s3.as_ref().unwrap();
+        assert_eq!(s3.bucket, "fixture");
+        assert_eq!(s3.region, "us-east-1");
+        assert_eq!(s3.endpoint.as_deref(), Some("http://127.0.0.1:4569"));
+        assert_eq!(full.mail_bucket.as_deref(), Some("nm-mail-prod"));
+        assert_eq!(
+            full.doh_url.as_deref(),
+            Some(crate::outbound::DEFAULT_DOH_PRIMARY)
+        );
+        assert_eq!(
+            full.doh_fallback_url.as_deref(),
+            Some(crate::outbound::DEFAULT_DOH_FALLBACK)
+        );
+        assert_eq!(full.mx_inbound_region.as_deref(), Some("us-east-2"));
+        assert_eq!(
+            full.receiving_mx_host.as_deref(),
+            Some("inbound.mx.nightmail.dev")
+        );
+        assert!(full.outbound_webhooks);
+        assert!(full.public_image_import);
+        assert!(full.claim_fence);
+        let dbg = format!("{full:?}");
+        for secret in [
+            "sk_test_supersecret123",
+            "whsec_supersecret456",
+            "aws-secret-value-xyz",
+            "aws-session-tok-789",
+            "s3-secret-value-000",
+        ] {
+            assert!(!dbg.contains(secret), "secret leaked in Debug: {secret}");
+        }
+
+        // Retired platform AWS account is rejected into r6_config_ambiguous.
+        let retired = load(&[
+            UPSTREAM,
+            LOCAL,
+            ("MULTI_TENANT", "true"),
+            ("NIGHTMAIL_PLATFORM_AWS_ACCOUNT", "438095551154"),
+        ])
+        .unwrap()
+        .owned
+        .unwrap();
+        assert!(retired.r6_config_ambiguous);
+        assert!(retired.platform_aws_account.is_none());
     }
 }
