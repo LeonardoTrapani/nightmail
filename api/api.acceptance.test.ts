@@ -332,16 +332,36 @@ test('mail gateway: private admission binds the credential lane and append metad
   const response=await fetch(BASE+path,{method:'POST',body:'{}',redirect:'error'});
   assert.equal(response.status,403);
 });
-test('origin edge forwards only the reads the read slot answers: its 70 granted reads, canonical queries, ordinary API keys',async()=>{
-  const { originRequest } = await import('./src/adapters/origin-edge.js');
+test('origin edge gates reads mode to the 70 granted reads, allows active-mode writes and JSON reads, and falls back safely',async()=>{
+  const { originOrLocal, originRequest } = await import('./src/adapters/origin-edge.js');
   const site = 'https://edge-reads.example', target = 'http://127.0.0.1:8789';
-  const env = { PUBLIC_URL: site, NIGHTMAIL_ORIGIN_TRAFFIC: 'canary', NIGHTMAIL_ORIGIN_SAMPLE_RATE: '1', NIGHTMAIL_ORIGIN_URL: target, NIGHTMAIL_ORIGIN_TOKEN: 'a'.repeat(64), NIGHTMAIL_ORIGIN_VPC: { fetch: async () => new Response() } };
   const bearer = `Bearer nm_${'b'.repeat(64)}`;
-  const forwarded = (path: string, init: RequestInit = {}) => {
+  const reqId = `req_${'c'.repeat(32)}`;
+  const makeEnv = (fetchImpl: Fetcher['fetch'] = (async () => new Response()) as unknown as Fetcher['fetch'], mode?: string) => ({
+    PUBLIC_URL: site, NIGHTMAIL_ORIGIN_TRAFFIC: 'canary', NIGHTMAIL_ORIGIN_SAMPLE_RATE: '1',
+    ...(mode !== undefined ? { NIGHTMAIL_ORIGIN_MODE: mode } : {}),
+    NIGHTMAIL_ORIGIN_URL: target, NIGHTMAIL_ORIGIN_TOKEN: 'a'.repeat(64),
+    NIGHTMAIL_ORIGIN_VPC: { fetch: fetchImpl },
+  });
+  const readsEnv = makeEnv();
+  const explicitReadsEnv = makeEnv(undefined, 'reads');
+  const activeEnv = makeEnv(undefined, 'active');
+  const makeReq = (path: string, init: RequestInit = {}, rawUrl?: string) => {
     const request = new Request(site + path, { ...init, headers: { authorization: bearer, 'cf-connecting-ip': '203.0.113.10', ...init.headers as Record<string, string> } });
-    return originRequest(env, request, new URL(request.url), request.headers)?.request.url;
+    if (rawUrl) Object.defineProperty(request, 'url', { value: rawUrl });
+    return request;
   };
-  // gateway/api/src/reads/mod.rs reads_slot_eligible (PR #1396) plus getEmail. Everything else in the contract stays here.
+  const forwarded = (path: string, init: RequestInit = {}, env: object = activeEnv) => {
+    const request = makeReq(path, init);
+    return originRequest(env, request, new URL(request.url), request.headers);
+  };
+  const jsonBody = '{"name":"vip"}';
+  const jsonHeaders = (body: string, extra: Record<string, string> = {}) => ({
+    'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body)), ...extra,
+  });
+
+  // Default (unset NIGHTMAIL_ORIGIN_MODE) and explicit 'reads' match the 70 reads-slot-eligible GETs and keep writes off.
+  // gateway/api/src/reads/mod.rs reads_slot_eligible (PR #1396) plus getEmail.
   const granted = new Set(['getEmail', 'listEmails', 'listEmailEvents', 'getWorkspaceSettings', 'listAgentTokens', 'listWebhookDeliveries', 'getWebhookDelivery',
     'listContacts', 'getContact', 'listContactConsentEvents', 'listContactLists', 'getContactList', 'listTopics', 'listSegments', 'getSegment', 'getTemplateAsset',
     'getCampaignState', 'getBillingUsage', 'listBillingLedger', 'listBillingPayments', 'getBillingPayment', 'getUsage', 'listActivity', 'listWorkspaceInvitations',
@@ -351,7 +371,6 @@ test('origin edge forwards only the reads the read slot answers: its 70 granted 
     'listInboxFolders', 'getInboxChanges', 'listInboundThreads', 'listInboundMessages', 'getRouting', 'listRoutes', 'getRoute', 'getRoutingAudit', 'listRoutingVersions',
     'getRoutingVersion', 'getRules', 'getRule', 'listRuleVersions', 'listRuleRecipes', 'listRuleTemplates', 'getRuleTypings', 'listDomains', 'getDomain', 'listCampaigns',
     'getContactImport', 'listInboundEvents', 'getSenderScore', 'getPublicStats']);
-  // Deferred in the read slot (ungranted columns, encrypted webhook targets, token hashes, or they write): it refuses them with a 403.
   const deferred = ['listApiKeys', 'listApiKeyChanges', 'getRuleVersion', 'getOverviewSetup', 'getBilling', 'getAttachment', 'listWebhooks', 'getWebhook',
     'listInboundWebhooks', 'getInboundWebhook', 'listEndpoints', 'getEndpoint', 'getEndpointReplyForwarding', 'unsubscribeByLink', 'getCampaignStats', 'listInboxAppPasswords'];
   assert.equal(granted.size, 70);
@@ -359,23 +378,299 @@ test('origin edge forwards only the reads the read slot answers: its 70 granted 
   const reads = Object.entries(contract.paths).flatMap(([path, operations]) => operations.get ? [[operations.get.operationId, path] as const] : []);
   const fill = (path: string) => path.replace(/\{(\w+)\}/g, (_, name: string) => name === 'v' ? '1' : name === 'key' || name === 'name' ? 'ops' : name === 'token' ? `u_${'0'.repeat(64)}` : `email_${'a'.repeat(32)}`);
   const sample = (operationId: string, path: string) => fill(path) + (operationId === 'getInboxChanges' ? '?since=0' : '');
-  for (const [operationId, path] of reads) assert.equal(forwarded(sample(operationId, path)), granted.has(operationId) ? target + sample(operationId, path) : undefined, operationId);
+  for (const env of [readsEnv, explicitReadsEnv]) {
+    for (const [operationId, path] of reads) {
+      assert.equal(forwarded(sample(operationId, path), {}, env)?.target, granted.has(operationId) ? target + sample(operationId, path) : undefined, operationId);
+    }
+    for (const path of ['/v1/emails?limit=10&status=delivered&kind=marketing', '/v1/contacts?consent=subscribed&risky=true', '/v1/routing?format=config',
+      '/v1/inbound/events?wait=0&after=42', '/v1/logs?direction=received&status=spam', '/v1/inboxes/mbx_1/changes?since=7']) {
+      assert.equal(forwarded(path, {}, env)?.target, target + path, path);
+    }
+    for (const path of ['/v1/emails?region=us-east-1', '/v1/emails?limit=0', '/v1/emails?limit=5&limit=5', '/v1/emails?cursor=abc', '/v1/emails?limit=%31',
+      '/v1/public/stats?x=1', '/v1/inboxes/mbx_1/changes', '/v1/inbound/events?wait=10', '/v1/logs?direction=received&kind=marketing', '/v1/routing?format=json',
+      '/v1/emails/send', '/v1/emails/email_x', '/v1/rules/scripts/Ops', '/v1/unknown', '/v1/api-keys', '/v1/webhooks',
+      '/v1/inbound/messages/msg_1/raw', '/v1/inbound/messages/msg_1/attachments/att_1', '/v1/inbound/messages/msg_1/parts/att_1']) {
+      assert.equal(forwarded(path, {}, env), undefined, path);
+    }
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']) {
+      assert.equal(forwarded('/v1/lists', { method }, env), undefined, method);
+      if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
+        assert.equal(forwarded('/v1/lists', { method, body: jsonBody, headers: jsonHeaders(jsonBody) }, env), undefined, `${method} body`);
+      }
+    }
+  }
   assert.equal(reads.filter(([operationId]) => granted.has(operationId)).length, 70);
   assert.deepEqual(deferred.filter(operationId => !reads.some(([id]) => id === operationId)), []);
-  // Queries the slot parses canonically go with the read; any it would refuse (or must decode) stay here.
-  for (const path of ['/v1/emails?limit=10&status=delivered&kind=marketing', '/v1/contacts?consent=subscribed&risky=true', '/v1/routing?format=config',
-    '/v1/inbound/events?wait=0&after=42', '/v1/logs?direction=received&status=spam', '/v1/inboxes/mbx_1/changes?since=7']) assert.equal(forwarded(path), target + path, path);
-  for (const path of ['/v1/emails?region=us-east-1', '/v1/emails?limit=0', '/v1/emails?limit=5&limit=5', '/v1/emails?cursor=abc', '/v1/emails?limit=%31',
-    '/v1/public/stats?x=1', '/v1/inboxes/mbx_1/changes', '/v1/inbound/events?wait=10', '/v1/logs?direction=received&kind=marketing', '/v1/routing?format=json',
-    '/v1/emails/send', '/v1/emails/email_x', '/v1/rules/scripts/Ops', '/v1/unknown']) assert.equal(forwarded(path), undefined, path);
-  // Only a plain GET with an ordinary API key: no other method, body, condition, cookie, environment or credential.
-  assert.equal(forwarded('/v1/contacts'), `${target}/v1/contacts`);
-  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']) assert.equal(forwarded('/v1/contacts', { method }), undefined, method);
-  assert.equal(forwarded('/v1/contacts', { method: 'POST', body: '{}' }), undefined);
-  for (const headers of <Record<string, string>[]>[{ 'if-none-match': '"etag"' }, { 'if-modified-since': 'Fri, 18 Dec 2026 00:00:00 GMT' }, { cookie: 'nightmail.session_token=x' },
-    { 'x-nightmail-environment': 'test' }, { upgrade: 'websocket' }, { authorization: 'Bearer session-jwt' }, { authorization: `Bearer nm_mbx_${'b'.repeat(64)}` }])
-    assert.equal(forwarded('/v1/contacts', { headers }), undefined, JSON.stringify(headers));
-});test('Cloudflare static files: build files and fonts get a lifetime, and a missing one is the Worker\'s 404',async()=>{
+
+  // Unknown or unsupported NIGHTMAIL_ORIGIN_MODE values fail closed.
+  for (const badMode of ['shadow', 'bogus', '']) {
+    assert.equal(forwarded('/v1/contacts', {}, makeEnv(undefined, badMode)), undefined, `mode:${badMode}`);
+  }
+
+  // Active (reverse-proxy) mode: eligible reads and writes.
+  assert.equal(forwarded('/v1/emails/em_1')?.target, `${target}/v1/emails/em_1`);
+  assert.equal(forwarded('/v1/campaigns')?.target, `${target}/v1/campaigns`);
+  assert.equal(forwarded('/v1/emails')?.target, `${target}/v1/emails`);
+  assert.equal(forwarded('/v1/attachments/att_1')?.target, `${target}/v1/attachments/att_1`);
+  assert.equal(forwarded('/v1/contacts?cursor=abc&limit=25')?.target, `${target}/v1/contacts?cursor=abc&limit=25`);
+  assert.equal(forwarded('/v1/inbound/messages/msg_1')?.target, `${target}/v1/inbound/messages/msg_1`);
+
+  const postReq = makeReq('/v1/lists', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody, { 'user-agent': 'nightmail-sdk/1.0' }) });
+  const postFwd = originRequest(activeEnv, postReq, new URL(postReq.url), postReq.headers);
+  assert.equal(postFwd?.target, `${target}/v1/lists`);
+  assert.equal(postFwd?.method, 'POST');
+  assert.equal(postFwd?.expectedLength, Buffer.byteLength(jsonBody));
+  assert.equal(postFwd?.headers.get('content-type'), 'application/json');
+  assert.equal(postFwd?.headers.get('content-length'), String(Buffer.byteLength(jsonBody)));
+  assert.equal(postFwd?.headers.get('user-agent'), 'nightmail-sdk/1.0');
+  assert.equal(postReq.bodyUsed, false, 'originRequest must never read the request body');
+
+  const patchFwd = forwarded('/v1/contacts/ct_1', { method: 'PATCH', body: jsonBody, headers: jsonHeaders(jsonBody, { 'Idempotency-Key': '  idem-123  ', 'content-type': 'Application/JSON; Charset=UTF-8' }) });
+  assert.equal(patchFwd?.target, `${target}/v1/contacts/ct_1`);
+  assert.equal(patchFwd?.headers.get('idempotency-key'), 'idem-123');
+  assert.equal(patchFwd?.headers.get('content-type'), 'Application/JSON; Charset=UTF-8');
+
+  const putFwd = forwarded('/v1/settings/workspace', { method: 'PUT', body: jsonBody, headers: jsonHeaders(jsonBody) });
+  assert.equal(putFwd?.target, `${target}/v1/settings/workspace`);
+
+  const maxBody = 'x'.repeat(65_536);
+  assert.equal(forwarded('/v1/lists', { method: 'POST', body: maxBody, headers: jsonHeaders(maxBody) })?.expectedLength, 65_536);
+
+  const delFwd = forwarded('/v1/lists/lst_1', { method: 'DELETE' });
+  assert.equal(delFwd?.target, `${target}/v1/lists/lst_1`);
+  assert.equal(delFwd?.expectedLength, 0);
+  assert.equal(delFwd?.headers.get('content-length'), null);
+
+  const pauseFwd = forwarded('/v1/campaigns/cmp_1/pause', { method: 'POST', headers: { 'content-length': '0' } });
+  assert.equal(pauseFwd?.target, `${target}/v1/campaigns/cmp_1/pause`);
+  assert.equal(pauseFwd?.expectedLength, 0);
+
+  // Oversized User-Agent is omitted rather than forwarded.
+  assert.equal(forwarded('/v1/campaigns', { headers: { 'user-agent': 'u'.repeat(513) } })?.headers.get('user-agent'), null);
+
+  // Excluded paths (including 3xx redirects and non-JSON/binary GET routes) stay directly on TypeScript in active mode.
+  for (const [method, path] of [
+    ['POST', '/v1/emails'], ['POST', '/v1/emails/send'], ['POST', '/v1/emails/batch'],
+    ['GET', '/v1/inbound/events'], ['POST', '/v1/events/ses'],
+    ['GET', '/v1/campaigns/cmp_1/room'], ['GET', '/v1/attachments/att_1/content'],
+    ['POST', '/v1/attachments'], ['POST', '/v1/attachments/upload'],
+    ['GET', '/v1/inbound/messages/msg_1/raw'],
+    ['GET', '/v1/inbound/messages/msg_1/attachments/att_1'],
+    ['GET', '/v1/inbound/messages/msg_1/parts/att_1'],
+    ['GET', '/v1/templates/tpl_1/preview-image'],
+    ['GET', '/v1/campaigns/cmp_1/preview-image'],
+    ['GET', '/v1/domains/dom_1/dns-setup/return/tok_1'],
+    ['GET', '/v1/objects/tok_1'],
+    ['GET', '/v1/ui-notes/screenshots/tok_1'],
+  ] as const) {
+    const init: RequestInit = method === 'POST' ? { method, body: jsonBody, headers: jsonHeaders(jsonBody) } : { method };
+    assert.equal(forwarded(path, init), undefined, `${method} ${path}`);
+  }
+
+  // Rejected methods, headers, credentials, bodies, idempotency keys, paths and queries.
+  for (const method of ['HEAD', 'OPTIONS']) assert.equal(forwarded('/v1/contacts', { method }), undefined, method);
+  for (const headers of <Record<string, string>[]>[
+    { cookie: 'nightmail.session_token=x' }, { upgrade: 'websocket' },
+    { 'if-none-match': '"etag"' }, { 'if-modified-since': 'Fri, 18 Dec 2026 00:00:00 GMT' },
+    { 'if-match': '"etag"' }, { 'if-unmodified-since': 'Fri, 18 Dec 2026 00:00:00 GMT' }, { 'if-range': '"etag"' },
+    { 'x-nightmail-environment': 'test' }, { authorization: 'Bearer session-jwt' }, { authorization: `Bearer nm_mbx_${'b'.repeat(64)}` },
+    { 'content-length': '2' },
+  ]) assert.equal(forwarded('/v1/contacts', { headers }), undefined, JSON.stringify(headers));
+
+  const tooBig = 'x'.repeat(65_537);
+  assert.equal(forwarded('/v1/lists', { method: 'POST', body: tooBig, headers: jsonHeaders(tooBig) }), undefined);
+  assert.equal(forwarded('/v1/lists', { method: 'POST', body: jsonBody, headers: { 'content-type': 'application/json' } }), undefined);
+  assert.equal(forwarded('/v1/lists', { method: 'POST', body: jsonBody, headers: { 'content-type': 'application/json', 'content-length': '0' } }), undefined);
+  assert.equal(forwarded('/v1/lists', { method: 'POST', body: '{}', headers: { 'content-type': 'application/json', 'content-length': '02' } }), undefined);
+  assert.equal(forwarded('/v1/lists', { method: 'POST', body: '--b', headers: { 'content-type': 'multipart/form-data; boundary=b', 'content-length': '3' } }), undefined);
+  assert.equal(forwarded('/v1/lists', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody, { 'transfer-encoding': 'chunked' }) }), undefined);
+  assert.equal(forwarded('/v1/lists', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody, { expect: '100-continue' }) }), undefined);
+  assert.equal(forwarded('/v1/lists', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody, { 'content-encoding': 'gzip' }) }), undefined);
+  for (const badKey of ['', 'k'.repeat(201), 'k'.repeat(257), 'é'.repeat(129), 'has space', 'k1,k2']) {
+    assert.equal(forwarded('/v1/lists', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody, { 'idempotency-key': badKey }) }), undefined, `idem:${badKey.length}`);
+  }
+  const dupIdemReq = makeReq('/v1/lists', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) });
+  dupIdemReq.headers.append('idempotency-key', 'k1');
+  dupIdemReq.headers.append('idempotency-key', 'k2');
+  assert.equal(originRequest(activeEnv, dupIdemReq, new URL(dupIdemReq.url), dupIdemReq.headers), undefined);
+
+  // Path traversal (including raw unnormalized request.url as delivered by workerd), length caps and non-/v1/ paths.
+  for (const rawPath of ['/v1/lists/../secret', '/v1/lists/%2e%2e', '/v1/lists/..', '/v1/lists/a\\b']) {
+    const rawReq = makeReq('/v1/lists', {}, site + rawPath);
+    assert.equal(originRequest(activeEnv, rawReq, new URL(site + '/v1/lists'), rawReq.headers), undefined, rawPath);
+    assert.equal(originRequest(activeEnv, rawReq, { origin: site, protocol: 'https:', pathname: rawPath, search: '' } as URL, rawReq.headers), undefined, `url:${rawPath}`);
+    assert.equal(originRequest(readsEnv, rawReq, new URL(site + '/v1/lists'), rawReq.headers), undefined, `reads:${rawPath}`);
+  }
+  for (const path of ['/v1/lists/a..b', '/v1/lists/a%2fb', '/v1/lists/a%5cb', '/v1/lists/a%00b', `/v1/${'a'.repeat(509)}`, `/v1/lists?q=${'a'.repeat(2046)}`, '/v1', '/v2/lists', '/health']) {
+    assert.equal(forwarded(path), undefined, path);
+  }
+
+  // originOrLocal forwarding, replay safety, retryable flags and circuit behavior (shifted clock leaves no cooldown behind).
+  const realNow = Date.now;
+  let now = realNow() - 120_000;
+  Date.now = () => now;
+  try {
+    // 1. 204 x-nightmail-origin-unowned: 1 replays exact JSON body into local(body) even after origin consumes it.
+    const unownedSeen: string[] = [];
+    const unownedEnv = makeEnv((async (req: Request) => {
+      unownedSeen.push(await req.text());
+      return new Response(null, { status: 204, headers: { 'x-nightmail-origin-unowned': '1' } });
+    }) as unknown as Fetcher['fetch'], 'active');
+    const payload = '{"name":"café","n":42}';
+    const r1 = makeReq('/v1/lists', { method: 'POST', body: payload, headers: jsonHeaders(payload) });
+    const f1 = originRequest(unownedEnv, r1, new URL(r1.url), r1.headers)!;
+    let replayed = '';
+    const res1 = await originOrLocal(f1, unownedEnv, performance.now(), async body => {
+      assert.ok(body instanceof ArrayBuffer);
+      replayed = await new Request(r1.url, { method: r1.method, headers: r1.headers, body, redirect: r1.redirect }).text();
+      return Response.json({ local: true }, { status: 201 });
+    });
+    assert.deepEqual(unownedSeen, [payload]);
+    assert.equal(replayed, payload);
+    assert.equal(res1.status, 201);
+
+    // 2. 204 WITH x-request-id returns directly without calling local().
+    let localCalls = 0;
+    const delEnv = makeEnv((async () => new Response(null, { status: 204, headers: { 'x-request-id': reqId } })) as unknown as Fetcher['fetch'], 'active');
+    const r2 = makeReq('/v1/lists/lst_1', { method: 'DELETE' });
+    const res2 = await originOrLocal(originRequest(delEnv, r2, new URL(r2.url), r2.headers)!, delEnv, performance.now(), async () => { localCalls++; return new Response(); });
+    assert.equal(res2.status, 204);
+    assert.equal(localCalls, 0);
+
+    // 3. 201 JSON with x-request-id returns directly without calling local().
+    const createdEnv = makeEnv((async () => Response.json({ id: 'lst_1' }, { status: 201, headers: { 'x-request-id': reqId } })) as unknown as Fetcher['fetch'], 'active');
+    const r3 = makeReq('/v1/lists', { method: 'POST', body: payload, headers: jsonHeaders(payload) });
+    const res3 = await originOrLocal(originRequest(createdEnv, r3, new URL(r3.url), r3.headers)!, createdEnv, performance.now(), async () => { localCalls++; return new Response(); });
+    assert.equal(res3.status, 201);
+    assert.deepEqual(await res3.json(), { id: 'lst_1' });
+    assert.equal(localCalls, 0);
+
+    // 4. 503 without x-nightmail-not-forwarded on unkeyed POST returns 503 ORIGIN_RESULT_UNKNOWN (retryable: false), never calls local(), and opens circuit.
+    let originCalls = 0;
+    const failEnv = makeEnv((async () => { originCalls++; return new Response('down', { status: 503 }); }) as unknown as Fetcher['fetch'], 'active');
+    const r4 = makeReq('/v1/lists', { method: 'POST', body: payload, headers: jsonHeaders(payload) });
+    const res4 = await originOrLocal(originRequest(failEnv, r4, new URL(r4.url), r4.headers)!, failEnv, performance.now(), async () => { localCalls++; return new Response(); });
+    assert.equal(res4.status, 503);
+    const err4 = (await res4.json()) as { error: { code: string; message: string; retryable: boolean } };
+    assert.equal(err4.error.code, 'ORIGIN_RESULT_UNKNOWN');
+    assert.equal(err4.error.retryable, false);
+    assert.equal(err4.error.message.includes('Retry the request.'), false);
+    assert.equal(localCalls, 0);
+    const r4b = makeReq('/v1/lists', { method: 'POST', body: payload, headers: jsonHeaders(payload) });
+    await originOrLocal(originRequest(failEnv, r4b, new URL(r4b.url), r4b.headers)!, failEnv, performance.now(), async body => {
+      assert.equal(body, undefined);
+      assert.equal(r4b.bodyUsed, false, 'open circuit must skip buffering');
+      localCalls++;
+      return new Response(null, { status: 200 });
+    });
+    assert.equal(originCalls, 1);
+    assert.equal(localCalls, 1);
+
+    // 4b. Other unkeyed writes (PUT/PATCH/DELETE) also return ORIGIN_RESULT_UNKNOWN with retryable: false.
+    for (const [method, path, init] of [
+      ['PATCH', '/v1/contacts/ct_1', { method: 'PATCH', body: payload, headers: jsonHeaders(payload) }],
+      ['PUT', '/v1/settings/workspace', { method: 'PUT', body: payload, headers: jsonHeaders(payload) }],
+      ['DELETE', '/v1/lists/lst_1', { method: 'DELETE' }],
+    ] as const) {
+      now += 11_000;
+      localCalls = 0;
+      const req = makeReq(path, init);
+      const res = await originOrLocal(originRequest(failEnv, req, new URL(req.url), req.headers)!, failEnv, performance.now(), async () => { localCalls++; return new Response(); });
+      assert.equal(res.status, 503, method);
+      const body = (await res.json()) as { error: { code: string; retryable: boolean } };
+      assert.equal(body.error.code, 'ORIGIN_RESULT_UNKNOWN', method);
+      assert.equal(body.error.retryable, false, method);
+      assert.equal(localCalls, 0, method);
+    }
+
+    // 4c. Keyed write returns ORIGIN_RESULT_UNKNOWN with retryable: true (client may reuse the same Idempotency-Key).
+    now += 11_000;
+    localCalls = 0;
+    const r4c = makeReq('/v1/lists', { method: 'POST', body: payload, headers: jsonHeaders(payload, { 'Idempotency-Key': 'idem-safe-1' }) });
+    const res4c = await originOrLocal(originRequest(failEnv, r4c, new URL(r4c.url), r4c.headers)!, failEnv, performance.now(), async () => { localCalls++; return new Response(); });
+    assert.equal(res4c.status, 503);
+    const err4c = (await res4c.json()) as { error: { code: string; message: string; retryable: boolean } };
+    assert.equal(err4c.error.code, 'ORIGIN_RESULT_UNKNOWN');
+    assert.equal(err4c.error.retryable, true);
+    assert.ok(err4c.error.message.includes('Idempotency-Key'));
+    assert.equal(localCalls, 0);
+
+    // 4d. GET failure returns ORIGIN_UNAVAILABLE with retryable: true.
+    now += 11_000;
+    localCalls = 0;
+    const failReadsEnv = makeEnv((async () => new Response('down', { status: 503 })) as unknown as Fetcher['fetch']);
+    const r4d = makeReq('/v1/campaigns');
+    const res4d = await originOrLocal(originRequest(failReadsEnv, r4d, new URL(r4d.url), r4d.headers)!, failReadsEnv, performance.now(), async () => { localCalls++; return new Response(); });
+    assert.equal(res4d.status, 503);
+    const err4d = (await res4d.json()) as { error: { code: string; retryable: boolean } };
+    assert.equal(err4d.error.code, 'ORIGIN_UNAVAILABLE');
+    assert.equal(err4d.error.retryable, true);
+    assert.equal(localCalls, 0);
+
+    // 5. 503 x-nightmail-not-forwarded: 1 (no x-request-id) replays exact body into local(body).
+    now += 11_000;
+    const notFwdEnv = makeEnv((async (req: Request) => {
+      await req.arrayBuffer();
+      return new Response(null, { status: 503, headers: { 'x-nightmail-not-forwarded': '1' } });
+    }) as unknown as Fetcher['fetch'], 'active');
+    const r5 = makeReq('/v1/lists', { method: 'POST', body: payload, headers: jsonHeaders(payload) });
+    let replayed5 = '';
+    const res5 = await originOrLocal(originRequest(notFwdEnv, r5, new URL(r5.url), r5.headers)!, notFwdEnv, performance.now(), async body => {
+      assert.ok(body instanceof ArrayBuffer);
+      replayed5 = new TextDecoder().decode(body);
+      return Response.json({ recovered: true });
+    });
+    assert.equal(replayed5, payload);
+    assert.equal(res5.status, 200);
+
+    // 6. Network throw returns 503 ORIGIN_RESULT_UNKNOWN (retryable: false) for unkeyed POST and never calls local().
+    now += 11_000;
+    localCalls = 0;
+    const throwEnv = makeEnv((async () => { throw new Error('reset'); }) as unknown as Fetcher['fetch'], 'active');
+    const r6 = makeReq('/v1/lists', { method: 'POST', body: payload, headers: jsonHeaders(payload) });
+    const res6 = await originOrLocal(originRequest(throwEnv, r6, new URL(r6.url), r6.headers)!, throwEnv, performance.now(), async () => { localCalls++; return new Response(); });
+    assert.equal(res6.status, 503);
+    const err6 = (await res6.json()) as { error: { code: string; retryable: boolean } };
+    assert.equal(err6.error.code, 'ORIGIN_RESULT_UNKNOWN');
+    assert.equal(err6.error.retryable, false);
+    assert.equal(localCalls, 0);
+
+    // 7. Body length mismatch skips origin and passes buffered body to local(body) without tripping circuit.
+    now += 11_000;
+    originCalls = 0;
+    const mismatchEnv = makeEnv((async () => { originCalls++; return Response.json({}, { headers: { 'x-request-id': reqId } }); }) as unknown as Fetcher['fetch'], 'active');
+    const r7 = makeReq('/v1/lists', { method: 'POST', body: '{}', headers: { 'content-type': 'application/json', 'content-length': '10' } });
+    let mismatchBody = '';
+    await originOrLocal(originRequest(mismatchEnv, r7, new URL(r7.url), r7.headers)!, mismatchEnv, performance.now(), async body => {
+      assert.ok(body instanceof ArrayBuffer);
+      mismatchBody = new TextDecoder().decode(body);
+      return new Response(null, { status: 400 });
+    });
+    assert.equal(originCalls, 0);
+    assert.equal(mismatchBody, '{}');
+    const r7b = makeReq('/v1/campaigns');
+    await originOrLocal(originRequest(mismatchEnv, r7b, new URL(r7b.url), r7b.headers)!, mismatchEnv, performance.now(), async () => new Response());
+    assert.equal(originCalls, 1);
+
+    // 8. Reads-mode 204 unowned handoff falls back cleanly without tripping circuit.
+    now += 11_000;
+    let readsOriginCalls = 0;
+    const readsUnownedEnv = makeEnv((async () => {
+      readsOriginCalls++;
+      return new Response(null, { status: 204, headers: { 'x-nightmail-origin-unowned': '1' } });
+    }) as unknown as Fetcher['fetch']);
+    const r8 = makeReq('/v1/campaigns');
+    const res8 = await originOrLocal(originRequest(readsUnownedEnv, r8, new URL(r8.url), r8.headers)!, readsUnownedEnv, performance.now(), async body => {
+      assert.equal(body, undefined);
+      return Response.json({ local: true });
+    });
+    assert.equal(res8.status, 200);
+    assert.equal(readsOriginCalls, 1);
+  } finally {
+    Date.now = realNow;
+  }
+});
+test('Cloudflare static files: build files and fonts get a lifetime, and a missing one is the Worker\'s 404',async()=>{
   // _headers applies only to files Workers Assets has: with not_found_handling none and these paths not run Worker-first,
   // a miss reaches the Worker, which answers 404 no-store (the cold isolates below), so a directory-wide lifetime keeps no shell.
   const source=await readFile(new URL('../app/public/_headers',import.meta.url),'utf8');

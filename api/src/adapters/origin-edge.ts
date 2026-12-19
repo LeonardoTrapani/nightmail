@@ -40,9 +40,25 @@ export function workerResponse(response: Response, admissionMs: number, runtimeM
 }
 
 type OriginService = Pick<Fetcher, 'fetch'>;
-type OriginRead = { service: OriginService; request: Request };
+type OriginMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+type OriginForward = {
+  service: OriginService;
+  target: string;
+  method: OriginMethod;
+  headers: Headers;
+  expectedLength: number;
+  source: Request;
+};
 
 const defaultSampleRate = 0.01;
+const maxPathLength = 512;
+const maxSearchLength = 2048;
+const maxBodyBytes = 65_536; // Matches gateway/api/src/writes/mod.rs MAX_BODY.
+// Matches api/src/core/idempotency.ts validIdempotencyKey and gateway/api/src/writes/mod.rs (1-200 visible ASCII).
+const validIdempotencyKey = /^[\x21-\x7e]{1,200}$/;
+const maxUserAgentLength = 512;
+const readTimeoutMs = 5_000;
+const writeTimeoutMs = 8_000; // Above Rust's 5s WRITE_LOCK_TIMEOUT so lock failures return JSON.
 
 let sampleRateOverride: { origin: string; rate: number; expiresAt: number } | undefined;
 /** Updates the isolate-local cached `origin.read_sample_rate` override populated by loadRuntimeOverrides. */
@@ -65,9 +81,10 @@ function originSampleRate(env: object): number {
 }
 
 // The reads the dedicated read slot answers (NIGHTMAIL_ORIGIN_MODE=reads): getEmail plus every route
-// gateway/api/src/reads/mod.rs marks reads_slot_eligible. The slot refuses any other path or query with
-// a 403 the edge can't tell from a failure, so each entry accepts a subset of what its match_route arm
-// does. Parameters it has to decode (signed cursors, dates, comma lists) stay with the ordinary API.
+// gateway/api/src/reads/mod.rs marks reads_slot_eligible. The slot refuses any other path, query, or
+// non-GET method with a 403 carrying no x-request-id, which the edge cannot distinguish from an origin
+// failure, so each entry accepts a subset of what its match_route arm does. Parameters it has to decode
+// (signed cursors, dates, comma lists) stay with the ordinary API.
 const segment = '[A-Za-z0-9_-]';
 const slotPath = (template: string) => new RegExp(`^${template
   .replace(/\{id(\d*)\}/g, (_, max: string) => `${segment}{1,${max || 120}}`)
@@ -182,16 +199,86 @@ function slotRead(pathname: string, search: string) {
   return !refine || refine(params);
 }
 
-// A conditional request may expect a 304 the read slot never sends.
+const allowedMethods = new Set<string>(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
+const excludedPostPaths = new Set(['/v1/emails', '/v1/emails/send', '/v1/emails/batch', '/v1/attachments', '/v1/attachments/upload']);
+// WebSocket, attachment download, redirect (303/307), and binary endpoints. With redirect:'manual' and the
+// JSON-or-204 check in fetchOrigin, forwarding a 3xx or non-JSON 2xx would return 503 and trip the circuit.
+const excludedPattern = /^\/v1\/(?:campaigns\/[^/]+\/room|attachments\/[^/]+\/content|inbound\/messages\/[^/]+\/(?:raw|attachments\/[^/]+|parts\/[^/]+)|(?:templates|campaigns)\/[^/]+\/preview-image|domains\/[^/]+\/dns-setup\/return\/[^/]+|objects\/[^/]+|ui-notes\/screenshots\/[^/]+)$/;
+const unsafePath = /\.\.|%2[ef]|%5c|%00|[\\\0]/i;
+// A conditional request may expect a 304/412 the origin never sends.
 const conditional = ['if-none-match', 'if-modified-since', 'if-match', 'if-unmodified-since', 'if-range'];
 
-// Only canonical API-key reads the read slot answers. Leave cookies, cross-environment requests,
-// conditional requests, WebSockets and other credentials to the ordinary API with their original headers.
-export function originRequest(env: object, request: Request, url: URL, headers: Headers): OriginRead | undefined {
-  if (setting(env, 'ORIGIN_TRAFFIC') !== 'canary' || request.method !== 'GET' || request.body ||
-      !('PUBLIC_URL' in env) || url.origin !== env.PUBLIC_URL || url.protocol !== 'https:' ||
-      !slotRead(url.pathname, url.search) || headers.has('cookie') || headers.has('upgrade') ||
+function rawPathname(rawUrl: string): string {
+  const scheme = rawUrl.indexOf('://');
+  if (scheme < 0) return '';
+  const start = rawUrl.indexOf('/', scheme + 3);
+  if (start < 0) return '';
+  const rest = rawUrl.slice(start);
+  const end = rest.search(/[?#]/);
+  return end < 0 ? rest : rest.slice(0, end);
+}
+
+// Paths kept directly on the Worker in active (reverse-proxy) mode: hosted sends while NIGHTMAIL_RS_SENDS is
+// off, streaming/long-poll, WebSocket, SNS ingress, attachment endpoints, and 3xx/non-JSON responses. Other
+// /v1/ requests go to Rust, which answers owned ones natively and proxies unowned ones through to Node
+// (gateway/api/src/proxy.rs only emits 204 x-nightmail-origin-unowned: 1 in reads mode).
+function excludedPath(method: OriginMethod, path: string): boolean {
+  if (method === 'POST' && excludedPostPaths.has(path)) return true;
+  return path === '/v1/inbound/events' || path.startsWith('/v1/events/') || excludedPattern.test(path);
+}
+
+// Defaults to reads mode (matching infra/origin/compose.yaml NIGHTMAIL_ORIGIN_MODE=reads): only the 70
+// reads-slot GETs are forwarded and writes stay off. Only explicit NIGHTMAIL_ORIGIN_MODE=active opts into
+// reverse-proxy forwarding of broader /v1/ GETs and small JSON or bodiless writes. Synchronous and never
+// reads the body; originOrLocal buffers the body only after sampling and the circuit check pass.
+export function originRequest(env: object, request: Request, url: URL, headers: Headers): OriginForward | undefined {
+  if (setting(env, 'ORIGIN_TRAFFIC') !== 'canary' || !allowedMethods.has(request.method)) return;
+  const mode = setting(env, 'ORIGIN_MODE') ?? 'reads';
+  if (mode !== 'reads' && mode !== 'active') return;
+  const reverseProxy = mode === 'active';
+  const method = request.method as OriginMethod;
+  if (!reverseProxy && method !== 'GET') return;
+  if (!('PUBLIC_URL' in env) || url.origin !== env.PUBLIC_URL || url.protocol !== 'https:' ||
+      headers.has('cookie') || headers.has('upgrade') ||
       conditional.some(name => headers.has(name)) || requestHeaderNames('environment').some(name => headers.has(name))) return;
+  const path = url.pathname;
+  if (!path.startsWith('/v1/') || path.length > maxPathLength || url.search.length > maxSearchLength ||
+      rawPathname(request.url) !== path || unsafePath.test(path)) return;
+  if (reverseProxy ? excludedPath(method, path) : !slotRead(path, url.search)) return;
+
+  let expectedLength = 0;
+  let contentType: string | undefined;
+  if (method === 'GET') {
+    const rawLen = headers.get('content-length');
+    if (request.body || (rawLen !== null && rawLen !== '0')) return;
+  } else {
+    if (headers.has('transfer-encoding') || headers.has('expect') || headers.has('content-encoding')) return;
+    const rawLen = headers.get('content-length');
+    if (rawLen === null || rawLen === '0') {
+      if (request.body) return;
+    } else {
+      if (!/^[1-9]\d*$/.test(rawLen)) return;
+      const parsed = Number(rawLen);
+      if (!Number.isSafeInteger(parsed) || parsed > maxBodyBytes) return;
+      const trimmedType = headers.get('content-type')?.trim();
+      const lowerType = trimmedType?.toLowerCase();
+      if (lowerType !== 'application/json' && lowerType !== 'application/json; charset=utf-8') return;
+      expectedLength = parsed;
+      contentType = trimmedType;
+    }
+  }
+
+  // Headers.get joins multiple Idempotency-Key headers with commas; skip origin on invalid or multi-value keys.
+  let idempotencyKey: string | undefined;
+  if (method !== 'GET') {
+    const rawIdempotency = headers.get('idempotency-key');
+    if (rawIdempotency !== null) {
+      const trimmed = rawIdempotency.trim();
+      if (!validIdempotencyKey.test(trimmed) || trimmed.includes(',')) return;
+      idempotencyKey = trimmed;
+    }
+  }
+
   const bearer = headers.get('authorization')?.match(/^Bearer (.+)$/i);
   if (!bearer?.[1] || !apiKeyBearer.test(bearer[1])) return;
   const rate = originSampleRate(env);
@@ -204,7 +291,7 @@ export function originRequest(env: object, request: Request, url: URL, headers: 
       !token || !/^[a-f0-9]{64}$/.test(token)) throw new Error('Invalid Nightmail origin configuration');
   const ip = request.headers.get('CF-Connecting-IP');
   if (!ip) {
-    log('warn', { code: 'ORIGIN_READ_FALLBACK', reason: 'missing_client_ip' });
+    log('warn', { code: 'ORIGIN_READ_FALLBACK', method, reason: 'missing_client_ip' });
     return;
   }
   // Keep caller-supplied routing headers out of the private hop. Unrelated client
@@ -215,12 +302,17 @@ export function originRequest(env: object, request: Request, url: URL, headers: 
   outgoing.set(clientIpHeader, ip);
   outgoing.set('x-nightmail-origin-token', token);
   outgoing.set('x-nightmail-origin-live', 'ENABLE_LIVE_SES' in env && env.ENABLE_LIVE_SES === 'true' ? 'true' : 'false');
-  return { service, request: new Request(target + url.pathname + url.search, {
-    headers: outgoing, redirect: 'manual', signal: request.signal, cache: 'no-store',
-  }) };
+  if (idempotencyKey) outgoing.set('idempotency-key', idempotencyKey);
+  const userAgent = headers.get('user-agent');
+  if (userAgent && userAgent.length <= maxUserAgentLength) outgoing.set('user-agent', userAgent);
+  if (expectedLength > 0 && contentType) {
+    outgoing.set('content-type', contentType);
+    outgoing.set('content-length', String(expectedLength));
+  }
+  return { service, target: target + path + url.search, method, headers: outgoing, expectedLength, source: request };
 }
 
-// A tunnel exception can mean the read spent its budget and only the response was lost.
+// A tunnel exception can mean the request already ran and only the response was lost.
 // Share a short negative hint with other isolates in this colo. Cache access is best effort;
 // the slot's independent readiness gate handles even the first wave and other colos.
 const cooldown = 10_000;
@@ -250,53 +342,84 @@ async function readCircuit(origin: string, env: object) {
   };
 }
 
-async function fetchOrigin({ request, service }: OriginRead, env: object): Promise<Response | undefined> {
-  const trip = await readCircuit(new URL(request.url).origin, env);
-  if (!trip) return;
-  const signal = AbortSignal.any([request.signal, AbortSignal.timeout(5000)]);
+type OriginOutcome =
+  | { kind: 'response'; response: Response }
+  | { kind: 'fallback'; body?: ArrayBuffer };
+
+async function fetchOrigin(origin: OriginForward, env: object): Promise<OriginOutcome> {
+  const trip = await readCircuit(new URL(origin.target).origin, env);
+  if (!trip) return { kind: 'fallback' };
+
+  let body: ArrayBuffer | undefined;
+  if (origin.expectedLength > 0) {
+    body = await origin.source.arrayBuffer();
+    if (body.byteLength !== origin.expectedLength) return { kind: 'fallback', body };
+  }
+
+  const signal = AbortSignal.any([origin.source.signal, AbortSignal.timeout(origin.method === 'GET' ? readTimeoutMs : writeTimeoutMs)]);
+  // Copy the buffered ArrayBuffer for the subrequest so detachment in workerd cannot corrupt local fallback.
+  const outgoing = new Request(origin.target, {
+    method: origin.method, headers: origin.headers, redirect: 'manual', signal, cache: 'no-store',
+    ...(body !== undefined ? { body: body.slice(0) } : {}),
+  });
   let response: Response;
   try {
     // Only the private binding can carry the proof to the loopback listener.
-    response = await service.fetch(request, { signal });
+    response = await origin.service.fetch(outgoing, { signal });
   } catch (error) {
-    if (!request.signal.aborted) await trip();
+    if (!origin.source.signal.aborted) await trip();
     throw error;
   }
-  // A private handoff is the only empty response that authorizes an immediate local read.
+  // A private handoff (emitted by proxy.rs in reads mode for eligible GETs with unowned keys) is the
+  // only empty response that authorizes an immediate local call without tripping the circuit.
+  // In active (reverse-proxy) mode, the gateway proxies unowned requests to Node instead.
   const { status, headers } = response;
   const requestId = headers.get('x-request-id');
-  if (status === 204 && requestId === null && headers.get('x-nightmail-origin-unowned') === '1') return;
+  if (status === 204 && requestId === null && headers.get('x-nightmail-origin-unowned') === '1') {
+    void response.body?.cancel().catch(() => {});
+    return { kind: 'fallback', body };
+  }
 
-  // Every routed API read returns JSON with a Nightmail request ID, even on refusal.
-  // A tunnel error page or empty acknowledgement is not an API result. Keep the body streaming.
-  if ((status === 200 || status >= 400) && response.body && /^req_[0-9a-f]{32}$/.test(requestId ?? '') &&
-      /^application\/json(?:\s*;|$)/i.test(headers.get('content-type') ?? '')) return response;
+  // Every routed API response carries a Nightmail request ID, even on refusal, and JSON unless 204.
+  // A tunnel error page, redirect, or empty acknowledgement is not an API result. Keep the body streaming.
+  const validStatus = (status >= 200 && status < 300) || status >= 400;
+  const hasReqId = /^req_[0-9a-f]{32}$/.test(requestId ?? '');
+  const isJson = Boolean(response.body) && /^application\/json(?:\s*;|$)/i.test(headers.get('content-type') ?? '');
+  if (validStatus && hasReqId && (status === 204 || isJson)) return { kind: 'response', response };
 
-  // Only the gate can prove that the read never reached the backend. Every other failure
-  // may already have charged the read, so never replay this request.
+  // Only the gate can prove that the request never reached the backend. Every other failure
+  // may already have charged or executed the request, so never replay this request.
   void response.body?.cancel().catch(() => {});
   await trip();
-  if (status === 503 && requestId === null && headers.get('x-nightmail-not-forwarded') === '1') return;
+  if (status === 503 && requestId === null && headers.get('x-nightmail-not-forwarded') === '1') return { kind: 'fallback', body };
   throw new Error('Unexpected origin response');
 }
 
-export async function originOrLocal(origin: OriginRead, env: object, runtimeStarted: number, local: () => Promise<Response>) {
+export async function originOrLocal(origin: OriginForward, env: object, runtimeStarted: number, local: (body?: ArrayBuffer) => Promise<Response>) {
   const duration = () => Math.round(performance.now() - runtimeStarted);
-  let answer: Response | undefined;
-  try { answer = await fetchOrigin(origin, env); }
+  let outcome: OriginOutcome;
+  try { outcome = await fetchOrigin(origin, env); }
   catch {
     const requestId = id('req');
-    const code = 'ORIGIN_UNAVAILABLE';
-    log('error', { code, requestId, status: 503, method: 'GET', durationMs: duration() });
-    const message = 'The API is briefly unavailable. Retry the request.';
-    return Response.json({ error: { code, message, requestId, retryable: true } },
+    const write = origin.method !== 'GET';
+    // A write may already have executed before the failure; only mark it retryable when an Idempotency-Key was forwarded.
+    const retryable = !write || origin.headers.has('idempotency-key');
+    const code = write ? 'ORIGIN_RESULT_UNKNOWN' : 'ORIGIN_UNAVAILABLE';
+    const message = !write
+      ? 'The API is briefly unavailable. Retry the request.'
+      : retryable
+        ? 'The request result is unknown. Check whether it took effect, or retry with the same Idempotency-Key.'
+        : 'The request result is unknown. Check whether it took effect before retrying.';
+    log('error', { code, requestId, status: 503, method: origin.method, retryable, durationMs: duration() });
+    return Response.json({ error: { code, message, requestId, retryable } },
       { status: 503, headers: { 'x-request-id': requestId, 'cache-control': 'no-store' } });
   }
-  if (!answer) {
-    log('warn', { code: 'ORIGIN_READ_FALLBACK', durationMs: duration() });
-    return local();
+  if (outcome.kind === 'fallback') {
+    log('warn', { code: 'ORIGIN_READ_FALLBACK', method: origin.method, durationMs: duration() });
+    return local(outcome.body);
   }
+  const answer = outcome.response;
   log(answer.ok ? 'info' : 'warn', { code: 'ORIGIN_RESPONSE', requestId: answer.headers.get('x-request-id'),
-    status: answer.status, method: 'GET', durationMs: duration() });
+    status: answer.status, method: origin.method, durationMs: duration() });
   return answer;
 }

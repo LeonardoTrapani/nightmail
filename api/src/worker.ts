@@ -606,12 +606,15 @@ export default {
       const runtimeStarted = performance.now();
       // Cross-zone Workers share an egress IP. Keep their per-zone buckets at the edge.
       const origin = admissionKey === address ? originRequest(env, request, url, headers) : undefined;
-      // Don't initialize the OpenAPI routes, database drivers or SDKs just to forward a read.
-      const local = async () => {
+      // Don't initialize the OpenAPI routes, database drivers or SDKs just to forward a request.
+      const local = async (body?: ArrayBuffer) => {
         const { app } = await loadHttpDeps();
-        if (staticDoc) return app.fetch(new Request(request, { headers }), {} as Runtime);
+        const req = body !== undefined
+          ? new Request(request.url, { method: request.method, headers, body, redirect: request.redirect })
+          : new Request(request, { headers });
+        if (staticDoc) return app.fetch(req, {} as Runtime);
         return withRuntime(env, async runtime =>
-          app.fetch(new Request(request, { headers }), pathname === '/internal/v1/analytics' ? { ...runtime, analyticsPeer: {
+          app.fetch(req, pathname === '/internal/v1/analytics' ? { ...runtime, analyticsPeer: {
             ip: request.headers.get('CF-Connecting-IP') ?? '', country: cf?.country,
             bot: cf?.botManagement?.verifiedBot === true || (cf?.botManagement?.score ?? 100) === 1,
           } } : runtime), 1, ctx);
