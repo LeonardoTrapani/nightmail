@@ -21,6 +21,7 @@ const HKDF_SALT: &[u8] = b"opensend:keys:v1";
 const HKDF_INFO: &[u8] = b"webhook-encryption";
 const PROTOCOL_PASSWORD_INFO: &[u8] = b"bane:protocol-password:v1";
 const MAIL_OBJECT_INFO: &[u8] = b"bane:mail-object:v1";
+const PREVIEW_IMAGE_INFO: &[u8] = b"bane:preview-image:v1";
 const DOMAIN_CONNECT_RETURN_INFO: &[u8] = b"domain-connect-return:v1";
 const KEY_ROTATION_MESSAGE: &str = "The webhook secret cannot be decrypted with configured keys. Restore its encryption key or rotate the webhook secret.";
 
@@ -243,6 +244,17 @@ pub(crate) fn derive_mail_object_key(secret: &[u8]) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// `api/src/sending/preview-images.ts linkTag` key derivation:
+/// `hkdfSync('sha256', authSecret, '', 'bane:preview-image:v1', 32)` (empty salt).
+pub(crate) fn derive_preview_image_key(secret: &[u8]) -> Option<[u8; 32]> {
+    let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"");
+    let prk = salt.extract(secret);
+    let okm = prk.expand(&[PREVIEW_IMAGE_INFO], KeyLen32).ok()?;
+    let mut out = [0u8; 32];
+    okm.fill(&mut out).ok()?;
+    Some(out)
+}
+
 /// `api/src/domains/connect.ts mac` key derivation:
 /// `hkdfSync('sha256', authSecret, 'opensend:keys:v1', 'domain-connect-return:v1', 32)`.
 pub(crate) fn derive_domain_connect_return_key(secret: &[u8]) -> Option<[u8; 32]> {
@@ -264,6 +276,7 @@ pub struct WebhookKeys {
     previous: Option<Arc<KeyEntry>>,
     protocol_password: Option<Arc<ProtocolKey>>,
     mail_object: Option<Arc<ProtocolKey>>,
+    preview_image: Option<Arc<ProtocolKey>>,
     domain_connect_return: Option<Arc<ProtocolKey>>,
 }
 
@@ -274,6 +287,7 @@ impl fmt::Debug for WebhookKeys {
             .field("has_previous", &self.previous.is_some())
             .field("has_protocol_password", &self.protocol_password.is_some())
             .field("has_mail_object", &self.mail_object.is_some())
+            .field("has_preview_image", &self.preview_image.is_some())
             .field(
                 "has_domain_connect_return",
                 &self.domain_connect_return.is_some(),
@@ -291,6 +305,8 @@ impl PartialEq for WebhookKeys {
                 == other.protocol_password.as_ref().map(|k| k.fingerprint)
             && self.mail_object.as_ref().map(|k| k.fingerprint)
                 == other.mail_object.as_ref().map(|k| k.fingerprint)
+            && self.preview_image.as_ref().map(|k| k.fingerprint)
+                == other.preview_image.as_ref().map(|k| k.fingerprint)
             && self.domain_connect_return.as_ref().map(|k| k.fingerprint)
                 == other.domain_connect_return.as_ref().map(|k| k.fingerprint)
     }
@@ -335,6 +351,7 @@ impl WebhookKeys {
             previous,
             protocol_password: None,
             mail_object: None,
+            preview_image: None,
             domain_connect_return: None,
         })
     }
@@ -355,6 +372,25 @@ impl WebhookKeys {
 
     pub(crate) fn has_mail_object(&self) -> bool {
         self.mail_object.is_some()
+    }
+
+    pub(crate) fn with_preview_image(mut self, raw: [u8; 32]) -> Self {
+        self.preview_image = Some(Arc::new(ProtocolKey::from_raw(raw)));
+        self
+    }
+
+    pub(crate) fn has_preview_image(&self) -> bool {
+        self.preview_image.is_some()
+    }
+
+    /// Mirrors `api/src/sending/preview-images.ts linkTag`: 43-char base64url HMAC-SHA256.
+    pub(crate) fn preview_image_tag(&self, data: &str) -> Result<String, Failure> {
+        let key = self
+            .preview_image
+            .as_deref()
+            .ok_or_else(Failure::internal)?;
+        let tag = hmac::sign(&key.hmac, data.as_bytes());
+        Ok(crate::reads::base64url_encode(tag.as_ref()))
     }
 
     pub(crate) fn with_domain_connect_return(mut self, raw: [u8; 32]) -> Self {
@@ -720,8 +756,18 @@ mod tests {
         assert!(!constant_time_eq_hex(None, &"00".repeat(32)));
 
         let mail_key = derive_mail_object_key(b"test-root-secret-0123456789abcdef").unwrap();
-        let mail_keys = proto_keys.with_mail_object(mail_key);
+        let preview_key = derive_preview_image_key(b"test-root-secret-0123456789abcdef").unwrap();
+        let mail_keys = proto_keys
+            .with_mail_object(mail_key)
+            .with_preview_image(preview_key);
         assert!(mail_keys.has_mail_object());
+        assert!(mail_keys.has_preview_image());
+        assert_eq!(
+            mail_keys
+                .preview_image_tag("eyJ3Ijoid3NfMSIsImsiOiJwcmV2aWV3cy93c18xL3ByZXZpZXdfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYuanNvbiIsImUiOjQxMDI0NDQ4MDB9")
+                .unwrap(),
+            "0xiDIE3fbBfVH10e9dyp5HT1fnAHQlRR2kMtQavZWr8"
+        );
         let tag = mail_keys.mail_object_tag("eyJ3Ijoid3NfMSJ9").unwrap();
         assert_eq!(tag.len(), 43);
         assert!(

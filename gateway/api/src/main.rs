@@ -3,12 +3,14 @@
 
 mod admit;
 mod auth;
+mod cdp;
 mod clock;
 mod config;
 mod db;
 mod emails;
 mod guard;
 mod health;
+mod html;
 mod log;
 mod origin;
 mod outbound;

@@ -193,6 +193,8 @@ macro_rules! campaign_footer {
     };
 }
 
+pub(crate) use {campaign_footer, content_refused, draft_refused};
+
 /// $4 the campaign's ID, $5 MULTI_TENANT, $6 whether NIGHTMAIL_LINK_HOST is set.
 const CAMPAIGN_PARAMS: &[Type] = auth_params!(Type::TEXT, Type::BOOL, Type::BOOL);
 
@@ -322,6 +324,45 @@ fn rendering(html: &str, title: &str, code: &'static str) -> Result<blocks::Rend
         // The statement's gate keeps such content with TypeScript: none arrives here.
         Err(blocks::Refusal::Unsupported) => Err(Failure::internal()),
     }
+}
+
+/// True when `html` contains only JavaScript whitespace (`!html.trim()`).
+pub(crate) fn is_blank_html(html: &str) -> bool {
+    blocks::js_trim(html).is_empty()
+}
+
+/// Validates and renders block HTML into `(html, text)` (reused by R7 `preview_images_r7` and `email_preview_r7`).
+pub(crate) fn render_block_html(
+    html: &str,
+    title: &str,
+    code: &'static str,
+) -> Result<(String, String), Failure> {
+    let rendered = rendering(html, title, code)?;
+    Ok((rendered.html, rendered.text))
+}
+
+/// Validates and renders a campaign's block HTML with its placeholder unsubscribe footer (reused by R7 `preview_images_r7`).
+pub(crate) fn render_campaign_html(
+    html: &str,
+    subject: &str,
+    page: Option<&str>,
+    postal_address: Option<&str>,
+    required_notice: bool,
+    origin: &str,
+) -> Result<String, Failure> {
+    let mut rendered = rendering(html, subject, "CAMPAIGN_CONTENT_INVALID")?;
+    let url = format!(
+        "{}/unsubscribe/u_{}",
+        origin.strip_suffix('/').unwrap_or(origin),
+        "0".repeat(64)
+    );
+    let footer = blocks::Footer {
+        unsubscribe_page_url: page,
+        postal_address,
+        required_notice,
+    };
+    blocks::add_footer(&mut rendered, &url, &footer).map_err(|_| Failure::internal())?;
+    Ok(rendered.html)
 }
 
 fn json<T: Serialize>(body: &T) -> Result<String, Failure> {

@@ -1031,7 +1031,7 @@ fn distance(a: &[u16], b: &[u16]) -> usize {
 }
 
 /// `ritual-schema.ts closest`: the closest candidate by edit distance, for "did you mean" hints.
-fn closest<'a>(word: &str, options: &[&'a str]) -> Option<&'a str> {
+pub(crate) fn closest<'a>(word: &str, options: &[&'a str]) -> Option<&'a str> {
     let length = js_len(word);
     if length > 64 || options.len() > 128 {
         return None;
@@ -1074,7 +1074,7 @@ fn is_ident(name: &str) -> bool {
 }
 
 /// `ritual-schema.ts endpointCall`.
-fn endpoint_call(name: &str) -> String {
+pub(crate) fn endpoint_call(name: &str) -> String {
     if is_ident(name) {
         format!("endpoints.{name}")
     } else {
@@ -2178,7 +2178,10 @@ async fn load_prior(tx: &mut WriteTx<'_>, workspace: &str) -> Result<Option<Prio
 }
 
 /// The saved plan's compiled rules, by key. One the compiler would not write now is left out.
-async fn load_plans(tx: &mut WriteTx<'_>, workspace: &str) -> Result<HashMap<String, Ir>, Failure> {
+pub(crate) async fn load_plans(
+    tx: &mut WriteTx<'_>,
+    workspace: &str,
+) -> Result<HashMap<String, Ir>, Failure> {
     let rows = tx.query(&PLANS, &[&workspace]).await.map_err(db_error)?;
     let mut all: HashMap<String, Ir> = HashMap::with_capacity(rows.len());
     for row in &rows {

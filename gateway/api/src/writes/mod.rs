@@ -28,6 +28,7 @@ pub(crate) mod campaigns_sends_r6b;
 pub(crate) mod contacts_audience;
 pub(crate) mod dns_hosts;
 pub(crate) mod domains_org;
+pub(crate) mod email_preview_r7;
 pub(crate) mod endpoints_hooks;
 pub(crate) mod inbound_admin;
 pub(crate) mod inbound_extra;
@@ -38,6 +39,7 @@ pub(crate) mod outbound_http;
 pub(crate) mod routing;
 pub(crate) mod rules;
 pub(crate) mod rules_domain_r6b;
+pub(crate) mod rules_r7;
 pub(crate) mod sns_aws_r6b;
 pub(crate) mod webhooks_endpoints;
 
@@ -75,6 +77,12 @@ pub(crate) const MAX_ATTACHMENT_JSON_BODY: usize = 12 * 1024 * 1024;
 pub(crate) const MAX_SNS_BODY: usize = 512 * 1024;
 /// `POST /v1/inboxes/{id}/simulate` JSON body cap (text + html <= 65,536 chars each plus JSON escaping).
 pub(crate) const MAX_SIMULATE_BODY: usize = 512 * 1024;
+/// `POST /v1/rules/check` and `PUT /v1/rules/scripts/{key}` JSON body cap (source <= 64 KiB plus escaping/lists).
+pub(crate) const MAX_RULE_SOURCE_BODY: usize = 512 * 1024;
+/// `POST /v1/rules/test` JSON body cap (MIME <= 256 KiB + config <= 256 KiB plus JSON escaping).
+pub(crate) const MAX_RULE_TEST_BODY: usize = 1024 * 1024;
+/// `POST /v1/emails/preview` JSON body cap (HTML up to 256 KiB UTF-8 plus escaping, and oversized bodies for 413).
+pub(crate) const MAX_EMAIL_PREVIEW_BODY: usize = 2 * 1024 * 1024;
 
 /// Maximum UTF-8 serialized byte length stored in `sending_idempotency.result`
 /// (`api/src/core/idempotency.ts MAX_IDEMPOTENT_RESULT_BYTES`).
@@ -208,6 +216,8 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
     all.extend(sns_aws_r6b::statements());
     all.extend(rules_domain_r6b::statements());
     all.extend(campaigns_sends_r6b::statements());
+    all.extend(rules_r7::statements());
+    all.extend(email_preview_r7::statements());
     // Note: crate::reads::storage_r6a::statements() (including its 3 writes) is registered once via reads::statements().
     all
 }
@@ -2107,6 +2117,18 @@ pub(crate) enum CampaignsSendsR6bTarget {
 }
 
 #[derive(Debug, PartialEq)]
+pub(crate) enum RulesR7Target {
+    CheckRule,
+    SaveRule(String),
+    TestRules,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum EmailPreviewR7Target {
+    PreviewEmail,
+}
+
+#[derive(Debug, PartialEq)]
 pub(crate) enum Target {
     Audience(AudienceTarget),
     KeysSettings(KeysSettingsTarget),
@@ -2129,6 +2151,8 @@ pub(crate) enum Target {
     SnsAwsR6b(SnsAwsR6bTarget),
     RulesDomainR6b(RulesDomainR6bTarget),
     CampaignsSendsR6b(CampaignsSendsR6bTarget),
+    RulesR7(RulesR7Target),
+    EmailPreviewR7(EmailPreviewR7Target),
 }
 
 pub(crate) enum Prepared {
@@ -2156,6 +2180,8 @@ pub(crate) enum Prepared {
     SnsAwsR6b(sns_aws_r6b::Command),
     RulesDomainR6b(rules_domain_r6b::Command),
     CampaignsSendsR6b(campaigns_sends_r6b::Command),
+    RulesR7(rules_r7::Command),
+    EmailPreviewR7(email_preview_r7::Command),
 }
 
 macro_rules! ans {
@@ -3144,6 +3170,34 @@ ans!(
     "POST /v1/inboxes/:id/simulate",
     StatusCode::ACCEPTED
 );
+ans!(
+    ANS_CHECK_RULE,
+    "/v1/rules/check",
+    "POST",
+    "POST /v1/rules/check",
+    StatusCode::OK
+);
+ans!(
+    ANS_SAVE_RULE,
+    "/v1/rules/scripts/:key",
+    "PUT",
+    "PUT /v1/rules/scripts/:key",
+    StatusCode::OK
+);
+ans!(
+    ANS_TEST_RULES,
+    "/v1/rules/test",
+    "POST",
+    "POST /v1/rules/test",
+    StatusCode::OK
+);
+ans!(
+    ANS_PREVIEW_EMAIL,
+    "/v1/emails/preview",
+    "POST",
+    "POST /v1/emails/preview",
+    StatusCode::OK
+);
 
 fn has_dns_hosts_config(settings: &Owned) -> bool {
     settings.doh_url.is_some()
@@ -3402,6 +3456,23 @@ impl Target {
                     && settings.mail_bucket.is_none()
                     && !settings.r6_config_ambiguous
             }
+            // R7 w1: rules compiler and dry-run pipeline.
+            Self::RulesR7(RulesR7Target::CheckRule | RulesR7Target::SaveRule(_)) => {
+                settings.public_url.is_some() && !settings.r6_config_ambiguous
+            }
+            Self::RulesR7(RulesR7Target::TestRules) => {
+                settings.public_url.is_some()
+                    && settings.webhook_keys.is_some()
+                    && !settings.r4_config_ambiguous
+                    && !settings.r6_config_ambiguous
+                    && !settings.r7_config_ambiguous
+            }
+            // R7 w2: offline email preview (checkEmail deferred to R7b).
+            Self::EmailPreviewR7(EmailPreviewR7Target::PreviewEmail) => {
+                settings.public_url.is_some()
+                    && !settings.r4_config_ambiguous
+                    && !settings.r6_config_ambiguous
+            }
             _ => true,
         }
     }
@@ -3415,6 +3486,11 @@ impl Target {
             Self::CampaignsSendsR6b(CampaignsSendsR6bTarget::SimulateInboxMessage(_)) => {
                 MAX_SIMULATE_BODY
             }
+            Self::RulesR7(RulesR7Target::CheckRule | RulesR7Target::SaveRule(_)) => {
+                MAX_RULE_SOURCE_BODY
+            }
+            Self::RulesR7(RulesR7Target::TestRules) => MAX_RULE_TEST_BODY,
+            Self::EmailPreviewR7(_) => MAX_EMAIL_PREVIEW_BODY,
             _ => MAX_BODY,
         }
     }
@@ -3573,6 +3649,7 @@ impl Target {
                     RulesDomainR6bTarget::CreateRuleFromRecipe
                         | RulesDomainR6bTarget::UpdateRuleFromRecipe(_)
                 )
+                | Self::RulesR7(RulesR7Target::SaveRule(_))
         )
     }
 
@@ -3773,6 +3850,14 @@ impl Target {
             },
             Self::CampaignsSendsR6b(t) => match t {
                 CampaignsSendsR6bTarget::SimulateInboxMessage(_) => &ANS_SIMULATE_INBOX_MESSAGE,
+            },
+            Self::RulesR7(t) => match t {
+                RulesR7Target::CheckRule => &ANS_CHECK_RULE,
+                RulesR7Target::SaveRule(_) => &ANS_SAVE_RULE,
+                RulesR7Target::TestRules => &ANS_TEST_RULES,
+            },
+            Self::EmailPreviewR7(t) => match t {
+                EmailPreviewR7Target::PreviewEmail => &ANS_PREVIEW_EMAIL,
             },
         }
     }
@@ -4470,6 +4555,16 @@ pub(crate) fn match_route(method: &Method, path: &str, query: Option<&str>) -> O
                 CampaignsSendsR6bTarget::SimulateInboxMessage((*id).to_owned()),
             ))
         }
+        // R7 w1: rules check, save, test
+        (&Method::POST, ["rules", "check"]) => Some(Target::RulesR7(RulesR7Target::CheckRule)),
+        (&Method::PUT, ["rules", "scripts", key]) if is_routing_key(key) => {
+            Some(Target::RulesR7(RulesR7Target::SaveRule((*key).to_owned())))
+        }
+        (&Method::POST, ["rules", "test"]) => Some(Target::RulesR7(RulesR7Target::TestRules)),
+        // R7 w2: offline email preview (POST /v1/emails/check deferred to R7b)
+        (&Method::POST, ["emails", "preview"]) => {
+            Some(Target::EmailPreviewR7(EmailPreviewR7Target::PreviewEmail))
+        }
         _ => None,
     }
 }
@@ -4545,6 +4640,10 @@ pub(crate) fn prepare(
         }
         Target::CampaignsSendsR6b(t) => {
             campaigns_sends_r6b::prepare(t, body, settings).map(Prepared::CampaignsSendsR6b)
+        }
+        Target::RulesR7(t) => rules_r7::prepare(t, body, if_match, settings).map(Prepared::RulesR7),
+        Target::EmailPreviewR7(t) => {
+            email_preview_r7::prepare(t, body, settings).map(Prepared::EmailPreviewR7)
         }
     }
 }
@@ -4634,6 +4733,18 @@ pub(crate) async fn execute(
             };
             return campaigns_sends_r6b::execute(db, settings, hash, cmd, &audit).await;
         }
+        Prepared::RulesR7(cmd) => {
+            let Some(hash) = key_hash else {
+                return Read::Unowned;
+            };
+            return rules_r7::execute(db, settings, hash, path, cmd, &audit).await;
+        }
+        Prepared::EmailPreviewR7(cmd) => {
+            let Some(hash) = key_hash else {
+                return Read::Unowned;
+            };
+            return email_preview_r7::execute(db, settings, hash, path, cmd, &audit).await;
+        }
         _ => {}
     }
     let started = Instant::now();
@@ -4713,7 +4824,7 @@ pub(crate) async fn execute(
 }
 
 /// Parity ledger entries for the 71 R5a+R5b write routes (35 R5a + 36 R5b).
-pub(crate) const ROUTES: [Route; 136] = [
+pub(crate) const ROUTES: [Route; 140] = [
     // w1: audience (11)
     Route {
         operation_id: "createTopic",
@@ -5547,6 +5658,32 @@ pub(crate) const ROUTES: [Route; 136] = [
         path: "/v1/inboxes/{id}/simulate",
         shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), self-hosted only (MULTI_TENANT=false), S3_BUCKET/S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY set and NIGHTMAIL_MAIL_BUCKET unset (R2-bound hosted sandboxes pass through), ordinary unrestricted mailbox-admin bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID 1..=120, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=524288, strict SimulateInboxMessage JSON (local: bucket backed by S3 plus mail_store_incoming and pg_notify nightmail_inbox; never sends external mail), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
     },
+    // R7 w1: rules_r7 writes (3)
+    Route {
+        operation_id: "checkRule",
+        method: "POST",
+        path: "/v1/rules/check",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary unrestricted receiving-admin bearer API key (not sender-bound or approval-backed), no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=524288, strict RuleCheck JSON with ASCII metadata (compiles source up to 64 KiB in the supported JS/RE2 subset against workspace endpoints/inboxes/senderLists without saving; acorn syntax errors, non-ASCII/escaped identifiers, unjudged regexes and U+0000 pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "saveRule",
+        method: "PUT",
+        path: "/v1/rules/scripts/{key}",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary unrestricted receiving-admin bearer API key (not sender-bound or approval-backed), rule key 1..=63 [a-z0-9][a-z0-9-]*, no query, optional If-Match (<= 32 bytes), Content-Type application/json (or charset=utf-8), Content-Length 1..=524288, strict Rule JSON with ASCII metadata whose source compiles cleanly here (plus 422 INVALID_KEY on body/URL key mismatch; compiles exact RitualIR and saves with ETag and audit event; sources with compile diagnostics or outside the subset, non-ASCII saved recipes, configs with >= 50 other rules or > 4 MiB, and uncompilable saved rules pass through uncharged; concurrent incompatible changes return 503 DATABASE_CONFLICT), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "testRules",
+        method: "POST",
+        path: "/v1/rules/test",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL and NIGHTMAIL_ROOT_SECRET set with canonical link/built-in and R7 settings, ordinary unrestricted receiving-admin bearer API key (not sender-bound or approval-backed), no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=1048576, strict RuleTest JSON with ASCII metadata and pasted plain single-part ASCII text/plain message up to 256 KiB (single-line headers, <= 200 header lines, optional scores and/or proposed config whose rules all compile here; plus 422 INVALID_TEST/INVALID_MIME; evaluateDecisions=true, messageId alone, non-plain MIME, and dry runs whose saved programs or proposed draft config contain a regex pass through uncharged; runs in a rolled-back transaction), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    // R7 w2: email_preview_r7 writes (1; checkEmail deferred to R7b)
+    Route {
+        operation_id: "previewEmail",
+        method: "POST",
+        path: "/v1/emails/preview",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set with canonical link/built-in settings, ordinary bearer API key with read or manage permission (not sender-bound or approval-backed), no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=2097152, strict EmailPreviewInput JSON (html up to 256 KiB UTF-8 or retained non-sealed non-deferred outbound emailId with snapshot <= 1 MiB; offline html5ever + CSS + Can I Email 14-client emulation), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
 ];
 
 #[cfg(test)]
@@ -5706,7 +5843,7 @@ mod tests {
 
     #[test]
     fn route_matching_covers_all_35_and_rejects_unowned() {
-        assert_eq!(ROUTES.len(), 136);
+        assert_eq!(ROUTES.len(), 140);
         for route in ROUTES {
             assert!(!route.shape.contains('|'), "{}", route.operation_id);
         }
@@ -6103,6 +6240,72 @@ mod tests {
             !match_route(&Method::POST, "/v1/domains/dom_1/verify", None)
                 .unwrap()
                 .supported_by(&self_hosted_dns)
+        );
+    }
+
+    #[test]
+    fn r7_writes_require_explicit_config_and_defer_unconfigured() {
+        use std::ffi::OsString;
+        let load = |vars: &[(&str, &str)]| {
+            crate::config::Config::load(|name| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| OsString::from(v))
+            })
+            .unwrap()
+            .owned
+            .unwrap()
+        };
+        let unconfigured = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+        ]);
+        let minimal = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+            ("PUBLIC_URL", "https://nightmail.dev"),
+            (
+                "NIGHTMAIL_ROOT_SECRET",
+                "0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+        ]);
+        for (method, path, cap) in [
+            (Method::POST, "/v1/rules/check", MAX_RULE_SOURCE_BODY),
+            (
+                Method::PUT,
+                "/v1/rules/scripts/my-rule",
+                MAX_RULE_SOURCE_BODY,
+            ),
+            (Method::POST, "/v1/rules/test", MAX_RULE_TEST_BODY),
+            (Method::POST, "/v1/emails/preview", MAX_EMAIL_PREVIEW_BODY),
+        ] {
+            let target = match_route(&method, path, None).expect(path);
+            assert!(!target.supported_by(&unconfigured), "unconfigured {path}");
+            assert!(target.supported_by(&minimal), "minimal {path}");
+            assert_eq!(target.max_body(), cap, "{path}");
+        }
+        assert!(
+            match_route(&Method::PUT, "/v1/rules/scripts/r-1", None)
+                .unwrap()
+                .accepts_if_match()
+        );
+        assert!(
+            !match_route(&Method::POST, "/v1/rules/check", None)
+                .unwrap()
+                .accepts_if_match()
+        );
+        assert!(match_route(&Method::PUT, "/v1/rules/scripts/Bad", None).is_none());
+        // checkEmail is deferred to R7b and remains unowned.
+        assert!(match_route(&Method::POST, "/v1/emails/check", None).is_none());
+        let no_root = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+            ("PUBLIC_URL", "https://nightmail.dev"),
+        ]);
+        assert!(
+            !match_route(&Method::POST, "/v1/rules/test", None)
+                .unwrap()
+                .supported_by(&no_root)
         );
     }
 }

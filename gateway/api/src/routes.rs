@@ -1482,7 +1482,7 @@ pub fn ledger(openapi: &Value) -> String {
         })
         .count();
     format!(
-        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1–R6b reads [18 R1 + 21 R2 + 27 R3 + 19 R4 + 8 R5c + 4 R5d + 6 R6a + 4 R6b], of which {} — `getEmail` and {} R1–R4 reads whose columns `api/scripts/grant-origin-reads.ts` grants — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a–R6b writes behind `!proxy.reads_only()` [35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b: 2 sns_aws_r6b + 3 rules_domain_r6b + 1 campaigns_sends_r6b]; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated` or `NIGHTMAIL_RS_HOSTED_SENDS=shadow`/`on`, default off). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
+        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1–R7 reads [18 R1 + 21 R2 + 27 R3 + 19 R4 + 8 R5c + 4 R5d + 6 R6a + 4 R6b + 2 R7], of which {} — `getEmail` and {} R1–R4 reads whose columns `api/scripts/grant-origin-reads.ts` grants — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a–R7 writes behind `!proxy.reads_only()` [35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b + 4 R7: 3 rules_r7 + 1 email_preview_r7]; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated` or `NIGHTMAIL_RS_HOSTED_SENDS=shadow`/`on`, default off). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
         reads::ROUTES.len(),
         reads_slot + 1,
         reads_slot,
@@ -1536,18 +1536,19 @@ self-hosted simulated mode only:
 - The pass-throughs after a database call: a key an approval (an MCP grant) made, or one made for a child sender. On
   the send routes the one statement charges, claims and writes nothing for such a key, and the request then passes
   through with the body already read; on getEmail a key made for a child sender is neither charged nor read for, and the
-  request passes through; on the 107 R1–R6b read routes (`reads/`) both approval-backed and child-sender keys (plus
-  R5c–R6b rows failing their gated ownership predicate) are left uncharged, untouched and unread and pass through (or
+  request passes through; on the 109 R1–R7 read routes (`reads/`) both approval-backed and child-sender keys (plus
+  R5c–R7 rows failing their gated ownership predicate) are left uncharged, untouched and unread and pass through (or
   answer 204 `x-nightmail-origin-unowned: 1` in `reads`/`owned` mode); `nm_mbx_` inbox keys also pass through on
   inbound/inbox routes without touching the database.
-  On the 136 R5a–R6b write routes (`writes/`), the same ordinary-key rule applies whenever
+  On the 140 R5a–R7 write routes (`writes/`), the same ordinary-key rule applies whenever
   `!proxy.reads_only()` (plus 6 unauthenticated routes: `/v1/agent/{setup,device,device/token}`,
   `POST /unsubscribe/{token}`, and AWS-signed `POST /v1/events/{cloudformation,ses}`, requiring no
   `Authorization`, `Cookie`, or `x-nightmail-key-hash` header): bodies
-  outside the stated canonical shape (or exceeding 65,536 bytes, 524,288 bytes for SNS envelopes and sandbox inbox
-  simulation, or 12,582,912 bytes for attachment and template-asset JSON uploads, or carrying non-safe JSON numbers
+  outside the stated canonical shape (or exceeding 65,536 bytes, 524,288 bytes for SNS envelopes, sandbox inbox
+  simulation and rule check/save, 1,048,576 bytes for rule dry-run tests, 2,097,152 bytes for email preview,
+  or 12,582,912 bytes for attachment and template-asset JSON uploads, or carrying non-safe JSON numbers
   under `Idempotency-Key`) pass through with the buffered bytes
-  untouched before touching the database; sender-bound, approval-backed, and R5c–R6b gated-out keys (and unconfigured
+  untouched before touching the database; sender-bound, approval-backed, and R5c–R7 gated-out keys (and unconfigured
   external-I/O routes) pass through uncharged and untouched.
   Never on an error, a timeout or a lost connection, which are answered here.
 - `server-timing` is `admit-db` alone, where the general path has `budget-db, admit-db`: one statement does both.
@@ -1562,8 +1563,7 @@ Behind `NIGHTMAIL_RS_HOSTED_SENDS=shadow` or `on` (default off, Milestone R8a; m
 sender-bound or approval-backed keys pass through uncharged; `shadow` handles only authenticated edge shadow copies
 read-only (always returning 204, never forwarding upstream).
 
-Remaining public GET operations intentionally proxied to TypeScript after Milestone R6b (2 of 110 public GETs):
-- Headless browser preview rendering (2): `renderCampaignPreviewImage` (`GET /v1/campaigns/{id}/preview-image`), `renderCampaignTemplatePreviewImage` (`GET /v1/templates/{id}/preview-image`).
+Remaining public GET operations intentionally proxied to TypeScript after Milestone R7 (0 of 110 public GETs — 100% owned in Rust; 7 of 259 non-GET operations remain on TypeScript: `checkEmail` deferred from R7 to R7b plus 6 live-send POSTs).
 
 ";
 
@@ -2019,6 +2019,11 @@ pub(crate) mod tests {
             r6_mx_config_ambiguous: false,
             hosted_sends: config::HostedSendMode::Off,
             hosted_send: None,
+            browser_cdp_url: None,
+            jevf: None,
+            screen_message_limit_bytes: 64 * 1024,
+            screen_campaign_limit_bytes: 128 * 1024,
+            r7_config_ambiguous: false,
         };
         let config = config::Config {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -2595,13 +2600,13 @@ pub(crate) mod tests {
             assert_eq!(&head[9..12], "403", "{blocked}: {head}");
             assert!(values(head, "x-request-id").is_empty(), "{blocked}: {head}");
         }
-        // No write (35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b + 2 sends) ever executes in NIGHTMAIL_ORIGIN_MODE=reads.
+        // No write (35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b + 4 R7 + 2 sends) ever executes in NIGHTMAIL_ORIGIN_MODE=reads.
         let writes: Vec<_> = OWNED
             .iter()
             .chain(&crate::writes::ROUTES)
             .filter(|route| route.method != "GET")
             .collect();
-        assert_eq!(writes.len(), 138);
+        assert_eq!(writes.len(), 142);
         for route in writes {
             let path = route
                 .path
@@ -3339,5 +3344,64 @@ pub(crate) mod tests {
             ],
         );
         assert!(write_head(&cfn_empty, &sns_hosted).is_none());
+    }
+
+    #[tokio::test]
+    async fn r7_unconfigured_routes_return_204_unowned_without_db_in_owned_mode() {
+        let (postgres, mut statements) = stand_in(vec![]).await;
+        let token = "d".repeat(64);
+        let hash = "e".repeat(64);
+        let origin = crate::origin::Origin::load_from(|name| match name {
+            "NIGHTMAIL_ORIGIN_MODE" => Some("owned".into()),
+            "NIGHTMAIL_ORIGIN_TOKEN" => Some(token.clone().into()),
+            "ENABLE_LIVE_SES" => Some("true".into()),
+            _ => None,
+        })
+        .unwrap();
+        let config = config::Config::load(|name| match name {
+            "NIGHTMAIL_TS_UPSTREAM" => Some("http://127.0.0.1:9".into()),
+            "DATABASE_URL" => Some(format!("postgres://api@{postgres}").into()),
+            _ => None,
+        })
+        .unwrap();
+        let unconfigured = Arc::new(Owned::new(config.owned.clone().unwrap()).unwrap());
+        let router = router(Proxy::new(&config).with_origin(origin), Some(unconfigured));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let limits = crate::server::Limits::new(32);
+            crate::server::serve(
+                listener,
+                router,
+                std::future::pending(),
+                Duration::ZERO,
+                limits,
+            )
+            .await;
+        });
+        let cases = [
+            ("GET", "/v1/campaigns/cmp_1/preview-image", None),
+            ("GET", "/v1/templates/tpl_1/preview-image", None),
+            ("POST", "/v1/rules/check", Some("application/json")),
+            ("PUT", "/v1/rules/scripts/my-rule", Some("application/json")),
+            ("POST", "/v1/rules/test", Some("application/json")),
+            ("POST", "/v1/emails/preview", Some("application/json")),
+            // checkEmail is deferred to R7b (unmatched -> 204 unowned without DB).
+            ("POST", "/v1/emails/check", Some("application/json")),
+        ];
+        for (method, path, ct) in cases {
+            let (body_hdr, body) = match ct {
+                Some(ct) => (format!("Content-Type: {ct}\r\nContent-Length: 2\r\n"), "{}"),
+                None => (String::new(), ""),
+            };
+            let raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\n{body_hdr}x-nightmail-origin-token: {token}\r\nx-nightmail-origin-live: true\r\nx-nightmail-client-ip: 198.51.100.9\r\nx-nightmail-key-hash: {hash}\r\n\r\n{body}"
+            );
+            let answer = exchange(address, &raw).await;
+            let (head, _) = answer.split_once("\r\n\r\n").unwrap();
+            assert_eq!(&head[9..12], "204", "{method} {path}: {head}");
+            assert_eq!(values(head, "x-nightmail-origin-unowned"), ["1"]);
+        }
+        assert!(statements.try_recv().is_err());
     }
 }

@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -131,6 +131,113 @@ pub struct Owned {
     pub hosted_sends: HostedSendMode,
     /// Validated hosted live-sending settings (`Some` when `hosted_sends` is `Shadow` or `On`).
     pub hosted_send: Option<HostedSendConfig>,
+    /// Validated loopback-only `NIGHTMAIL_BROWSER_CDP_URL` (`http://127.0.0.1:<port>` or `http://[::1]:<port>`).
+    pub browser_cdp_url: Option<BrowserCdpUrl>,
+    /// Optional JevF classifier settings (`JEVF_*`), redacted in `Debug`. `None` when `JEVF_API_KEY` is unset or invalid.
+    pub jevf: Option<JevfConfig>,
+    /// `JEV_MESSAGE_LIMIT_BYTES` (`api/src/config.ts:260`, default 65,536, range 4,096..=262,144).
+    pub screen_message_limit_bytes: usize,
+    /// `JEV_CAMPAIGN_LIMIT_BYTES` (`api/src/config.ts:261`, default 131,072, range 4,096..=262,144).
+    pub screen_campaign_limit_bytes: usize,
+    /// True when any optional R7 env var (`NIGHTMAIL_BROWSER_CDP_URL`, `JEVF_*`, `JEV_*_LIMIT_BYTES`) is invalid/non-UTF-8.
+    pub r7_config_ambiguous: bool,
+}
+
+/// Validated loopback-only headless-Chromium CDP HTTP endpoint (`NIGHTMAIL_BROWSER_CDP_URL`).
+/// Only `http://127.0.0.1:<port>` and `http://[::1]:<port>` literals are accepted (no DNS lookup,
+/// no zone identifiers, no userinfo, no path/query/fragment).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserCdpUrl {
+    addr: SocketAddr,
+    authority: String,
+}
+
+impl BrowserCdpUrl {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        if raw.len() > 256 || !raw.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+            return None;
+        }
+        let rest = raw.strip_prefix("http://")?;
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        if authority.is_empty()
+            || authority.contains('/')
+            || authority.contains('?')
+            || authority.contains('#')
+            || authority.contains('@')
+            || authority.contains('%')
+        {
+            return None;
+        }
+        let addr: SocketAddr = authority.parse().ok()?;
+        if addr.port() == 0
+            || !matches!(
+                addr.ip(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST) | IpAddr::V6(Ipv6Addr::LOCALHOST)
+            )
+        {
+            return None;
+        }
+        Some(Self {
+            addr,
+            authority: addr.to_string(),
+        })
+    }
+
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub(crate) fn authority(&self) -> &str {
+        &self.authority
+    }
+}
+
+/// Optional JevF classifier settings (`api/src/config.ts:256-270, 493-510`), with redacted `Debug`.
+#[derive(Clone)]
+pub struct JevfConfig {
+    // Reserved for deferred R7b live JevF evaluation in testRules (covered by config tests).
+    #[allow(dead_code)]
+    api_key: Arc<str>,
+    key_fingerprint: String,
+    pub endpoint: String,
+    pub model: String,
+    pub secondary: Option<JevfSecondaryConfig>,
+    pub deadline_ms: u64,
+    pub screen_threshold: f64,
+    pub max_concurrency: usize,
+}
+
+impl JevfConfig {
+    #[allow(dead_code)]
+    pub(crate) fn api_key(&self) -> &str {
+        &self.api_key
+    }
+}
+
+impl fmt::Debug for JevfConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JevfConfig")
+            .field("api_key", &"[redacted]")
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("secondary", &self.secondary)
+            .field("deadline_ms", &self.deadline_ms)
+            .field("screen_threshold", &self.screen_threshold)
+            .field("max_concurrency", &self.max_concurrency)
+            .finish()
+    }
+}
+
+impl PartialEq for JevfConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_fingerprint == other.key_fingerprint
+            && self.endpoint == other.endpoint
+            && self.model == other.model
+            && self.secondary == other.secondary
+            && self.deadline_ms == other.deadline_ms
+            && self.screen_threshold.to_bits() == other.screen_threshold.to_bits()
+            && self.max_concurrency == other.max_concurrency
+    }
 }
 
 /// `NIGHTMAIL_RS_HOSTED_SENDS`: live hosted screened direct/batch sends (`off` default).
@@ -750,6 +857,7 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         aws_credentials.is_some(),
         regional_sending,
     )?;
+    let r7 = load_r7_config(&env);
     Ok(connection.map(|connection| Owned {
         connection,
         rate_limit,
@@ -800,6 +908,11 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         r6_mx_config_ambiguous: r6.mx_ambiguous,
         hosted_sends,
         hosted_send,
+        browser_cdp_url: r7.browser_cdp_url,
+        jevf: r7.jevf,
+        screen_message_limit_bytes: r7.screen_message_limit_bytes,
+        screen_campaign_limit_bytes: r7.screen_campaign_limit_bytes,
+        r7_config_ambiguous: r7.ambiguous,
     }))
 }
 
@@ -828,7 +941,7 @@ fn load_webhook_keys(
 ) -> Option<crate::reads::webhook_crypto::WebhookKeys> {
     use crate::reads::webhook_crypto::{
         WebhookKeys, decode_hex_key, derive_domain_connect_return_key, derive_hkdf,
-        derive_mail_object_key, derive_protocol_password_key,
+        derive_mail_object_key, derive_preview_image_key, derive_protocol_password_key,
     };
     let root = first_raw_env(
         env,
@@ -870,10 +983,12 @@ fn load_webhook_keys(
     };
     let proto = derive_protocol_password_key(root.as_bytes())?;
     let mail_obj = derive_mail_object_key(root.as_bytes())?;
+    let preview_img = derive_preview_image_key(root.as_bytes())?;
     let dc_return = derive_domain_connect_return_key(root.as_bytes())?;
     WebhookKeys::from_raw(current, previous).map(|keys| {
         keys.with_protocol_password(proto)
             .with_mail_object(mail_obj)
+            .with_preview_image(preview_img)
             .with_domain_connect_return(dc_return)
     })
 }
@@ -1677,6 +1792,232 @@ fn load_r6_config(
         byo_v2,
         ambiguous,
         mx_ambiguous,
+    }
+}
+
+const DEFAULT_JEVF_DEADLINE_MS: u64 = 5_000;
+const DEFAULT_JEVF_SCREEN_THRESHOLD: f64 = 0.50;
+const DEFAULT_JEVF_MAX_CONCURRENCY: usize = 8;
+const DEFAULT_SCREEN_MESSAGE_LIMIT_BYTES: usize = 64 * 1024;
+const DEFAULT_SCREEN_CAMPAIGN_LIMIT_BYTES: usize = 128 * 1024;
+
+struct R7Config {
+    browser_cdp_url: Option<BrowserCdpUrl>,
+    jevf: Option<JevfConfig>,
+    screen_message_limit_bytes: usize,
+    screen_campaign_limit_bytes: usize,
+    ambiguous: bool,
+}
+
+fn valid_jevf_model(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    let len = trimmed.encode_utf16().count();
+    (1..=100).contains(&len).then(|| trimmed.to_owned())
+}
+
+/// `api/src/config.ts:19-22 jevfEndpoint`.
+fn valid_r7_jevf_endpoint(raw: &str) -> bool {
+    if raw.len() > 2048 || crate::outbound::ParsedUrl::parse(raw).is_err() {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    !host.is_empty()
+        && host != "opencode.ai"
+        && host != "typesafe.ai"
+        && !host.ends_with(".typesafe.ai")
+}
+
+fn parse_bounded_usize(
+    env: &impl Fn(&str) -> Option<OsString>,
+    name: &str,
+    min: usize,
+    max: usize,
+    default: usize,
+    ambiguous: &mut bool,
+) -> usize {
+    match opt_nonempty_env(env, name) {
+        Ok(None) => default,
+        Ok(Some(raw)) => match raw.trim().parse::<usize>() {
+            Ok(v) if (min..=max).contains(&v) => v,
+            _ => {
+                *ambiguous = true;
+                default
+            }
+        },
+        Err(()) => {
+            *ambiguous = true;
+            default
+        }
+    }
+}
+
+fn load_r7_config(env: &impl Fn(&str) -> Option<OsString>) -> R7Config {
+    let mut ambiguous = false;
+    let browser_cdp_url = match opt_nonempty_env(env, "NIGHTMAIL_BROWSER_CDP_URL") {
+        Ok(None) => None,
+        Ok(Some(raw)) => match BrowserCdpUrl::parse(&raw) {
+            Some(url) => Some(url),
+            None => {
+                ambiguous = true;
+                None
+            }
+        },
+        Err(()) => {
+            ambiguous = true;
+            None
+        }
+    };
+
+    let screen_message_limit_bytes = parse_bounded_usize(
+        env,
+        "JEV_MESSAGE_LIMIT_BYTES",
+        4096,
+        256 * 1024,
+        DEFAULT_SCREEN_MESSAGE_LIMIT_BYTES,
+        &mut ambiguous,
+    );
+    let screen_campaign_limit_bytes = parse_bounded_usize(
+        env,
+        "JEV_CAMPAIGN_LIMIT_BYTES",
+        4096,
+        256 * 1024,
+        DEFAULT_SCREEN_CAMPAIGN_LIMIT_BYTES,
+        &mut ambiguous,
+    );
+
+    let mut primary_invalid = false;
+    let api_key = match opt_nonempty_env(env, "JEVF_API_KEY") {
+        Ok(None) => None,
+        Ok(Some(raw)) if valid_jevf_api_key(&raw) => Some(raw),
+        _ => {
+            primary_invalid = true;
+            ambiguous = true;
+            None
+        }
+    };
+    let endpoint = match opt_nonempty_env(env, "JEVF_ENDPOINT") {
+        Ok(None) => DEFAULT_JEVF_ENDPOINT.to_owned(),
+        Ok(Some(raw)) if valid_r7_jevf_endpoint(&raw) => raw,
+        _ => {
+            primary_invalid = true;
+            ambiguous = true;
+            DEFAULT_JEVF_ENDPOINT.to_owned()
+        }
+    };
+    let model = match opt_nonempty_env(env, "JEVF_MODEL") {
+        Ok(None) => DEFAULT_JEVF_MODEL.to_owned(),
+        Ok(Some(raw)) => match valid_jevf_model(&raw) {
+            Some(m) => m,
+            None => {
+                ambiguous = true;
+                DEFAULT_JEVF_MODEL.to_owned()
+            }
+        },
+        Err(()) => {
+            ambiguous = true;
+            DEFAULT_JEVF_MODEL.to_owned()
+        }
+    };
+    let deadline_ms = match opt_nonempty_env(env, "JEVF_DEADLINE_MS") {
+        Ok(None) => DEFAULT_JEVF_DEADLINE_MS,
+        Ok(Some(raw)) => match raw.trim().parse::<u64>() {
+            Ok(v) if (100..=30_000).contains(&v) => v,
+            _ => {
+                ambiguous = true;
+                DEFAULT_JEVF_DEADLINE_MS
+            }
+        },
+        Err(()) => {
+            ambiguous = true;
+            DEFAULT_JEVF_DEADLINE_MS
+        }
+    };
+    let screen_threshold = match opt_nonempty_env(env, "JEVF_SCREEN_THRESHOLD") {
+        Ok(None) => DEFAULT_JEVF_SCREEN_THRESHOLD,
+        Ok(Some(raw)) => match raw.trim().parse::<f64>() {
+            Ok(v) if v.is_finite() && (0.0..=1.0).contains(&v) => v,
+            _ => {
+                ambiguous = true;
+                DEFAULT_JEVF_SCREEN_THRESHOLD
+            }
+        },
+        Err(()) => {
+            ambiguous = true;
+            DEFAULT_JEVF_SCREEN_THRESHOLD
+        }
+    };
+    let max_concurrency = parse_bounded_usize(
+        env,
+        "JEVF_MAX_CONCURRENCY",
+        1,
+        64,
+        DEFAULT_JEVF_MAX_CONCURRENCY,
+        &mut ambiguous,
+    );
+
+    let sec_key = opt_nonempty_env(env, "JEVF_SECONDARY_API_KEY");
+    let sec_ep = opt_nonempty_env(env, "JEVF_SECONDARY_ENDPOINT");
+    let sec_model = opt_nonempty_env(env, "JEVF_SECONDARY_MODEL");
+    let secondary = match (sec_key, sec_ep, sec_model) {
+        (Ok(None), Ok(None), Ok(None)) => None,
+        (Ok(Some(k)), Ok(Some(ep)), Ok(m))
+            if valid_jevf_api_key(&k) && valid_r7_jevf_endpoint(&ep) =>
+        {
+            match m {
+                None => Some(JevfSecondaryConfig::new(k, ep, model.clone())),
+                Some(raw_m) => match valid_jevf_model(&raw_m) {
+                    Some(parsed_m) => Some(JevfSecondaryConfig::new(k, ep, parsed_m)),
+                    None => {
+                        ambiguous = true;
+                        None
+                    }
+                },
+            }
+        }
+        (Ok(None), Ok(None), Ok(Some(raw_m))) => {
+            if valid_jevf_model(&raw_m).is_none() {
+                ambiguous = true;
+            }
+            None
+        }
+        _ => {
+            ambiguous = true;
+            None
+        }
+    };
+
+    let jevf = match api_key {
+        Some(key) if !primary_invalid => {
+            let key_fingerprint = crate::outbound::sha256_hex(key.as_bytes());
+            Some(JevfConfig {
+                api_key: Arc::from(key),
+                key_fingerprint,
+                endpoint,
+                model,
+                secondary,
+                deadline_ms,
+                screen_threshold,
+                max_concurrency,
+            })
+        }
+        _ => None,
+    };
+
+    R7Config {
+        browser_cdp_url,
+        jevf,
+        screen_message_limit_bytes,
+        screen_campaign_limit_bytes,
+        ambiguous,
     }
 }
 
@@ -3079,6 +3420,90 @@ mod tests {
             .unwrap();
         assert!(bad_sns.r6_config_ambiguous);
         assert!(!bad_sns.sns_ingress);
+
+        // R7 settings: NIGHTMAIL_BROWSER_CDP_URL, JEVF_*, JEV_*_LIMIT_BYTES, preview_image_tag.
+        assert_eq!(empty.browser_cdp_url, None);
+        assert_eq!(empty.jevf, None);
+        assert_eq!(empty.screen_message_limit_bytes, 64 * 1024);
+        assert_eq!(empty.screen_campaign_limit_bytes, 128 * 1024);
+        assert!(!empty.r7_config_ambiguous);
+        let r7 = load(&[
+            UPSTREAM,
+            LOCAL,
+            ("NIGHTMAIL_BROWSER_CDP_URL", "http://127.0.0.1:9222/"),
+            ("JEVF_API_KEY", "secret-jevf-key"),
+            ("JEVF_ENDPOINT", "https://classifier.example/v1/systemone"),
+            ("JEVF_MODEL", "jevf-v2"),
+            ("JEVF_SECONDARY_API_KEY", "secret-sec-key"),
+            (
+                "JEVF_SECONDARY_ENDPOINT",
+                "https://backup.example/v1/systemone",
+            ),
+            ("JEVF_SECONDARY_MODEL", "jevf-backup"),
+            ("JEVF_DEADLINE_MS", "2500"),
+            ("JEVF_SCREEN_THRESHOLD", "0.75"),
+            ("JEVF_MAX_CONCURRENCY", "12"),
+            ("JEV_MESSAGE_LIMIT_BYTES", "32768"),
+            ("JEV_CAMPAIGN_LIMIT_BYTES", "196608"),
+        ])
+        .unwrap()
+        .owned
+        .unwrap();
+        assert!(!r7.r7_config_ambiguous);
+        assert_eq!(
+            r7.browser_cdp_url.as_ref().unwrap().authority(),
+            "127.0.0.1:9222"
+        );
+        assert_eq!(r7.screen_message_limit_bytes, 32768);
+        assert_eq!(r7.screen_campaign_limit_bytes, 196608);
+        let jevf = r7.jevf.as_ref().unwrap();
+        assert_eq!(jevf.api_key(), "secret-jevf-key");
+        assert_eq!(jevf.model, "jevf-v2");
+        assert_eq!(jevf.deadline_ms, 2500);
+        assert_eq!(jevf.screen_threshold, 0.75);
+        assert_eq!(jevf.max_concurrency, 12);
+        assert_eq!(jevf.secondary.as_ref().unwrap().api_key(), "secret-sec-key");
+        assert_eq!(jevf.secondary.as_ref().unwrap().model, "jevf-backup");
+        let dbg = format!("{jevf:?}");
+        assert!(!dbg.contains("secret-jevf-key"));
+        assert!(!dbg.contains("secret-sec-key"));
+        assert!(BrowserCdpUrl::parse("http://[::1]:9222").is_some());
+        for bad in [
+            "https://127.0.0.1:9222",
+            "http://localhost:9222",
+            "http://127.0.0.1",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:9222/json",
+            "http://127.0.0.1:9222?a=1",
+            "http://user@127.0.0.1:9222",
+            "http://127.0.0.2:9222",
+            "http://169.254.169.254:9222",
+            "http://[::1%25lo0]:9222",
+        ] {
+            assert!(BrowserCdpUrl::parse(bad).is_none(), "{bad}");
+        }
+        let bad_cdp = load(&[
+            UPSTREAM,
+            LOCAL,
+            ("NIGHTMAIL_BROWSER_CDP_URL", "http://10.0.0.1:9222"),
+        ])
+        .unwrap()
+        .owned
+        .unwrap();
+        assert!(bad_cdp.r7_config_ambiguous);
+        assert!(bad_cdp.browser_cdp_url.is_none());
+        let bad_ep = load(&[
+            UPSTREAM,
+            LOCAL,
+            ("JEVF_API_KEY", "k"),
+            ("JEVF_ENDPOINT", "https://api.typesafe.ai/v1"),
+        ])
+        .unwrap()
+        .owned
+        .unwrap();
+        assert!(bad_ep.r7_config_ambiguous);
+        assert!(bad_ep.jevf.is_none());
+        assert!(wk.has_preview_image());
     }
 
     #[test]

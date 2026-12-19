@@ -2083,7 +2083,7 @@ struct RoutingInput {
 }
 
 /// `routing-match.ts plusBase`: `address.replace(/\+[^@]*@/, '@')`.
-fn plus_base(address: &str) -> String {
+pub(crate) fn plus_base(address: &str) -> String {
     if let Some(plus) = address.find('+')
         && let Some(rest) = address.get(plus + 1..)
         && let Some(at) = rest.find('@')
@@ -2096,7 +2096,7 @@ fn plus_base(address: &str) -> String {
 }
 
 /// `routing-match.ts addressGlob`: literal segments in order, anchored at both ends, no backtracking.
-fn address_glob(pattern: &str, address: &str) -> bool {
+pub(crate) fn address_glob(pattern: &str, address: &str) -> bool {
     let mut parts: Vec<&str> = pattern.split('*').collect();
     if parts.len() == 1 {
         return pattern == address;
@@ -2741,6 +2741,34 @@ struct Forward {
 
 /// `endpoints.ts warnForwardSenders`: a warning on each recipient whose forward's sender the send would refuse.
 /// Reads only, and nothing when no destination is a forward.
+/// Runs `warnForwardSenders` for `(address, webhooks)` pairs and returns warnings in the same order.
+pub(crate) async fn warn_forward_for_recipients(
+    db: &Database,
+    settings: &Owned,
+    keys: &WebhookKeys,
+    workspace: &str,
+    items: &[(String, Vec<String>)],
+) -> Result<Vec<Vec<String>>, Failure> {
+    let mut scratch: Vec<Routed> = items
+        .iter()
+        .map(|(address, webhooks)| Routed {
+            address: address.clone(),
+            tier: "default",
+            route: None,
+            inboxes: Vec::new(),
+            webhooks: webhooks.clone(),
+            limited: false,
+            skip_base: false,
+            dropped: false,
+            junk: false,
+            domain_default: "store",
+            warnings: Vec::new(),
+        })
+        .collect();
+    warn_forward_senders(db, settings, keys, workspace, &mut scratch).await?;
+    Ok(scratch.into_iter().map(|r| r.warnings).collect())
+}
+
 async fn warn_forward_senders(
     db: &Database,
     settings: &Owned,

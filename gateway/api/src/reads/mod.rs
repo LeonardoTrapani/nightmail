@@ -623,6 +623,7 @@ pub(crate) mod domains_infra;
 pub(crate) mod emails;
 pub(crate) mod inbound_domains;
 pub(crate) mod inboxes_messages;
+pub(crate) mod preview_images_r7;
 pub(crate) mod previews_r6b;
 pub(crate) mod public_polling;
 pub(crate) mod remaining_pg;
@@ -1009,6 +1010,13 @@ pub(crate) struct SharedState {
     hygiene: Mutex<Option<CachedHygiene>>,
     pub(crate) overrides: Arc<crate::sends::overrides::OverridesCache>,
     pub(crate) jevf: Arc<crate::sends::jevf::JevfState>,
+    cdp: crate::cdp::Renderer,
+}
+
+impl SharedState {
+    pub(crate) fn cdp(&self) -> &crate::cdp::Renderer {
+        &self.cdp
+    }
 }
 
 /// Releases one `getContactImport` reservation on drop (including on cancellation or panic).
@@ -1068,6 +1076,7 @@ impl SharedState {
             hygiene: Mutex::new(None),
             overrides: Arc::default(),
             jevf: Arc::default(),
+            cdp: crate::cdp::Renderer::default(),
         }
     }
 
@@ -1238,11 +1247,12 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
     all.extend(remaining_r5d::statements());
     all.extend(storage_r6a::statements());
     all.extend(previews_r6b::statements());
+    all.extend(preview_images_r7::statements());
     all
 }
 
 /// Parity-ledger entries for all 93 R1 (18) + R2 (21) + R3 (27) + R4 (19) + R5c (8) read routes (none may contain `|`).
-pub(crate) const ROUTES: [Route; 107] = [
+pub(crate) const ROUTES: [Route; 109] = [
     Route {
         operation_id: "listEmails",
         method: "GET",
@@ -1893,6 +1903,19 @@ pub(crate) const ROUTES: [Route; 107] = [
         path: "/v1/regions/{region}/discovery",
         shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL, valid SES_FEEDBACK_URL (if set), ENABLE_LIVE_SES=true and static AWS credentials (no AWS_RUNTIME_CREDENTIALS, no FIPS/dual-stack endpoint variant) set, ordinary unrestricted bearer API key (not sender-bound or approval-backed), canonical AWS region, optional refresh=true or false query param, self-hosted 15-minute cache or live STS/SESv2/SNS/CloudWatch discovery (hosted shared-pool returns 409 CONNECTION_MANAGED_REGION; hosted BYO passes through uncharged), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
+    // R7 visual preview-image renders (2; both reads_slot_eligible() == false, gated on NIGHTMAIL_BROWSER_CDP_URL + S3 + NIGHTMAIL_ROOT_SECRET + PUBLIC_URL).
+    Route {
+        operation_id: "renderCampaignPreviewImage",
+        method: "GET",
+        path: "/v1/campaigns/{id}/preview-image",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), loopback NIGHTMAIL_BROWSER_CDP_URL (127.0.0.1 or ::1), S3_BUCKET/S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY, NIGHTMAIL_ROOT_SECRET and PUBLIC_URL set with canonical link/built-in settings, ordinary bearer API key with send or manage permission (not sender-bound or approval-backed), ID 1..=120, no query, canonical block HTML (<= 256 KiB) with no external resource URLs (only cid:, data:, or #) and attachments array of valid unique accessible IDs (non-array attachments, duplicate/missing/duplicate-CID attachments, > 25 MiB totals, non-canonical footer/HTML, and drafts referencing external resource URLs pass through uncharged; reserves one of 2 render slots after the 8 MiB page-size check and before reading S3 through the S3 PUT, offline CDP render blocking non-data/about URLs and waiting for Page.loadEventFired, 720x900 body > table PNG <= 8 MiB, stored in S3 and returned as 303 See Other with signed 5-minute Location and JSON url/expiresAt/mimeType), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "renderCampaignTemplatePreviewImage",
+        method: "GET",
+        path: "/v1/templates/{id}/preview-image",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), loopback NIGHTMAIL_BROWSER_CDP_URL (127.0.0.1 or ::1), S3_BUCKET/S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY, NIGHTMAIL_ROOT_SECRET and PUBLIC_URL set, ordinary bearer API key with send or manage permission (not sender-bound or approval-backed), ID 1..=120, optional published=true or false query param, canonical block HTML (<= 256 KiB) with no external resource URLs (only cid:, data:, or #) and attachments array of strings (non-array attachments, non-canonical HTML, and drafts referencing external resource URLs pass through uncharged; reserves one of 2 render slots after the 8 MiB page-size check and before reading S3 through the S3 PUT, offline CDP render blocking non-data/about URLs and waiting for Page.loadEventFired, 720x900 body > table PNG <= 8 MiB, stored in S3 and returned as 303 See Other with signed 5-minute Location and JSON url/expiresAt/mimeType), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
 ];
 
 const fn get_answers(route: &'static str, health: &'static str) -> Answering {
@@ -2119,6 +2142,14 @@ const ANS_COMPLETE_DOMAIN_DNS_SETUP: Answering = get_answers(
 const ANS_DISCOVER_REGION: Answering = get_answers(
     "/v1/regions/:region/discovery",
     "GET /v1/regions/:region/discovery",
+);
+const ANS_RENDER_CAMPAIGN_PREVIEW_IMAGE: Answering = get_answers(
+    "/v1/campaigns/:id/preview-image",
+    "GET /v1/campaigns/:id/preview-image",
+);
+const ANS_RENDER_CAMPAIGN_TEMPLATE_PREVIEW_IMAGE: Answering = get_answers(
+    "/v1/templates/:id/preview-image",
+    "GET /v1/templates/:id/preview-image",
 );
 
 /// Decoded `(created_at, id, binding)` cursor (`api/src/core/http.ts readCursor`).
@@ -2640,6 +2671,12 @@ pub(crate) enum Target {
         region: String,
         refresh: bool,
     },
+    // R7 visual preview-image renders (2; both reads_slot_eligible() == false)
+    RenderCampaignPreviewImage(String),
+    RenderCampaignTemplatePreviewImage {
+        id: String,
+        published: bool,
+    },
 }
 
 /// A matched unauthenticated (`security: []`) canonical R4 read request.
@@ -2712,7 +2749,7 @@ pub(crate) fn is_reads_slot_target(path: &str, query: Option<&str>) -> bool {
 /// The routes deferred from the read slot because `api/scripts/grant-origin-reads.ts` does not grant
 /// every column they read (all but `getAttachment` are named in its comment).
 #[cfg(test)]
-pub(crate) const READS_SLOT_DEFERRED: [&str; 38] = [
+pub(crate) const READS_SLOT_DEFERRED: [&str; 40] = [
     "listApiKeys",
     "listApiKeyChanges",
     "getRuleVersion",
@@ -2755,11 +2792,14 @@ pub(crate) const READS_SLOT_DEFERRED: [&str; 38] = [
     "previewCampaign",
     "completeDomainDnsSetup",
     "discoverRegion",
+    // R7 reads (stay off NIGHTMAIL_ORIGIN_MODE=reads; #1396 surface untouched).
+    "renderCampaignPreviewImage",
+    "renderCampaignTemplatePreviewImage",
 ];
 
 /// One canonical request per `ROUTES` entry, in the same order.
 #[cfg(test)]
-pub(crate) const READ_SAMPLES: [(&str, &str, Option<&str>); 107] = [
+pub(crate) const READ_SAMPLES: [(&str, &str, Option<&str>); 109] = [
     ("listEmails", "/v1/emails", None),
     ("listEmailEvents", "/v1/emails/em_1/events", None),
     ("getAttachment", "/v1/attachments/att_1", None),
@@ -2955,6 +2995,16 @@ pub(crate) const READ_SAMPLES: [(&str, &str, Option<&str>); 107] = [
         None,
     ),
     ("discoverRegion", "/v1/regions/us-east-1/discovery", None),
+    (
+        "renderCampaignPreviewImage",
+        "/v1/campaigns/cmp_1/preview-image",
+        None,
+    ),
+    (
+        "renderCampaignTemplatePreviewImage",
+        "/v1/templates/tpl_1/preview-image",
+        None,
+    ),
 ];
 
 impl Target {
@@ -3074,7 +3124,10 @@ impl Target {
             // R6b reads stay off NIGHTMAIL_ORIGIN_MODE=reads (#1396 surface untouched).
             | Self::PreviewCampaignTemplate { .. }
             | Self::PreviewCampaign(_)
-            | Self::DiscoverRegion { .. } => false,
+            | Self::DiscoverRegion { .. }
+            // R7 reads stay off NIGHTMAIL_ORIGIN_MODE=reads (#1396 surface untouched).
+            | Self::RenderCampaignPreviewImage(_)
+            | Self::RenderCampaignTemplatePreviewImage { .. } => false,
         }
     }
 
@@ -3196,6 +3249,30 @@ impl Target {
                     && settings.aws_fingerprint.is_some()
                     && !crate::writes::aws_ses_domains::endpoints().variant
             }
+            // R7 visual preview-image renders (offline CDP + S3 + preview-image HMAC key + PUBLIC_URL).
+            Self::RenderCampaignPreviewImage(_) => {
+                settings.browser_cdp_url.is_some()
+                    && settings.s3.is_some()
+                    && settings.public_url.is_some()
+                    && !settings.r4_config_ambiguous
+                    && !settings.r6_config_ambiguous
+                    && !settings.r7_config_ambiguous
+                    && settings
+                        .webhook_keys
+                        .as_ref()
+                        .is_some_and(webhook_crypto::WebhookKeys::has_preview_image)
+            }
+            Self::RenderCampaignTemplatePreviewImage { .. } => {
+                settings.browser_cdp_url.is_some()
+                    && settings.s3.is_some()
+                    && settings.public_url.is_some()
+                    && !settings.r6_config_ambiguous
+                    && !settings.r7_config_ambiguous
+                    && settings
+                        .webhook_keys
+                        .as_ref()
+                        .is_some_and(webhook_crypto::WebhookKeys::has_preview_image)
+            }
             _ => true,
         }
     }
@@ -3306,6 +3383,10 @@ impl Target {
             Self::PreviewCampaignTemplate { .. } => &ANS_PREVIEW_CAMPAIGN_TEMPLATE,
             Self::PreviewCampaign(_) => &ANS_PREVIEW_CAMPAIGN,
             Self::DiscoverRegion { .. } => &ANS_DISCOVER_REGION,
+            Self::RenderCampaignPreviewImage(_) => &ANS_RENDER_CAMPAIGN_PREVIEW_IMAGE,
+            Self::RenderCampaignTemplatePreviewImage { .. } => {
+                &ANS_RENDER_CAMPAIGN_TEMPLATE_PREVIEW_IMAGE
+            }
         }
     }
 }
@@ -4735,6 +4816,23 @@ pub(crate) fn match_route(path: &str, query: Option<&str>) -> Option<Target> {
         ["", "v1", "campaigns", id, "preview"] if query.is_none() && plain_id(id, 120) => {
             Some(Target::PreviewCampaign((*id).to_owned()))
         }
+        ["", "v1", "campaigns", id, "preview-image"] if query.is_none() && plain_id(id, 120) => {
+            Some(Target::RenderCampaignPreviewImage((*id).to_owned()))
+        }
+        ["", "v1", "templates", id, "preview-image"] if plain_id(id, 120) => {
+            let mut params = parse_query(query)?;
+            let published = match take_param(&mut params, "published") {
+                None | Some("false") => false,
+                Some("true") => true,
+                Some(_) => return None,
+            };
+            params
+                .is_empty()
+                .then_some(Target::RenderCampaignTemplatePreviewImage {
+                    id: (*id).to_owned(),
+                    published,
+                })
+        }
         ["", "v1", "regions", region, "discovery"] if crate::writes::is_region_name(region) => {
             let mut params = parse_query(query)?;
             let refresh = match take_param(&mut params, "refresh") {
@@ -5172,6 +5270,16 @@ pub(crate) async fn execute(
         Target::DiscoverRegion { region, refresh } => {
             crate::writes::sns_aws_r6b::discover_region(db, settings, key_hash, &region, refresh)
                 .await
+        }
+        Target::RenderCampaignPreviewImage(id) => {
+            preview_images_r7::render_campaign_preview_image(db, settings, shared, key_hash, &id)
+                .await
+        }
+        Target::RenderCampaignTemplatePreviewImage { id, published } => {
+            preview_images_r7::render_campaign_template_preview_image(
+                db, settings, shared, key_hash, &id, published,
+            )
+            .await
         }
     }
 }
@@ -6826,7 +6934,7 @@ mod tests {
 
     #[test]
     fn route_shapes_have_no_pipes() {
-        assert_eq!(ROUTES.len(), 107);
+        assert_eq!(ROUTES.len(), 109);
         assert!(
             match_route(
                 "/v1/inbound/overview",
@@ -7527,5 +7635,68 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn r7_reads_require_explicit_config_and_stay_off_reads_slot() {
+        use std::ffi::OsString;
+        let load = |vars: &[(&str, &str)]| {
+            crate::config::Config::load(|name| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| OsString::from(v))
+            })
+            .unwrap()
+            .owned
+            .unwrap()
+        };
+        let unconfigured = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+        ]);
+        let no_cdp = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+            ("PUBLIC_URL", "https://nightmail.dev"),
+            (
+                "NIGHTMAIL_ROOT_SECRET",
+                "0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+            ("S3_BUCKET", "b"),
+            ("S3_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+            (
+                "S3_SECRET_ACCESS_KEY",
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            ),
+        ]);
+        let with_cdp = load(&[
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:8787"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+            ("PUBLIC_URL", "https://nightmail.dev"),
+            (
+                "NIGHTMAIL_ROOT_SECRET",
+                "0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+            ("S3_BUCKET", "b"),
+            ("S3_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+            (
+                "S3_SECRET_ACCESS_KEY",
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            ),
+            ("NIGHTMAIL_BROWSER_CDP_URL", "http://127.0.0.1:9222"),
+        ]);
+        for (path, query) in [
+            ("/v1/campaigns/cmp_1/preview-image", None),
+            ("/v1/templates/tpl_1/preview-image", None),
+            ("/v1/templates/tpl_1/preview-image", Some("published=true")),
+        ] {
+            let target = match_route(path, query).expect(path);
+            assert!(!target.reads_slot_eligible(), "{path}");
+            assert!(!target.supported_by(&unconfigured), "unconfigured {path}");
+            assert!(!target.supported_by(&no_cdp), "no_cdp {path}");
+            assert!(target.supported_by(&with_cdp), "with_cdp {path}");
+        }
+        assert!(match_route("/v1/templates/tpl_1/preview-image", Some("published=1")).is_none());
+        assert!(match_route("/v1/campaigns/cmp_1/preview-image", Some("x=1")).is_none());
     }
 }
