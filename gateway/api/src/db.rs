@@ -541,6 +541,64 @@ impl WriteConn {
     }
 }
 
+/// One typed parameter bound into a [`CompiledSql`] query.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SqlParam {
+    Text(String),
+    Bool(bool),
+    Int4(i32),
+    Int8(i64),
+}
+
+impl SqlParam {
+    fn as_typed(&self) -> (&(dyn ToSql + Sync), Type) {
+        match self {
+            Self::Text(v) => (v, Type::TEXT),
+            Self::Bool(v) => (v, Type::BOOL),
+            Self::Int4(v) => (v, Type::INT4),
+            Self::Int8(v) => (v, Type::INT8),
+        }
+    }
+}
+
+/// Builds an unnamed parameterized SQL query strictly from `&'static str` SQL fragments and typed
+/// `$1..$N` placeholders (for AST-compiled segment and AudienceQL queries). Because `push` accepts
+/// only `&'static str`, caller strings can never be interpolated into SQL text.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CompiledSql {
+    sql: String,
+    params: Vec<SqlParam>,
+}
+
+impl CompiledSql {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn push(&mut self, fragment: &'static str) -> &mut Self {
+        self.sql.push_str(fragment);
+        self
+    }
+
+    pub(crate) fn bind(&mut self, value: SqlParam) -> &mut Self {
+        use std::fmt::Write as _;
+        self.params.push(value);
+        // Writing to a String does not fail.
+        write!(self.sql, "${}", self.params.len()).unwrap_or_default();
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sql(&self) -> &str {
+        &self.sql
+    }
+
+    #[cfg(test)]
+    pub(crate) fn param_count(&self) -> usize {
+        self.params.len()
+    }
+}
+
 /// Active Postgres transaction for a non-send write. Enforces `deadline` on every statement, commit,
 /// and rollback; marks itself `poisoned` on timeout or connection-level errors so the caller never
 /// recycles a dirty socket.
@@ -585,6 +643,34 @@ impl WriteTx<'_> {
                 code = "DATABASE_STATEMENT_DEADLINE",
                 statement = statement.name
             );
+            return Err(DbError::from_failure(unavailable()));
+        };
+        match rows {
+            Ok(rows) => Ok(rows),
+            Err(error) => {
+                let reusable = error.code().is_some_and(|code| {
+                    code != &SqlState::INVALID_SQL_STATEMENT_NAME && !code.code().starts_with("08")
+                });
+                if !reusable {
+                    self.poisoned = true;
+                }
+                Err(DbError::from_pg(&error))
+            }
+        }
+    }
+
+    /// Executes an AST-compiled [`CompiledSql`] query using Postgres's unnamed statement protocol
+    /// (never cached in the per-connection prepared-statement map) within `self.deadline`.
+    pub(crate) async fn query_compiled(
+        &mut self,
+        name: &'static str,
+        query: &CompiledSql,
+    ) -> Result<Vec<Row>, DbError> {
+        let typed: Vec<_> = query.params.iter().map(SqlParam::as_typed).collect();
+        let Ok(rows) = timeout_at(self.deadline, self.tx.query_typed(&query.sql, &typed)).await
+        else {
+            self.poisoned = true;
+            tracing::warn!(code = "DATABASE_STATEMENT_DEADLINE", statement = name);
             return Err(DbError::from_failure(unavailable()));
         };
         match rows {
@@ -2168,5 +2254,23 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert_eq!(code_of(&exec), (503, "SEND_RESULT_UNKNOWN", false, None));
+    }
+
+    #[test]
+    fn compiled_sql_binds_sequential_typed_placeholders() {
+        let mut q = CompiledSql::new();
+        q.push("SELECT id FROM audience_contacts WHERE workspace_id = ")
+            .bind(SqlParam::Text("ws_1".to_owned()))
+            .push(" AND suppressed = ")
+            .bind(SqlParam::Bool(false))
+            .push(" AND score >= ")
+            .bind(SqlParam::Int4(5))
+            .push(" LIMIT ")
+            .bind(SqlParam::Int8(10));
+        assert_eq!(
+            q.sql(),
+            "SELECT id FROM audience_contacts WHERE workspace_id = $1 AND suppressed = $2 AND score >= $3 LIMIT $4"
+        );
+        assert_eq!(q.param_count(), 4);
     }
 }

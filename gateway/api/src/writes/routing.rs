@@ -388,13 +388,13 @@ enum Shape {
 
 /// `api/src/mailbox/routing.ts Route`.
 #[derive(Clone, Debug)]
-struct Route {
-    id: String,
+pub(super) struct Route {
+    pub(super) id: String,
     key: Option<String>,
-    pattern: String,
-    to: To,
+    pub(super) pattern: String,
+    pub(super) to: To,
     subaddresses: bool,
-    enabled: bool,
+    pub(super) enabled: bool,
     note: String,
     created_at: String,
     shape: Shape,
@@ -461,7 +461,7 @@ impl Route {
         Ok(())
     }
 
-    fn json(&self) -> Result<String, Failure> {
+    pub(super) fn json(&self) -> Result<String, Failure> {
         let mut out = String::new();
         self.write(&mut out)?;
         Ok(out)
@@ -493,12 +493,12 @@ fn push_text(out: &mut String, text: &str) -> Result<(), Failure> {
 #[derive(Clone, Debug)]
 pub(crate) struct Fields {
     /// Absent, `null`, or a key.
-    key: Option<Option<String>>,
-    pattern: String,
-    to: To,
-    subaddresses: Option<bool>,
-    enabled: Option<bool>,
-    note: Option<String>,
+    pub(super) key: Option<Option<String>>,
+    pub(super) pattern: String,
+    pub(super) to: To,
+    pub(super) subaddresses: Option<bool>,
+    pub(super) enabled: Option<bool>,
+    pub(super) note: Option<String>,
 }
 
 /// `RouteFields.partial()`, validated, with the members the body named in the schema's order (`Object.keys` of
@@ -585,7 +585,7 @@ fn safe_int(value: &Value) -> Option<i64> {
 }
 
 /// `api/src/mailbox/routing.ts Destination`: an inbox, webhook or forward by ID or by key.
-fn is_destination(text: &str) -> bool {
+pub(super) fn is_destination(text: &str) -> bool {
     if text.len() > 128 {
         return false;
     }
@@ -919,7 +919,7 @@ fn version_missing(version: i64, field: Option<&'static str>) -> Failure {
 }
 
 /// `api/src/mailbox/routing.ts checkVersion`: the `If-Match` a write sent against the version it would change.
-fn check_version(if_match: Option<&str>, version: i32) -> Result<(), Failure> {
+pub(super) fn check_version(if_match: Option<&str>, version: i32) -> Result<(), Failure> {
     let Some(header) = if_match else {
         return Ok(());
     };
@@ -1016,7 +1016,7 @@ fn starred(pattern: String) -> String {
 }
 
 /// `api/src/mailbox/routing.ts makeRoute`: defaults come from the schema, never from the route it replaces.
-fn make_route(fields: Fields, previous: Option<&Route>, now: &str) -> Route {
+pub(super) fn make_route(fields: Fields, previous: Option<&Route>, now: &str) -> Route {
     Route {
         id: previous.map_or_else(|| new_id("rte"), |route| route.id.clone()),
         created_at: previous.map_or_else(|| now.to_owned(), |route| route.created_at.clone()),
@@ -1222,7 +1222,7 @@ fn historical_route(value: &Value) -> Option<Route> {
     })
 }
 
-async fn current_version(tx: &mut WriteTx<'_>, workspace: &str) -> Result<i32, Failure> {
+pub(super) async fn current_version(tx: &mut WriteTx<'_>, workspace: &str) -> Result<i32, Failure> {
     let rows = tx
         .query(&ROUTING_VERSION, &[&workspace])
         .await
@@ -1230,7 +1230,10 @@ async fn current_version(tx: &mut WriteTx<'_>, workspace: &str) -> Result<i32, F
     column(rows.first().ok_or_else(Failure::internal)?, "v")
 }
 
-async fn list_routes(tx: &mut WriteTx<'_>, workspace: &str) -> Result<Vec<Route>, Failure> {
+pub(super) async fn list_routes(
+    tx: &mut WriteTx<'_>,
+    workspace: &str,
+) -> Result<Vec<Route>, Failure> {
     let rows = tx
         .query(&ROUTES_LIST, &[&workspace])
         .await
@@ -1394,17 +1397,17 @@ async fn resolve_destinations(
 // ---------- save ----------
 
 /// `save`'s `audit` option: the account audit row's action and its own details.
-struct AuditSpec {
-    action: &'static str,
-    details: Vec<(&'static str, Value)>,
+pub(super) struct AuditSpec {
+    pub(super) action: &'static str,
+    pub(super) details: Vec<(&'static str, Value)>,
 }
 
 /// `save`'s options.
-struct SaveOptions {
-    dry_run: bool,
-    lenient: bool,
-    note: String,
-    audit: Option<AuditSpec>,
+pub(super) struct SaveOptions {
+    pub(super) dry_run: bool,
+    pub(super) lenient: bool,
+    pub(super) note: String,
+    pub(super) audit: Option<AuditSpec>,
 }
 
 /// One changed route: `before` nothing for a created one, `after` nothing for a deleted one.
@@ -1445,9 +1448,10 @@ impl Delta<'_> {
 }
 
 /// What `save` answers: the version after it, and `RoutingChange`'s JSON.
-struct Saved {
-    version: i32,
-    body: String,
+pub(super) struct Saved {
+    pub(super) version: i32,
+    #[allow(dead_code)]
+    pub(super) body: String,
 }
 
 /// The UTF-8 length of `JSON.stringify(routes)`.
@@ -1505,7 +1509,7 @@ fn brief(route: &Route) -> Value {
 /// `api/src/mailbox/routing.ts save`: validates and writes a whole route set as one version (the rows, one history
 /// row per changed route, the account audit row and the affected hosts' plans). `after`'s changed routes come back
 /// with their destinations resolved.
-async fn save(
+pub(super) async fn save(
     tx: &mut WriteTx<'_>,
     key: &AuthenticatedKey,
     meta: &AuditMeta,

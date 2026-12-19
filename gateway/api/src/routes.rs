@@ -1298,7 +1298,7 @@ pub fn ledger(openapi: &Value) -> String {
         })
         .count();
     format!(
-        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1–R5c reads [18 R1 + 21 R2 + 27 R3 + 19 R4 + 8 R5c], of which {} — `getEmail` and {} R1–R4 reads whose columns `api/scripts/grant-origin-reads.ts` grants — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a+R5b+R5c pure-Postgres writes behind `!proxy.reads_only()` [35 R5a + 36 R5b + 27 R5c: 5 contacts_audience + 11 campaigns_lifecycle + 11 inbound_extra]; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
+        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1–R5d reads [18 R1 + 21 R2 + 27 R3 + 19 R4 + 8 R5c + 4 R5d], of which {} — `getEmail` and {} R1–R4 reads whose columns `api/scripts/grant-origin-reads.ts` grants — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a–R5d pure-Postgres writes behind `!proxy.reads_only()` [35 R5a + 36 R5b + 27 R5c + 16 R5d: 6 rules + 5 audience_query + 5 inbound_admin]; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
         reads::ROUTES.len(),
         reads_slot + 1,
         reads_slot,
@@ -1352,16 +1352,16 @@ self-hosted simulated mode only:
 - The pass-throughs after a database call: a key an approval (an MCP grant) made, or one made for a child sender. On
   the send routes the one statement charges, claims and writes nothing for such a key, and the request then passes
   through with the body already read; on getEmail a key made for a child sender is neither charged nor read for, and the
-  request passes through; on the 93 R1–R5c read routes (`reads/`) both approval-backed and child-sender keys (plus
-  R5c rows failing their gated ownership predicate) are left uncharged, untouched and unread and pass through (or
+  request passes through; on the 97 R1–R5d read routes (`reads/`) both approval-backed and child-sender keys (plus
+  R5c/R5d rows failing their gated ownership predicate) are left uncharged, untouched and unread and pass through (or
   answer 204 `x-nightmail-origin-unowned: 1` in `reads`/`owned` mode); `nm_mbx_` inbox keys also pass through on
   inbound/inbox routes without touching the database.
-  On the 98 R5a+R5b+R5c pure-Postgres write routes (`writes/`), the same ordinary-key rule applies whenever
+  On the 114 R5a–R5d pure-Postgres write routes (`writes/`), the same ordinary-key rule applies whenever
   `!proxy.reads_only()` (plus 4 unauthenticated routes: `/v1/agent/{setup,device,device/token}` and
-  `POST /unsubscribe/{token}`, requiring no `Authorization` or `Cookie` header): bodies outside the stated canonical
-  shape (or exceeding 65,536 bytes, or carrying non-safe JSON numbers under `Idempotency-Key`) pass through with the
-  buffered bytes untouched before touching the database; sender-bound, approval-backed, and R5c gated-out keys pass
-  through uncharged and untouched.
+  `POST /unsubscribe/{token}`, requiring no `Authorization`, `Cookie`, or `x-nightmail-key-hash` header): bodies
+  outside the stated canonical shape (or exceeding 65,536 bytes, or carrying non-safe JSON numbers under
+  `Idempotency-Key`) pass through with the buffered bytes untouched before touching the database; sender-bound,
+  approval-backed, and R5c/R5d gated-out keys pass through uncharged and untouched.
   Never on an error, a timeout or a lost connection, which are answered here.
 - `server-timing` is `admit-db` alone, where the general path has `budget-db, admit-db`: one statement does both.
 - `warnings` come from the typo and role rules and the built-in 60-domain disposable list, which is what a TypeScript
@@ -1369,14 +1369,12 @@ self-hosted simulated mode only:
 - The statement's lock waits end after 5 seconds with 503 DATABASE_UNAVAILABLE, where TypeScript waits for as long as
   the lock is held.
 
-Remaining public GET operations intentionally proxied to TypeScript after Milestone R5c (16 of 110 public GETs):
+Remaining public GET operations intentionally proxied to TypeScript after Milestone R5d (12 of 110 public GETs):
 - S3/R2 object reads, presigning, and attachment downloads (5): `getAttachmentContent` (`GET /v1/attachments/{id}/content`), `getTemplateAssetContent` (`GET /v1/template-assets/{id}/content`), `getInboundAttachment` (`GET /v1/inbound/messages/{messageId}/attachments/{attachmentId}`), `downloadInboundAttachment` (`GET /v1/inbound/messages/{messageId}/parts/{attachmentId}`), `getInboxAttachment` (`GET /v1/inboxes/{id}/messages/{messageId}/attachments/{attachmentId}`) — `gateway/api` has no S3/R2 client or `MAIL` binding.
-- S3/R2 presigning + `parse5` HTML/CSS email-body detail (2): `getInboxMessage` (`GET /v1/inboxes/{id}/messages/{messageId}`), `getInboundMessage` (`GET /v1/inbound/messages/{messageId}`).
 - Headless browser preview rendering (2): `renderCampaignPreviewImage` (`GET /v1/campaigns/{id}/preview-image`), `renderCampaignTemplatePreviewImage` (`GET /v1/templates/{id}/preview-image`).
 - Live AWS SES / STS external reads (2): `getSesSettings` (`GET /v1/settings/ses`), `discoverRegion` (`GET /v1/regions/{region}/discovery`).
 - Domain Connect browser OIDC return (1): `completeDomainDnsSetup` (`GET /v1/domains/{id}/dns-setup/return/{token}`).
-- Block-HTML (`parse5`) rendering and campaign review rebuild (3): `previewCampaign` (`GET /v1/campaigns/{id}/preview`), `previewCampaignTemplate` (`GET /v1/templates/{id}/preview`), `getEmailContent` (`GET /v1/emails/{id}/content`).
-- Multi-table inbound overview (1): `getInboundOverview` (`GET /v1/inbound/overview`) — deferred from R5c (multi-CTE query over nine tables plus `compileRitual` fallback).
+- Block-HTML (`parse5`) rendering (2): `previewCampaign` (`GET /v1/campaigns/{id}/preview`), `previewCampaignTemplate` (`GET /v1/templates/{id}/preview`).
 
 ";
 
@@ -2390,13 +2388,13 @@ pub(crate) mod tests {
             assert_eq!(&head[9..12], "403", "{blocked}: {head}");
             assert!(values(head, "x-request-id").is_empty(), "{blocked}: {head}");
         }
-        // No write (35 R5a + 36 R5b + 27 R5c + 2 sends) ever executes in NIGHTMAIL_ORIGIN_MODE=reads.
+        // No write (35 R5a + 36 R5b + 27 R5c + 16 R5d + 2 sends) ever executes in NIGHTMAIL_ORIGIN_MODE=reads.
         let writes: Vec<_> = OWNED
             .iter()
             .chain(&crate::writes::ROUTES)
             .filter(|route| route.method != "GET")
             .collect();
-        assert_eq!(writes.len(), 100);
+        assert_eq!(writes.len(), 116);
         for route in writes {
             let path = route
                 .path

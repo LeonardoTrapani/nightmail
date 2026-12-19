@@ -77,7 +77,7 @@ const OCCURRED_AT_MARGIN_MS: i64 = 55_000;
 const HTML: &str = "text/html; charset=UTF-8";
 
 /// `api/src/audience/hygiene/lists.ts ROLES`: mailboxes nobody subscribes from.
-const ROLES: &[&str] = &[
+pub(super) const ROLES: &[&str] = &[
     "abuse",
     "postmaster",
     "hostmaster",
@@ -100,7 +100,7 @@ const ROLES: &[&str] = &[
 
 /// `api/src/audience/hygiene/lists.ts PUBLIC_MAILBOXES`: providers anyone can sign up with, whose mail DNS is
 /// never looked up.
-const PUBLIC_MAILBOXES: &[&str] = &[
+pub(super) const PUBLIC_MAILBOXES: &[&str] = &[
     "gmail.com",
     "googlemail.com",
     "outlook.com",
@@ -933,7 +933,7 @@ fn distinct(list: &[String]) -> Vec<&str> {
 /// `api/src/audience/schemas.ts Email` (`mailAddress(z.string().trim())`, then lowercased): the address as it is
 /// stored, or nothing for one the schema refuses. `is_valid_mail_address` is the pattern but for the local part's
 /// last character, which may be no apostrophe.
-fn email_text(text: &str) -> Option<String> {
+pub(super) fn email_text(text: &str) -> Option<String> {
     if text.contains('\u{85}') {
         return None;
     }
@@ -1381,7 +1381,10 @@ async fn run(
 /// `api/src/audience/hygiene/lists.ts hygieneLists`: the synced lists, held by this process and checked against
 /// the stored version every ten minutes. The key's statement found them (`GATE`); should they be gone by now, the
 /// charged request can only fail.
-async fn load_hygiene(db: &Database, shared: &SharedState) -> Result<Arc<HygieneLists>, Failure> {
+pub(super) async fn load_hygiene(
+    db: &Database,
+    shared: &SharedState,
+) -> Result<Arc<HygieneLists>, Failure> {
     if let Some(lists) = shared.cached_hygiene() {
         return Ok(lists);
     }
@@ -1413,7 +1416,7 @@ async fn load_hygiene(db: &Database, shared: &SharedState) -> Result<Arc<Hygiene
 
 /// `api/src/audience/hygiene/lists.ts classifyAddress` for an address `Email` accepted (never `invalid`): a
 /// provider's typo first, then a disposable domain by the lists (the floor without them), then a role mailbox.
-fn classify_address(email: &str, lists: Option<&HygieneLists>) -> Option<&'static str> {
+pub(super) fn classify_address(email: &str, lists: Option<&HygieneLists>) -> Option<&'static str> {
     let floor = hygiene::classify(email).map(|(risk, _)| risk);
     let Some(lists) = lists else {
         return floor;
@@ -1435,7 +1438,7 @@ fn classify_address(email: &str, lists: Option<&HygieneLists>) -> Option<&'stati
 }
 
 /// `api/src/audience/hygiene/lists.ts domainOf`: the address's domain (an accepted address is lowercase already).
-fn domain_of(email: &str) -> &str {
+pub(super) fn domain_of(email: &str) -> &str {
     email.rsplit_once('@').map_or("", |(_, domain)| domain)
 }
 

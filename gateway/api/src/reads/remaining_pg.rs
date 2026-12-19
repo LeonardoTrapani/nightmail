@@ -55,7 +55,7 @@ use crate::writes::{
 };
 
 /// api/src/core/errors.ts RESTRICTED_AREAS, for `/v1/inbound/*` and `/v1/inboxes/*`.
-const MAILBOX_AREA: &str = "Received mail and inboxes need";
+pub(super) const MAILBOX_AREA: &str = "Received mail and inboxes need";
 /// api/src/sending/schemas.ts READ_LIMIT.campaign.
 const CAMPAIGN_READ_SECONDS: u32 = 3;
 /// api/src/campaigns/newsletters.ts READ_SECONDS.
@@ -68,7 +68,7 @@ const REVEALS_PER_MINUTE: i32 = 10;
 /// api/src/mailbox/inboxes/routes.ts INBOX_MESSAGES_READ (filtered lists only).
 const INBOX_MESSAGES_READ_SECONDS: u32 = 5;
 /// api/src/mailbox/inbound/threads.ts INBOUND_READ.
-const INBOUND_READ_SECONDS: u32 = 3;
+pub(super) const INBOUND_READ_SECONDS: u32 = 3;
 /// api/src/audience/hygiene/lists.ts RISKS, in `noRisks()` order.
 const RISKS: [&str; 6] = [
     "invalid",
@@ -113,12 +113,12 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
 // ---------- shared pieces ----------
 
 /// A refusal before or instead of an answer, with the workspace once the key was accepted.
-fn refused(workspace: Option<String>, started: Instant, failure: Failure) -> Read {
+pub(super) fn refused(workspace: Option<String>, started: Instant, failure: Failure) -> Read {
     finish_write(workspace, started, Err((failure, Vec::new())))
 }
 
 /// An accepted key's answer.
-fn answered(workspace: &str, started: Instant, ran: Result<String, Failure>) -> Read {
+pub(super) fn answered(workspace: &str, started: Instant, ran: Result<String, Failure>) -> Read {
     finish_write(
         Some(workspace.to_owned()),
         started,
@@ -141,7 +141,7 @@ fn read_too_large(seconds: u32) -> Failure {
 }
 
 /// api/src/core/http.ts budgetedRead's catch: a statement its budget ended (SQLSTATE 57014) is the budget's refusal.
-fn budgeted(err: DbError, seconds: u32) -> Failure {
+pub(super) fn budgeted(err: DbError, seconds: u32) -> Failure {
     if err.code() == Some("57014") {
         read_too_large(seconds)
     } else {
@@ -152,7 +152,7 @@ fn budgeted(err: DbError, seconds: u32) -> Failure {
 /// Runs a `read_statement_gated!` whose row seeds a read that goes on after it: the key, its charge and what `seed`
 /// takes from the row come from one statement, so what the gate judged is what the handler reads. `Err` is the
 /// request's answer already: `Read::Unowned` (nothing charged), or the key's or `seed`'s refusal.
-async fn gated<T, F>(
+pub(super) async fn gated<T, F>(
     db: &Database,
     settings: &Owned,
     key_hash: &str,
@@ -176,7 +176,11 @@ where
 }
 
 /// The answer of a read `gated` began.
-fn finish(mut outcome: Box<Outcome>, started: Instant, result: Result<String, Failure>) -> Read {
+pub(super) fn finish(
+    mut outcome: Box<Outcome>,
+    started: Instant,
+    result: Result<String, Failure>,
+) -> Read {
     outcome.timing = started.elapsed();
     outcome.result = result;
     Read::Answered(outcome)
@@ -221,13 +225,13 @@ fn js_space(ch: char) -> bool {
 }
 
 /// `text.trim()`.
-fn js_trimmed(text: &str) -> &str {
+pub(super) fn js_trimmed(text: &str) -> &str {
     text.trim_matches(js_space)
 }
 
 /// `JSON.stringify(text.slice(0, units))`: the first `units` UTF-16 code units. A pair cut in half leaves its high
 /// surrogate, which JSON.stringify writes escaped.
-fn json_js_slice(text: &str, units: usize) -> Result<String, Failure> {
+pub(super) fn json_js_slice(text: &str, units: usize) -> Result<String, Failure> {
     let mut used = 0usize;
     let mut end = text.len();
     let mut lone = None;
@@ -253,12 +257,16 @@ fn json_js_slice(text: &str, units: usize) -> Result<String, Failure> {
 }
 
 /// `JSON.stringify` of a value serde writes as JavaScript does (strings, integers, booleans, null and arrays of them).
-fn json_of<T: Serialize + ?Sized>(value: &T) -> Result<String, Failure> {
+pub(super) fn json_of<T: Serialize + ?Sized>(value: &T) -> Result<String, Failure> {
     serde_json::to_string(value).map_err(|_| Failure::internal())
 }
 
 /// One member of an `Object`, or the failure of a value that cannot be written.
-fn put<T: Serialize + ?Sized>(object: &mut Object, name: &str, value: &T) -> Result<(), Failure> {
+pub(super) fn put<T: Serialize + ?Sized>(
+    object: &mut Object,
+    name: &str,
+    value: &T,
+) -> Result<(), Failure> {
     object.member(name, value).ok_or_else(Failure::internal)
 }
 
@@ -1105,6 +1113,7 @@ macro_rules! rituals_compiled {
   )"
     };
 }
+pub(super) use rituals_compiled;
 
 /// `$4` the limit and one to spare, `$5` addressId, `$6` whether the page is the first, `$7` to `$9` the cursor
 /// (overview.ts decodeEndpoint: unnamed, key, id).
@@ -1179,15 +1188,15 @@ fn endpoint_cursor(raw: &str) -> Option<EndpointCursor> {
 /// What endpointEntry reads of a row beside `RawEndpoint`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ListedEndpoint {
-    id: String,
-    key: Option<String>,
-    url: Option<String>,
-    name: Option<String>,
-    description: Option<String>,
-    paused: bool,
-    event_types: Value,
-    routes: i64,
+pub(super) struct ListedEndpoint {
+    pub(super) id: String,
+    pub(super) key: Option<String>,
+    pub(super) url: Option<String>,
+    pub(super) name: Option<String>,
+    pub(super) description: Option<String>,
+    pub(super) paused: bool,
+    pub(super) event_types: Value,
+    pub(super) routes: i64,
 }
 
 pub(crate) async fn list_inbound_endpoints(
@@ -1271,7 +1280,10 @@ pub(crate) async fn list_inbound_endpoints(
 
 /// overview.ts ritualCalls, for what listInboundEndpoints reads of it: each rule's key with the endpoints its
 /// compiled form calls, in the configuration's order.
-fn ritual_calls(config: Option<&Value>, programs: Option<&Value>) -> Vec<(String, Vec<String>)> {
+pub(super) fn ritual_calls(
+    config: Option<&Value>,
+    programs: Option<&Value>,
+) -> Vec<(String, Vec<String>)> {
     let rituals = config
         .and_then(|config| config.get("rituals"))
         .and_then(Value::as_array);
@@ -1298,7 +1310,7 @@ fn ritual_calls(config: Option<&Value>, programs: Option<&Value>) -> Vec<(String
 }
 
 /// overview.ts endpointEntry: a named endpoint of any type as endpointView shows it, or a webhook without a name.
-fn endpoint_entry(
+pub(super) fn endpoint_entry(
     keys: &crate::reads::webhook_crypto::WebhookKeys,
     workspace: &str,
     listed: &ListedEndpoint,
@@ -1772,7 +1784,7 @@ fn sent_header(line: &str) -> bool {
 /// mailbox/store.ts replyText: plain text without quoted history. It drops "> " lines and everything from a reply
 /// attribution line (also one wrapped onto a second line), an "Original Message" or "Forwarded message" rule, a row of
 /// underscores, or a From: header followed by Sent: or Date:.
-fn reply_text(text: &str) -> String {
+pub(super) fn reply_text(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
@@ -1817,17 +1829,18 @@ macro_rules! inbox_visible {
         "b.workspace_id = credential.workspace_id AND (b.delete_after IS NULL OR b.delete_after > statement_timestamp())"
     };
 }
+pub(super) use inbox_visible;
 
 /// A stored `MailAddress` (api/src/mailbox/ingest/pipeline.ts flatten): exactly a name, or null, and an address.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Recipient {
-    name: Option<String>,
-    address: String,
+pub(super) struct Recipient {
+    pub(super) name: Option<String>,
+    pub(super) address: String,
 }
 
 /// `displayText(text)`, noting in `hidden` that it removed something.
-fn clean<'a>(text: &'a str, hidden: &mut bool) -> Cow<'a, str> {
+pub(super) fn clean<'a>(text: &'a str, hidden: &mut bool) -> Cow<'a, str> {
     let shown = display_text(text);
     if shown != text {
         *hidden = true;
@@ -1869,7 +1882,7 @@ fn listed_count(listed: usize, counted: Option<i64>) -> i64 {
 }
 
 /// A JSON array of what was written already.
-fn array_of(written: &[String]) -> String {
+pub(super) fn array_of(written: &[String]) -> String {
     let mut out = String::from("[");
     for (position, item) in written.iter().enumerate() {
         if position > 0 {
@@ -2047,32 +2060,32 @@ static LIST_INBOX_FOLDER_MESSAGES: Statement = read_statement_gated!(
 /// routes.ts `Row`, for what `project` reads of it. What is only handed on is kept as the statement wrote it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct InboxRow {
-    id: String,
-    thread_id: String,
-    from_name: Option<String>,
-    from_address: String,
-    to: Vec<Recipient>,
-    to_count: Option<i64>,
-    subject: String,
-    received_at: String,
-    stored_at: String,
-    processing_ms: Value,
-    spam: Value,
-    attachment_count: Value,
-    verdicts: Value,
-    text: Option<String>,
-    html: bool,
-    inbox_seq: Option<String>,
-    read: Value,
-    held_reason: Value,
-    modseq: Value,
-    flags: i64,
-    labels: Value,
-    folders: String,
-    additional_folders: String,
-    uid: Value,
-    uid_validity: Value,
+pub(super) struct InboxRow {
+    pub(super) id: String,
+    pub(super) thread_id: String,
+    pub(super) from_name: Option<String>,
+    pub(super) from_address: String,
+    pub(super) to: Vec<Recipient>,
+    pub(super) to_count: Option<i64>,
+    pub(super) subject: String,
+    pub(super) received_at: String,
+    pub(super) stored_at: String,
+    pub(super) processing_ms: Value,
+    pub(super) spam: Value,
+    pub(super) attachment_count: Value,
+    pub(super) verdicts: Value,
+    pub(super) text: Option<String>,
+    pub(super) html: bool,
+    pub(super) inbox_seq: Option<String>,
+    pub(super) read: Value,
+    pub(super) held_reason: Value,
+    pub(super) modseq: Value,
+    pub(super) flags: i64,
+    pub(super) labels: Value,
+    pub(super) folders: String,
+    pub(super) additional_folders: String,
+    pub(super) uid: Value,
+    pub(super) uid_validity: Value,
 }
 
 /// api/src/mailbox/inboxes/folders.ts flagNames, bit by bit.
@@ -2190,7 +2203,7 @@ fn inbox_messages_page(
 }
 
 /// routes.ts project(row).message for a message stored without HTML: content.ts visibleMail reads its text part alone.
-fn inbox_message(row: &InboxRow) -> Result<String, Failure> {
+pub(super) fn inbox_message(row: &InboxRow) -> Result<String, Failure> {
     if row.html {
         // The statement hands a page that holds one back before the key is charged.
         return Err(Failure::internal());
@@ -2417,37 +2430,37 @@ struct ThreadSummary {
 /// threads.ts messagePage's `PageMsgRow`. What is only handed on is kept as the statement wrote it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ThreadMessage {
-    simulated: bool,
-    id: String,
-    thread_id: String,
-    direction: Value,
-    status: Value,
-    suppression_reason: Value,
-    error_code: Value,
-    from_name: Option<String>,
-    from_address: String,
-    to: Vec<Recipient>,
-    to_count: Option<i64>,
-    cc: Vec<Recipient>,
-    cc_count: Option<i64>,
-    reply_to: Vec<Recipient>,
-    reply_to_count: Option<i64>,
-    references: Vec<String>,
-    references_count: Option<i64>,
-    subject: String,
-    snippet: String,
-    text: Option<String>,
-    html: Option<String>,
-    body_truncated: Value,
-    received_at: String,
-    attachment_count: Value,
-    sending_email_id: Value,
-    message_id: Value,
-    in_reply_to: Value,
-    address_ids: Value,
-    is_read: Value,
-    at: String,
+pub(super) struct ThreadMessage {
+    pub(super) simulated: bool,
+    pub(super) id: String,
+    pub(super) thread_id: String,
+    pub(super) direction: Value,
+    pub(super) status: Value,
+    pub(super) suppression_reason: Value,
+    pub(super) error_code: Value,
+    pub(super) from_name: Option<String>,
+    pub(super) from_address: String,
+    pub(super) to: Vec<Recipient>,
+    pub(super) to_count: Option<i64>,
+    pub(super) cc: Vec<Recipient>,
+    pub(super) cc_count: Option<i64>,
+    pub(super) reply_to: Vec<Recipient>,
+    pub(super) reply_to_count: Option<i64>,
+    pub(super) references: Vec<String>,
+    pub(super) references_count: Option<i64>,
+    pub(super) subject: String,
+    pub(super) snippet: String,
+    pub(super) text: Option<String>,
+    pub(super) html: Option<String>,
+    pub(super) body_truncated: Value,
+    pub(super) received_at: String,
+    pub(super) attachment_count: Value,
+    pub(super) sending_email_id: Value,
+    pub(super) message_id: Value,
+    pub(super) in_reply_to: Value,
+    pub(super) address_ids: Value,
+    pub(super) is_read: Value,
+    pub(super) at: String,
 }
 
 pub(crate) async fn get_inbound_thread(
@@ -2567,7 +2580,7 @@ fn inbound_thread(
 
 /// threads.ts messageView for a message stored with a text part, or with no body at all: safeMailText returns the
 /// text as written and only reports what displayText would remove.
-fn thread_message(row: &ThreadMessage) -> Result<String, Failure> {
+pub(super) fn thread_message(row: &ThreadMessage) -> Result<String, Failure> {
     let text = match (row.text.as_deref(), row.html.as_deref()) {
         (Some(text), _) => text,
         // The statement hands a page that holds an HTML-only message back before the key is charged.

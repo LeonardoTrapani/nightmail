@@ -625,6 +625,7 @@ pub(crate) mod inbound_domains;
 pub(crate) mod inboxes_messages;
 pub(crate) mod public_polling;
 pub(crate) mod remaining_pg;
+pub(crate) mod remaining_r5d;
 pub(crate) mod routing_rules;
 pub(crate) mod webhook_crypto;
 pub(crate) mod webhooks_endpoints;
@@ -1228,11 +1229,12 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
     all.extend(domains_campaigns::statements());
     all.extend(public_polling::statements());
     all.extend(remaining_pg::statements());
+    all.extend(remaining_r5d::statements());
     all
 }
 
 /// Parity-ledger entries for all 93 R1 (18) + R2 (21) + R3 (27) + R4 (19) + R5c (8) read routes (none may contain `|`).
-pub(crate) const ROUTES: [Route; 93] = [
+pub(crate) const ROUTES: [Route; 97] = [
     Route {
         operation_id: "listEmails",
         method: "GET",
@@ -1797,6 +1799,30 @@ pub(crate) const ROUTES: [Route; 93] = [
         path: "/v1/campaigns/{id}/audience",
         shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, readiness omitted or false, whole-list audience without segmentId/excludeListIds/excludeSegmentIds (segmented or readiness=true passes through uncharged), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
+    Route {
+        operation_id: "getInboundOverview",
+        method: "GET",
+        path: "/v1/inbound/overview",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL, valid NIGHTMAIL_ROOT_SECRET, unambiguous link/region config and DEFAULT_SES_REGION set, ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical kind/origin/domain/cursor/limit query params (no q, duplicate or percent-encoded params), all stored workspace rules compiled in mail_ritual_configs.programs (uncompiled rules pass through uncharged), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getEmailContent",
+        method: "GET",
+        path: "/v1/emails/{id}/content",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, non-campaign non-sealed snapshot of at most 65,536 bytes matching EmailContent JSON types (larger, sealed or deferred-campaign snapshots pass through uncharged), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getInboundMessage",
+        method: "GET",
+        path: "/v1/inbound/messages/{messageId}",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary unrestricted bearer API key (not nm_mbx_ inbox key, domain-restricted, sender-bound or approval-backed), ID 1..=120, optional addressId and includeDelivery=false/includeHtml=false/includeThread=false/includeAuthentication query params (includeDelivery=true, includeHtml=true or includeThread=true pass through), message has non-null text or null html and text of at most 262,144 bytes (HTML-only or oversized text passes through uncharged), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getInboxMessage",
+        method: "GET",
+        path: "/v1/inboxes/{id}/messages/{messageId}",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary unrestricted bearer API key (not nm_mbx_ inbox key, domain-restricted, sender-bound or approval-backed), inbox and message IDs 1..=120, optional includeHtml=false query param (includeHtml=true or extract pass through), message has html NULL, zero attachments and text of at most 262,144 bytes (HTML, attachments or oversized text pass through uncharged), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
 ];
 
 const fn get_answers(route: &'static str, health: &'static str) -> Answering {
@@ -1978,6 +2004,18 @@ const ANS_REVEAL_WEBHOOK_SECRET: Answering =
 const ANS_PREVIEW_CAMPAIGN_AUDIENCE: Answering = get_answers(
     "/v1/campaigns/:id/audience",
     "GET /v1/campaigns/:id/audience",
+);
+const ANS_GET_INBOUND_OVERVIEW: Answering =
+    get_answers("/v1/inbound/overview", "GET /v1/inbound/overview");
+const ANS_GET_EMAIL_CONTENT: Answering =
+    get_answers("/v1/emails/:id/content", "GET /v1/emails/:id/content");
+const ANS_GET_INBOUND_MESSAGE: Answering = get_answers(
+    "/v1/inbound/messages/:messageId",
+    "GET /v1/inbound/messages/:messageId",
+);
+const ANS_GET_INBOX_MESSAGE: Answering = get_answers(
+    "/v1/inboxes/:id/messages/:messageId",
+    "GET /v1/inboxes/:id/messages/:messageId",
 );
 
 /// Decoded `(created_at, id, binding)` cursor (`api/src/core/http.ts readCursor`).
@@ -2295,6 +2333,24 @@ pub(crate) struct InboundThreadQuery {
 pub(crate) struct CampaignAudienceQuery {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InboundOverviewQuery {
+    pub kinds: Option<Vec<String>>,
+    pub origin: Option<String>,
+    pub domain: Option<String>,
+    pub cursor: Option<String>,
+    pub limit: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InboundMessageQuery {
+    pub address_id: Option<String>,
+    pub include_authentication: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InboxMessageQuery {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     // R1 (18)
     ListEmails(EmailListQuery),
@@ -2438,6 +2494,18 @@ pub(crate) enum Target {
         id: String,
         query: CampaignAudienceQuery,
     },
+    // R5d remaining pure-Postgres reads (4; all reads_slot_eligible() == false)
+    GetInboundOverview(InboundOverviewQuery),
+    GetEmailContent(String),
+    GetInboundMessage {
+        message_id: String,
+        query: InboundMessageQuery,
+    },
+    GetInboxMessage {
+        id: String,
+        message_id: String,
+        query: InboxMessageQuery,
+    },
 }
 
 /// A matched unauthenticated (`security: []`) canonical R4 read request.
@@ -2490,7 +2558,7 @@ pub(crate) fn is_reads_slot_target(path: &str, query: Option<&str>) -> bool {
 /// The routes deferred from the read slot because `api/scripts/grant-origin-reads.ts` does not grant
 /// every column they read (all but `getAttachment` are named in its comment).
 #[cfg(test)]
-pub(crate) const READS_SLOT_DEFERRED: [&str; 24] = [
+pub(crate) const READS_SLOT_DEFERRED: [&str; 28] = [
     "listApiKeys",
     "listApiKeyChanges",
     "getRuleVersion",
@@ -2516,11 +2584,16 @@ pub(crate) const READS_SLOT_DEFERRED: [&str; 24] = [
     "getEmailDetail",
     "revealWebhookSecret",
     "previewCampaignAudience",
+    // R5d reads (stay off NIGHTMAIL_ORIGIN_MODE=reads; #1396 surface untouched).
+    "getInboundOverview",
+    "getEmailContent",
+    "getInboundMessage",
+    "getInboxMessage",
 ];
 
 /// One canonical request per `ROUTES` entry, in the same order.
 #[cfg(test)]
-pub(crate) const READ_SAMPLES: [(&str, &str, Option<&str>); 93] = [
+pub(crate) const READ_SAMPLES: [(&str, &str, Option<&str>); 97] = [
     ("listEmails", "/v1/emails", None),
     ("listEmailEvents", "/v1/emails/em_1/events", None),
     ("getAttachment", "/v1/attachments/att_1", None),
@@ -2674,6 +2747,10 @@ pub(crate) const READ_SAMPLES: [(&str, &str, Option<&str>); 93] = [
         "/v1/campaigns/cmp_1/audience",
         None,
     ),
+    ("getInboundOverview", "/v1/inbound/overview", None),
+    ("getEmailContent", "/v1/emails/em_1/content", None),
+    ("getInboundMessage", "/v1/inbound/messages/msg_1", None),
+    ("getInboxMessage", "/v1/inboxes/mbx_1/messages/msg_1", None),
 ];
 
 impl Target {
@@ -2777,7 +2854,12 @@ impl Target {
             | Self::GetInboundThread { .. }
             | Self::GetEmailDetail(_)
             | Self::RevealWebhookSecret(_)
-            | Self::PreviewCampaignAudience { .. } => false,
+            | Self::PreviewCampaignAudience { .. }
+            // R5d reads stay off NIGHTMAIL_ORIGIN_MODE=reads (#1396 surface untouched).
+            | Self::GetInboundOverview(_)
+            | Self::GetEmailContent(_)
+            | Self::GetInboundMessage { .. }
+            | Self::GetInboxMessage { .. } => false,
         }
     }
 
@@ -2848,6 +2930,16 @@ impl Target {
                     && !settings.r4_config_ambiguous
             }
             Self::RevealWebhookSecret(_) => settings.webhook_keys.is_some(),
+            Self::GetInboundOverview(_) => {
+                settings.public_url.is_some()
+                    && settings.webhook_keys.is_some()
+                    && !settings.r4_config_ambiguous
+                    && settings.regional_sending.is_some()
+                    && settings.default_ses_region.is_some()
+            }
+            Self::GetInboundMessage { .. } | Self::GetInboxMessage { .. } => {
+                settings.public_url.is_some()
+            }
             _ => true,
         }
     }
@@ -2945,6 +3037,10 @@ impl Target {
             Self::GetEmailDetail(_) => &ANS_GET_EMAIL_DETAIL,
             Self::RevealWebhookSecret(_) => &ANS_REVEAL_WEBHOOK_SECRET,
             Self::PreviewCampaignAudience { .. } => &ANS_PREVIEW_CAMPAIGN_AUDIENCE,
+            Self::GetInboundOverview(_) => &ANS_GET_INBOUND_OVERVIEW,
+            Self::GetEmailContent(_) => &ANS_GET_EMAIL_CONTENT,
+            Self::GetInboundMessage { .. } => &ANS_GET_INBOUND_MESSAGE,
+            Self::GetInboxMessage { .. } => &ANS_GET_INBOX_MESSAGE,
         }
     }
 }
@@ -4221,6 +4317,61 @@ pub(crate) fn match_route(path: &str, query: Option<&str>) -> Option<Target> {
                 },
             })
         }
+        ["", "v1", "inbound", "overview"] => {
+            Some(Target::GetInboundOverview(parse_overview_query(query)?))
+        }
+        ["", "v1", "emails", id, "content"] if plain_id(id, 120) && query.is_none() => {
+            Some(Target::GetEmailContent((*id).to_owned()))
+        }
+        ["", "v1", "inbound", "messages", message_id] if plain_id(message_id, 120) => {
+            let mut params = parse_query(query)?;
+            let address_id = match take_param(&mut params, "addressId") {
+                Some(raw) if plain_id(raw, 120) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            if let Some(raw) = take_param(&mut params, "includeDelivery")
+                && raw != "false"
+            {
+                return None;
+            }
+            if let Some(raw) = take_param(&mut params, "includeHtml")
+                && raw != "false"
+            {
+                return None;
+            }
+            if let Some(raw) = take_param(&mut params, "includeThread")
+                && raw != "false"
+            {
+                return None;
+            }
+            let include_authentication = match take_param(&mut params, "includeAuthentication") {
+                Some(raw) => parse_bool_str(raw)?,
+                None => false,
+            };
+            params.is_empty().then_some(Target::GetInboundMessage {
+                message_id: (*message_id).to_owned(),
+                query: InboundMessageQuery {
+                    address_id,
+                    include_authentication,
+                },
+            })
+        }
+        ["", "v1", "inboxes", id, "messages", message_id]
+            if plain_id(id, 120) && plain_id(message_id, 120) =>
+        {
+            let mut params = parse_query(query)?;
+            if let Some(raw) = take_param(&mut params, "includeHtml")
+                && raw != "false"
+            {
+                return None;
+            }
+            params.is_empty().then_some(Target::GetInboxMessage {
+                id: (*id).to_owned(),
+                message_id: (*message_id).to_owned(),
+                query: InboxMessageQuery {},
+            })
+        }
         _ => None,
     }
 }
@@ -4512,6 +4663,22 @@ pub(crate) async fn execute(
         }
         Target::PreviewCampaignAudience { id, query } => {
             remaining_pg::preview_campaign_audience(db, settings, key_hash, &id, &query).await
+        }
+        Target::GetInboundOverview(query) => {
+            remaining_r5d::get_inbound_overview(db, settings, key_hash, &query).await
+        }
+        Target::GetEmailContent(id) => {
+            remaining_r5d::get_email_content(db, settings, key_hash, &id).await
+        }
+        Target::GetInboundMessage { message_id, query } => {
+            remaining_r5d::get_inbound_message(db, settings, key_hash, &message_id, &query).await
+        }
+        Target::GetInboxMessage {
+            id,
+            message_id,
+            query,
+        } => {
+            remaining_r5d::get_inbox_message(db, settings, key_hash, &id, &message_id, &query).await
         }
     }
 }
@@ -5496,6 +5663,69 @@ fn take_param<'a>(params: &mut Vec<(&'a str, &'a str)>, name: &str) -> Option<&'
     Some(params.swap_remove(pos).1)
 }
 
+/// Parses `GET /v1/inbound/overview` query parameters (`kind`, `origin`, `domain`, `cursor`, `limit`).
+/// Rejects `q`, percent-encoding, duplicates, empty query strings, or unknown parameters so they
+/// pass through to TypeScript untouched.
+fn parse_overview_query(query: Option<&str>) -> Option<InboundOverviewQuery> {
+    const KINDS: [&str; 5] = ["address", "inbox", "route", "pattern", "catch_all"];
+    let mut kinds: Option<Vec<String>> = None;
+    let mut origin: Option<String> = None;
+    let mut domain: Option<String> = None;
+    let mut cursor: Option<String> = None;
+    let mut limit: Option<i64> = None;
+    if let Some(raw) = query {
+        if raw.is_empty() || raw.contains('%') || raw.contains('+') {
+            return None;
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        for part in raw.split('&') {
+            let (key, value) = part.split_once('=')?;
+            if seen.contains(&key) || value.is_empty() {
+                return None;
+            }
+            seen.push(key);
+            match key {
+                "kind" if value.len() <= 64 => {
+                    let mut list = Vec::new();
+                    for item in value.split(',') {
+                        if !KINDS.contains(&item) {
+                            return None;
+                        }
+                        list.push(item.to_owned());
+                    }
+                    kinds = Some(list);
+                }
+                "origin" if matches!(value, "api" | "auto") => origin = Some(value.to_owned()),
+                "domain"
+                    if value.len() <= 253
+                        && value.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-')
+                        }) =>
+                {
+                    domain = Some(value.to_owned());
+                }
+                "cursor"
+                    if value.len() <= 400
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) =>
+                {
+                    cursor = Some(value.to_owned());
+                }
+                "limit" => limit = Some(parse_limit(value)?),
+                _ => return None,
+            }
+        }
+    }
+    Some(InboundOverviewQuery {
+        kinds,
+        origin,
+        domain,
+        cursor,
+        limit: limit.unwrap_or(50),
+    })
+}
+
 fn is_hex24(value: &str) -> bool {
     value.len() == 24
         && value
@@ -6083,7 +6313,38 @@ mod tests {
 
     #[test]
     fn route_shapes_have_no_pipes() {
-        assert_eq!(ROUTES.len(), 93);
+        assert_eq!(ROUTES.len(), 97);
+        assert!(
+            match_route(
+                "/v1/inbound/overview",
+                Some("kind=address,inbox&origin=api&domain=reply.acme.com&limit=25")
+            )
+            .is_some()
+        );
+        assert!(match_route("/v1/inbound/overview", Some("q=foo")).is_none());
+        assert!(match_route("/v1/inbound/overview", Some("kind=unknown")).is_none());
+        assert!(match_route("/v1/emails/em_1/content", None).is_some());
+        assert!(match_route("/v1/emails/em_1/content", Some("x=1")).is_none());
+        assert!(
+            match_route(
+                "/v1/inbound/messages/msg_1",
+                Some("includeAuthentication=true&includeHtml=false&includeDelivery=false")
+            )
+            .is_some()
+        );
+        assert!(match_route("/v1/inbound/messages/msg_1", Some("includeDelivery=true")).is_none());
+        assert!(match_route("/v1/inbound/messages/msg_1", Some("includeHtml=true")).is_none());
+        assert!(match_route("/v1/inbound/messages/msg_1", Some("includeThread=true")).is_none());
+        assert!(
+            match_route(
+                "/v1/inboxes/mbx_1/messages/msg_1",
+                Some("includeHtml=false")
+            )
+            .is_some()
+        );
+        assert!(
+            match_route("/v1/inboxes/mbx_1/messages/msg_1", Some("includeHtml=true")).is_none()
+        );
         for route in ROUTES {
             assert!(!route.shape.contains('|'), "{}", route.operation_id);
         }
@@ -6475,17 +6736,16 @@ mod tests {
         assert!(match_route("/v1/rules/recipes", None).is_some());
         assert!(match_route("/v1/rules/templates", None).is_some());
         assert!(match_route("/v1/rules/typings", None).is_some());
-        // R5c-owned reads (were deferred in R3/R4); S3/R2+parse5 message details stay unowned.
-        // getInboundOverview was deferred from R5c to TypeScript.
-        assert!(match_route("/v1/inbound/overview", None).is_none());
+        // R5c/R5d-owned reads (were deferred in R3/R4); S3/R2/parse5/search variants stay unowned.
+        assert!(match_route("/v1/inbound/overview", None).is_some());
         assert!(match_route("/v1/inbound/overview", Some("q=hi")).is_none());
         assert!(match_route("/v1/inbound/endpoints", None).is_some());
-        assert!(match_route("/v1/inbound/messages/msg_1", None).is_none());
+        assert!(match_route("/v1/inbound/messages/msg_1", None).is_some());
         assert!(match_route("/v1/inbound/threads/thr_1", None).is_some());
         assert!(match_route("/v1/inboxes/mbx_1/messages", None).is_some());
         assert!(match_route("/v1/inboxes/mbx_1/messages", Some("wait=5")).is_none());
         assert!(match_route("/v1/inboxes/mbx_1/messages", Some("extract=codes")).is_none());
-        assert!(match_route("/v1/inboxes/mbx_1/messages/msg_1", None).is_none());
+        assert!(match_route("/v1/inboxes/mbx_1/messages/msg_1", None).is_some());
 
         // R4 route grammar.
         assert!(match_route("/v1/webhooks", None).is_some());

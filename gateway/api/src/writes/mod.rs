@@ -21,18 +21,22 @@
 //!    inside `WriteTx` (with transaction-local `lock_timeout = '5000'`).
 
 pub(crate) mod audience;
+pub(crate) mod audience_query;
 pub(crate) mod campaigns_lifecycle;
 pub(crate) mod contacts_audience;
 pub(crate) mod domains_org;
 pub(crate) mod endpoints_hooks;
+pub(crate) mod inbound_admin;
 pub(crate) mod inbound_extra;
 pub(crate) mod keys_settings;
 pub(crate) mod mailbox_campaigns;
 pub(crate) mod mailbox_extra;
 pub(crate) mod routing;
+pub(crate) mod rules;
 pub(crate) mod webhooks_endpoints;
 
 use std::net::IpAddr;
+use std::time::Duration;
 
 use axum::http::header::{HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode};
@@ -183,6 +187,9 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
     all.extend(contacts_audience::statements());
     all.extend(campaigns_lifecycle::statements());
     all.extend(inbound_extra::statements());
+    all.extend(rules::statements());
+    all.extend(audience_query::statements());
+    all.extend(inbound_admin::statements());
     all
 }
 
@@ -392,6 +399,45 @@ pub(crate) async fn begin_tx(db: &Database) -> Result<(WriteConn, Instant), Fail
     let deadline = Instant::now() + READ_STATEMENT_DEADLINE;
     let conn = db.connect_write().await?;
     Ok((conn, deadline))
+}
+
+/// Opens a write/read connection bounded by `timeout` (use `Duration::from_secs(16)` for
+/// `previewSegment`'s 15 s `SET LOCAL statement_timeout` so Postgres SQLSTATE `57014` fires before
+/// the client-side deadline).
+pub(crate) async fn begin_tx_with_timeout(
+    db: &Database,
+    timeout: Duration,
+) -> Result<(WriteConn, Instant), Failure> {
+    let deadline = Instant::now() + timeout;
+    let conn = db.connect_write().await?;
+    Ok((conn, deadline))
+}
+
+/// `api/src/core/http.ts readLimit(seconds).refusal()`: 422 `READ_TOO_LARGE` for SQLSTATE `57014`.
+pub(crate) fn read_too_large(seconds: u32) -> Failure {
+    let mut failure = Failure::known(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "READ_TOO_LARGE",
+        format!(
+            "This request is too broad to answer within {seconds} seconds. Narrow the dates or filters."
+        ),
+    );
+    failure.database_code = Some("57014".to_owned());
+    failure
+}
+
+/// `api/src/agent/feedback.ts token(n)`: `len` lowercase RFC 4648 base32 chars (`a-z`, `2-7`)
+/// drawn from `ring::rand::SystemRandom`.
+pub(crate) fn random_base32_lower(len: usize) -> Result<String, Failure> {
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut raw = vec![0u8; len];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut raw)
+        .map_err(|_| Failure::internal())?;
+    let mut out = String::with_capacity(len);
+    for byte in raw {
+        out.push(ALPHABET[usize::from(byte & 31)] as char);
+    }
+    Ok(out)
 }
 
 /// `api/src/core/errors.ts describeApiFailure` mapping for non-send write statements.
@@ -1959,6 +2005,34 @@ pub(crate) enum InboundExtraTarget {
 }
 
 #[derive(Debug, PartialEq)]
+pub(crate) enum RulesTarget {
+    ApplyRules,
+    AttachRules,
+    SetDecisionOptIns,
+    RestoreRuleVersion,
+    DeleteRule(String),
+    UpdateRule(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum AudienceQueryTarget {
+    PreviewSegment(String),
+    QueryAudience,
+    PlanAudienceMutation,
+    PreviewContactImport,
+    CommitContactImport(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum InboundAdminTarget {
+    CreateInboundAddress,
+    DeleteInboundAddress { address_id: String, detach: bool },
+    SetInboundAddressFlow(String),
+    ProvisionRegion(String),
+    SendFeedback,
+}
+
+#[derive(Debug, PartialEq)]
 pub(crate) enum Target {
     Audience(AudienceTarget),
     KeysSettings(KeysSettingsTarget),
@@ -1971,6 +2045,9 @@ pub(crate) enum Target {
     ContactsAudience(ContactsAudienceTarget),
     CampaignsLifecycle(CampaignsLifecycleTarget),
     InboundExtra(InboundExtraTarget),
+    Rules(RulesTarget),
+    AudienceQuery(AudienceQueryTarget),
+    InboundAdmin(InboundAdminTarget),
 }
 
 pub(crate) enum Prepared {
@@ -1988,6 +2065,9 @@ pub(crate) enum Prepared {
     ContactsAudience(contacts_audience::Command),
     CampaignsLifecycle(campaigns_lifecycle::Command),
     InboundExtra(inbound_extra::Command),
+    Rules(rules::Command),
+    AudienceQuery(audience_query::Command),
+    InboundAdmin(inbound_admin::Command),
 }
 
 macro_rules! ans {
@@ -2710,6 +2790,119 @@ ans!(
     StatusCode::OK
 );
 
+ans!(
+    ANS_APPLY_RULES,
+    "/v1/rules",
+    "PUT",
+    "PUT /v1/rules",
+    StatusCode::OK
+);
+ans!(
+    ANS_ATTACH_RULES,
+    "/v1/rules/attachments",
+    "PUT",
+    "PUT /v1/rules/attachments",
+    StatusCode::OK
+);
+ans!(
+    ANS_SET_DECISION_OPT_INS,
+    "/v1/rules/decisions",
+    "PUT",
+    "PUT /v1/rules/decisions",
+    StatusCode::OK
+);
+ans!(
+    ANS_RESTORE_RULE_VERSION,
+    "/v1/rules/restore",
+    "POST",
+    "POST /v1/rules/restore",
+    StatusCode::OK
+);
+ans!(
+    ANS_DELETE_RULE,
+    "/v1/rules/scripts/:key",
+    "DELETE",
+    "DELETE /v1/rules/scripts/:key",
+    StatusCode::OK
+);
+ans!(
+    ANS_UPDATE_RULE,
+    "/v1/rules/scripts/:key",
+    "PATCH",
+    "PATCH /v1/rules/scripts/:key",
+    StatusCode::OK
+);
+ans!(
+    ANS_PREVIEW_SEGMENT,
+    "/v1/segments/:id/preview",
+    "POST",
+    "POST /v1/segments/:id/preview",
+    StatusCode::OK
+);
+ans!(
+    ANS_QUERY_AUDIENCE,
+    "/v1/audience-query/query",
+    "POST",
+    "POST /v1/audience-query/query",
+    StatusCode::OK
+);
+ans!(
+    ANS_PLAN_AUDIENCE_MUTATION,
+    "/v1/audience-query/plan",
+    "POST",
+    "POST /v1/audience-query/plan",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_PREVIEW_CONTACT_IMPORT,
+    "/v1/contact-imports",
+    "POST",
+    "POST /v1/contact-imports",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_COMMIT_CONTACT_IMPORT,
+    "/v1/contact-imports/:id/commit",
+    "POST",
+    "POST /v1/contact-imports/:id/commit",
+    StatusCode::OK
+);
+ans!(
+    ANS_CREATE_INBOUND_ADDRESS,
+    "/v1/inbound/addresses",
+    "POST",
+    "POST /v1/inbound/addresses",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_DELETE_INBOUND_ADDRESS,
+    "/v1/inbound/addresses/:addressId",
+    "DELETE",
+    "DELETE /v1/inbound/addresses/:addressId",
+    StatusCode::OK
+);
+ans!(
+    ANS_SET_INBOUND_ADDRESS_FLOW,
+    "/v1/inbound/addresses/:addressId/flow",
+    "PATCH",
+    "PATCH /v1/inbound/addresses/:addressId/flow",
+    StatusCode::OK
+);
+ans!(
+    ANS_PROVISION_REGION,
+    "/v1/regions/:region/provision",
+    "POST",
+    "POST /v1/regions/:region/provision",
+    StatusCode::ACCEPTED
+);
+ans!(
+    ANS_SEND_FEEDBACK,
+    "/v1/feedback",
+    "POST",
+    "POST /v1/feedback",
+    StatusCode::CREATED
+);
+
 fn has_webhook_write_config(settings: &Owned) -> bool {
     settings.webhook_keys.is_some()
         && settings.public_url.is_some()
@@ -2830,6 +3023,17 @@ impl Target {
             Self::InboundExtra(InboundExtraTarget::TestWebhook(_)) => {
                 has_webhook_write_config(settings)
             }
+            Self::AudienceQuery(
+                AudienceQueryTarget::PreviewContactImport
+                | AudienceQueryTarget::CommitContactImport(_),
+            ) => settings.hygiene_dns_enabled.is_some(),
+            Self::InboundAdmin(InboundAdminTarget::ProvisionRegion(_)) => {
+                !settings.multi_tenant
+                    && settings.public_url.is_some()
+                    && !settings.ses_feedback_url_invalid
+                    && settings.live_enabled.is_some()
+                    && settings.aws_fingerprint.is_some()
+            }
             _ => true,
         }
     }
@@ -2883,8 +3087,11 @@ impl Target {
                 | InboundExtraTarget::DisableInboundDomain(_)
                 | InboundExtraTarget::DeleteAttachment(_)
                 | InboundExtraTarget::DeleteTemplateAsset(_),
-            ) => BodyMode::None,
-            Self::DomainsOrg(DomainsOrgTarget::StartAgentDeviceAuthorization) => {
+            )
+            | Self::Rules(RulesTarget::DeleteRule(_))
+            | Self::InboundAdmin(InboundAdminTarget::DeleteInboundAddress { .. }) => BodyMode::None,
+            Self::DomainsOrg(DomainsOrgTarget::StartAgentDeviceAuthorization)
+            | Self::AudienceQuery(AudienceQueryTarget::CommitContactImport(_)) => {
                 BodyMode::OptionalJson
             }
             Self::ContactsAudience(ContactsAudienceTarget::UnsubscribeOneClick(_)) => {
@@ -2928,6 +3135,13 @@ impl Target {
                         | CampaignsLifecycleTarget::CancelCampaign(_)
                 )
                 | Self::InboundExtra(InboundExtraTarget::InviteWorkspaceMember)
+                | Self::AudienceQuery(
+                    AudienceQueryTarget::PlanAudienceMutation
+                        | AudienceQueryTarget::PreviewContactImport
+                )
+                | Self::InboundAdmin(
+                    InboundAdminTarget::CreateInboundAddress | InboundAdminTarget::SendFeedback
+                )
         )
     }
 
@@ -2951,7 +3165,14 @@ impl Target {
                     | RoutingTarget::UpdateRoute(_)
                     | RoutingTarget::DeleteRoute(_)
                     | RoutingTarget::RestoreRoutingVersion(_)
-            )
+            ) | Self::Rules(
+                RulesTarget::ApplyRules
+                    | RulesTarget::AttachRules
+                    | RulesTarget::SetDecisionOptIns
+                    | RulesTarget::RestoreRuleVersion
+                    | RulesTarget::DeleteRule(_)
+                    | RulesTarget::UpdateRule(_)
+            ) | Self::InboundAdmin(InboundAdminTarget::SetInboundAddressFlow(_))
         )
     }
 
@@ -3091,6 +3312,28 @@ impl Target {
                 InboundExtraTarget::DeleteAttachment(_) => &ANS_DELETE_ATTACHMENT,
                 InboundExtraTarget::DeleteTemplateAsset(_) => &ANS_DELETE_TEMPLATE_ASSET,
             },
+            Self::Rules(t) => match t {
+                RulesTarget::ApplyRules => &ANS_APPLY_RULES,
+                RulesTarget::AttachRules => &ANS_ATTACH_RULES,
+                RulesTarget::SetDecisionOptIns => &ANS_SET_DECISION_OPT_INS,
+                RulesTarget::RestoreRuleVersion => &ANS_RESTORE_RULE_VERSION,
+                RulesTarget::DeleteRule(_) => &ANS_DELETE_RULE,
+                RulesTarget::UpdateRule(_) => &ANS_UPDATE_RULE,
+            },
+            Self::AudienceQuery(t) => match t {
+                AudienceQueryTarget::PreviewSegment(_) => &ANS_PREVIEW_SEGMENT,
+                AudienceQueryTarget::QueryAudience => &ANS_QUERY_AUDIENCE,
+                AudienceQueryTarget::PlanAudienceMutation => &ANS_PLAN_AUDIENCE_MUTATION,
+                AudienceQueryTarget::PreviewContactImport => &ANS_PREVIEW_CONTACT_IMPORT,
+                AudienceQueryTarget::CommitContactImport(_) => &ANS_COMMIT_CONTACT_IMPORT,
+            },
+            Self::InboundAdmin(t) => match t {
+                InboundAdminTarget::CreateInboundAddress => &ANS_CREATE_INBOUND_ADDRESS,
+                InboundAdminTarget::DeleteInboundAddress { .. } => &ANS_DELETE_INBOUND_ADDRESS,
+                InboundAdminTarget::SetInboundAddressFlow(_) => &ANS_SET_INBOUND_ADDRESS_FLOW,
+                InboundAdminTarget::ProvisionRegion(_) => &ANS_PROVISION_REGION,
+                InboundAdminTarget::SendFeedback => &ANS_SEND_FEEDBACK,
+            },
         }
     }
 }
@@ -3155,6 +3398,24 @@ pub(crate) fn match_route(method: &Method, path: &str, query: Option<&str>) -> O
             (&Method::DELETE, ["inbound", "webhooks", id], "detach=false") if plain_id(id, 120) => {
                 Some(Target::WebhooksEndpoints(
                     WebhooksEndpointsTarget::DeleteInboundWebhook((*id).to_owned()),
+                ))
+            }
+            (&Method::DELETE, ["inbound", "addresses", id], "detach=true") if plain_id(id, 120) => {
+                Some(Target::InboundAdmin(
+                    InboundAdminTarget::DeleteInboundAddress {
+                        address_id: (*id).to_owned(),
+                        detach: true,
+                    },
+                ))
+            }
+            (&Method::DELETE, ["inbound", "addresses", id], "detach=false")
+                if plain_id(id, 120) =>
+            {
+                Some(Target::InboundAdmin(
+                    InboundAdminTarget::DeleteInboundAddress {
+                        address_id: (*id).to_owned(),
+                        detach: false,
+                    },
                 ))
             }
             (&Method::DELETE, ["inboxes", inbox_id, "messages", message_id], q)
@@ -3638,6 +3899,56 @@ pub(crate) fn match_route(method: &Method, path: &str, query: Option<&str>) -> O
         (&Method::DELETE, ["template-assets", id]) if plain_id(id, 120) => Some(
             Target::InboundExtra(InboundExtraTarget::DeleteTemplateAsset((*id).to_owned())),
         ),
+        // R5d w1: rules
+        (&Method::PUT, ["rules"]) => Some(Target::Rules(RulesTarget::ApplyRules)),
+        (&Method::PUT, ["rules", "attachments"]) => Some(Target::Rules(RulesTarget::AttachRules)),
+        (&Method::PUT, ["rules", "decisions"]) => {
+            Some(Target::Rules(RulesTarget::SetDecisionOptIns))
+        }
+        (&Method::POST, ["rules", "restore"]) => {
+            Some(Target::Rules(RulesTarget::RestoreRuleVersion))
+        }
+        (&Method::DELETE, ["rules", "scripts", key]) if is_routing_key(key) => {
+            Some(Target::Rules(RulesTarget::DeleteRule((*key).to_owned())))
+        }
+        (&Method::PATCH, ["rules", "scripts", key]) if is_routing_key(key) => {
+            Some(Target::Rules(RulesTarget::UpdateRule((*key).to_owned())))
+        }
+        // R5d w2: audience_query
+        (&Method::POST, ["segments", id, "preview"]) if plain_id(id, 120) => Some(
+            Target::AudienceQuery(AudienceQueryTarget::PreviewSegment((*id).to_owned())),
+        ),
+        (&Method::POST, ["audience-query", "query"]) => {
+            Some(Target::AudienceQuery(AudienceQueryTarget::QueryAudience))
+        }
+        (&Method::POST, ["audience-query", "plan"]) => Some(Target::AudienceQuery(
+            AudienceQueryTarget::PlanAudienceMutation,
+        )),
+        (&Method::POST, ["contact-imports"]) => Some(Target::AudienceQuery(
+            AudienceQueryTarget::PreviewContactImport,
+        )),
+        (&Method::POST, ["contact-imports", id, "commit"]) if plain_id(id, 120) => Some(
+            Target::AudienceQuery(AudienceQueryTarget::CommitContactImport((*id).to_owned())),
+        ),
+        // R5d w3: inbound_admin
+        (&Method::POST, ["inbound", "addresses"]) => Some(Target::InboundAdmin(
+            InboundAdminTarget::CreateInboundAddress,
+        )),
+        (&Method::DELETE, ["inbound", "addresses", id]) if plain_id(id, 120) => Some(
+            Target::InboundAdmin(InboundAdminTarget::DeleteInboundAddress {
+                address_id: (*id).to_owned(),
+                detach: false,
+            }),
+        ),
+        (&Method::PATCH, ["inbound", "addresses", id, "flow"]) if plain_id(id, 120) => Some(
+            Target::InboundAdmin(InboundAdminTarget::SetInboundAddressFlow((*id).to_owned())),
+        ),
+        (&Method::POST, ["regions", region, "provision"]) if is_region_name(region) => Some(
+            Target::InboundAdmin(InboundAdminTarget::ProvisionRegion((*region).to_owned())),
+        ),
+        (&Method::POST, ["feedback"]) => {
+            Some(Target::InboundAdmin(InboundAdminTarget::SendFeedback))
+        }
         _ => None,
     }
 }
@@ -3686,6 +3997,14 @@ pub(crate) fn prepare(
         Target::InboundExtra(t) => {
             inbound_extra::prepare(t, body, idempotency_key, settings).map(Prepared::InboundExtra)
         }
+        Target::Rules(t) => rules::prepare(t, body, if_match, settings).map(Prepared::Rules),
+        Target::AudienceQuery(t) => {
+            audience_query::prepare(t, body, idempotency_key, settings).map(Prepared::AudienceQuery)
+        }
+        Target::InboundAdmin(t) => {
+            inbound_admin::prepare(t, body, idempotency_key, if_match, settings)
+                .map(Prepared::InboundAdmin)
+        }
     }
 }
 
@@ -3716,6 +4035,24 @@ pub(crate) async fn execute(
                 return Read::Unowned;
             };
             return inbound_extra::execute(db, settings, hash, path, cmd, &audit).await;
+        }
+        Prepared::Rules(cmd) => {
+            let Some(hash) = key_hash else {
+                return Read::Unowned;
+            };
+            return rules::execute(db, settings, hash, cmd, &audit).await;
+        }
+        Prepared::AudienceQuery(cmd) => {
+            let Some(hash) = key_hash else {
+                return Read::Unowned;
+            };
+            return audience_query::execute(db, settings, shared, hash, path, cmd, &audit).await;
+        }
+        Prepared::InboundAdmin(cmd) => {
+            let Some(hash) = key_hash else {
+                return Read::Unowned;
+            };
+            return inbound_admin::execute(db, settings, hash, path, cmd, &audit).await;
         }
         _ => {}
     }
@@ -3796,7 +4133,7 @@ pub(crate) async fn execute(
 }
 
 /// Parity ledger entries for the 71 R5a+R5b write routes (35 R5a + 36 R5b).
-pub(crate) const ROUTES: [Route; 98] = [
+pub(crate) const ROUTES: [Route; 114] = [
     // w1: audience (11)
     Route {
         operation_id: "createTopic",
@@ -4392,6 +4729,105 @@ pub(crate) const ROUTES: [Route; 98] = [
         path: "/v1/template-assets/{id}",
         shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
     },
+    // R5d w1: rules (6)
+    Route {
+        operation_id: "applyRules",
+        method: "PUT",
+        path: "/v1/rules",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, optional If-Match (at most 32 bytes), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid RuleConfigInput JSON whose surviving rules are empty or match prior compiled IR in mail_ritual_configs.programs (new or modified rule sources and uncompiled stored configs pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "attachRules",
+        method: "PUT",
+        path: "/v1/rules/attachments",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, optional If-Match (at most 32 bytes), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid attachments JSON when stored rules are empty or all have compiled IR in mail_ritual_configs.programs (uncompiled stored configs pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "setDecisionOptIns",
+        method: "PUT",
+        path: "/v1/rules/decisions",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, optional If-Match (at most 32 bytes), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid evaluateDomains/evaluateRoutes JSON when stored rules are empty or all have compiled IR in mail_ritual_configs.programs (uncompiled stored configs pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "restoreRuleVersion",
+        method: "POST",
+        path: "/v1/rules/restore",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, optional If-Match (at most 32 bytes), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid positive integer version JSON when target version is missing or its rules are empty or match current compiled IR in mail_ritual_configs.programs (versions with different or uncompiled sources pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "deleteRule",
+        method: "DELETE",
+        path: "/v1/rules/scripts/{key}",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), rule key 1..=63 lowercase ASCII letters/digits/hyphens, no query, no body, optional If-Match (at most 32 bytes), surviving rules empty or all compiled in mail_ritual_configs.programs (uncompiled stored configs pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "updateRule",
+        method: "PATCH",
+        path: "/v1/rules/scripts/{key}",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), rule key 1..=63 lowercase ASCII letters/digits/hyphens, no query, optional If-Match (at most 32 bytes), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid enabled-boolean JSON when stored rules are empty or all compiled in mail_ritual_configs.programs (uncompiled stored configs pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    // R5d w2: audience_query (5)
+    Route {
+        operation_id: "previewSegment",
+        method: "POST",
+        path: "/v1/segments/{id}/preview",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid strict JSON with optional listId (1..=120), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "queryAudience",
+        method: "POST",
+        path: "/v1/audience-query/query",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid strict JSON with AudienceQL SELECT statement (1..=4000 chars), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "planAudienceMutation",
+        method: "POST",
+        path: "/v1/audience-query/plan",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, optional Idempotency-Key (1..=200 visible ASCII, safe JSON numbers), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid strict JSON with AudienceQL UPDATE/ADD/REMOVE statement (1..=4000 chars), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "previewContactImport",
+        method: "POST",
+        path: "/v1/contact-imports",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), valid NIGHTMAIL_HYGIENE_DNS setting, ordinary bearer API key (not sender-bound or approval-backed), no query, optional Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536 (larger CSVs pass through), valid ImportInput JSON (no row Zod schema fallback), hygiene_lists built present, and when DNS checks are enabled every checkable domain already fresh in hygiene_mail_domains (stale/unknown domains pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "commitContactImport",
+        method: "POST",
+        path: "/v1/contact-imports/{id}/commit",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), valid NIGHTMAIL_HYGIENE_DNS setting, ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, optional Content-Type application/json (or charset=utf-8) body 1..=65536 with optional consent, stored rows plus errors at most 2,097,152 bytes (larger imports pass through uncharged for streaming), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    // R5d w3: inbound_admin (5)
+    Route {
+        operation_id: "createInboundAddress",
+        method: "POST",
+        path: "/v1/inbound/addresses",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), no query, optional Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid CreateInboundAddress JSON without flow (publicAddress allowed only when multi-tenant without NIGHTMAIL_MX_INBOUND_REGION), and on multi-tenant the receiving host already exists in mailbox_domains (auto-enabling via DNS passes through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "deleteInboundAddress",
+        method: "DELETE",
+        path: "/v1/inbound/addresses/{addressId}",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID 1..=120, optional detach=true or detach=false query, no body, address has no attached rules in mail_ritual_configs (rule-attached addresses pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "setInboundAddressFlow",
+        method: "PATCH",
+        path: "/v1/inbound/addresses/{addressId}/flow",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID 1..=120, no query, optional If-Match (at most 32 bytes), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid strict SetInboundAddressFlow JSON with optional deliver only (endpoints, forward, rule and split omitted), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "provisionRegion",
+        method: "POST",
+        path: "/v1/regions/{region}/provision",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), self-hosted only (not MULTI_TENANT), valid PUBLIC_URL/ENABLE_LIVE_SES/AWS fingerprint (no AWS_RUNTIME_CREDENTIALS), ordinary bearer API key (not sender-bound or approval-backed), valid AWS region 1..=32, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, strict JSON confirm=true, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "sendFeedback",
+        method: "POST",
+        path: "/v1/feedback",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, optional Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid Feedback JSON object with ASCII message and optional ASCII context/requestId/operation (unknown fields ignored; non-ASCII payload or filer names pass through uncharged for NFC parity), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
 ];
 
 #[cfg(test)]
@@ -4551,7 +4987,60 @@ mod tests {
 
     #[test]
     fn route_matching_covers_all_35_and_rejects_unowned() {
-        assert_eq!(ROUTES.len(), 98);
+        assert_eq!(ROUTES.len(), 114);
+        for route in ROUTES {
+            assert!(!route.shape.contains('|'), "{}", route.operation_id);
+        }
+        // R5d route matching
+        assert!(match_route(&Method::PUT, "/v1/rules", None).is_some());
+        assert!(match_route(&Method::PUT, "/v1/rules/attachments", None).is_some());
+        assert!(match_route(&Method::PUT, "/v1/rules/decisions", None).is_some());
+        assert!(match_route(&Method::POST, "/v1/rules/restore", None).is_some());
+        assert!(match_route(&Method::DELETE, "/v1/rules/scripts/my-rule", None).is_some());
+        assert!(match_route(&Method::DELETE, "/v1/rules/scripts/Bad", None).is_none());
+        assert!(match_route(&Method::PATCH, "/v1/rules/scripts/my-rule", None).is_some());
+        assert!(match_route(&Method::POST, "/v1/segments/seg_1/preview", None).is_some());
+        assert!(match_route(&Method::POST, "/v1/audience-query/query", None).is_some());
+        assert!(match_route(&Method::POST, "/v1/audience-query/plan", None).is_some());
+        assert!(match_route(&Method::POST, "/v1/contact-imports", None).is_some());
+        assert!(match_route(&Method::POST, "/v1/contact-imports/imp_1/commit", None).is_some());
+        assert!(match_route(&Method::POST, "/v1/inbound/addresses", None).is_some());
+        assert!(match_route(&Method::DELETE, "/v1/inbound/addresses/mbx_1", None).is_some());
+        assert!(
+            match_route(
+                &Method::DELETE,
+                "/v1/inbound/addresses/mbx_1",
+                Some("detach=true")
+            )
+            .is_some()
+        );
+        assert!(
+            match_route(
+                &Method::DELETE,
+                "/v1/inbound/addresses/mbx_1",
+                Some("detach=false")
+            )
+            .is_some()
+        );
+        assert!(
+            match_route(
+                &Method::DELETE,
+                "/v1/inbound/addresses/mbx_1",
+                Some("detach=1")
+            )
+            .is_none()
+        );
+        assert!(match_route(&Method::PATCH, "/v1/inbound/addresses/mbx_1/flow", None).is_some());
+        assert!(match_route(&Method::POST, "/v1/regions/us-east-1/provision", None).is_some());
+        assert!(match_route(&Method::POST, "/v1/regions/bad/provision", None).is_none());
+        assert!(match_route(&Method::POST, "/v1/feedback", None).is_some());
+        let tok32 = random_base32_lower(26).unwrap();
+        assert_eq!(tok32.len(), 26);
+        assert!(
+            tok32
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+        );
         let tok = format!("/unsubscribe/u_{}", "a".repeat(64));
         assert!(match_route(&Method::POST, &tok, None).is_some());
         assert!(match_route(&Method::POST, "/unsubscribe/bad", None).is_none());
