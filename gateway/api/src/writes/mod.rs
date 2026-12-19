@@ -21,8 +21,11 @@
 //!    inside `WriteTx` (with transaction-local `lock_timeout = '5000'`).
 
 pub(crate) mod audience;
+pub(crate) mod campaigns_lifecycle;
+pub(crate) mod contacts_audience;
 pub(crate) mod domains_org;
 pub(crate) mod endpoints_hooks;
+pub(crate) mod inbound_extra;
 pub(crate) mod keys_settings;
 pub(crate) mod mailbox_campaigns;
 pub(crate) mod mailbox_extra;
@@ -130,6 +133,36 @@ pub(crate) async fn lock_mailbox_lane(
         .map(|_| ())
 }
 
+/// Shared `api/src/core/http.ts chargeBudget` atomic per-workspace per-minute counter.
+static WRITE_CHARGE_BUDGET: Statement = Statement::write(
+    "write_charge_budget",
+    &[Type::TEXT, Type::TEXT, Type::INT4],
+    "INSERT INTO api_request_budgets(workspace_id, key_id, window_start, used) \
+     VALUES ($1, $2, date_trunc('minute', now()), 1) \
+     ON CONFLICT (workspace_id, key_id) DO UPDATE SET \
+       used = CASE WHEN excluded.window_start > api_request_budgets.window_start THEN 1 ELSE least(api_request_budgets.used + 1, $3 + 1) END, \
+       window_start = greatest(api_request_budgets.window_start, excluded.window_start) \
+     RETURNING used",
+);
+
+/// `api/src/core/http.ts chargeBudget`: returns `Ok(true)` when within `limit`, `Ok(false)` when exceeded.
+pub(crate) async fn charge_budget(
+    db: &Database,
+    workspace_id: &str,
+    key: &str,
+    limit: i32,
+) -> Result<bool, Failure> {
+    let rows = db
+        .query(&WRITE_CHARGE_BUDGET, &[&workspace_id, &key, &limit])
+        .await?;
+    let used: i32 = rows
+        .first()
+        .map(|row| column(row, "used"))
+        .transpose()?
+        .ok_or_else(Failure::internal)?;
+    Ok(used <= limit)
+}
+
 /// Every statement owned by `writes/` for `nightmail-api --check-statements`.
 pub(crate) fn statements() -> Vec<&'static Statement> {
     let mut all = vec![
@@ -137,6 +170,7 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
         &WRITE_IDEMPOTENCY_COMPLETE,
         &WRITE_AUDIT_INSERT,
         &WRITE_MAILBOX_LANE,
+        &WRITE_CHARGE_BUDGET,
     ];
     all.extend(audience::statements());
     all.extend(keys_settings::statements());
@@ -146,6 +180,9 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
     all.extend(routing::statements());
     all.extend(endpoints_hooks::statements());
     all.extend(domains_org::statements());
+    all.extend(contacts_audience::statements());
+    all.extend(campaigns_lifecycle::statements());
+    all.extend(inbound_extra::statements());
     all
 }
 
@@ -156,6 +193,8 @@ pub(crate) enum BodyMode {
     Json,
     /// Accepts either no body (no `Content-Type`, zero/absent `Content-Length`) or a JSON body.
     OptionalJson,
+    /// Accepts either no body or `application/x-www-form-urlencoded` (used by `unsubscribeOneClick`).
+    OptionalForm,
 }
 
 /// Per-request metadata carried into `audit_events` (`api/src/auth/audit.ts auditContext`).
@@ -185,6 +224,7 @@ pub(crate) enum AuthResult {
 pub(crate) struct WriteOk {
     pub(crate) body: String,
     pub(crate) status: Option<StatusCode>,
+    pub(crate) content_type: Option<&'static str>,
     pub(crate) etag: Option<String>,
     pub(crate) headers: Vec<(HeaderName, HeaderValue)>,
 }
@@ -194,6 +234,7 @@ impl WriteOk {
         Self {
             body,
             status: None,
+            content_type: None,
             etag: None,
             headers: Vec::new(),
         }
@@ -203,6 +244,7 @@ impl WriteOk {
         Self {
             body,
             status: None,
+            content_type: None,
             etag: None,
             headers: vec![(IDEMPOTENT_REPLAYED, HeaderValue::from_static("true"))],
         }
@@ -213,10 +255,52 @@ impl WriteOk {
         self
     }
 
+    pub(crate) fn with_content_type(mut self, content_type: &'static str) -> Self {
+        self.content_type = Some(content_type);
+        self
+    }
+
     pub(crate) fn with_etag(mut self, etag: String) -> Self {
         self.etag = Some(etag);
         self
     }
+
+    pub(crate) fn with_headers(mut self, headers: Vec<(HeaderName, HeaderValue)>) -> Self {
+        self.headers.extend(headers);
+        self
+    }
+}
+
+/// Failure paired with response headers (e.g. deprecation headers on 4xx or unsubscribe CSP on 404).
+pub(crate) type WriteRefusal = (Failure, Vec<(HeaderName, HeaderValue)>);
+
+/// Converts a write result (allowing headers on both `Ok` and `Err`) into a `Read::Answered`.
+pub(crate) fn finish_write(
+    workspace: Option<String>,
+    started: Instant,
+    ran: Result<WriteOk, WriteRefusal>,
+) -> Read {
+    let timing = started.elapsed();
+    let (etag, status, content_type, headers, result) = match ran {
+        Ok(ok) => (
+            ok.etag,
+            ok.status.map(|code| (code, None)),
+            ok.content_type,
+            ok.headers,
+            Ok(ok.body),
+        ),
+        Err((failure, headers)) => (None, None, None, headers, Err(failure)),
+    };
+    Read::Answered(Box::new(Outcome {
+        workspace,
+        timing,
+        etag,
+        status,
+        content_type,
+        headers,
+        lease: None,
+        result,
+    }))
 }
 
 /// Authenticates an ordinary bearer API key and charges its minute budget in one committed
@@ -242,6 +326,56 @@ pub(crate) async fn authenticate(db: &Database, settings: &Owned, key_hash: &str
         Err(failure) => return AuthResult::Refused(failure),
     };
     let unowned = key.sender_id.is_some() || key.grant_id.is_some();
+    match (unowned, key.used) {
+        (true, None) => return AuthResult::Unowned,
+        (false, Some(_)) => {}
+        _ => return AuthResult::Refused(Failure::internal()),
+    }
+    match row_key_id(row) {
+        Ok(id) => AuthResult::Ok(Box::new(AuthenticatedKey { id, row: key })),
+        Err(failure) => AuthResult::Refused(failure),
+    }
+}
+
+/// Like `authenticate`, running a `reads::read_statement_gated!` statement so an unowned DB
+/// condition (`_r5c_owned = false`) returns `AuthResult::Unowned` without charging the key's
+/// minute budget or touching `last_used_at`. Invalid, expired, revoked, and over-budget keys are
+/// still refused.
+pub(crate) async fn authenticate_gated(
+    db: &Database,
+    settings: &Owned,
+    key_hash: &str,
+    statement: &Statement,
+    extra: &[&(dyn ToSql + Sync)],
+) -> AuthResult {
+    let clock_iso = clock::now_iso();
+    let mut values: Vec<&(dyn ToSql + Sync)> = Vec::with_capacity(3 + extra.len());
+    values.push(&settings.rate_limit);
+    values.push(&key_hash);
+    values.push(&clock_iso);
+    values.extend_from_slice(extra);
+    let rows = match db.query(statement, &values).await {
+        Ok(rows) => rows,
+        Err(failure) => return AuthResult::Refused(failure),
+    };
+    if rows.len() > 1 {
+        return AuthResult::Refused(Failure::internal());
+    }
+    let Some(row) = rows.first() else {
+        return match auth::working_key(None) {
+            Ok(_) => AuthResult::Refused(Failure::internal()),
+            Err(failure) => AuthResult::Refused(failure),
+        };
+    };
+    let key = match key_columns(row, Ok(None)).and_then(|k| auth::working_key(Some(k))) {
+        Ok(key) => key,
+        Err(failure) => return AuthResult::Refused(failure),
+    };
+    let gated_ok = match column::<bool>(row, "_r5c_owned") {
+        Ok(ok) => ok,
+        Err(failure) => return AuthResult::Refused(failure),
+    };
+    let unowned = key.sender_id.is_some() || key.grant_id.is_some() || !gated_ok;
     match (unowned, key.used) {
         (true, None) => return AuthResult::Unowned,
         (false, Some(_)) => {}
@@ -1786,6 +1920,45 @@ pub(crate) enum DomainsOrgTarget {
 }
 
 #[derive(Debug, PartialEq)]
+pub(crate) enum ContactsAudienceTarget {
+    CreateContact,
+    UpsertContacts,
+    UpdateContactConsent(String),
+    ApplyAudiencePlan,
+    UnsubscribeOneClick(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum CampaignsLifecycleTarget {
+    CreateCampaign,
+    UpdateCampaign(String),
+    SetCampaignArchived(String),
+    CancelCampaign(String),
+    PauseCampaign(String),
+    ResumeCampaign(String),
+    SetCampaignPacing(String),
+    UnscheduleCampaign(String),
+    RescheduleCampaign(String),
+    UpdateCampaignTemplate(String),
+    PublishCampaignTemplate(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum InboundExtraTarget {
+    CancelEmail(String),
+    UpdateInboundThread(String),
+    RedeliverInboundMessage(String),
+    RetryWebhookDelivery { id: String, delivery_id: String },
+    RetryInboundWebhookDelivery { id: String, delivery_id: String },
+    TestWebhook(String),
+    RemoveReceivingHost { domain_id: String, host_id: String },
+    DisableInboundDomain(String),
+    InviteWorkspaceMember,
+    DeleteAttachment(String),
+    DeleteTemplateAsset(String),
+}
+
+#[derive(Debug, PartialEq)]
 pub(crate) enum Target {
     Audience(AudienceTarget),
     KeysSettings(KeysSettingsTarget),
@@ -1795,6 +1968,9 @@ pub(crate) enum Target {
     Routing(RoutingTarget),
     EndpointsHooks(EndpointsHooksTarget),
     DomainsOrg(DomainsOrgTarget),
+    ContactsAudience(ContactsAudienceTarget),
+    CampaignsLifecycle(CampaignsLifecycleTarget),
+    InboundExtra(InboundExtraTarget),
 }
 
 pub(crate) enum Prepared {
@@ -1809,6 +1985,9 @@ pub(crate) enum Prepared {
         public: bool,
         cmd: domains_org::Command,
     },
+    ContactsAudience(contacts_audience::Command),
+    CampaignsLifecycle(campaigns_lifecycle::Command),
+    InboundExtra(inbound_extra::Command),
 }
 
 macro_rules! ans {
@@ -2336,6 +2515,201 @@ ans!(
     StatusCode::CREATED
 );
 
+// R5c w2: contacts_audience (5)
+ans!(
+    ANS_CREATE_CONTACT,
+    "/v1/contacts",
+    "POST",
+    "POST /v1/contacts",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_UPSERT_CONTACTS,
+    "/v1/contacts/batch",
+    "POST",
+    "POST /v1/contacts/batch",
+    StatusCode::OK
+);
+ans!(
+    ANS_UPDATE_CONTACT_CONSENT,
+    "/v1/contacts/:id/consent",
+    "POST",
+    "POST /v1/contacts/:id/consent",
+    StatusCode::OK
+);
+ans!(
+    ANS_APPLY_AUDIENCE_PLAN,
+    "/v1/audience-query/apply",
+    "POST",
+    "POST /v1/audience-query/apply",
+    StatusCode::OK
+);
+ans!(
+    ANS_UNSUBSCRIBE_ONE_CLICK,
+    "/unsubscribe/:token",
+    "POST",
+    "POST /unsubscribe/:token",
+    StatusCode::OK
+);
+
+// R5c w3: campaigns_lifecycle (11)
+ans!(
+    ANS_CREATE_CAMPAIGN,
+    "/v1/campaigns",
+    "POST",
+    "POST /v1/campaigns",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_UPDATE_CAMPAIGN,
+    "/v1/campaigns/:id",
+    "PATCH",
+    "PATCH /v1/campaigns/:id",
+    StatusCode::OK
+);
+ans!(
+    ANS_SET_CAMPAIGN_ARCHIVED,
+    "/v1/campaigns/:id/archive",
+    "PATCH",
+    "PATCH /v1/campaigns/:id/archive",
+    StatusCode::OK
+);
+ans!(
+    ANS_CANCEL_CAMPAIGN,
+    "/v1/campaigns/:id/cancel",
+    "POST",
+    "POST /v1/campaigns/:id/cancel",
+    StatusCode::OK
+);
+ans!(
+    ANS_PAUSE_CAMPAIGN,
+    "/v1/campaigns/:id/pause",
+    "POST",
+    "POST /v1/campaigns/:id/pause",
+    StatusCode::OK
+);
+ans!(
+    ANS_RESUME_CAMPAIGN,
+    "/v1/campaigns/:id/resume",
+    "POST",
+    "POST /v1/campaigns/:id/resume",
+    StatusCode::OK
+);
+ans!(
+    ANS_SET_CAMPAIGN_PACING,
+    "/v1/campaigns/:id/pacing",
+    "POST",
+    "POST /v1/campaigns/:id/pacing",
+    StatusCode::OK
+);
+ans!(
+    ANS_UNSCHEDULE_CAMPAIGN,
+    "/v1/campaigns/:id/unschedule",
+    "POST",
+    "POST /v1/campaigns/:id/unschedule",
+    StatusCode::OK
+);
+ans!(
+    ANS_RESCHEDULE_CAMPAIGN,
+    "/v1/campaigns/:id/reschedule",
+    "POST",
+    "POST /v1/campaigns/:id/reschedule",
+    StatusCode::OK
+);
+ans!(
+    ANS_UPDATE_CAMPAIGN_TEMPLATE,
+    "/v1/templates/:id",
+    "PATCH",
+    "PATCH /v1/templates/:id",
+    StatusCode::OK
+);
+ans!(
+    ANS_PUBLISH_CAMPAIGN_TEMPLATE,
+    "/v1/templates/:id/publish",
+    "POST",
+    "POST /v1/templates/:id/publish",
+    StatusCode::OK
+);
+
+// R5c w4: inbound_extra (11)
+ans!(
+    ANS_CANCEL_EMAIL,
+    "/v1/emails/:id/cancel",
+    "POST",
+    "POST /v1/emails/:id/cancel",
+    StatusCode::OK
+);
+ans!(
+    ANS_UPDATE_INBOUND_THREAD,
+    "/v1/inbound/threads/:threadId",
+    "PATCH",
+    "PATCH /v1/inbound/threads/:threadId",
+    StatusCode::OK
+);
+ans!(
+    ANS_REDELIVER_INBOUND_MESSAGE,
+    "/v1/inbound/messages/:messageId/redeliver",
+    "POST",
+    "POST /v1/inbound/messages/:messageId/redeliver",
+    StatusCode::ACCEPTED
+);
+ans!(
+    ANS_RETRY_WEBHOOK_DELIVERY,
+    "/v1/webhooks/:id/deliveries/:deliveryId/retry",
+    "POST",
+    "POST /v1/webhooks/:id/deliveries/:deliveryId/retry",
+    StatusCode::ACCEPTED
+);
+ans!(
+    ANS_RETRY_INBOUND_WEBHOOK_DELIVERY,
+    "/v1/inbound/webhooks/:id/deliveries/:deliveryId/retry",
+    "POST",
+    "POST /v1/inbound/webhooks/:id/deliveries/:deliveryId/retry",
+    StatusCode::ACCEPTED
+);
+ans!(
+    ANS_TEST_WEBHOOK,
+    "/v1/webhooks/:id/test",
+    "POST",
+    "POST /v1/webhooks/:id/test",
+    StatusCode::ACCEPTED
+);
+ans!(
+    ANS_REMOVE_RECEIVING_HOST,
+    "/v1/inbound/domains/:id/hosts/:hostId",
+    "DELETE",
+    "DELETE /v1/inbound/domains/:id/hosts/:hostId",
+    StatusCode::OK
+);
+ans!(
+    ANS_DISABLE_INBOUND_DOMAIN,
+    "/v1/inbound/domains/:id/disable",
+    "POST",
+    "POST /v1/inbound/domains/:id/disable",
+    StatusCode::ACCEPTED
+);
+ans!(
+    ANS_INVITE_WORKSPACE_MEMBER,
+    "/v1/workspaces/current/members",
+    "POST",
+    "POST /v1/workspaces/current/members",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_DELETE_ATTACHMENT,
+    "/v1/attachments/:id",
+    "DELETE",
+    "DELETE /v1/attachments/:id",
+    StatusCode::OK
+);
+ans!(
+    ANS_DELETE_TEMPLATE_ASSET,
+    "/v1/template-assets/:id",
+    "DELETE",
+    "DELETE /v1/template-assets/:id",
+    StatusCode::OK
+);
+
 fn has_webhook_write_config(settings: &Owned) -> bool {
     settings.webhook_keys.is_some()
         && settings.public_url.is_some()
@@ -2401,9 +2775,60 @@ impl Target {
                     && !settings.ses_feedback_url_invalid
                     && settings.aws_fingerprint.is_some()
             }
-            Self::DomainsOrg(DomainsOrgTarget::UpdateInboundDomain(_)) => {
+            Self::DomainsOrg(DomainsOrgTarget::UpdateInboundDomain(_))
+            | Self::InboundExtra(
+                InboundExtraTarget::RemoveReceivingHost { .. }
+                | InboundExtraTarget::DisableInboundDomain(_),
+            ) => {
                 settings.regional_sending.is_some()
                     && !(settings.multi_tenant && settings.has_mx_inbound_region)
+            }
+            Self::ContactsAudience(
+                ContactsAudienceTarget::CreateContact | ContactsAudienceTarget::UpsertContacts,
+            ) => settings.hygiene_dns_enabled.is_some(),
+            Self::ContactsAudience(ContactsAudienceTarget::UnsubscribeOneClick(_)) => {
+                settings.public_url.is_some() && !settings.r4_config_ambiguous
+            }
+            Self::CampaignsLifecycle(CampaignsLifecycleTarget::CreateCampaign) => {
+                settings.public_url.is_some()
+                    && !settings.r4_config_ambiguous
+                    && settings.regional_sending.is_some()
+                    && settings.default_ses_region.is_some()
+                    && settings.live_enabled.is_some()
+            }
+            Self::CampaignsLifecycle(CampaignsLifecycleTarget::UpdateCampaign(_)) => {
+                !settings.multi_tenant
+                    && settings.public_url.is_some()
+                    && !settings.r4_config_ambiguous
+                    && settings.regional_sending.is_some()
+                    && settings.default_ses_region.is_some()
+                    && settings.live_enabled.is_some()
+            }
+            Self::CampaignsLifecycle(
+                CampaignsLifecycleTarget::SetCampaignArchived(_)
+                | CampaignsLifecycleTarget::PauseCampaign(_)
+                | CampaignsLifecycleTarget::ResumeCampaign(_)
+                | CampaignsLifecycleTarget::SetCampaignPacing(_)
+                | CampaignsLifecycleTarget::UnscheduleCampaign(_)
+                | CampaignsLifecycleTarget::RescheduleCampaign(_),
+            ) => {
+                settings.public_url.is_some()
+                    && !settings.r4_config_ambiguous
+                    && settings.regional_sending.is_some()
+                    && settings.live_enabled.is_some()
+            }
+            Self::CampaignsLifecycle(CampaignsLifecycleTarget::CancelCampaign(_)) => {
+                settings.regional_sending.is_some()
+            }
+            Self::CampaignsLifecycle(
+                CampaignsLifecycleTarget::UpdateCampaignTemplate(_)
+                | CampaignsLifecycleTarget::PublishCampaignTemplate(_),
+            )
+            | Self::InboundExtra(InboundExtraTarget::InviteWorkspaceMember) => {
+                settings.public_url.is_some()
+            }
+            Self::InboundExtra(InboundExtraTarget::TestWebhook(_)) => {
+                has_webhook_write_config(settings)
             }
             _ => true,
         }
@@ -2447,9 +2872,23 @@ impl Target {
             | Self::DomainsOrg(
                 DomainsOrgTarget::RemoveInboundSubdomain { .. }
                 | DomainsOrgTarget::RevokeWorkspaceInvitation(_),
+            )
+            | Self::CampaignsLifecycle(CampaignsLifecycleTarget::CancelCampaign(_))
+            | Self::InboundExtra(
+                InboundExtraTarget::CancelEmail(_)
+                | InboundExtraTarget::RetryWebhookDelivery { .. }
+                | InboundExtraTarget::RetryInboundWebhookDelivery { .. }
+                | InboundExtraTarget::TestWebhook(_)
+                | InboundExtraTarget::RemoveReceivingHost { .. }
+                | InboundExtraTarget::DisableInboundDomain(_)
+                | InboundExtraTarget::DeleteAttachment(_)
+                | InboundExtraTarget::DeleteTemplateAsset(_),
             ) => BodyMode::None,
             Self::DomainsOrg(DomainsOrgTarget::StartAgentDeviceAuthorization) => {
                 BodyMode::OptionalJson
+            }
+            Self::ContactsAudience(ContactsAudienceTarget::UnsubscribeOneClick(_)) => {
+                BodyMode::OptionalForm
             }
             _ => BodyMode::Json,
         }
@@ -2483,6 +2922,12 @@ impl Target {
                         | EndpointsHooksTarget::CreateEndpoint
                 )
                 | Self::DomainsOrg(DomainsOrgTarget::CreateWorkspaceInvitation)
+                | Self::ContactsAudience(ContactsAudienceTarget::CreateContact)
+                | Self::CampaignsLifecycle(
+                    CampaignsLifecycleTarget::CreateCampaign
+                        | CampaignsLifecycleTarget::CancelCampaign(_)
+                )
+                | Self::InboundExtra(InboundExtraTarget::InviteWorkspaceMember)
         )
     }
 
@@ -2493,7 +2938,7 @@ impl Target {
                 DomainsOrgTarget::StartAgentDeviceAuthorization
                     | DomainsOrgTarget::PollAgentDeviceToken
                     | DomainsOrgTarget::ExchangeAgentSetupToken
-            )
+            ) | Self::ContactsAudience(ContactsAudienceTarget::UnsubscribeOneClick(_))
         )
     }
 
@@ -2607,6 +3052,45 @@ impl Target {
                 DomainsOrgTarget::PollAgentDeviceToken => &ANS_POLL_AGENT_DEVICE,
                 DomainsOrgTarget::ExchangeAgentSetupToken => &ANS_EXCHANGE_AGENT_SETUP,
             },
+            Self::ContactsAudience(t) => match t {
+                ContactsAudienceTarget::CreateContact => &ANS_CREATE_CONTACT,
+                ContactsAudienceTarget::UpsertContacts => &ANS_UPSERT_CONTACTS,
+                ContactsAudienceTarget::UpdateContactConsent(_) => &ANS_UPDATE_CONTACT_CONSENT,
+                ContactsAudienceTarget::ApplyAudiencePlan => &ANS_APPLY_AUDIENCE_PLAN,
+                ContactsAudienceTarget::UnsubscribeOneClick(_) => &ANS_UNSUBSCRIBE_ONE_CLICK,
+            },
+            Self::CampaignsLifecycle(t) => match t {
+                CampaignsLifecycleTarget::CreateCampaign => &ANS_CREATE_CAMPAIGN,
+                CampaignsLifecycleTarget::UpdateCampaign(_) => &ANS_UPDATE_CAMPAIGN,
+                CampaignsLifecycleTarget::SetCampaignArchived(_) => &ANS_SET_CAMPAIGN_ARCHIVED,
+                CampaignsLifecycleTarget::CancelCampaign(_) => &ANS_CANCEL_CAMPAIGN,
+                CampaignsLifecycleTarget::PauseCampaign(_) => &ANS_PAUSE_CAMPAIGN,
+                CampaignsLifecycleTarget::ResumeCampaign(_) => &ANS_RESUME_CAMPAIGN,
+                CampaignsLifecycleTarget::SetCampaignPacing(_) => &ANS_SET_CAMPAIGN_PACING,
+                CampaignsLifecycleTarget::UnscheduleCampaign(_) => &ANS_UNSCHEDULE_CAMPAIGN,
+                CampaignsLifecycleTarget::RescheduleCampaign(_) => &ANS_RESCHEDULE_CAMPAIGN,
+                CampaignsLifecycleTarget::UpdateCampaignTemplate(_) => {
+                    &ANS_UPDATE_CAMPAIGN_TEMPLATE
+                }
+                CampaignsLifecycleTarget::PublishCampaignTemplate(_) => {
+                    &ANS_PUBLISH_CAMPAIGN_TEMPLATE
+                }
+            },
+            Self::InboundExtra(t) => match t {
+                InboundExtraTarget::CancelEmail(_) => &ANS_CANCEL_EMAIL,
+                InboundExtraTarget::UpdateInboundThread(_) => &ANS_UPDATE_INBOUND_THREAD,
+                InboundExtraTarget::RedeliverInboundMessage(_) => &ANS_REDELIVER_INBOUND_MESSAGE,
+                InboundExtraTarget::RetryWebhookDelivery { .. } => &ANS_RETRY_WEBHOOK_DELIVERY,
+                InboundExtraTarget::RetryInboundWebhookDelivery { .. } => {
+                    &ANS_RETRY_INBOUND_WEBHOOK_DELIVERY
+                }
+                InboundExtraTarget::TestWebhook(_) => &ANS_TEST_WEBHOOK,
+                InboundExtraTarget::RemoveReceivingHost { .. } => &ANS_REMOVE_RECEIVING_HOST,
+                InboundExtraTarget::DisableInboundDomain(_) => &ANS_DISABLE_INBOUND_DOMAIN,
+                InboundExtraTarget::InviteWorkspaceMember => &ANS_INVITE_WORKSPACE_MEMBER,
+                InboundExtraTarget::DeleteAttachment(_) => &ANS_DELETE_ATTACHMENT,
+                InboundExtraTarget::DeleteTemplateAsset(_) => &ANS_DELETE_TEMPLATE_ASSET,
+            },
         }
     }
 }
@@ -2652,6 +3136,18 @@ fn parse_delete_inbox_message_query(query: &str) -> Option<DeleteMessageQuery> {
 
 /// Matches a non-GET request's method, path and query against the 71 R5a+R5b routes.
 pub(crate) fn match_route(method: &Method, path: &str, query: Option<&str>) -> Option<Target> {
+    if query.is_none()
+        && *method == Method::POST
+        && let Some(token) = path.strip_prefix("/unsubscribe/")
+        && !token.contains('/')
+        && let Some(hex) = token.strip_prefix("u_")
+        && hex.len() == 64
+        && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Some(Target::ContactsAudience(
+            ContactsAudienceTarget::UnsubscribeOneClick(token.to_owned()),
+        ));
+    }
     let rest = path.strip_prefix("/v1/")?;
     let segs: Vec<&str> = rest.split('/').collect();
     if let Some(q) = query {
@@ -3014,6 +3510,134 @@ pub(crate) fn match_route(method: &Method, path: &str, query: Option<&str>) -> O
         (&Method::POST, ["agent", "setup"]) => Some(Target::DomainsOrg(
             DomainsOrgTarget::ExchangeAgentSetupToken,
         )),
+        // R5c w2: contacts_audience (4 /v1/ + 1 /unsubscribe/{token} above)
+        (&Method::POST, ["contacts"]) => Some(Target::ContactsAudience(
+            ContactsAudienceTarget::CreateContact,
+        )),
+        (&Method::POST, ["contacts", "batch"]) => Some(Target::ContactsAudience(
+            ContactsAudienceTarget::UpsertContacts,
+        )),
+        (&Method::POST, ["contacts", id, "consent"]) if plain_id(id, 120) => {
+            Some(Target::ContactsAudience(
+                ContactsAudienceTarget::UpdateContactConsent((*id).to_owned()),
+            ))
+        }
+        (&Method::POST, ["audience-query", "apply"]) => Some(Target::ContactsAudience(
+            ContactsAudienceTarget::ApplyAudiencePlan,
+        )),
+        // R5c w3: campaigns_lifecycle (11)
+        (&Method::POST, ["campaigns"]) => Some(Target::CampaignsLifecycle(
+            CampaignsLifecycleTarget::CreateCampaign,
+        )),
+        (&Method::PATCH, ["campaigns", id]) if plain_id(id, 120) => Some(
+            Target::CampaignsLifecycle(CampaignsLifecycleTarget::UpdateCampaign((*id).to_owned())),
+        ),
+        (&Method::PATCH, ["campaigns", id, "archive"]) if plain_id(id, 120) => {
+            Some(Target::CampaignsLifecycle(
+                CampaignsLifecycleTarget::SetCampaignArchived((*id).to_owned()),
+            ))
+        }
+        (&Method::POST, ["campaigns", id, "cancel"]) if plain_id(id, 120) => Some(
+            Target::CampaignsLifecycle(CampaignsLifecycleTarget::CancelCampaign((*id).to_owned())),
+        ),
+        (&Method::POST, ["campaigns", id, "pause"]) if plain_id(id, 120) => Some(
+            Target::CampaignsLifecycle(CampaignsLifecycleTarget::PauseCampaign((*id).to_owned())),
+        ),
+        (&Method::POST, ["campaigns", id, "resume"]) if plain_id(id, 120) => Some(
+            Target::CampaignsLifecycle(CampaignsLifecycleTarget::ResumeCampaign((*id).to_owned())),
+        ),
+        (&Method::POST, ["campaigns", id, "pacing"]) if plain_id(id, 120) => {
+            Some(Target::CampaignsLifecycle(
+                CampaignsLifecycleTarget::SetCampaignPacing((*id).to_owned()),
+            ))
+        }
+        (&Method::POST, ["campaigns", id, "unschedule"]) if plain_id(id, 120) => {
+            Some(Target::CampaignsLifecycle(
+                CampaignsLifecycleTarget::UnscheduleCampaign((*id).to_owned()),
+            ))
+        }
+        (&Method::POST, ["campaigns", id, "reschedule"]) if plain_id(id, 120) => {
+            Some(Target::CampaignsLifecycle(
+                CampaignsLifecycleTarget::RescheduleCampaign((*id).to_owned()),
+            ))
+        }
+        (&Method::PATCH, ["templates", id]) if plain_id(id, 120) => {
+            Some(Target::CampaignsLifecycle(
+                CampaignsLifecycleTarget::UpdateCampaignTemplate((*id).to_owned()),
+            ))
+        }
+        (&Method::POST, ["templates", id, "publish"]) if plain_id(id, 120) => {
+            Some(Target::CampaignsLifecycle(
+                CampaignsLifecycleTarget::PublishCampaignTemplate((*id).to_owned()),
+            ))
+        }
+        // R5c w4: inbound_extra (11)
+        (&Method::POST, ["emails", id, "cancel"]) if plain_id(id, 120) => Some(
+            Target::InboundExtra(InboundExtraTarget::CancelEmail((*id).to_owned())),
+        ),
+        (&Method::PATCH, ["inbound", "threads", thread_id]) if plain_id(thread_id, 120) => {
+            Some(Target::InboundExtra(
+                InboundExtraTarget::UpdateInboundThread((*thread_id).to_owned()),
+            ))
+        }
+        (&Method::POST, ["inbound", "messages", message_id, "redeliver"])
+            if plain_id(message_id, 120) =>
+        {
+            Some(Target::InboundExtra(
+                InboundExtraTarget::RedeliverInboundMessage((*message_id).to_owned()),
+            ))
+        }
+        (&Method::POST, ["webhooks", id, "deliveries", delivery_id, "retry"])
+            if plain_id(id, 120) && plain_id(delivery_id, 200) =>
+        {
+            Some(Target::InboundExtra(
+                InboundExtraTarget::RetryWebhookDelivery {
+                    id: (*id).to_owned(),
+                    delivery_id: (*delivery_id).to_owned(),
+                },
+            ))
+        }
+        (
+            &Method::POST,
+            [
+                "inbound",
+                "webhooks",
+                id,
+                "deliveries",
+                delivery_id,
+                "retry",
+            ],
+        ) if plain_id(id, 120) && plain_id(delivery_id, 200) => Some(Target::InboundExtra(
+            InboundExtraTarget::RetryInboundWebhookDelivery {
+                id: (*id).to_owned(),
+                delivery_id: (*delivery_id).to_owned(),
+            },
+        )),
+        (&Method::POST, ["webhooks", id, "test"]) if plain_id(id, 120) => Some(
+            Target::InboundExtra(InboundExtraTarget::TestWebhook((*id).to_owned())),
+        ),
+        (&Method::DELETE, ["inbound", "domains", domain_id, "hosts", host_id])
+            if plain_id(domain_id, 120) && plain_id(host_id, 120) =>
+        {
+            Some(Target::InboundExtra(
+                InboundExtraTarget::RemoveReceivingHost {
+                    domain_id: (*domain_id).to_owned(),
+                    host_id: (*host_id).to_owned(),
+                },
+            ))
+        }
+        (&Method::POST, ["inbound", "domains", id, "disable"]) if plain_id(id, 120) => Some(
+            Target::InboundExtra(InboundExtraTarget::DisableInboundDomain((*id).to_owned())),
+        ),
+        (&Method::POST, ["workspaces", "current", "members"]) => Some(Target::InboundExtra(
+            InboundExtraTarget::InviteWorkspaceMember,
+        )),
+        (&Method::DELETE, ["attachments", id]) if plain_id(id, 120) => Some(Target::InboundExtra(
+            InboundExtraTarget::DeleteAttachment((*id).to_owned()),
+        )),
+        (&Method::DELETE, ["template-assets", id]) if plain_id(id, 120) => Some(
+            Target::InboundExtra(InboundExtraTarget::DeleteTemplateAsset((*id).to_owned())),
+        ),
         _ => None,
     }
 }
@@ -3025,6 +3649,7 @@ pub(crate) fn prepare(
     body: &[u8],
     idempotency_key: Option<&str>,
     if_match: Option<&str>,
+    host: &str,
     settings: &Owned,
 ) -> Option<Prepared> {
     let public = target.is_public();
@@ -3050,6 +3675,17 @@ pub(crate) fn prepare(
             .map(Prepared::EndpointsHooks),
         Target::DomainsOrg(t) => domains_org::prepare(t, body, idempotency_key, settings)
             .map(|cmd| Prepared::DomainsOrg { public, cmd }),
+        Target::ContactsAudience(t) => {
+            contacts_audience::prepare(t, body, idempotency_key, host, settings)
+                .map(Prepared::ContactsAudience)
+        }
+        Target::CampaignsLifecycle(t) => {
+            campaigns_lifecycle::prepare(t, body, idempotency_key, settings)
+                .map(Prepared::CampaignsLifecycle)
+        }
+        Target::InboundExtra(t) => {
+            inbound_extra::prepare(t, body, idempotency_key, settings).map(Prepared::InboundExtra)
+        }
     }
 }
 
@@ -3058,11 +3694,31 @@ pub(crate) fn prepare(
 pub(crate) async fn execute(
     db: &Database,
     settings: &Owned,
+    shared: &crate::reads::SharedState,
     key_hash: Option<&str>,
     path: &str,
     prepared: Prepared,
     audit: AuditMeta,
 ) -> Read {
+    match prepared {
+        Prepared::ContactsAudience(cmd) => {
+            return contacts_audience::execute(db, settings, shared, key_hash, path, cmd, &audit)
+                .await;
+        }
+        Prepared::CampaignsLifecycle(cmd) => {
+            let Some(hash) = key_hash else {
+                return Read::Unowned;
+            };
+            return campaigns_lifecycle::execute(db, settings, hash, path, cmd, &audit).await;
+        }
+        Prepared::InboundExtra(cmd) => {
+            let Some(hash) = key_hash else {
+                return Read::Unowned;
+            };
+            return inbound_extra::execute(db, settings, hash, path, cmd, &audit).await;
+        }
+        _ => {}
+    }
     let started = Instant::now();
     let (auth_key, workspace) = if let Prepared::DomainsOrg { public: true, .. } = &prepared {
         (None, None)
@@ -3117,21 +3773,22 @@ pub(crate) async fn execute(
         _ => Err(Failure::internal()),
     };
     let timing = started.elapsed();
-    let (etag, status, headers, result) = match ran {
+    let (etag, status, content_type, headers, result) = match ran {
         Ok(ok) => (
             ok.etag,
             ok.status.map(|code| (code, None)),
+            ok.content_type,
             ok.headers,
             Ok(ok.body),
         ),
-        Err(failure) => (None, None, Vec::new(), Err(failure)),
+        Err(failure) => (None, None, None, Vec::new(), Err(failure)),
     };
     Read::Answered(Box::new(Outcome {
         workspace,
         timing,
         etag,
         status,
-        content_type: None,
+        content_type,
         headers,
         lease: None,
         result,
@@ -3139,7 +3796,7 @@ pub(crate) async fn execute(
 }
 
 /// Parity ledger entries for the 71 R5a+R5b write routes (35 R5a + 36 R5b).
-pub(crate) const ROUTES: [Route; 71] = [
+pub(crate) const ROUTES: [Route; 98] = [
     // w1: audience (11)
     Route {
         operation_id: "createTopic",
@@ -3570,6 +4227,171 @@ pub(crate) const ROUTES: [Route; 71] = [
         path: "/v1/agent/setup",
         shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, unauthenticated (no Authorization or Cookie header), no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid exchangeAgentSetupToken JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
     },
+    // R5c w2: contacts_audience (5)
+    Route {
+        operation_id: "createContact",
+        method: "POST",
+        path: "/v1/contacts",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), valid NIGHTMAIL_HYGIENE_DNS (or unset/off), ordinary bearer API key (not sender-bound or approval-backed), hygiene_lists 'built' row present (passes through uncharged otherwise), no query, optional Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid ContactInput JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "upsertContacts",
+        method: "POST",
+        path: "/v1/contacts/batch",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), valid NIGHTMAIL_HYGIENE_DNS (or unset/off), ordinary bearer API key (not sender-bound or approval-backed), hygiene_lists 'built' row present (passes through uncharged otherwise), no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid ContactBatchInput JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "updateContactConsent",
+        method: "POST",
+        path: "/v1/contacts/{id}/consent",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid ConsentInput JSON (operation.publish job durable in Postgres; queue wake skipped), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "applyAudiencePlan",
+        method: "POST",
+        path: "/v1/audience-query/apply",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid ApplyAudiencePlan JSON (operation.publishBatch jobs durable in Postgres; queue wake skipped), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "unsubscribeOneClick",
+        method: "POST",
+        path: "/unsubscribe/{token}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, unauthenticated (no Authorization or Cookie header), token u_ plus 64 lowercase hex chars, no query, empty body or Content-Type application/x-www-form-urlencoded (or charset=utf-8) up to 65,536 bytes (multipart, confirm=footer without preferences on a token with page_url, and non-plain-https page_url pass through), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    // R5c w3: campaigns_lifecycle (11)
+    Route {
+        operation_id: "createCampaign",
+        method: "POST",
+        path: "/v1/campaigns",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL and DEFAULT_SES_REGION set, ordinary bearer API key (not sender-bound or approval-backed; sender-domain-limited keys pass through uncharged), no query, optional Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid CreateCampaignInput JSON with html/attachments omitted or empty and no unsubscribePageUrl (non-empty html, attachments, unsubscribePageUrl, and template asset cloning pass through), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "updateCampaign",
+        method: "PATCH",
+        path: "/v1/campaigns/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), self-hosted only (!MULTI_TENANT so hosted Cloudflare DO agentVisit runs on TS), PUBLIC_URL and DEFAULT_SES_REGION set, ordinary bearer API key (not sender-bound or approval-backed; sender-domain-limited keys pass through uncharged), ID 1..=120, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid CampaignUpdate JSON with draft.html/attachments omitted or empty and no unsubscribePageUrl, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "setCampaignArchived",
+        method: "PATCH",
+        path: "/v1/campaigns/{id}/archive",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid CampaignArchive JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "cancelCampaign",
+        method: "POST",
+        path: "/v1/campaigns/{id}/cancel",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, optional Idempotency-Key, no body (webhook/continuation jobs durable in Postgres; queue wake skipped), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "pauseCampaign",
+        method: "POST",
+        path: "/v1/campaigns/{id}/pause",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, Content-Type application/json (or charset=utf-8), body {}, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "resumeCampaign",
+        method: "POST",
+        path: "/v1/campaigns/{id}/resume",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, Content-Type application/json (or charset=utf-8), body {} (BLOCKLISTED and JOB_LEASE_EXHAUSTED rows pass through uncharged; campaign.run/stats jobs durable in Postgres), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "setCampaignPacing",
+        method: "POST",
+        path: "/v1/campaigns/{id}/pacing",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid CampaignPacingUpdate JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "unscheduleCampaign",
+        method: "POST",
+        path: "/v1/campaigns/{id}/unschedule",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, Content-Type application/json (or charset=utf-8), body {}, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "rescheduleCampaign",
+        method: "POST",
+        path: "/v1/campaigns/{id}/reschedule",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid CampaignRescheduleInput JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "updateCampaignTemplate",
+        method: "PATCH",
+        path: "/v1/templates/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid UpdateCampaignTemplate JSON with draft.html omitted or empty, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "publishCampaignTemplate",
+        method: "POST",
+        path: "/v1/templates/{id}/publish",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid revision JSON (templates with non-empty stored draft.html pass through uncharged for parse5 validation), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    // R5c w4: inbound_extra (11)
+    Route {
+        operation_id: "cancelEmail",
+        method: "POST",
+        path: "/v1/emails/{id}/cancel",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, no body (webhook jobs durable in Postgres; queue wake skipped), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "updateInboundThread",
+        method: "PATCH",
+        path: "/v1/inbound/threads/{threadId}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), threadId 1..=120, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid UpdateInboundThread JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "redeliverInboundMessage",
+        method: "POST",
+        path: "/v1/inbound/messages/{messageId}/redeliver",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), messageId 1..=120, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid RedeliverInboundMessage JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "retryWebhookDelivery",
+        method: "POST",
+        path: "/v1/webhooks/{id}/deliveries/{deliveryId}/retry",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), webhook ID 1..=120, deliveryId 1..=200, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "retryInboundWebhookDelivery",
+        method: "POST",
+        path: "/v1/inbound/webhooks/{id}/deliveries/{deliveryId}/retry",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), webhook ID 1..=120, deliveryId 1..=200, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "testWebhook",
+        method: "POST",
+        path: "/v1/webhooks/{id}/test",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL and valid NIGHTMAIL_ROOT_SECRET set, ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, no body (queues synthetic operation.webhook job in Postgres without outbound HTTP), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "removeReceivingHost",
+        method: "DELETE",
+        path: "/v1/inbound/domains/{id}/hosts/{hostId}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), self-hosted only (!MULTI_TENANT; hosted passes through for claim-projection rewrite), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), domain ID 1..=120, hostId 1..=120, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "disableInboundDomain",
+        method: "POST",
+        path: "/v1/inbound/domains/{id}/disable",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID 1..=120, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "inviteWorkspaceMember",
+        method: "POST",
+        path: "/v1/workspaces/current/members",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), no query, optional Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid Invite JSON (emits Deprecation/Sunset/Link headers and increments deprecated_call_days), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "deleteAttachment",
+        method: "DELETE",
+        path: "/v1/attachments/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "deleteTemplateAsset",
+        method: "DELETE",
+        path: "/v1/template-assets/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
 ];
 
 #[cfg(test)]
@@ -3729,7 +4551,10 @@ mod tests {
 
     #[test]
     fn route_matching_covers_all_35_and_rejects_unowned() {
-        assert_eq!(ROUTES.len(), 71);
+        assert_eq!(ROUTES.len(), 98);
+        let tok = format!("/unsubscribe/u_{}", "a".repeat(64));
+        assert!(match_route(&Method::POST, &tok, None).is_some());
+        assert!(match_route(&Method::POST, "/unsubscribe/bad", None).is_none());
         assert!(match_route(&Method::POST, "/v1/topics", None).is_some());
         assert!(match_route(&Method::PATCH, "/v1/api-keys/key_1", None).is_some());
         assert!(match_route(&Method::PATCH, "/v1/api-keys/mbk_1", None).is_none());

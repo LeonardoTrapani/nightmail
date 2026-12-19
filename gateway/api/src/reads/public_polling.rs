@@ -660,7 +660,7 @@ fn link_row(row: &Row) -> Result<Link, Failure> {
 }
 
 /// The headers the handler sets on every answer about a link, with the policy for this one.
-fn link_headers(policy: HeaderValue) -> Vec<(HeaderName, HeaderValue)> {
+pub(crate) fn link_headers(policy: HeaderValue) -> Vec<(HeaderName, HeaderValue)> {
     vec![
         (
             CACHE_CONTROL,
@@ -676,16 +676,16 @@ fn link_headers(policy: HeaderValue) -> Vec<(HeaderName, HeaderValue)> {
 }
 
 /// `new URL(pageUrl)`'s `origin` and `host`.
-struct PageTarget {
-    origin: String,
-    host: String,
+pub(crate) struct PageTarget {
+    pub(crate) origin: String,
+    pub(crate) host: String,
 }
 
 /// A stored unsubscribe page (`api/src/sending/outbound-content.ts unsubscribePageAllowed`: https, no credentials,
 /// no whitespace) as `new URL` reads its origin and host, for the addresses that takes no more than lowercasing and
 /// dropping the default port: letters, digits, hyphens and dots, no empty label, none Punycode (`xn--`), a last label
 /// that can't be a number (an IPv4 address is rewritten), and a port up to 65535. None for any other.
-fn page_target(url: &str) -> Option<PageTarget> {
+pub(crate) fn page_target(url: &str) -> Option<PageTarget> {
     let scheme = url.get(..8)?;
     if !scheme.eq_ignore_ascii_case("https://") {
         return None;
@@ -734,7 +734,7 @@ fn page_target(url: &str) -> Option<PageTarget> {
 }
 
 /// `escapeText` and `escapeTitle`: `&`, `<`, `>`, `"` and `'` as their decimal references.
-fn escape_text(text: &str) -> String {
+pub(crate) fn escape_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
@@ -750,7 +750,7 @@ fn escape_text(text: &str) -> String {
 }
 
 /// `recipientPage(title, body, { wordmark: false, style: PAGE_STYLE })`: `body` is markup already.
-fn unsubscribe_page(title: &str, body: &str) -> String {
+pub(crate) fn unsubscribe_page(title: &str, body: &str) -> String {
     let heading = escape_text(title);
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>{heading}</title><style>{PAGE_BASE}{PAGE_STYLE}</style></head><body><main><div class=\"card\"><h1>{heading}</h1>{body}</div></main></body></html>"
@@ -901,7 +901,7 @@ fn topic_text(topic: &Topic, note: Option<&str>) -> String {
 
 /// `api/src/docs/deprecation.ts noticeResponse` for listInboxAppPasswords, on every answer: deprecated from
 /// 2026-11-27T00:00:00Z, removed after 2027-02-25T23:59:59Z, replaced by listAppPasswords.
-fn retiring_headers() -> Vec<(HeaderName, HeaderValue)> {
+pub(crate) fn retiring_headers_for(link_value: &'static str) -> Vec<(HeaderName, HeaderValue)> {
     vec![
         (
             HeaderName::from_static("deprecation"),
@@ -911,13 +911,12 @@ fn retiring_headers() -> Vec<(HeaderName, HeaderValue)> {
             HeaderName::from_static("sunset"),
             HeaderValue::from_static("Thu, 25 Feb 2027 23:59:59 GMT"),
         ),
-        (
-            LINK,
-            HeaderValue::from_static(
-                "</docs/operations/listAppPasswords.md>; rel=\"successor-version\"",
-            ),
-        ),
+        (LINK, HeaderValue::from_static(link_value)),
     ]
+}
+
+fn retiring_headers() -> Vec<(HeaderName, HeaderValue)> {
+    retiring_headers_for("</docs/operations/listAppPasswords.md>; rel=\"successor-version\"")
 }
 
 /// An app password as the route selects it: `createdAt` is Postgres's text.

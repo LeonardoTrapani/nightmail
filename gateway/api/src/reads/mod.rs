@@ -32,6 +32,8 @@ macro_rules! auth_params {
     };
 }
 
+pub(crate) use auth_params;
+
 /// Predicate satisfied only for an active, within-budget, non-sender, non-grant API key.
 /// Use inside the `LATERAL` payload subquery so refused/unowned keys skip scanning data tables.
 macro_rules! auth_ok {
@@ -319,6 +321,65 @@ LEFT JOIN LATERAL (
     };
 }
 
+/// Like `read_statement!`, plus a boolean `$owned` predicate evaluated for ordinary non-ended,
+/// non-sender, non-grant keys **before** charging `api_request_budgets` or updating `last_used_at`.
+/// When `$owned` is false (or NULL), `budget.used` stays NULL and `_r5c_owned` is false so callers
+/// (`run_gated` / `writes::authenticate_gated`) can return `Read::Unowned` completely uncharged.
+macro_rules! read_statement_gated {
+    ($name:literal, $params:expr, $owned:expr, $($lateral:expr),+ $(,)?) => {
+        crate::db::Statement::read(
+            $name,
+            $params,
+            concat!(
+                r#"WITH deadline AS MATERIALIZED (SELECT set_config('lock_timeout','5000',true) AS lock_timeout),
+credential AS MATERIALIZED (
+  SELECT k.id, k.workspace_id, k.id AS key_id, k.permissions, k.domains, g.grant_id, k.agent_setup_id IS NOT NULL AS agent_setup,
+    k.sender_id, k.expires_at::text AS expires_at, k.revoked_at::text AS revoked_at, CASE WHEN k.revoked_at IS NOT NULL THEN (SELECT a.via FROM audit_events a WHERE a.workspace_id = k.workspace_id AND a.target_type = 'api_key'
+  AND a.target_id = k.id AND a.action = 'api_key.revoke' ORDER BY a.at DESC, a.id DESC LIMIT 1) END AS revoked_via,
+      (k.revoked_at IS NOT NULL OR coalesce(k.expires_at <= now(), false)) AS ended, $1::int AS max_requests
+  FROM deadline, api_keys k LEFT JOIN mail_grant_objects g ON g.workspace_id=k.workspace_id AND g.kind='api_key' AND g.resource=k.id
+  WHERE k.hash = $2 ),
+gate AS MATERIALIZED (
+  SELECT CASE WHEN NOT credential.ended AND credential.sender_id IS NULL AND credential.grant_id IS NULL THEN coalesce(( "#,
+                $owned,
+                r#" ), false) ELSE false END AS ok FROM credential
+),
+chargeable AS MATERIALIZED (
+      SELECT credential.workspace_id, credential.key_id, credential.max_requests FROM credential, gate WHERE NOT credential.ended AND credential.sender_id IS NULL AND credential.grant_id IS NULL AND gate.ok
+    ), budget_charge AS (
+      INSERT INTO api_request_budgets AS b(workspace_id, key_id, window_start, used)
+      SELECT c.workspace_id, c.key_id, date_trunc('minute', now()), 1 FROM chargeable c
+      WHERE NOT EXISTS (
+        SELECT 1 FROM api_request_budgets e
+        WHERE e.workspace_id = c.workspace_id AND e.key_id = c.key_id
+          AND e.window_start = date_trunc('minute', now()) AND e.used > c.max_requests
+      )
+      ON CONFLICT (workspace_id, key_id) DO UPDATE SET
+        used = CASE WHEN b.window_start = excluded.window_start THEN least(b.used + 1, (SELECT max_requests + 1 FROM credential)) ELSE 1 END,
+        window_start = excluded.window_start
+      WHERE b.window_start <> excluded.window_start OR b.used <= (SELECT max_requests FROM credential)
+      RETURNING used
+    ), budget AS (
+      SELECT used FROM budget_charge
+      UNION ALL
+      SELECT c.max_requests + 1 AS used FROM chargeable c WHERE NOT EXISTS (SELECT 1 FROM budget_charge)
+    ), touched AS (
+      UPDATE "api_keys" k SET last_used_at = $3::timestamptz FROM credential, budget WHERE k.id = credential.id
+        AND (k.last_used_at IS NULL OR k.last_used_at < now() - interval '1 minute')
+    )
+SELECT credential.id AS key_id, credential.workspace_id, credential.permissions, credential.domains, credential.grant_id, credential.sender_id, credential.agent_setup,
+  credential.expires_at, credential.revoked_at, credential.revoked_via, credential.ended, credential.max_requests, budget.used, coalesce(gate.ok, false) AS _r5c_owned, payload.*
+FROM credential LEFT JOIN gate ON true LEFT JOIN budget ON true
+LEFT JOIN LATERAL (
+"#,
+                $($lateral),+,
+                "\n) payload ON true"
+            ),
+        )
+    };
+}
+pub(crate) use read_statement_gated;
+
 /// A contact `c` as `audience_campaigns::RawContact` reads it, with at most `$lists` of its lists' IDs
 /// (`api/src/audience/consent.ts readContacts`). `properties` is kept as Postgres text for `js_json`.
 macro_rules! contact_json {
@@ -563,12 +624,13 @@ pub(crate) mod emails;
 pub(crate) mod inbound_domains;
 pub(crate) mod inboxes_messages;
 pub(crate) mod public_polling;
+pub(crate) mod remaining_pg;
 pub(crate) mod routing_rules;
 pub(crate) mod webhook_crypto;
 pub(crate) mod webhooks_endpoints;
 pub(crate) mod workspace_identity;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -593,6 +655,153 @@ use crate::routes::{Answering, Route};
 pub(crate) const PAGE_MAX_BYTES: usize = 512 * 1024;
 
 const PUBLIC_STATS_TTL: Duration = Duration::from_secs(60);
+const HYGIENE_LISTS_TTL: Duration = Duration::from_secs(600);
+
+/// `api/src/audience/hygiene/sources.ts ALLOWED` (incl. `NEVER_LISTED`): never flagged disposable.
+pub(crate) const HYGIENE_ALLOWED: [&str; 66] = [
+    "gmail.com",
+    "googlemail.com",
+    "outlook.com",
+    "hotmail.com",
+    "live.com",
+    "msn.com",
+    "yahoo.com",
+    "icloud.com",
+    "me.com",
+    "aol.com",
+    "protonmail.com",
+    "proton.me",
+    "duck.com",
+    "mozmail.com",
+    "relay.firefox.com",
+    "privaterelay.appleid.com",
+    "simplelogin.com",
+    "simplelogin.co",
+    "simplelogin.fr",
+    "slmail.me",
+    "slmails.com",
+    "aleeas.com",
+    "8shield.net",
+    "8alias.com",
+    "dralias.com",
+    "silomails.com",
+    "anonaddy.com",
+    "anonaddy.me",
+    "addy.io",
+    "passmail.com",
+    "passmail.net",
+    "passinbox.com",
+    "passfwd.com",
+    "33mail.com",
+    "burnermail.io",
+    "spamgourmet.com",
+    "spamgourmet.net",
+    "spamgourmet.org",
+    "erine.email",
+    "maskmy.id",
+    "forwardemail.net",
+    "sneakemail.com",
+    "snkmail.com",
+    "snkml.com",
+    "keemail.me",
+    "tutanota.com",
+    "tutanota.de",
+    "tuta.com",
+    "tuta.io",
+    "tutamail.com",
+    "hush.com",
+    "hush.ai",
+    "mac.hush.com",
+    "lavabit.com",
+    "nus.edu.sg",
+    "tom.com",
+    "21cn.com",
+    "test.de",
+    "vfemail.net",
+    "safe-mail.net",
+    "sibmail.com",
+    "mail2world.com",
+    "e-mail.net",
+    "airmail.cc",
+    "firemail.cc",
+    "cock.li",
+];
+
+/// Cached `hygiene_lists` `'built'` snapshot (`api/src/audience/hygiene/lists.ts makeLists`).
+pub(crate) struct HygieneLists {
+    pub(crate) version: String,
+    disposable: String,
+    offsets: Vec<u32>,
+    pub(crate) providers: HashSet<String>,
+}
+
+impl HygieneLists {
+    pub(crate) fn new(version: String, disposable: String, providers: HashSet<String>) -> Self {
+        let mut offsets = Vec::new();
+        if !disposable.is_empty() {
+            offsets.push(0);
+            for (i, b) in disposable.bytes().enumerate() {
+                if b == b'\n'
+                    && let Ok(next) = u32::try_from(i + 1)
+                {
+                    offsets.push(next);
+                }
+            }
+        }
+        Self {
+            version,
+            disposable,
+            offsets,
+            providers,
+        }
+    }
+
+    fn line(&self, idx: usize) -> &str {
+        let start = self.offsets[idx] as usize;
+        let end = if idx + 1 < self.offsets.len() {
+            (self.offsets[idx + 1] as usize).saturating_sub(1)
+        } else {
+            self.disposable.len()
+        };
+        self.disposable.get(start..end).unwrap_or("")
+    }
+
+    fn has_disposable(&self, name: &str) -> bool {
+        let mut lo = 0usize;
+        let mut hi = self.offsets.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.line(mid).cmp(name) {
+                std::cmp::Ordering::Equal => return true,
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        false
+    }
+
+    /// `api/src/audience/hygiene/lists.ts isDisposable`: matches `domain` or any dotted parent,
+    /// stopping false at the first `ALLOWED` domain.
+    pub(crate) fn is_disposable(&self, domain: &str) -> bool {
+        let lower = domain.to_ascii_lowercase();
+        let mut name = lower.as_str();
+        while let Some(dot) = name.find('.') {
+            if HYGIENE_ALLOWED.contains(&name) {
+                return false;
+            }
+            if self.has_disposable(name) {
+                return true;
+            }
+            name = &name[dot + 1..];
+        }
+        false
+    }
+}
+
+struct CachedHygiene {
+    lists: Arc<HygieneLists>,
+    checked_at: Instant,
+}
 /// `api/src/audience/schemas.ts IMPORT_GET_RESERVATION_BYTES`.
 const IMPORT_GET_RESERVATION_BYTES: usize = 24 * 1024 * 1024;
 /// `api/src/audience/imports.ts getContactImport` (`maxWorkspaceBytes`).
@@ -794,6 +1003,7 @@ impl Drop for WaiterTicket {
 pub(crate) struct SharedState {
     public_stats: Mutex<Option<(Instant, String)>>,
     imports: Arc<Mutex<ImportBudget>>,
+    hygiene: Mutex<Option<CachedHygiene>>,
 }
 
 /// Releases one `getContactImport` reservation on drop (including on cancellation or panic).
@@ -850,6 +1060,7 @@ impl SharedState {
                 max_wait,
                 ..ImportBudget::default()
             })),
+            hygiene: Mutex::new(None),
         }
     }
 
@@ -880,6 +1091,41 @@ impl SharedState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         *guard = Some((Instant::now(), body));
+    }
+
+    /// Returns cached `hygiene_lists` `'built'` if checked within the last 10 minutes.
+    pub(crate) fn cached_hygiene(&self) -> Option<Arc<HygieneLists>> {
+        let guard = self.hygiene.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.as_ref()?;
+        (entry.checked_at.elapsed() < HYGIENE_LISTS_TTL).then(|| Arc::clone(&entry.lists))
+    }
+
+    /// Returns cached `hygiene_lists` without checking freshness (`peekHygieneLists`).
+    pub(crate) fn peek_hygiene(&self) -> Option<Arc<HygieneLists>> {
+        let guard = self.hygiene.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.as_ref().map(|entry| Arc::clone(&entry.lists))
+    }
+
+    /// Refreshes the check timestamp if the cached `hygiene_lists` matches `version`.
+    pub(crate) fn touch_hygiene(&self, version: &str) -> Option<Arc<HygieneLists>> {
+        let mut guard = self.hygiene.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.as_mut()?;
+        if entry.lists.version == version {
+            entry.checked_at = Instant::now();
+            return Some(Arc::clone(&entry.lists));
+        }
+        None
+    }
+
+    /// Replaces the cached `hygiene_lists` `'built'` snapshot.
+    pub(crate) fn store_hygiene(&self, lists: HygieneLists) -> Arc<HygieneLists> {
+        let arc = Arc::new(lists);
+        let mut guard = self.hygiene.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(CachedHygiene {
+            lists: Arc::clone(&arc),
+            checked_at: Instant::now(),
+        });
+        arc
     }
 
     /// Acquires a 24 MiB reservation for `workspace` on `GET /v1/contact-imports/{id}`, mirroring
@@ -981,11 +1227,12 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
     all.extend(webhooks_endpoints::statements());
     all.extend(domains_campaigns::statements());
     all.extend(public_polling::statements());
+    all.extend(remaining_pg::statements());
     all
 }
 
-/// Parity-ledger entries for all 85 R1 (18) + R2 (21) + R3 (27) + R4 (19) read routes (none may contain `|`).
-pub(crate) const ROUTES: [Route; 85] = [
+/// Parity-ledger entries for all 93 R1 (18) + R2 (21) + R3 (27) + R4 (19) + R5c (8) read routes (none may contain `|`).
+pub(crate) const ROUTES: [Route; 93] = [
     Route {
         operation_id: "listEmails",
         method: "GET",
@@ -1501,6 +1748,55 @@ pub(crate) const ROUTES: [Route; 85] = [
         path: "/v1/sender-score",
         shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not sender-bound or approval-backed), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
+    // R5c remaining pure-Postgres reads (8; all reads_slot_eligible = false; getInboundOverview deferred)
+    Route {
+        operation_id: "getCampaign",
+        method: "GET",
+        path: "/v1/campaigns/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, draft <= 131,072 bytes (hosted skips editable non-archived drafts uncharged so Cloudflare DO agentVisit runs on TS; large in-flight campaigns without tally triggers also pass through uncharged), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getNewsletter",
+        method: "GET",
+        path: "/v1/newsletters/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listInboundEndpoints",
+        method: "GET",
+        path: "/v1/inbound/endpoints",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL and valid NIGHTMAIL_ROOT_SECRET set, ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical base64url cursor, limit 1..=100 and addressId (passes through uncharged if any rule is missing from compiled programs), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "listInboxMessages",
+        method: "GET",
+        path: "/v1/inboxes/{id}/messages",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, unrestricted ordinary bearer API key (not sender-domain-limited, nm_mbx_ inbox key, sender-bound or approval-backed), ID 1..=120, wait omitted or 0, extract omitted, optional after/cursor (1..=18 digits), limit 1..=100, folder, flagged, unread and include=held (no from or subjectContains; passes through uncharged when any candidate message has non-null HTML), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getInboundThread",
+        method: "GET",
+        path: "/v1/inbound/threads/{threadId}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, unrestricted ordinary bearer API key (not sender-domain-limited, nm_mbx_ inbox key, sender-bound or approval-backed), threadId 1..=120, optional addressId, base64url cursor and limit 1..=100 (passes through uncharged when any visible message in the page is HTML-only), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "getEmailDetail",
+        method: "GET",
+        path: "/v1/emails/{id}/detail",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, non-campaign/non-sealed snapshot <= 65,536 bytes without HTML-only thread reply snippet (others pass through uncharged), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "revealWebhookSecret",
+        method: "GET",
+        path: "/v1/webhooks/{id}/secret",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), valid NIGHTMAIL_ROOT_SECRET set, ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
+    Route {
+        operation_id: "previewCampaignAudience",
+        method: "GET",
+        path: "/v1/campaigns/{id}/audience",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID 1..=120, readiness omitted or false, whole-list audience without segmentId/excludeListIds/excludeSegmentIds (segmented or readiness=true passes through uncharged), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+    },
 ];
 
 const fn get_answers(route: &'static str, health: &'static str) -> Answering {
@@ -1665,6 +1961,24 @@ const ANS_LIST_INBOUND_EVENTS: Answering =
     get_answers("/v1/inbound/events", "GET /v1/inbound/events");
 const ANS_GET_RULE_VERSION: Answering = get_answers("/v1/rules/version", "GET /v1/rules/version");
 const ANS_GET_SENDER_SCORE: Answering = get_answers("/v1/sender-score", "GET /v1/sender-score");
+const ANS_GET_CAMPAIGN: Answering = get_answers("/v1/campaigns/:id", "GET /v1/campaigns/:id");
+const ANS_GET_NEWSLETTER: Answering = get_answers("/v1/newsletters/:id", "GET /v1/newsletters/:id");
+const ANS_LIST_INBOUND_ENDPOINTS: Answering =
+    get_answers("/v1/inbound/endpoints", "GET /v1/inbound/endpoints");
+const ANS_LIST_INBOX_MESSAGES: Answering =
+    get_answers("/v1/inboxes/:id/messages", "GET /v1/inboxes/:id/messages");
+const ANS_GET_INBOUND_THREAD: Answering = get_answers(
+    "/v1/inbound/threads/:threadId",
+    "GET /v1/inbound/threads/:threadId",
+);
+const ANS_GET_EMAIL_DETAIL: Answering =
+    get_answers("/v1/emails/:id/detail", "GET /v1/emails/:id/detail");
+const ANS_REVEAL_WEBHOOK_SECRET: Answering =
+    get_answers("/v1/webhooks/:id/secret", "GET /v1/webhooks/:id/secret");
+const ANS_PREVIEW_CAMPAIGN_AUDIENCE: Answering = get_answers(
+    "/v1/campaigns/:id/audience",
+    "GET /v1/campaigns/:id/audience",
+);
 
 /// Decoded `(created_at, id, binding)` cursor (`api/src/core/http.ts readCursor`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1953,6 +2267,34 @@ pub(crate) struct RuleVersionQuery {
 
 /// A matched canonical R1, R2, R3 or R4 authenticated read request ready to dispatch.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InboundEndpointsQuery {
+    pub cursor: Option<String>,
+    pub limit: i64,
+    pub address_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InboxMessagesQuery {
+    pub after: i64,
+    pub after_text: String,
+    pub limit: i64,
+    pub folder: Option<String>,
+    pub flagged: Option<bool>,
+    pub unread: Option<bool>,
+    pub include_held: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InboundThreadQuery {
+    pub address_id: Option<String>,
+    pub cursor: Option<TemplateCursor>,
+    pub limit: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CampaignAudienceQuery {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     // R1 (18)
     ListEmails(EmailListQuery),
@@ -2078,6 +2420,24 @@ pub(crate) enum Target {
     ListInboundEvents(InboundEventsQuery),
     GetRuleVersion(RuleVersionQuery),
     GetSenderScore,
+    // R5c remaining pure-Postgres reads (8; getInboundOverview deferred)
+    GetCampaign(String),
+    GetNewsletter(String),
+    ListInboundEndpoints(InboundEndpointsQuery),
+    ListInboxMessages {
+        id: String,
+        query: InboxMessagesQuery,
+    },
+    GetInboundThread {
+        thread_id: String,
+        query: InboundThreadQuery,
+    },
+    GetEmailDetail(String),
+    RevealWebhookSecret(String),
+    PreviewCampaignAudience {
+        id: String,
+        query: CampaignAudienceQuery,
+    },
 }
 
 /// A matched unauthenticated (`security: []`) canonical R4 read request.
@@ -2130,7 +2490,7 @@ pub(crate) fn is_reads_slot_target(path: &str, query: Option<&str>) -> bool {
 /// The routes deferred from the read slot because `api/scripts/grant-origin-reads.ts` does not grant
 /// every column they read (all but `getAttachment` are named in its comment).
 #[cfg(test)]
-pub(crate) const READS_SLOT_DEFERRED: [&str; 16] = [
+pub(crate) const READS_SLOT_DEFERRED: [&str; 24] = [
     "listApiKeys",
     "listApiKeyChanges",
     "getRuleVersion",
@@ -2147,11 +2507,20 @@ pub(crate) const READS_SLOT_DEFERRED: [&str; 16] = [
     "unsubscribeByLink",
     "getCampaignStats",
     "listInboxAppPasswords",
+    // R5c reads (added after #1396; stay off the restricted read slot).
+    "getCampaign",
+    "getNewsletter",
+    "listInboundEndpoints",
+    "listInboxMessages",
+    "getInboundThread",
+    "getEmailDetail",
+    "revealWebhookSecret",
+    "previewCampaignAudience",
 ];
 
 /// One canonical request per `ROUTES` entry, in the same order.
 #[cfg(test)]
-pub(crate) const READ_SAMPLES: [(&str, &str, Option<&str>); 85] = [
+pub(crate) const READ_SAMPLES: [(&str, &str, Option<&str>); 93] = [
     ("listEmails", "/v1/emails", None),
     ("listEmailEvents", "/v1/emails/em_1/events", None),
     ("getAttachment", "/v1/attachments/att_1", None),
@@ -2293,6 +2662,18 @@ pub(crate) const READ_SAMPLES: [(&str, &str, Option<&str>); 85] = [
     ("listInboundEvents", "/v1/inbound/events", None),
     ("getRuleVersion", "/v1/rules/version", None),
     ("getSenderScore", "/v1/sender-score", None),
+    ("getCampaign", "/v1/campaigns/cmp_1", None),
+    ("getNewsletter", "/v1/newsletters/lst_1", None),
+    ("listInboundEndpoints", "/v1/inbound/endpoints", None),
+    ("listInboxMessages", "/v1/inboxes/mbx_1/messages", None),
+    ("getInboundThread", "/v1/inbound/threads/thr_1", None),
+    ("getEmailDetail", "/v1/emails/em_1/detail", None),
+    ("revealWebhookSecret", "/v1/webhooks/wh_1/secret", None),
+    (
+        "previewCampaignAudience",
+        "/v1/campaigns/cmp_1/audience",
+        None,
+    ),
 ];
 
 impl Target {
@@ -2387,7 +2768,16 @@ impl Target {
             | Self::GetEndpointReplyForwarding(_)
             // They write (jobs, deprecated_call_days).
             | Self::GetCampaignStats(_)
-            | Self::ListInboxAppPasswords(_) => false,
+            | Self::ListInboxAppPasswords(_)
+            // R5c reads stay off NIGHTMAIL_ORIGIN_MODE=reads (#1396 surface untouched).
+            | Self::GetCampaign(_)
+            | Self::GetNewsletter(_)
+            | Self::ListInboundEndpoints(_)
+            | Self::ListInboxMessages { .. }
+            | Self::GetInboundThread { .. }
+            | Self::GetEmailDetail(_)
+            | Self::RevealWebhookSecret(_)
+            | Self::PreviewCampaignAudience { .. } => false,
         }
     }
 
@@ -2446,6 +2836,18 @@ impl Target {
                 settings.public_url.is_some() && !settings.r4_config_ambiguous
             }
             Self::GetCampaignStats(_) => !settings.r4_config_ambiguous,
+            Self::GetCampaign(_) => {
+                settings.public_url.is_some()
+                    && !settings.r4_config_ambiguous
+                    && settings.live_enabled.is_some()
+            }
+            Self::GetNewsletter(_) => settings.public_url.is_some(),
+            Self::ListInboundEndpoints(_) => {
+                settings.public_url.is_some()
+                    && settings.webhook_keys.is_some()
+                    && !settings.r4_config_ambiguous
+            }
+            Self::RevealWebhookSecret(_) => settings.webhook_keys.is_some(),
             _ => true,
         }
     }
@@ -2535,6 +2937,14 @@ impl Target {
             Self::ListInboundEvents(_) => &ANS_LIST_INBOUND_EVENTS,
             Self::GetRuleVersion(_) => &ANS_GET_RULE_VERSION,
             Self::GetSenderScore => &ANS_GET_SENDER_SCORE,
+            Self::GetCampaign(_) => &ANS_GET_CAMPAIGN,
+            Self::GetNewsletter(_) => &ANS_GET_NEWSLETTER,
+            Self::ListInboundEndpoints(_) => &ANS_LIST_INBOUND_ENDPOINTS,
+            Self::ListInboxMessages { .. } => &ANS_LIST_INBOX_MESSAGES,
+            Self::GetInboundThread { .. } => &ANS_GET_INBOUND_THREAD,
+            Self::GetEmailDetail(_) => &ANS_GET_EMAIL_DETAIL,
+            Self::RevealWebhookSecret(_) => &ANS_REVEAL_WEBHOOK_SECRET,
+            Self::PreviewCampaignAudience { .. } => &ANS_PREVIEW_CAMPAIGN_AUDIENCE,
         }
     }
 }
@@ -3673,6 +4083,144 @@ pub(crate) fn match_route(path: &str, query: Option<&str>) -> Option<Target> {
                 }))
         }
         ["", "v1", "sender-score"] if query.is_none() => Some(Target::GetSenderScore),
+        ["", "v1", "campaigns", id] if plain_id(id, 120) && query.is_none() => {
+            Some(Target::GetCampaign((*id).to_owned()))
+        }
+        ["", "v1", "campaigns", id, "audience"] if plain_id(id, 120) => {
+            let mut params = parse_query(query)?;
+            if let Some(raw) = take_param(&mut params, "readiness")
+                && raw != "false"
+            {
+                return None;
+            }
+            params
+                .is_empty()
+                .then_some(Target::PreviewCampaignAudience {
+                    id: (*id).to_owned(),
+                    query: CampaignAudienceQuery {},
+                })
+        }
+        ["", "v1", "newsletters", id] if plain_id(id, 120) && query.is_none() => {
+            Some(Target::GetNewsletter((*id).to_owned()))
+        }
+        ["", "v1", "emails", id, "detail"] if plain_id(id, 120) && query.is_none() => {
+            Some(Target::GetEmailDetail((*id).to_owned()))
+        }
+        ["", "v1", "webhooks", id, "secret"] if plain_id(id, 120) && query.is_none() => {
+            Some(Target::RevealWebhookSecret((*id).to_owned()))
+        }
+        ["", "v1", "inbound", "endpoints"] => {
+            let mut params = parse_query(query)?;
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) if !raw.is_empty() && raw.len() <= 400 => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 50,
+            };
+            let address_id = match take_param(&mut params, "addressId") {
+                Some(raw) if plain_id(raw, 120) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            params
+                .is_empty()
+                .then_some(Target::ListInboundEndpoints(InboundEndpointsQuery {
+                    cursor,
+                    limit,
+                    address_id,
+                }))
+        }
+        ["", "v1", "inboxes", id, "messages"] if plain_id(id, 120) => {
+            let mut params = parse_query(query)?;
+            let after_raw = take_param(&mut params, "after");
+            let cursor_raw = take_param(&mut params, "cursor");
+            let check_seq =
+                |s: &str| (1..=18).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+            if let Some(a) = after_raw
+                && !check_seq(a)
+            {
+                return None;
+            }
+            if let Some(c) = cursor_raw
+                && !check_seq(c)
+            {
+                return None;
+            }
+            if let (Some(a), Some(c)) = (after_raw, cursor_raw)
+                && a != c
+            {
+                return None;
+            }
+            let chosen = after_raw.or(cursor_raw).unwrap_or("0");
+            let after: i64 = chosen.parse().ok()?;
+            if let Some(wait_raw) = take_param(&mut params, "wait") {
+                let w = parse_canonical_u64(wait_raw, 2)?;
+                if w != 0 {
+                    return None;
+                }
+            }
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 25,
+            };
+            let folder = match take_param(&mut params, "folder") {
+                Some(raw) if crate::writes::is_folder_role(raw) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let flagged = match take_param(&mut params, "flagged") {
+                Some(raw) => Some(parse_bool_str(raw)?),
+                None => None,
+            };
+            let unread = match take_param(&mut params, "unread") {
+                Some(raw) => Some(parse_bool_str(raw)?),
+                None => None,
+            };
+            let include_held = match take_param(&mut params, "include") {
+                Some("held") => true,
+                Some(_) => return None,
+                None => false,
+            };
+            params.is_empty().then_some(Target::ListInboxMessages {
+                id: (*id).to_owned(),
+                query: InboxMessagesQuery {
+                    after,
+                    after_text: chosen.to_owned(),
+                    limit,
+                    folder,
+                    flagged,
+                    unread,
+                    include_held,
+                },
+            })
+        }
+        ["", "v1", "inbound", "threads", thread_id] if plain_id(thread_id, 120) => {
+            let mut params = parse_query(query)?;
+            let address_id = match take_param(&mut params, "addressId") {
+                Some(raw) if plain_id(raw, 120) => Some(raw.to_owned()),
+                Some(_) => return None,
+                None => None,
+            };
+            let cursor = match take_param(&mut params, "cursor") {
+                Some(raw) => Some(decode_inbound_cursor(raw)?),
+                None => None,
+            };
+            let limit = match take_param(&mut params, "limit") {
+                Some(raw) => parse_limit(raw)?,
+                None => 25,
+            };
+            params.is_empty().then_some(Target::GetInboundThread {
+                thread_id: (*thread_id).to_owned(),
+                query: InboundThreadQuery {
+                    address_id,
+                    cursor,
+                    limit,
+                },
+            })
+        }
         _ => None,
     }
 }
@@ -3714,6 +4262,7 @@ pub(crate) async fn execute(
     key_hash: &str,
     target: Target,
     cancelled: oneshot::Receiver<()>,
+    audit: &crate::writes::AuditMeta,
 ) -> Read {
     match target {
         Target::ListEmails(query) => emails::list_emails(db, settings, key_hash, &query).await,
@@ -3942,6 +4491,28 @@ pub(crate) async fn execute(
             public_polling::get_rule_version(db, settings, key_hash, &query).await
         }
         Target::GetSenderScore => public_polling::get_sender_score(db, settings, key_hash).await,
+        Target::GetCampaign(id) => remaining_pg::get_campaign(db, settings, key_hash, &id).await,
+        Target::GetNewsletter(id) => {
+            remaining_pg::get_newsletter(db, settings, key_hash, &id).await
+        }
+        Target::ListInboundEndpoints(query) => {
+            remaining_pg::list_inbound_endpoints(db, settings, key_hash, &query).await
+        }
+        Target::ListInboxMessages { id, query } => {
+            remaining_pg::list_inbox_messages(db, settings, key_hash, &id, &query).await
+        }
+        Target::GetInboundThread { thread_id, query } => {
+            remaining_pg::get_inbound_thread(db, settings, key_hash, &thread_id, &query).await
+        }
+        Target::GetEmailDetail(id) => {
+            remaining_pg::get_email_detail(db, settings, key_hash, &id).await
+        }
+        Target::RevealWebhookSecret(id) => {
+            remaining_pg::reveal_webhook_secret(db, settings, key_hash, &id, audit).await
+        }
+        Target::PreviewCampaignAudience { id, query } => {
+            remaining_pg::preview_campaign_audience(db, settings, key_hash, &id, &query).await
+        }
     }
 }
 
@@ -3980,6 +4551,74 @@ where
         render(key, row).map(|body| (body, None))
     })
     .await
+}
+
+/// Runs a `read_statement_gated!`: returns `Read::Unowned` **uncharged** when `_r5c_owned` is
+/// false (or when the key is sender-bound/grant-backed), while still refusing invalid, expired,
+/// revoked, or over-budget keys.
+pub(crate) async fn run_gated<F>(
+    db: &Database,
+    settings: &Owned,
+    key_hash: &str,
+    statement: &Statement,
+    extra: &[&(dyn ToSql + Sync)],
+    render: F,
+) -> Read
+where
+    F: FnOnce(&KeyRow, &Row) -> Result<String, Failure>,
+{
+    let clock_iso = clock::now_iso();
+    let mut values: Vec<&(dyn ToSql + Sync)> = Vec::with_capacity(3 + extra.len());
+    values.push(&settings.rate_limit);
+    values.push(&key_hash);
+    values.push(&clock_iso);
+    values.extend_from_slice(extra);
+    let started = Instant::now();
+    let rows = db.query(statement, &values).await;
+    let timing = started.elapsed();
+    let outcome = |workspace, result| {
+        Box::new(Outcome {
+            workspace,
+            timing,
+            etag: None,
+            status: None,
+            content_type: None,
+            headers: Vec::new(),
+            lease: None,
+            result,
+        })
+    };
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(failure) => return Read::Answered(outcome(None, Err(failure))),
+    };
+    if rows.len() > 1 {
+        return Read::Answered(outcome(None, Err(Failure::internal())));
+    }
+    let Some(row) = rows.first() else {
+        return match auth::working_key(None) {
+            Ok(_) => Read::Answered(outcome(None, Err(Failure::internal()))),
+            Err(failure) => Read::Answered(outcome(None, Err(failure))),
+        };
+    };
+    let key = match key_columns(row, Ok(None)).and_then(|k| auth::working_key(Some(k))) {
+        Ok(key) => key,
+        Err(failure) => return Read::Answered(outcome(None, Err(failure))),
+    };
+    let gated_ok = match crate::db::column::<bool>(row, "_r5c_owned") {
+        Ok(ok) => ok,
+        Err(failure) => return Read::Answered(outcome(None, Err(failure))),
+    };
+    let unowned = key.sender_id.is_some() || key.grant_id.is_some() || !gated_ok;
+    match (unowned, key.used) {
+        (true, None) => return Read::Unowned,
+        (false, Some(_)) => {}
+        _ => return Read::Answered(outcome(None, Err(Failure::internal()))),
+    }
+    match render(&key, row) {
+        Ok(body) => Read::Answered(outcome(Some(key.workspace_id), Ok(body))),
+        Err(failure) => Read::Answered(outcome(Some(key.workspace_id), Err(failure))),
+    }
 }
 
 /// Like `run`, but also applies `base_headers` on BOTH `Ok` and `Err` responses (e.g.
@@ -5444,10 +6083,33 @@ mod tests {
 
     #[test]
     fn route_shapes_have_no_pipes() {
-        assert_eq!(ROUTES.len(), 85);
+        assert_eq!(ROUTES.len(), 93);
         for route in ROUTES {
             assert!(!route.shape.contains('|'), "{}", route.operation_id);
         }
+    }
+
+    #[test]
+    fn r5c_gated_macro_and_hygiene_lists_work() {
+        let gated = read_statement_gated!(
+            "test_r5c_gated",
+            auth_params!(tokio_postgres::types::Type::TEXT),
+            "EXISTS (SELECT 1 FROM sending_campaigns c WHERE c.workspace_id = credential.workspace_id AND c.id = $4)",
+            "SELECT true AS ok"
+        );
+        assert!(gated.sql.contains("_r5c_owned"));
+        assert!(gated.sql.contains("AND gate.ok"));
+        let lists = HygieneLists::new(
+            "v1".to_owned(),
+            "a.temp\nduck.com\nmailinator.com\nz.temp".to_owned(),
+            HashSet::from(["gmail.com".to_owned()]),
+        );
+        assert!(lists.is_disposable("mailinator.com"));
+        assert!(lists.is_disposable("sub.mailinator.com"));
+        assert!(lists.is_disposable("A.TEMP"));
+        assert!(!lists.is_disposable("duck.com"));
+        assert!(!lists.is_disposable("sub.duck.com"));
+        assert!(!lists.is_disposable("example.com"));
     }
 
     #[test]
@@ -5813,18 +6475,22 @@ mod tests {
         assert!(match_route("/v1/rules/recipes", None).is_some());
         assert!(match_route("/v1/rules/templates", None).is_some());
         assert!(match_route("/v1/rules/typings", None).is_some());
-        // Deferred R3 routes remaining unowned in R4.
+        // R5c-owned reads (were deferred in R3/R4); S3/R2+parse5 message details stay unowned.
+        // getInboundOverview was deferred from R5c to TypeScript.
         assert!(match_route("/v1/inbound/overview", None).is_none());
-        assert!(match_route("/v1/inbound/endpoints", None).is_none());
+        assert!(match_route("/v1/inbound/overview", Some("q=hi")).is_none());
+        assert!(match_route("/v1/inbound/endpoints", None).is_some());
         assert!(match_route("/v1/inbound/messages/msg_1", None).is_none());
-        assert!(match_route("/v1/inbound/threads/thr_1", None).is_none());
-        assert!(match_route("/v1/inboxes/mbx_1/messages", None).is_none());
+        assert!(match_route("/v1/inbound/threads/thr_1", None).is_some());
+        assert!(match_route("/v1/inboxes/mbx_1/messages", None).is_some());
+        assert!(match_route("/v1/inboxes/mbx_1/messages", Some("wait=5")).is_none());
+        assert!(match_route("/v1/inboxes/mbx_1/messages", Some("extract=codes")).is_none());
         assert!(match_route("/v1/inboxes/mbx_1/messages/msg_1", None).is_none());
 
         // R4 route grammar.
         assert!(match_route("/v1/webhooks", None).is_some());
         assert!(match_route("/v1/webhooks/wh_1", None).is_some());
-        assert!(match_route("/v1/webhooks/wh_1/secret", None).is_none());
+        assert!(match_route("/v1/webhooks/wh_1/secret", None).is_some());
         assert!(match_route("/v1/inbound/webhooks", Some("eventType=message.received")).is_some());
         assert!(match_route("/v1/inbound/webhooks", Some("eventType=bogus")).is_none());
         assert!(match_route("/v1/inbound/webhooks/mwh_1", None).is_some());
@@ -5846,7 +6512,11 @@ mod tests {
             .is_some()
         );
         assert!(match_route("/v1/campaigns", Some("listId=lst_1")).is_none());
-        assert!(match_route("/v1/campaigns/cmp_1", None).is_none());
+        assert!(match_route("/v1/campaigns/cmp_1", None).is_some());
+        assert!(match_route("/v1/campaigns/cmp_1/audience", None).is_some());
+        assert!(match_route("/v1/campaigns/cmp_1/audience", Some("readiness=true")).is_none());
+        assert!(match_route("/v1/newsletters/lst_1", None).is_some());
+        assert!(match_route("/v1/emails/em_1/detail", None).is_some());
         assert!(match_route("/v1/campaigns/cmp_1/stats", None).is_some());
         assert!(match_route("/v1/contact-imports/imp_1", None).is_some());
         assert!(match_route("/v1/inboxes/mbx_1/app-passwords", None).is_some());

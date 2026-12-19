@@ -16,7 +16,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, Json, ToSql, Type};
-use tokio_postgres::{Error, NoTls, Row};
+use tokio_postgres::{Error, IsolationLevel, NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use tokio_rustls::rustls::crypto::CryptoProvider;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -488,6 +488,36 @@ impl WriteConn {
     pub(crate) async fn transaction(&mut self, deadline: Instant) -> Result<WriteTx<'_>, Failure> {
         let connection = self.in_flight.0.as_mut().ok_or_else(Failure::internal)?;
         let tx = match timeout_at(deadline, connection.transaction()).await {
+            Ok(Ok(tx)) => tx,
+            Ok(Err(error)) => return Err(failure(&error)),
+            Err(_) => return Err(unavailable()),
+        };
+        let mut wtx = WriteTx {
+            tx,
+            statements: self.statements,
+            deadline,
+            poisoned: false,
+        };
+        wtx.query(&WRITE_LOCK_TIMEOUT, &[])
+            .await
+            .map_err(DbError::into_failure)?;
+        Ok(wtx)
+    }
+
+    /// Opens a `READ ONLY` transaction (optionally `REPEATABLE READ`) bounded by `deadline`,
+    /// setting `lock_timeout = '5000'` transaction-locally. Used by multi-statement R5c reads
+    /// (`getNewsletter` `walkingTheKey` and `getInboundThread` repeatable-read snapshot).
+    pub(crate) async fn transaction_read_only(
+        &mut self,
+        deadline: Instant,
+        repeatable_read: bool,
+    ) -> Result<WriteTx<'_>, Failure> {
+        let connection = self.in_flight.0.as_mut().ok_or_else(Failure::internal)?;
+        let mut builder = connection.build_transaction().read_only(true);
+        if repeatable_read {
+            builder = builder.isolation_level(IsolationLevel::RepeatableRead);
+        }
+        let tx = match timeout_at(deadline, builder.start()).await {
             Ok(Ok(tx)) => tx,
             Ok(Err(error)) => return Err(failure(&error)),
             Err(_) => return Err(unavailable()),

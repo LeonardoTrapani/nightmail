@@ -287,7 +287,7 @@ async fn guarded(
             &guard,
             &GET_EMAIL_ANSWERS,
             request,
-            move |owned, _cancelled| async move {
+            move |owned, _cancelled, _audit| async move {
                 emails::get_email(
                     &owned.db,
                     &owned.settings,
@@ -316,7 +316,7 @@ async fn guarded(
             &guard,
             answering,
             request,
-            move |owned, _cancelled| async move {
+            move |owned, _cancelled, _audit| async move {
                 reads::execute_public(&owned.db, &owned.settings, &owned.shared, target).await
             },
         )
@@ -335,7 +335,7 @@ async fn guarded(
             &guard,
             answering,
             request,
-            move |owned, cancelled| async move {
+            move |owned, cancelled, audit| async move {
                 reads::execute(
                     &owned.db,
                     &owned.settings,
@@ -343,6 +343,7 @@ async fn guarded(
                     &key_hash,
                     target,
                     cancelled,
+                    &audit,
                 )
                 .await
             },
@@ -364,7 +365,7 @@ async fn spawn_read<F, Fut>(
     run: F,
 ) -> Response
 where
-    F: FnOnce(Arc<Owned>, oneshot::Receiver<()>) -> Fut + std::marker::Send + 'static,
+    F: FnOnce(Arc<Owned>, oneshot::Receiver<()>, AuditMeta) -> Fut + std::marker::Send + 'static,
     Fut: Future<Output = emails::Read> + std::marker::Send + 'static,
 {
     let path = request.uri().path();
@@ -377,13 +378,14 @@ where
         Err(refused) => return *refused,
     };
     let request_id = RequestId::new();
+    let audit = build_audit_meta(proxy, peer, request.headers(), request_id);
     let (cancel, cancelled) = oneshot::channel();
     // A task of its own: a client that goes away neither takes back the charge nor leaves its request unlogged.
     // Dropping `cancel` on disconnect lets queued import reads leave the wait queue immediately.
     let answer = {
         let (owned, peer_hash) = (owned.clone(), guard.peer_hash.clone());
         async move {
-            match run(owned.clone(), cancelled).await {
+            match run(owned.clone(), cancelled, audit).await {
                 emails::Read::Unowned => None,
                 emails::Read::Answered(outcome) => {
                     let response = finish(
@@ -555,27 +557,22 @@ async fn write_request(
         &bytes,
         head.idempotency_key.as_deref(),
         head.if_match.as_deref(),
+        &head.host,
         &owned.settings,
     ) else {
         return pass_through(proxy, owned, peer, &guard, buffered(parts, bytes)).await;
     };
-    let lane = head.key_hash.is_some().then_some(Lane::Auth);
+    let lane = if head.key_hash.is_some() {
+        Some(Lane::Auth)
+    } else {
+        failure_lane(parts.uri.path(), &parts.headers)
+    };
     let verdict = match guard.verdict(owned, lane) {
         Ok(verdict) => verdict,
         Err(refused) => return *refused,
     };
     let request_id = RequestId::new();
-    let client_ip = if proxy.has_origin() {
-        peer.ip().to_string()
-    } else {
-        admission_peer(peer)
-    };
-    let ua_raw = joined_header(&parts.headers, USER_AGENT);
-    let audit = AuditMeta {
-        request_id,
-        ip_network: writes::ip_network(&client_ip),
-        user_agent: ua_raw.as_deref().and_then(writes::user_agent_family),
-    };
+    let audit = build_audit_meta(proxy, peer, &parts.headers, request_id);
     let path = parts.uri.path().to_owned();
     let answer = {
         let (owned, peer_hash, key_hash) = (owned.clone(), guard.peer_hash.clone(), head.key_hash);
@@ -583,6 +580,7 @@ async fn write_request(
             match writes::execute(
                 &owned.db,
                 &owned.settings,
+                &owned.shared,
                 key_hash.as_deref(),
                 &path,
                 prepared,
@@ -614,6 +612,25 @@ async fn write_request(
         Ok(Some(response)) => response,
         Ok(None) => pass_through(proxy, owned, peer, &guard, buffered(parts, bytes)).await,
         Err(_) => finish(answering, &request_id, started, None, &owned.health),
+    }
+}
+
+fn build_audit_meta(
+    proxy: &Proxy,
+    peer: SocketAddr,
+    headers: &axum::http::HeaderMap,
+    request_id: RequestId,
+) -> AuditMeta {
+    let client_ip = if proxy.has_origin() {
+        peer.ip().to_string()
+    } else {
+        admission_peer(peer)
+    };
+    let ua_raw = joined_header(headers, USER_AGENT);
+    AuditMeta {
+        request_id,
+        ip_network: writes::ip_network(&client_ip),
+        user_agent: ua_raw.as_deref().and_then(writes::user_agent_family),
     }
 }
 
@@ -1006,10 +1023,31 @@ fn credential(request: &Request) -> Option<String> {
 #[derive(Debug, PartialEq)]
 struct WriteHead {
     target: writes::Target,
+    host: String,
     key_hash: Option<String>,
     idempotency_key: Option<String>,
     if_match: Option<String>,
     length: Option<usize>,
+}
+
+fn form_body_length(request: &Request) -> Option<usize> {
+    let content_type = only(request, CONTENT_TYPE)?;
+    let valid = content_type.eq_ignore_ascii_case(b"application/x-www-form-urlencoded")
+        || content_type.eq_ignore_ascii_case(b"application/x-www-form-urlencoded; charset=utf-8");
+    if !valid {
+        return None;
+    }
+    let raw_len = only(request, CONTENT_LENGTH)?;
+    if raw_len == b"0" {
+        return Some(0);
+    }
+    let digits = raw_len.iter().all(u8::is_ascii_digit) && !raw_len.starts_with(b"0");
+    let length: usize = str::from_utf8(raw_len)
+        .ok()
+        .filter(|_| digits)?
+        .parse()
+        .ok()?;
+    (length <= writes::MAX_BODY).then_some(length)
 }
 
 fn json_body_length(request: &Request) -> Option<usize> {
@@ -1054,6 +1092,14 @@ fn write_head(request: &Request, settings: &config::Owned) -> Option<WriteHead> 
                 Some(json_body_length(request)?)
             }
         }
+        BodyMode::OptionalForm => {
+            if !request.headers().contains_key(CONTENT_TYPE) && bodiless(request) {
+                None
+            } else {
+                let len = form_body_length(request)?;
+                (len > 0).then_some(len)
+            }
+        }
     };
     let idempotency_key = if target.supports_idempotency() {
         let mut keys = request.headers().get_all("idempotency-key").iter();
@@ -1082,8 +1128,13 @@ fn write_head(request: &Request, settings: &config::Owned) -> Option<WriteHead> 
     } else {
         None
     };
+    let raw_host = plain_head(request)?;
+    let host = raw_host
+        .split_once(':')
+        .map_or(raw_host, |(h, _)| h)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     let key_hash = if target.is_public() {
-        let _host = plain_head(request)?;
         if request.headers().contains_key(AUTHORIZATION)
             || request.headers().contains_key(COOKIE)
             || crate::origin::key_hash(request).is_some()
@@ -1096,6 +1147,7 @@ fn write_head(request: &Request, settings: &config::Owned) -> Option<WriteHead> 
     };
     Some(WriteHead {
         target,
+        host,
         key_hash,
         idempotency_key,
         if_match,
@@ -1246,7 +1298,7 @@ pub fn ledger(openapi: &Value) -> String {
         })
         .count();
     format!(
-        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1–R4 reads [18 R1 + 21 R2 + 27 R3 + 19 R4], of which {} — `getEmail` and {} R1–R4 reads whose columns `api/scripts/grant-origin-reads.ts` grants — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a+R5b pure-Postgres writes in reverse-proxy mode only [35 R5a + 36 R5b: 11 mailbox_extra + 6 routing + 8 endpoints_hooks + 11 domains_org]; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
+        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1–R5c reads [18 R1 + 21 R2 + 27 R3 + 19 R4 + 8 R5c], of which {} — `getEmail` and {} R1–R4 reads whose columns `api/scripts/grant-origin-reads.ts` grants — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a+R5b+R5c pure-Postgres writes behind `!proxy.reads_only()` [35 R5a + 36 R5b + 27 R5c: 5 contacts_audience + 11 campaigns_lifecycle + 11 inbound_extra]; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
         reads::ROUTES.len(),
         reads_slot + 1,
         reads_slot,
@@ -1300,10 +1352,16 @@ self-hosted simulated mode only:
 - The pass-throughs after a database call: a key an approval (an MCP grant) made, or one made for a child sender. On
   the send routes the one statement charges, claims and writes nothing for such a key, and the request then passes
   through with the body already read; on getEmail a key made for a child sender is neither charged nor read for, and the
-  request passes through; on the 85 R1–R4 read routes (`reads/`) both approval-backed and child-sender keys are left
-  uncharged, untouched and unread and pass through (or answer 204 `x-nightmail-origin-unowned: 1` in `reads` mode);
-  `nm_mbx_` inbox keys also pass through on inbound/inbox routes without touching the database.
-  On the 71 R5a+R5b pure-Postgres write routes (`writes/`), the same ordinary-key rule applies in reverse-proxy mode only (`!proxy.reads_only()`, plus 3 unauthenticated `/v1/agent/{setup,device,device/token}` routes requiring no `Authorization` or `Cookie` header): bodies outside the stated canonical shape (or exceeding 65,536 bytes, or carrying non-safe JSON numbers under `Idempotency-Key`) pass through with the buffered bytes untouched before touching the database; sender-bound and approval-backed keys pass through uncharged and untouched.
+  request passes through; on the 93 R1–R5c read routes (`reads/`) both approval-backed and child-sender keys (plus
+  R5c rows failing their gated ownership predicate) are left uncharged, untouched and unread and pass through (or
+  answer 204 `x-nightmail-origin-unowned: 1` in `reads`/`owned` mode); `nm_mbx_` inbox keys also pass through on
+  inbound/inbox routes without touching the database.
+  On the 98 R5a+R5b+R5c pure-Postgres write routes (`writes/`), the same ordinary-key rule applies whenever
+  `!proxy.reads_only()` (plus 4 unauthenticated routes: `/v1/agent/{setup,device,device/token}` and
+  `POST /unsubscribe/{token}`, requiring no `Authorization` or `Cookie` header): bodies outside the stated canonical
+  shape (or exceeding 65,536 bytes, or carrying non-safe JSON numbers under `Idempotency-Key`) pass through with the
+  buffered bytes untouched before touching the database; sender-bound, approval-backed, and R5c gated-out keys pass
+  through uncharged and untouched.
   Never on an error, a timeout or a lost connection, which are answered here.
 - `server-timing` is `admit-db` alone, where the general path has `budget-db, admit-db`: one statement does both.
 - `warnings` come from the typo and role rules and the built-in 60-domain disposable list, which is what a TypeScript
@@ -1311,15 +1369,14 @@ self-hosted simulated mode only:
 - The statement's lock waits end after 5 seconds with 503 DATABASE_UNAVAILABLE, where TypeScript waits for as long as
   the lock is held.
 
-Remaining public GET operations intentionally proxied to TypeScript after Milestone R4 (24 of 110 public GETs):
+Remaining public GET operations intentionally proxied to TypeScript after Milestone R5c (16 of 110 public GETs):
 - S3/R2 object reads, presigning, and attachment downloads (5): `getAttachmentContent` (`GET /v1/attachments/{id}/content`), `getTemplateAssetContent` (`GET /v1/template-assets/{id}/content`), `getInboundAttachment` (`GET /v1/inbound/messages/{messageId}/attachments/{attachmentId}`), `downloadInboundAttachment` (`GET /v1/inbound/messages/{messageId}/parts/{attachmentId}`), `getInboxAttachment` (`GET /v1/inboxes/{id}/messages/{messageId}/attachments/{attachmentId}`) — `gateway/api` has no S3/R2 client or `MAIL` binding.
-- S3/R2 presigning + `parse5` HTML/CSS parsing or email-body projection (4): `getInboxMessage` (`GET /v1/inboxes/{id}/messages/{messageId}`), `getInboundMessage` (`GET /v1/inbound/messages/{messageId}`), `getInboundThread` (`GET /v1/inbound/threads/{threadId}`), `listInboxMessages` (`GET /v1/inboxes/{id}/messages`, also DO-backed long-poll `wait` + `reservePolls`).
-- Headless browser preview rendering (2): `renderCampaignPreviewImage` (`GET /v1/campaigns/{id}/preview-image`), `renderCampaignTemplatePreviewImage` (`GET /v1/templates/{id}/preview-image`) — requires `renderHtmlImage`, render budget, S3/R2 inline asset fetch and upload, and 303 redirect.
+- S3/R2 presigning + `parse5` HTML/CSS email-body detail (2): `getInboxMessage` (`GET /v1/inboxes/{id}/messages/{messageId}`), `getInboundMessage` (`GET /v1/inbound/messages/{messageId}`).
+- Headless browser preview rendering (2): `renderCampaignPreviewImage` (`GET /v1/campaigns/{id}/preview-image`), `renderCampaignTemplatePreviewImage` (`GET /v1/templates/{id}/preview-image`).
 - Live AWS SES / STS external reads (2): `getSesSettings` (`GET /v1/settings/ses`), `discoverRegion` (`GET /v1/regions/{region}/discovery`).
-- Domain Connect browser OIDC return (1): `completeDomainDnsSetup` (`GET /v1/domains/{id}/dns-setup/return/{token}`) — verifies dashboard session cookie, mutates `nightmail_users.selected_workspace_id`, enqueues `domain.verify`, and returns 303.
-- Block-HTML (`parse5`) rendering, SegmentQL, and campaign review rebuild (5): `previewCampaign` (`GET /v1/campaigns/{id}/preview`), `previewCampaignTemplate` (`GET /v1/templates/{id}/preview`), `previewCampaignAudience` (`GET /v1/campaigns/{id}/audience`), `getEmailContent` (`GET /v1/emails/{id}/content`), `getEmailDetail` (`GET /v1/emails/{id}/detail`).
-- `compileRitual` TypeScript fallback (2): `listInboundEndpoints` (`GET /v1/inbound/endpoints`), `getInboundOverview` (`GET /v1/inbound/overview`) — fall back to `compileRitual(source)` whenever a rule is missing from `mail_ritual_configs.programs`.
-- Durable Object presence / `sendEstimates` / planner-hint transaction / post-decrypt audit writes (3): `getCampaign` (`GET /v1/campaigns/{id}`, `agentVisit` DO presence + `sendEstimates`), `getNewsletter` (`GET /v1/newsletters/{id}`, requires multi-statement `walkingTheKey` `SET LOCAL enable_bitmapscan/seqscan/hashjoin/mergejoin = off` before planning), `revealWebhookSecret` (`GET /v1/webhooks/{id}/secret`, reveals raw signing secret and writes `webhook_secret_audit` + `audit_events` only after decrypt succeeds, plus per-workspace `chargeBudget`).
+- Domain Connect browser OIDC return (1): `completeDomainDnsSetup` (`GET /v1/domains/{id}/dns-setup/return/{token}`).
+- Block-HTML (`parse5`) rendering and campaign review rebuild (3): `previewCampaign` (`GET /v1/campaigns/{id}/preview`), `previewCampaignTemplate` (`GET /v1/templates/{id}/preview`), `getEmailContent` (`GET /v1/emails/{id}/content`).
+- Multi-table inbound overview (1): `getInboundOverview` (`GET /v1/inbound/overview`) — deferred from R5c (multi-CTE query over nine tables plus `compileRitual` fallback).
 
 ";
 
@@ -1755,6 +1812,8 @@ pub(crate) mod tests {
             previous_public_hosts: Vec::new(),
             builtin_domain: None,
             builtin_scope: "anyone",
+            default_ses_region: Some("us-east-1".into()),
+            hygiene_dns_enabled: Some(false),
         };
         let config = config::Config {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -2331,13 +2390,13 @@ pub(crate) mod tests {
             assert_eq!(&head[9..12], "403", "{blocked}: {head}");
             assert!(values(head, "x-request-id").is_empty(), "{blocked}: {head}");
         }
-        // No write (35 R5a + 36 R5b + 2 sends) ever executes in NIGHTMAIL_ORIGIN_MODE=reads.
+        // No write (35 R5a + 36 R5b + 27 R5c + 2 sends) ever executes in NIGHTMAIL_ORIGIN_MODE=reads.
         let writes: Vec<_> = OWNED
             .iter()
             .chain(&crate::writes::ROUTES)
             .filter(|route| route.method != "GET")
             .collect();
-        assert_eq!(writes.len(), 73);
+        assert_eq!(writes.len(), 100);
         for route in writes {
             let path = route
                 .path

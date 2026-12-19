@@ -81,6 +81,11 @@ pub struct Owned {
     pub builtin_domain: Option<String>,
     /// `NIGHTMAIL_BUILTIN_SEND_SCOPE` (`"anyone"` default, or `"members"`).
     pub builtin_scope: &'static str,
+    /// `DEFAULT_SES_REGION` (`"us-east-1"` default), or `None` when invalid/non-UTF-8.
+    pub default_ses_region: Option<String>,
+    /// `NIGHTMAIL_HYGIENE_DNS`: `Some(false)` when `"off"`, `Some(multi_tenant)` when absent,
+    /// `Some(true)` for a valid `https://` URL, or `None` when invalid/non-UTF-8 (raw URL not retained).
+    pub hygiene_dns_enabled: Option<bool>,
 }
 
 /// `api/src/domains/link-domains.ts LinkWarmup`.
@@ -351,6 +356,29 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         builtin_scope,
         r4_config_ambiguous,
     ) = load_link_and_builtin(&env, multi_tenant, public_url.as_deref());
+    let default_ses_region = match env("DEFAULT_SES_REGION") {
+        None => Some("us-east-1".to_owned()),
+        Some(raw) => raw
+            .to_str()
+            .filter(|s| crate::writes::is_region_name(s))
+            .map(str::to_owned),
+    };
+    let hygiene_dns_enabled = match env("NIGHTMAIL_HYGIENE_DNS") {
+        None => Some(multi_tenant),
+        Some(raw) => match raw.to_str() {
+            Some("off") => Some(false),
+            Some(url) => url
+                .strip_prefix("https://")
+                .filter(|rest| {
+                    !rest.is_empty()
+                        && !rest.starts_with('/')
+                        && url.len() <= 2048
+                        && url.bytes().all(|b| (0x21..=0x7e).contains(&b))
+                })
+                .map(|_| true),
+            None => None,
+        },
+    };
     Ok(connection.map(|connection| Owned {
         connection,
         rate_limit,
@@ -381,6 +409,8 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         previous_public_hosts,
         builtin_domain,
         builtin_scope,
+        default_ses_region,
+        hygiene_dns_enabled,
     }))
 }
 

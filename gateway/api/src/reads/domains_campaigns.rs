@@ -29,7 +29,7 @@ use crate::clock;
 use crate::config::{LinkHosts, LinkWarmup, Owned};
 use crate::db::{Database, Statement, column};
 use crate::emails::{Outcome, Read};
-use crate::reads::audience_campaigns::{Object, js_json};
+use crate::reads::audience_campaigns::{Object, js_json, js_number};
 use crate::reads::content_analytics::StoredImport;
 use crate::reads::{
     CampaignsQuery, DomainsQuery, ImportWaitError, SharedState, email_page_binding,
@@ -451,6 +451,13 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
         &LIST_CAMPAIGNS,
         &GET_CAMPAIGN_STATS,
         &GET_CONTACT_IMPORT,
+        &READ_CAMPAIGN_DETAIL_BY_ID,
+        &READ_CAMPAIGN_LIMITS_HOSTED,
+        &READ_CAMPAIGN_LIMITS_SELF,
+        &READ_CAMPAIGN_RAMP_HISTORY,
+        &READ_CAMPAIGN_LINK_BUDGET,
+        &READ_CAMPAIGN_OWN_LINK_HOSTS,
+        &READ_CAMPAIGN_MAY_LINK,
     ]
 }
 
@@ -829,7 +836,7 @@ fn truncate_utf16(text: &str, units: usize) -> &str {
 }
 
 /// link-domains.ts ownLinkHosts: the installation's link hosts, when this workspace uses them.
-fn own_link_hosts<'a>(settings: &'a Owned, workspace_id: &str) -> Option<&'a LinkHosts> {
+pub(crate) fn own_link_hosts<'a>(settings: &'a Owned, workspace_id: &str) -> Option<&'a LinkHosts> {
     settings.link_hosts.as_ref().filter(|hosts| {
         hosts
             .workspaces
@@ -839,7 +846,7 @@ fn own_link_hosts<'a>(settings: &'a Owned, workspace_id: &str) -> Option<&'a Lin
 }
 
 /// The shared link host while its warm-up applies (views.ts linkBudgetLoader): both settings or nothing.
-fn shared_link_host(settings: &Owned) -> Option<&str> {
+pub(crate) fn shared_link_host(settings: &Owned) -> Option<&str> {
     settings
         .link_host
         .as_deref()
@@ -1909,7 +1916,7 @@ fn domain_json(
     Ok(report.close())
 }
 /// core/states.ts CAMPAIGN_STATES.
-const CAMPAIGN_STATES: [&str; 8] = [
+pub(crate) const CAMPAIGN_STATES: [&str; 8] = [
     "draft",
     "preparing",
     "scheduled",
@@ -1921,7 +1928,7 @@ const CAMPAIGN_STATES: [&str; 8] = [
 ];
 
 /// sending/schemas.ts Status, in the order emptyCounts lists them.
-const STATUSES: [&str; 14] = [
+pub(crate) const STATUSES: [&str; 14] = [
     "queued",
     "attempting",
     "accepted",
@@ -1974,39 +1981,39 @@ const OUTCOMES: [&str; 8] = [
 /// What `campaign_core!` writes of a campaign: the columns sending/schemas.ts deliveryView reads.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawCore {
-    id: String,
-    state: String,
-    review_id: Option<String>,
-    total: i64,
-    prepared: i64,
-    expanded: i64,
-    canceled: i64,
-    error: Option<Value>,
-    pace_per_day: Option<i64>,
-    auto_pause: bool,
-    rate_share: Option<f64>,
-    window_started_at: Option<String>,
-    window_expanded: i64,
-    paused_at: Option<String>,
-    pause_reason: Option<Value>,
-    waiting_reason: Option<String>,
-    waiting_until: Option<String>,
-    delivered_only: bool,
-    pace_plan: Option<Vec<i64>>,
-    window_index: i64,
-    pace_first_batch: Option<i64>,
-    pace_first_wait_minutes: Option<i64>,
-    plan_held: Option<Value>,
-    consent: Option<Value>,
+pub(crate) struct RawCore {
+    pub(crate) id: String,
+    pub(crate) state: String,
+    pub(crate) review_id: Option<String>,
+    pub(crate) total: i64,
+    pub(crate) prepared: i64,
+    pub(crate) expanded: i64,
+    pub(crate) canceled: i64,
+    pub(crate) error: Option<Value>,
+    pub(crate) pace_per_day: Option<i64>,
+    pub(crate) auto_pause: bool,
+    pub(crate) rate_share: Option<f64>,
+    pub(crate) window_started_at: Option<String>,
+    pub(crate) window_expanded: i64,
+    pub(crate) paused_at: Option<String>,
+    pub(crate) pause_reason: Option<Value>,
+    pub(crate) waiting_reason: Option<String>,
+    pub(crate) waiting_until: Option<String>,
+    pub(crate) delivered_only: bool,
+    pub(crate) pace_plan: Option<Vec<i64>>,
+    pub(crate) window_index: i64,
+    pub(crate) pace_first_batch: Option<i64>,
+    pub(crate) pace_first_wait_minutes: Option<i64>,
+    pub(crate) plan_held: Option<Value>,
+    pub(crate) consent: Option<Value>,
 }
 
 /// sending/events.ts activeFeedbackLag.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawLag {
-    lane: String,
-    oldest_ms: i64,
+pub(crate) struct RawLag {
+    pub(crate) lane: String,
+    pub(crate) oldest_ms: i64,
 }
 
 /// A listed campaign: its row, views.ts campaignSummaryColumns' draft, and its stored count of this launch with the
@@ -2117,14 +2124,14 @@ impl Group {
 
 /// sending/schemas.ts CampaignCounts: a campaign's emails by status.
 #[derive(Default)]
-struct Tally {
+pub(crate) struct Tally {
     by_status: [i64; 14],
     total: i64,
 }
 
 impl Tally {
     /// A status the API does not publish is one its response schema refuses.
-    fn record(&mut self, status: &str, count: i64) -> Result<(), Failure> {
+    pub(crate) fn record(&mut self, status: &str, count: i64) -> Result<(), Failure> {
         let slot = STATUSES
             .iter()
             .zip(self.by_status.iter_mut())
@@ -2135,7 +2142,7 @@ impl Tally {
         Ok(())
     }
 
-    fn json(&self) -> Result<String, Failure> {
+    pub(crate) fn json(&self) -> Result<String, Failure> {
         if self.total < 0 || self.by_status.iter().any(|count| *count < 0) {
             return Err(Failure::internal());
         }
@@ -2300,7 +2307,7 @@ fn draft_json(draft: &RawDraft) -> Result<String, Failure> {
 
 /// link-domains.ts linkDayAllowance's share: what one workspace may release to the shared link domain on the `day`th
 /// day of its warm-up.
-fn link_share(policy: LinkWarmup, day: i64) -> Result<i64, Failure> {
+pub(crate) fn link_share(policy: LinkWarmup, day: i64) -> Result<i64, Failure> {
     let (initial, full) = (f64::from(policy.initial), f64::from(policy.full));
     let last = i64::from(policy.days).saturating_sub(1);
     let limit = if day >= last {
@@ -2317,7 +2324,10 @@ fn link_share(policy: LinkWarmup, day: i64) -> Result<i64, Failure> {
 
 /// link-domains.ts linkBudget's share today and tomorrow, from the link domain's age in days. Nothing unless the
 /// statement read the age: only for a campaign that waits for its allowance, with the warm-up on.
-fn link_daily(settings: &Owned, age: Option<i32>) -> Result<Option<(i64, i64)>, Failure> {
+pub(crate) fn link_daily(
+    settings: &Owned,
+    age: Option<i32>,
+) -> Result<Option<(i64, i64)>, Failure> {
     let (Some(policy), Some(age)) = (settings.link_warmup, age) else {
         return Ok(None);
     };
@@ -2348,7 +2358,7 @@ fn failure_json(stored: Option<&Value>) -> Result<String, Failure> {
 /// sending/schemas.ts deliveryView, then `Delivery.parse`: null before a launch. `lag` is the feedback lag to show
 /// while the campaign is in flight, `stopped` the recipient domains it stopped sending to (domain, when), and
 /// `link_daily` the link domain's allowance today and tomorrow.
-fn delivery_json(
+pub(crate) fn delivery_json(
     core: &RawCore,
     lag: Option<&RawLag>,
     stopped: &[(&str, &str)],
@@ -2530,7 +2540,7 @@ fn delivery_json(
 
 /// views.ts campaignUrl: the dashboard's page of the campaign, its editor while it can still be edited
 /// (core/states.ts campaignEditable). The URL parser resolves an ID that is one or two dots as a path segment.
-fn campaign_url(settings: &Owned, core: &RawCore) -> Result<String, Failure> {
+pub(crate) fn campaign_url(settings: &Owned, core: &RawCore) -> Result<String, Failure> {
     let origin = settings
         .public_url
         .as_deref()
@@ -2787,4 +2797,819 @@ fn stats_json(
     stats.raw("rates", &rates.close());
     put(&mut stats, "computedAt", &computed_at)?;
     Ok(stats.close())
+}
+
+// ---------------------------------------------------------------------------
+// R5c shared full Campaign detail & sendEstimate helpers (w1 getCampaign + w3 campaigns_lifecycle)
+// ---------------------------------------------------------------------------
+
+/// Reads one campaign's full row, status counts, active feedback lag, stopped domains (up to 50)
+/// and optional shared link-domain warm-up age for `api/src/campaigns/views.ts campaignViews`.
+/// Params: `$1` workspace_id, `$2` campaign_id, `$3` domains jsonb, `$4` shared link host (nullable).
+static READ_CAMPAIGN_DETAIL_BY_ID: Statement = Statement::read(
+    "read_campaign_detail_by_id",
+    &[Type::TEXT, Type::TEXT, Type::JSONB, Type::TEXT],
+    concat!(
+        "WITH c AS MATERIALIZED (
+  SELECT c.id, c.revision, c.source_template_id, c.source_template_revision, c.state, c.review_id,
+    c.scheduled_at, c.archived_at, c.created_at, c.updated_at, c.simulated, c.audience_estimate,
+    c.ramp_step, c.ramp_window_started_at, c.ramp_from, c.total, c.prepared, c.expanded, c.canceled,
+    c.error, c.pace_per_day, c.auto_pause, c.rate_share, c.window_started_at, c.window_expanded,
+    c.paused_at, c.pause_reason, c.waiting_reason, c.waiting_until, c.delivered_only, c.pace_plan,
+    c.window_index, c.pace_first_batch, c.pace_first_wait_minutes, c.plan_held, c.consent,
+    c.draft::text AS draft_text, coalesce((c.draft->'defaults')::text, '{}') AS defaults_text
+  FROM sending_campaigns c
+  WHERE c.workspace_id = $1::text AND c.id = $2::text
+    AND (jsonb_array_length($3::jsonb) = 0 OR (
+      ",
+        sender_domain_where!("c.draft->>'from'", "$3::jsonb"),
+        " AND c.state = 'draft' AND c.review_id IS NULL AND c.draft->'audience' = '{}'::jsonb))
+  LIMIT 1
+)
+SELECT jsonb_build_object(
+  'core', ",
+        campaign_core!(),
+        ",
+  'revision', c.revision,
+  'sourceTemplateId', c.source_template_id,
+  'sourceTemplateRevision', c.source_template_revision,
+  'scheduledAt', c.scheduled_at::text,
+  'archivedAt', c.archived_at::text,
+  'createdAt', c.created_at::text,
+  'updatedAt', c.updated_at::text,
+  'simulated', c.simulated,
+  'audienceEstimate', c.audience_estimate,
+  'rampStep', c.ramp_step,
+  'rampWindowStartedAt', c.ramp_window_started_at::text,
+  'rampFrom', c.ramp_from,
+  'draftText', c.draft_text,
+  'defaultsText', c.defaults_text
+) AS item,
+CASE WHEN jsonb_array_length($3::jsonb) <> 0 THEN '[]'::jsonb
+  WHEN ",
+        tallies_on!(),
+        " THEN (
+    SELECT coalesce(jsonb_agg(jsonb_build_array(g.status, g.n)), '[]'::jsonb) FROM (
+      SELECT t.status, sum(t.email_count)::int AS n FROM sending_campaign_tallies t
+      WHERE t.workspace_id = $1::text AND t.campaign_id = c.id GROUP BY t.status HAVING sum(t.email_count) > 0) g)
+  ELSE (
+    SELECT coalesce(jsonb_agg(jsonb_build_array(g.status, g.n)), '[]'::jsonb) FROM (
+      SELECT e.status, count(*)::int AS n FROM sending_emails e
+      WHERE e.workspace_id = $1::text AND e.campaign_id = c.id GROUP BY e.status) g) END AS counts,
+CASE WHEN c.review_id IS NOT NULL AND c.state IN ('preparing', 'sending', 'paused') THEN (
+  SELECT jsonb_build_object('lane', fl.lane, 'oldestMs', fl.oldest_ms) FROM operation_feedback_lag fl
+  WHERE fl.updated_at > now() - make_interval(secs => 300) AND fl.oldest_ms >= 120000
+  ORDER BY fl.oldest_ms DESC, (fl.lane = 'priority') DESC LIMIT 1) END AS lag,
+CASE WHEN c.review_id IS NOT NULL THEN (
+  SELECT coalesce(jsonb_agg(jsonb_build_array(sd.domain, sd.stopped) ORDER BY sd.rn), '[]'::jsonb) FROM (
+    SELECT d.domain, to_char(d.stopped_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS stopped,
+      row_number() OVER (ORDER BY d.stopped_at, d.domain) AS rn
+    FROM campaign_stopped_domains d WHERE d.workspace_id = $1::text AND d.campaign_id = c.id) sd
+  WHERE sd.rn <= 50) ELSE '[]'::jsonb END AS stopped,
+CASE WHEN $4::text IS NOT NULL AND c.waiting_reason = 'link_budget' THEN ",
+        link_age!("$4"),
+        " END AS link_age
+FROM c"
+    ),
+);
+
+static READ_CAMPAIGN_LIMITS_HOSTED: Statement = Statement::read(
+    "read_campaign_limits_hosted",
+    &[Type::TEXT, Type::TEXT],
+    "SELECT coalesce((SELECT max_send_rate FROM regional_workspace_limits WHERE workspace_id = $1 AND region = $2 LIMIT 1), 0)::float8 AS rate,      EXISTS (SELECT 1 FROM provider_connections WHERE workspace_id = $1 AND kind = 'shared') AS hosted",
+);
+
+static READ_CAMPAIGN_LIMITS_SELF: Statement = Statement::read(
+    "read_campaign_limits_self",
+    &[Type::TEXT, Type::TEXT],
+    "SELECT coalesce((SELECT max_send_rate FROM sending_region_limits WHERE workspace_id = $1 AND region = $2), 0)::float8 AS rate,      false AS hosted",
+);
+
+static READ_CAMPAIGN_RAMP_HISTORY: Statement = Statement::read(
+    "read_campaign_ramp_history",
+    &[Type::TEXT, Type::JSONB],
+    "SELECT coalesce(ramp_clean_hour($1, $2::jsonb), 0)::float8 AS best",
+);
+
+static READ_CAMPAIGN_LINK_BUDGET: Statement = Statement::read(
+    "read_campaign_link_budget",
+    &[Type::TEXT, Type::TEXT],
+    "WITH siblings AS MATERIALIZED (       SELECT $1::text AS id        UNION ALL        SELECT o.id FROM workspaces me        JOIN workspaces o ON o.quota_sponsor = me.quota_sponsor AND o.id <> me.id AND NOT o.exempt_hosted_quotas        WHERE me.id = $1::text AND me.quota_sponsor IS NOT NULL AND NOT me.exempt_hosted_quotas     )      SELECT coalesce((now() AT TIME ZONE 'UTC')::date - (SELECT min(day) FROM link_fallback_days WHERE host = $2::text AND recipients > 0), 0)::int AS age,        coalesce(sum(f.recipients) FILTER (WHERE s.id IS NOT NULL), 0)::float8 AS mine,        (((now() AT TIME ZONE 'UTC')::date + 1)::timestamp AT TIME ZONE 'UTC')::text AS until      FROM link_fallback_days f LEFT JOIN siblings s ON s.id = f.workspace_id      WHERE f.host = $2::text AND f.day = (now() AT TIME ZONE 'UTC')::date AND f.recipients > 0",
+);
+
+static READ_CAMPAIGN_OWN_LINK_HOSTS: Statement = Statement::read(
+    "read_campaign_own_link_hosts",
+    &[Type::TEXT, Type::TEXT],
+    "SELECT h.hostname IS NOT NULL AS active      FROM (SELECT domain AS name FROM link_hosts WHERE workspace_id = $1 AND status <> 'retired'            UNION SELECT name FROM operation_domains WHERE workspace_id = $1) d      LEFT JOIN link_hosts h ON h.workspace_id = $1 AND h.domain = d.name AND h.status = 'active'      WHERE d.name = $2 OR right($2, length(d.name) + 1) = '.' || d.name      ORDER BY length(d.name) DESC",
+);
+
+static READ_CAMPAIGN_MAY_LINK: Statement = Statement::read(
+    "read_campaign_may_link",
+    &[Type::TEXT],
+    "SELECT NOT (EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id = $1 AND pc.paused_at IS NOT NULL)      OR EXISTS (SELECT 1 FROM sender_standing s WHERE s.workspace_id = $1 AND s.step = 'pause')) AS ok",
+);
+
+const RAMP_CEILINGS: [i64; 9] = [
+    1_000, 2_500, 5_000, 10_000, 20_000, 40_000, 75_000, 150_000, 300_000,
+];
+const RAMP_ADVANCE: f64 = 0.5;
+const RAMP_HOUR_MS: f64 = 3_600_000.0;
+const ESTIMATE_DAY_MS: f64 = 86_400_000.0;
+
+#[derive(Clone, Copy)]
+struct RampAt {
+    step: usize,
+    started_at: Option<f64>,
+    released: i64,
+}
+
+#[derive(Clone, Copy)]
+struct LinkEst {
+    today: i64,
+    left: i64,
+    next: i64,
+    days: i64,
+    policy: LinkWarmup,
+    start_age: i64,
+}
+
+/// Full campaign row payload read by `READ_CAMPAIGN_DETAIL_BY_ID`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RawCampaignDetail {
+    pub(crate) core: RawCore,
+    pub(crate) revision: i64,
+    pub(crate) source_template_id: Option<String>,
+    pub(crate) source_template_revision: Option<i64>,
+    pub(crate) scheduled_at: Option<String>,
+    pub(crate) archived_at: Option<String>,
+    pub(crate) created_at: String,
+    pub(crate) updated_at: String,
+    pub(crate) simulated: bool,
+    pub(crate) audience_estimate: Option<i64>,
+    pub(crate) ramp_step: Option<i64>,
+    pub(crate) ramp_window_started_at: Option<String>,
+    pub(crate) ramp_from: i64,
+    pub(crate) draft_text: String,
+    pub(crate) defaults_text: String,
+}
+
+/// Inputs to `api/src/standing-model.ts estimateFinish`.
+pub(crate) struct EstimateInput<'a> {
+    pub(crate) recipients: i64,
+    pub(crate) start: f64,
+    pub(crate) rate_per_second: f64,
+    pub(crate) rate_share: Option<f64>,
+    pub(crate) per_day: Option<i64>,
+    pub(crate) plan: Option<&'a [i64]>,
+    pub(crate) day_started: Option<f64>,
+    pub(crate) day_released: i64,
+    pub(crate) day_index: usize,
+    pub(crate) ramp: Option<(usize, Option<f64>, i64)>,
+    pub(crate) link_reset_at: Option<f64>,
+    pub(crate) link_est: Option<(LinkWarmup, i64, i64)>,
+}
+
+/// `api/src/standing-model.ts estimateFinish`.
+pub(crate) fn estimate_finish(input: &EstimateInput<'_>) -> Option<f64> {
+    let per_ms = input.rate_per_second * input.rate_share.unwrap_or(1.0) / 1000.0;
+    let rec = input.recipients as f64;
+    if per_ms.is_nan() || per_ms <= 0.0 || !rec.is_finite() {
+        return None;
+    }
+    let link_cap = |index: i64| -> f64 {
+        let Some((policy, start_age, start_left)) = input.link_est else {
+            return f64::INFINITY;
+        };
+        if index == 0 {
+            start_left as f64
+        } else {
+            link_share(policy, start_age.saturating_add(index)).unwrap_or(1) as f64
+        }
+    };
+    if input.link_est.is_some() && !(link_cap(0) > 0.0 || link_cap(1) > 0.0) {
+        return None;
+    }
+    let has_per_day = input.plan.is_some_and(|p| !p.is_empty()) || input.per_day.is_some();
+    let day_cap = |idx: usize| -> f64 {
+        if let Some(p) = input.plan
+            && !p.is_empty()
+        {
+            p[idx.min(p.len() - 1)] as f64
+        } else if let Some(d) = input.per_day {
+            d as f64
+        } else {
+            f64::INFINITY
+        }
+    };
+    let mut left = rec.max(0.0);
+    let mut t = input.start;
+    let (mut step, mut hour_start, mut hour_used) = match input.ramp {
+        Some((s, hs, hr)) => (s, hs, hr as f64),
+        None => (RAMP_CEILINGS.len(), None, 0.0),
+    };
+    let mut day_start = input.day_started;
+    let mut day_used = input.day_released as f64;
+    let mut day_index = input.day_index;
+    let mut link_end = if input.link_est.is_some() {
+        input.link_reset_at.unwrap_or(f64::INFINITY)
+    } else {
+        f64::INFINITY
+    };
+    let mut link_used = 0.0_f64;
+    let mut link_index = 0_i64;
+    for _ in 0..100_000 {
+        if left <= 1e-6 {
+            break;
+        }
+        let ramping = step < RAMP_CEILINGS.len();
+        if ramping
+            && let Some(hs) = hour_start
+            && t >= hs + RAMP_HOUR_MS
+        {
+            if hour_used >= RAMP_CEILINGS[step] as f64 * RAMP_ADVANCE {
+                step += 1;
+            }
+            hour_start = None;
+            hour_used = 0.0;
+            continue;
+        }
+        if ramping && hour_start.is_none() {
+            hour_start = Some(t);
+        }
+        if has_per_day && day_start.is_none_or(|ds| t >= ds + ESTIMATE_DAY_MS) {
+            if day_start.is_some() {
+                day_index += 1;
+            }
+            day_start = Some(t);
+            day_used = 0.0;
+        }
+        if input.link_est.is_some() && t >= link_end {
+            let skipped = ((t - link_end) / ESTIMATE_DAY_MS).floor() as i64 + 1;
+            link_index += skipped;
+            link_end += skipped as f64 * ESTIMATE_DAY_MS;
+            link_used = 0.0;
+        }
+        let hour_left = if ramping {
+            RAMP_CEILINGS[step] as f64 - hour_used
+        } else {
+            f64::INFINITY
+        };
+        let day_left = day_cap(day_index) - day_used;
+        let link_left = link_cap(link_index) - link_used;
+        if hour_left <= 0.0 || day_left <= 0.0 || link_left <= 1e-6 {
+            let next_h = if hour_left <= 0.0 {
+                hour_start.map_or(t, |hs| hs + RAMP_HOUR_MS)
+            } else {
+                t
+            };
+            let next_d = if day_left <= 0.0 {
+                day_start.map_or(t, |ds| ds + ESTIMATE_DAY_MS)
+            } else {
+                t
+            };
+            let next_l = if link_left <= 1e-6 { link_end } else { t };
+            t = next_h.max(next_d).max(next_l);
+            continue;
+        }
+        let n = left.min(hour_left).min(day_left).min(link_left);
+        let end = (t + n / per_ms)
+            .min(if ramping {
+                hour_start.map_or(f64::INFINITY, |hs| hs + RAMP_HOUR_MS)
+            } else {
+                f64::INFINITY
+            })
+            .min(if has_per_day {
+                day_start.map_or(f64::INFINITY, |ds| ds + ESTIMATE_DAY_MS)
+            } else {
+                f64::INFINITY
+            })
+            .min(if input.link_est.is_some() {
+                link_end
+            } else {
+                f64::INFINITY
+            });
+        let sent = n.min((end - t) * per_ms);
+        left -= sent;
+        hour_used += sent;
+        day_used += sent;
+        link_used += sent;
+        t = end;
+    }
+    (left <= 1e-6).then(|| (t + 0.5).floor())
+}
+
+fn format_campaign_draft_view(draft_val: &Value, defaults_text: &str) -> Result<String, Failure> {
+    let map = draft_val.as_object().ok_or_else(Failure::internal)?;
+    let mut out = Object::open();
+    let name = map
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(Failure::internal)?;
+    put(&mut out, "name", name)?;
+    put(
+        &mut out,
+        "from",
+        map.get("from").and_then(Value::as_str).unwrap_or(""),
+    )?;
+    if let Some(v) = map.get("fromName").filter(|v| !v.is_null()) {
+        put(&mut out, "fromName", v)?;
+    }
+    if let Some(v) = map.get("previewText").filter(|v| !v.is_null()) {
+        put(&mut out, "previewText", v)?;
+    }
+    match map.get("replyTo") {
+        Some(v) => put(&mut out, "replyTo", v)?,
+        None => out.raw("replyTo", "[]"),
+    }
+    let region = map
+        .get("region")
+        .and_then(Value::as_str)
+        .ok_or_else(Failure::internal)?;
+    put(&mut out, "region", region)?;
+    if let Some(v) = map.get("regionPinned").filter(|v| !v.is_null()) {
+        put(&mut out, "regionPinned", v)?;
+    }
+    put(
+        &mut out,
+        "subject",
+        map.get("subject").and_then(Value::as_str).unwrap_or(""),
+    )?;
+    match map.get("attachments") {
+        Some(v) => put(&mut out, "attachments", v)?,
+        None => out.raw("attachments", "[]"),
+    }
+    put(
+        &mut out,
+        "tracking",
+        &map.get("tracking").and_then(Value::as_bool).unwrap_or(true),
+    )?;
+    if let Some(aud) = map.get("audience").and_then(Value::as_object) {
+        let mut a = Object::open();
+        for key in [
+            "listId",
+            "segmentId",
+            "excludeListIds",
+            "excludeSegmentIds",
+            "priority",
+        ] {
+            if let Some(v) = aud.get(key) {
+                put(&mut a, key, v)?;
+            }
+        }
+        out.raw("audience", &a.close());
+    } else {
+        out.raw("audience", "{}");
+    }
+    let defaults_json = js_json(defaults_text).ok_or_else(Failure::internal)?;
+    out.raw("defaults", &defaults_json);
+    if let Some(v) = map.get("unsubscribePageUrl").filter(|v| !v.is_null()) {
+        put(&mut out, "unsubscribePageUrl", v)?;
+    }
+    if let Some(v) = map.get("topicId").filter(|v| !v.is_null()) {
+        put(&mut out, "topicId", v)?;
+    }
+    if let Some(v) = map.get("requiredNotice").filter(|v| !v.is_null()) {
+        put(&mut out, "requiredNotice", v)?;
+    }
+    if let Some(v) = map.get("html").filter(|v| !v.is_null()) {
+        put(&mut out, "html", v)?;
+    }
+    Ok(out.close())
+}
+
+async fn uses_shared_link(
+    db: &Database,
+    settings: &Owned,
+    workspace_id: &str,
+    waiting_reason: Option<&str>,
+    from: &str,
+    required_notice: bool,
+) -> Result<bool, Failure> {
+    let Some(link_host) = settings.link_host.as_deref() else {
+        return Ok(false);
+    };
+    if settings.link_warmup.is_none() || required_notice {
+        return Ok(false);
+    }
+    if waiting_reason == Some("link_budget") {
+        return Ok(true);
+    }
+    if from.is_empty() {
+        return Ok(false);
+    }
+    let sender = from
+        .rsplit_once('@')
+        .map_or(from, |(_, d)| d)
+        .trim()
+        .to_ascii_lowercase();
+    let sender = sender.trim_end_matches('.');
+    if own_link_hosts(settings, workspace_id).is_some() {
+        let rows = db
+            .query(&READ_CAMPAIGN_OWN_LINK_HOSTS, &[&workspace_id, &sender])
+            .await?;
+        if rows
+            .iter()
+            .any(|r| column::<bool>(r, "active").unwrap_or(false))
+        {
+            return Ok(false);
+        }
+        if !settings.multi_tenant {
+            return Ok(false);
+        }
+    }
+    let rows = db.query(&READ_CAMPAIGN_MAY_LINK, &[&workspace_id]).await?;
+    let ok = rows
+        .first()
+        .and_then(|r| column::<bool>(r, "ok").ok())
+        .unwrap_or(false);
+    Ok(ok && !link_host.is_empty())
+}
+
+/// Computes `api/src/campaigns/views.ts sendEstimates` for one campaign row.
+pub(crate) async fn compute_send_estimate_json(
+    db: &Database,
+    settings: &Owned,
+    workspace_id: &str,
+    item: &RawCampaignDetail,
+    draft_val: &Value,
+) -> Result<String, Failure> {
+    let core = &item.core;
+    let state = core.state.as_str();
+    let editable = state == "draft" || (state == "failed" && core.expanded == 0);
+    let held = !editable && matches!(state, "paused" | "failed");
+    let running = matches!(state, "preparing" | "scheduled" | "sending");
+    if !editable && !held && !running {
+        return Ok("null".to_owned());
+    }
+    let region = draft_val
+        .get("region")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let from = draft_val.get("from").and_then(Value::as_str).unwrap_or("");
+    let required_notice = draft_val
+        .get("requiredNotice")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let lim_stmt = if settings.multi_tenant {
+        &READ_CAMPAIGN_LIMITS_HOSTED
+    } else {
+        &READ_CAMPAIGN_LIMITS_SELF
+    };
+    let lim_rows = db.query(lim_stmt, &[&workspace_id, &region]).await?;
+    let (rate, hosted) = match lim_rows.first() {
+        Some(r) => (column::<f64>(r, "rate")?, column::<bool>(r, "hosted")?),
+        None => (0.0, false),
+    };
+    let is_sim = if editable {
+        settings.live_enabled == Some(false) || !settings.aws_configured
+    } else {
+        item.simulated
+    };
+    let mut ramp: Option<RampAt> = None;
+    if hosted && !is_sim {
+        let step = match if editable { None } else { item.ramp_step } {
+            Some(s) if s >= 0 => s as usize,
+            _ => {
+                let policy = serde_json::json!({
+                    "days": 30,
+                    "resolved": 0.9,
+                    "bounceRate": 0.03,
+                    "complaintRate": 0.0008,
+                    "complaints": 2,
+                });
+                let rows = db
+                    .query(&READ_CAMPAIGN_RAMP_HISTORY, &[&workspace_id, &Json(policy)])
+                    .await?;
+                let clean = rows
+                    .first()
+                    .and_then(|r| column::<f64>(r, "best").ok())
+                    .unwrap_or(0.0);
+                RAMP_CEILINGS
+                    .iter()
+                    .position(|&c| clean < c as f64 * RAMP_ADVANCE)
+                    .unwrap_or(RAMP_CEILINGS.len())
+            }
+        };
+        let started_at = if !editable && item.ramp_step.is_some() {
+            item.ramp_window_started_at
+                .as_deref()
+                .and_then(clock::ms_from_iso)
+                .map(|m| m as f64)
+        } else {
+            None
+        };
+        if step < RAMP_CEILINGS.len() {
+            let released = if started_at.is_none() {
+                0
+            } else {
+                (core.expanded - item.ramp_from).max(0)
+            };
+            ramp = Some(RampAt {
+                step,
+                started_at,
+                released,
+            });
+        }
+    }
+    let recipients = if editable {
+        item.audience_estimate
+    } else {
+        Some((core.total - core.expanded).max(0))
+    };
+    let updated_ms = clock::ms_from_iso(&item.updated_at).ok_or_else(Failure::internal)?;
+    let scheduled_ms = if core.expanded == 0 {
+        item.scheduled_at.as_deref().and_then(clock::ms_from_iso)
+    } else {
+        None
+    };
+    let start = if editable {
+        0.0
+    } else {
+        updated_ms.max(scheduled_ms.unwrap_or(0)) as f64
+    };
+    let mut link_est: Option<LinkEst> = None;
+    let mut link_reset_ms: Option<f64> = None;
+    if let (Some(policy), Some(host), Some(rec)) = (
+        settings.link_warmup,
+        settings.link_host.as_deref(),
+        recipients,
+    ) && rec > 0
+        && uses_shared_link(
+            db,
+            settings,
+            workspace_id,
+            core.waiting_reason.as_deref(),
+            from,
+            required_notice,
+        )
+        .await?
+    {
+        let brows = db
+            .query(&READ_CAMPAIGN_LINK_BUDGET, &[&workspace_id, &host])
+            .await?;
+        if let Some(br) = brows.first() {
+            let age = i64::from(column::<i32>(br, "age")?).max(0);
+            let mine = column::<f64>(br, "mine")?;
+            let until_text = column::<String>(br, "until")?;
+            let today_reset = clock::ms_from_iso(&until_text).ok_or_else(Failure::internal)? as f64;
+            let share = link_share(policy, age)?;
+            let own_left = (share as f64 - mine).max(0.0);
+            let day_offset = if editable || start < today_reset {
+                0_i64
+            } else {
+                ((start - today_reset) / ESTIMATE_DAY_MS).floor() as i64 + 1
+            };
+            let start_age = age.saturating_add(day_offset);
+            let start_share = if day_offset == 0 {
+                share
+            } else {
+                link_share(policy, start_age)?
+            };
+            let start_left = if day_offset == 0 {
+                own_left.floor() as i64
+            } else {
+                start_share
+            };
+            let threshold = if day_offset == 0 {
+                own_left
+            } else {
+                start_share as f64
+            };
+            if (rec as f64) > threshold {
+                let next_share = link_share(policy, start_age.saturating_add(1))?;
+                let mut rem = rec;
+                let mut days = 60_i64;
+                for off in 0..60_i64 {
+                    let cap = if off == 0 {
+                        start_left.max(0)
+                    } else {
+                        link_share(policy, start_age.saturating_add(off))?
+                    };
+                    rem -= cap;
+                    if rem <= 0 {
+                        days = off + 1;
+                        break;
+                    }
+                }
+                link_est = Some(LinkEst {
+                    today: start_share,
+                    left: start_left,
+                    next: next_share,
+                    days,
+                    policy,
+                    start_age,
+                });
+                link_reset_ms = Some(if editable {
+                    ESTIMATE_DAY_MS
+                } else {
+                    today_reset + day_offset as f64 * ESTIMATE_DAY_MS
+                });
+            }
+        }
+    }
+    let finish = match recipients {
+        None => None,
+        Some(rec) => estimate_finish(&EstimateInput {
+            recipients: rec,
+            start,
+            rate_per_second: rate,
+            rate_share: if editable { None } else { core.rate_share },
+            per_day: if editable { None } else { core.pace_per_day },
+            plan: if editable {
+                None
+            } else {
+                core.pace_plan.as_deref()
+            },
+            day_started: if editable {
+                None
+            } else {
+                core.window_started_at
+                    .as_deref()
+                    .and_then(clock::ms_from_iso)
+                    .map(|m| m as f64)
+            },
+            day_released: if editable { 0 } else { core.window_expanded },
+            day_index: if editable {
+                0
+            } else {
+                core.window_index.max(0) as usize
+            },
+            ramp: ramp.map(|r| (r.step, r.started_at, r.released)),
+            link_reset_at: link_reset_ms,
+            link_est: link_est.map(|l| (l.policy, l.start_age, l.left)),
+        }),
+    };
+    let mut est = Object::open();
+    put(&mut est, "recipients", &recipients)?;
+    if rate > 0.0 {
+        let r = js_number(rate).ok_or_else(Failure::internal)?;
+        est.raw("ratePerSecond", &r);
+    } else {
+        est.raw("ratePerSecond", "null");
+    }
+    match ramp {
+        Some(r) => {
+            let mut ro = Object::open();
+            put(&mut ro, "step", &(r.step + 1))?;
+            put(&mut ro, "steps", &RAMP_CEILINGS.len())?;
+            put(&mut ro, "ceilingPerHour", &RAMP_CEILINGS[r.step])?;
+            let started_iso = match r.started_at {
+                Some(ms) => Some(clock::iso(ms as i64).ok_or_else(Failure::internal)?),
+                None => None,
+            };
+            put(&mut ro, "startedAt", &started_iso)?;
+            put(&mut ro, "released", &r.released)?;
+            est.raw("ramp", &ro.close());
+        }
+        None => est.raw("ramp", "null"),
+    }
+    if let Some(l) = link_est {
+        let mut lo = Object::open();
+        put(&mut lo, "today", &l.today)?;
+        put(&mut lo, "left", &l.left)?;
+        put(&mut lo, "next", &l.next)?;
+        put(&mut lo, "days", &l.days)?;
+        est.raw("linkAllowance", &lo.close());
+    }
+    let seconds = finish.map(|f| (((f - start) / 1000.0) + 0.5).floor() as i64);
+    put(&mut est, "seconds", &seconds)?;
+    let finish_at = if editable || held {
+        None
+    } else {
+        match finish {
+            Some(f) => Some(clock::iso(f as i64).ok_or_else(Failure::internal)?),
+            None => None,
+        }
+    };
+    put(&mut est, "finishAt", &finish_at)?;
+    Ok(est.close())
+}
+
+/// Renders one `Campaign` JSON object matching `api/src/sending/schemas.ts Campaign.parse`.
+pub(crate) fn render_campaign_detail_json(
+    settings: &Owned,
+    item: &RawCampaignDetail,
+    draft_val: &Value,
+    counts_json: &str,
+    delivery: &str,
+    estimate_json: &str,
+) -> Result<String, Failure> {
+    let core = &item.core;
+    if !CAMPAIGN_STATES.contains(&core.state.as_str()) {
+        return Err(Failure::internal());
+    }
+    let draft_out = format_campaign_draft_view(draft_val, &item.defaults_text)?;
+    let mut out = Object::open();
+    put(&mut out, "id", &core.id)?;
+    put(&mut out, "url", &campaign_url(settings, core)?)?;
+    put(&mut out, "revision", &item.revision)?;
+    out.raw("draft", &draft_out);
+    put(&mut out, "sourceTemplateId", &item.source_template_id)?;
+    put(
+        &mut out,
+        "sourceTemplateRevision",
+        &item.source_template_revision,
+    )?;
+    put(&mut out, "state", &core.state)?;
+    put(
+        &mut out,
+        "scheduledAt",
+        &iso_any_opt(item.scheduled_at.as_deref())?,
+    )?;
+    put(
+        &mut out,
+        "archivedAt",
+        &iso_any_opt(item.archived_at.as_deref())?,
+    )?;
+    put(&mut out, "createdAt", &iso_any(&item.created_at)?)?;
+    put(&mut out, "updatedAt", &iso_any(&item.updated_at)?)?;
+    out.raw("counts", counts_json);
+    out.raw("delivery", delivery);
+    out.raw("sendEstimate", estimate_json);
+    Ok(out.close())
+}
+
+/// Loads one full `Campaign` JSON document (`api/src/campaigns/views.ts campaignViews`) for
+/// `getCampaign` (w1) and campaign write responses (w3). Returns `Ok(None)` if missing/invisible.
+pub(crate) async fn load_campaign_detail(
+    db: &Database,
+    settings: &Owned,
+    key: &KeyRow,
+    campaign_id: &str,
+) -> Result<Option<String>, Failure> {
+    let domains_json = Json(
+        key.domains
+            .iter()
+            .cloned()
+            .map(Value::String)
+            .collect::<Vec<_>>(),
+    );
+    let link_host = shared_link_host(settings);
+    let rows = db
+        .query(
+            &READ_CAMPAIGN_DETAIL_BY_ID,
+            &[&key.workspace_id, &campaign_id, &domains_json, &link_host],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let item_val: Value = column(row, "item")?;
+    let item: RawCampaignDetail =
+        serde_json::from_value(item_val).map_err(|_| Failure::internal())?;
+    let counts_val: Value = column(row, "counts")?;
+    let mut tally = Tally::default();
+    if let Some(arr) = counts_val.as_array() {
+        for pair in arr {
+            let status = pair
+                .get(0)
+                .and_then(Value::as_str)
+                .ok_or_else(Failure::internal)?;
+            let count = pair
+                .get(1)
+                .and_then(Value::as_i64)
+                .ok_or_else(Failure::internal)?;
+            tally.record(status, count)?;
+        }
+    }
+    let lag_val: Option<Value> = column(row, "lag")?;
+    let lag: Option<RawLag> = lag_val
+        .map(|v| serde_json::from_value(v).map_err(|_| Failure::internal()))
+        .transpose()?;
+    let stopped_val: Value = column(row, "stopped")?;
+    let mut stopped_owned: Vec<(String, String)> = Vec::new();
+    if let Some(arr) = stopped_val.as_array() {
+        for pair in arr {
+            let domain = pair
+                .get(0)
+                .and_then(Value::as_str)
+                .ok_or_else(Failure::internal)?;
+            let at = pair
+                .get(1)
+                .and_then(Value::as_str)
+                .ok_or_else(Failure::internal)?;
+            stopped_owned.push((domain.to_owned(), at.to_owned()));
+        }
+    }
+    let stopped_refs: Vec<(&str, &str)> = stopped_owned
+        .iter()
+        .map(|(d, a)| (d.as_str(), a.as_str()))
+        .collect();
+    let link_age: Option<i32> = column(row, "link_age")?;
+    let daily = link_daily(settings, link_age)?;
+    let draft_val: Value =
+        serde_json::from_str(&item.draft_text).map_err(|_| Failure::internal())?;
+    let delivery = delivery_json(&item.core, lag.as_ref(), &stopped_refs, daily)?;
+    let estimate =
+        compute_send_estimate_json(db, settings, &key.workspace_id, &item, &draft_val).await?;
+    render_campaign_detail_json(
+        settings,
+        &item,
+        &draft_val,
+        &tally.json()?,
+        &delivery,
+        &estimate,
+    )
+    .map(Some)
 }
