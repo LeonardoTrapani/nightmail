@@ -23,6 +23,7 @@ function stripOriginHeaders(responseHeaders: Headers) {
   responseHeaders.delete('x-nightmail-not-forwarded');
   responseHeaders.delete('x-nightmail-origin-unowned');
   responseHeaders.delete('x-nightmail-origin-live');
+  responseHeaders.delete('x-nightmail-key-hash');
   responseHeaders.delete(clientIpHeader);
   responseHeaders.delete(clientNetworkHeader);
 }
@@ -46,6 +47,8 @@ type OriginForward = {
   target: string;
   method: OriginMethod;
   headers: Headers;
+  // Present only on no-upstream hops (reads mode); fetchOrigin hashes it into x-nightmail-key-hash.
+  bearerKey?: string;
   expectedLength: number;
   source: Request;
 };
@@ -228,9 +231,11 @@ function excludedPath(method: OriginMethod, path: string): boolean {
 }
 
 // Defaults to reads mode (matching infra/origin/compose.yaml NIGHTMAIL_ORIGIN_MODE=reads): only the 70
-// reads-slot GETs are forwarded and writes stay off. Only explicit NIGHTMAIL_ORIGIN_MODE=active opts into
-// reverse-proxy forwarding of broader /v1/ GETs and small JSON or bodiless writes. Synchronous and never
-// reads the body; originOrLocal buffers the body only after sampling and the circuit check pass.
+// reads-slot GETs are forwarded (authenticated with x-nightmail-key-hash, never raw Authorization) and
+// writes stay off. Only explicit NIGHTMAIL_ORIGIN_MODE=active opts into reverse-proxy forwarding of broader
+// /v1/ GETs and small JSON or bodiless writes (keeping Authorization: Bearer for the Node upstream, never
+// x-nightmail-key-hash). Synchronous and never reads the body; originOrLocal buffers the body only after
+// sampling and the circuit check pass.
 export function originRequest(env: object, request: Request, url: URL, headers: Headers): OriginForward | undefined {
   if (setting(env, 'ORIGIN_TRAFFIC') !== 'canary' || !allowedMethods.has(request.method)) return;
   const mode = setting(env, 'ORIGIN_MODE') ?? 'reads';
@@ -294,9 +299,15 @@ export function originRequest(env: object, request: Request, url: URL, headers: 
     log('warn', { code: 'ORIGIN_READ_FALLBACK', method, reason: 'missing_client_ip' });
     return;
   }
-  // Keep caller-supplied routing headers out of the private hop. Unrelated client
-  // metadata can also exceed the gate's HTTP/1 header limit.
-  const outgoing = new Headers({ authorization: bearer[0] });
+  // Keep caller-supplied routing headers (including any spoofed x-nightmail-key-hash) out of the private
+  // hop; unrelated client metadata can also exceed the gate's HTTP/1 header limit. In active (reverse-proxy)
+  // mode, the gateway strips x-nightmail-key-hash and forwards unowned requests to Node, so keep sending
+  // Authorization: Bearer. In reads mode (no upstream, !has_upstream()), omit Authorization and let
+  // fetchOrigin send only x-nightmail-key-hash after the circuit check.
+  // Deploy order: the origin gateway must run commit 2d067a38c (PR #1401) before this Worker change deploys;
+  // older gateways ignore x-nightmail-key-hash and require Authorization. Because 2d067a38c continues
+  // accepting Authorization during the transition, deploying the gateway first makes cutover zero-downtime.
+  const outgoing = reverseProxy ? new Headers({ authorization: bearer[0] }) : new Headers();
   const network = headers.get(clientNetworkHeader);
   if (network) outgoing.set(clientNetworkHeader, network);
   outgoing.set(clientIpHeader, ip);
@@ -309,7 +320,10 @@ export function originRequest(env: object, request: Request, url: URL, headers: 
     outgoing.set('content-type', contentType);
     outgoing.set('content-length', String(expectedLength));
   }
-  return { service, target: target + path + url.search, method, headers: outgoing, expectedLength, source: request };
+  return {
+    service, target: target + path + url.search, method, headers: outgoing, expectedLength, source: request,
+    ...(reverseProxy ? {} : { bearerKey: bearer[1] }),
+  };
 }
 
 // A tunnel exception can mean the request already ran and only the response was lost.
@@ -356,10 +370,16 @@ async function fetchOrigin(origin: OriginForward, env: object): Promise<OriginOu
     if (body.byteLength !== origin.expectedLength) return { kind: 'fallback', body };
   }
 
+  let outgoingHeaders = origin.headers;
+  if (origin.bearerKey !== undefined) {
+    outgoingHeaders = new Headers(origin.headers);
+    outgoingHeaders.delete('authorization');
+    outgoingHeaders.set('x-nightmail-key-hash', await digest(origin.bearerKey));
+  }
   const signal = AbortSignal.any([origin.source.signal, AbortSignal.timeout(origin.method === 'GET' ? readTimeoutMs : writeTimeoutMs)]);
   // Copy the buffered ArrayBuffer for the subrequest so detachment in workerd cannot corrupt local fallback.
   const outgoing = new Request(origin.target, {
-    method: origin.method, headers: origin.headers, redirect: 'manual', signal, cache: 'no-store',
+    method: origin.method, headers: outgoingHeaders, redirect: 'manual', signal, cache: 'no-store',
     ...(body !== undefined ? { body: body.slice(0) } : {}),
   });
   let response: Response;

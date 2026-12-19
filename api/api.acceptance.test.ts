@@ -333,9 +333,12 @@ test('mail gateway: private admission binds the credential lane and append metad
   assert.equal(response.status,403);
 });
 test('origin edge gates reads mode to the 70 granted reads, allows active-mode writes and JSON reads, and falls back safely',async()=>{
-  const { originOrLocal, originRequest } = await import('./src/adapters/origin-edge.js');
+  const { originOrLocal, originRequest, workerResponse } = await import('./src/adapters/origin-edge.js');
   const site = 'https://edge-reads.example', target = 'http://127.0.0.1:8789';
-  const bearer = `Bearer nm_${'b'.repeat(64)}`;
+  const rawKey = `nm_${'b'.repeat(64)}`;
+  const bearer = `Bearer ${rawKey}`;
+  const expectedKeyHash = createHash('sha256').update(rawKey).digest('hex');
+  assert.match(expectedKeyHash, /^[0-9a-f]{64}$/);
   const reqId = `req_${'c'.repeat(32)}`;
   const makeEnv = (fetchImpl: Fetcher['fetch'] = (async () => new Response()) as unknown as Fetcher['fetch'], mode?: string) => ({
     PUBLIC_URL: site, NIGHTMAIL_ORIGIN_TRAFFIC: 'canary', NIGHTMAIL_ORIGIN_SAMPLE_RATE: '1',
@@ -423,7 +426,22 @@ test('origin edge gates reads mode to the 70 granted reads, allows active-mode w
   assert.equal(postFwd?.headers.get('content-type'), 'application/json');
   assert.equal(postFwd?.headers.get('content-length'), String(Buffer.byteLength(jsonBody)));
   assert.equal(postFwd?.headers.get('user-agent'), 'nightmail-sdk/1.0');
+  assert.equal(postFwd?.headers.get('authorization'), bearer, 'active reverse-proxy mode keeps Authorization for the gateway upstream');
+  assert.equal(postFwd?.headers.get('x-nightmail-key-hash'), null, 'active reverse-proxy mode never forwards x-nightmail-key-hash');
+  assert.equal(postFwd?.bearerKey, undefined);
   assert.equal(postReq.bodyUsed, false, 'originRequest must never read the request body');
+  const activeGetFwd = forwarded('/v1/campaigns', { headers: { 'x-nightmail-key-hash': 'f'.repeat(64) } }, activeEnv);
+  assert.equal(activeGetFwd?.headers.get('authorization'), bearer);
+  assert.equal(activeGetFwd?.headers.get('x-nightmail-key-hash'), null);
+  assert.equal(activeGetFwd?.bearerKey, undefined);
+  for (const env of [readsEnv, explicitReadsEnv]) {
+    const readsFwd = forwarded('/v1/campaigns', { headers: { 'x-nightmail-key-hash': 'f'.repeat(64) } }, env);
+    assert.equal(readsFwd?.headers.get('authorization'), null, 'reads mode must omit raw Authorization on outgoing headers');
+    assert.equal(readsFwd?.headers.get('x-nightmail-key-hash'), null, 'originRequest hashes lazily in fetchOrigin');
+    assert.equal(readsFwd?.bearerKey, rawKey);
+  }
+  const stripped = workerResponse(new Response(null, { status: 204, headers: { 'x-nightmail-key-hash': expectedKeyHash } }), 1, 2, true);
+  assert.equal(stripped.headers.get('x-nightmail-key-hash'), null);
 
   const patchFwd = forwarded('/v1/contacts/ct_1', { method: 'PATCH', body: jsonBody, headers: jsonHeaders(jsonBody, { 'Idempotency-Key': '  idem-123  ', 'content-type': 'Application/JSON; Charset=UTF-8' }) });
   assert.equal(patchFwd?.target, `${target}/v1/contacts/ct_1`);
@@ -510,23 +528,45 @@ test('origin edge gates reads mode to the 70 granted reads, allows active-mode w
   let now = realNow() - 120_000;
   Date.now = () => now;
   try {
+    const realDigest = crypto.subtle.digest.bind(crypto.subtle);
+    const countDigests = async <T>(fn: () => Promise<T>): Promise<[T, number]> => {
+      let digests = 0;
+      crypto.subtle.digest = (async (...args: Parameters<SubtleCrypto['digest']>) => { digests++; return realDigest(...args); }) as SubtleCrypto['digest'];
+      try { return [await fn(), digests]; }
+      finally { crypto.subtle.digest = realDigest; }
+    };
+
     // 1. 204 x-nightmail-origin-unowned: 1 replays exact JSON body into local(body) even after origin consumes it.
+    // Active (reverse-proxy) mode sends Authorization: Bearer (and drops any caller x-nightmail-key-hash without hashing)
+    // while preserving Authorization for local().
     const unownedSeen: string[] = [];
     const unownedEnv = makeEnv((async (req: Request) => {
+      assert.equal(req.headers.get('authorization'), bearer);
+      assert.equal(req.headers.get('x-nightmail-key-hash'), null);
       unownedSeen.push(await req.text());
       return new Response(null, { status: 204, headers: { 'x-nightmail-origin-unowned': '1' } });
     }) as unknown as Fetcher['fetch'], 'active');
     const payload = '{"name":"café","n":42}';
-    const r1 = makeReq('/v1/lists', { method: 'POST', body: payload, headers: jsonHeaders(payload) });
+    const r1 = makeReq('/v1/lists', { method: 'POST', body: payload, headers: jsonHeaders(payload, { 'x-nightmail-key-hash': 'f'.repeat(64) }) });
     const f1 = originRequest(unownedEnv, r1, new URL(r1.url), r1.headers)!;
+    assert.equal(f1.headers.get('authorization'), bearer);
+    assert.equal(f1.headers.get('x-nightmail-key-hash'), null);
     let replayed = '';
-    const res1 = await originOrLocal(f1, unownedEnv, performance.now(), async body => {
+    let localAuth1: string | null = null;
+    const [res1, activeDigests] = await countDigests(() => originOrLocal(f1, unownedEnv, performance.now(), async body => {
       assert.ok(body instanceof ArrayBuffer);
-      replayed = await new Request(r1.url, { method: r1.method, headers: r1.headers, body, redirect: r1.redirect }).text();
+      const localReq = new Request(r1.url, { method: r1.method, headers: r1.headers, body, redirect: r1.redirect });
+      localAuth1 = localReq.headers.get('authorization');
+      replayed = await localReq.text();
       return Response.json({ local: true }, { status: 201 });
-    });
+    }));
+    assert.equal(activeDigests, 0, 'active mode must not hash the bearer key');
+    assert.equal(f1.headers.get('authorization'), bearer);
+    assert.equal(f1.headers.get('x-nightmail-key-hash'), null);
     assert.deepEqual(unownedSeen, [payload]);
     assert.equal(replayed, payload);
+    assert.equal(localAuth1, bearer);
+    assert.equal(r1.headers.get('authorization'), bearer);
     assert.equal(res1.status, 201);
 
     // 2. 204 WITH x-request-id returns directly without calling local().
@@ -547,7 +587,12 @@ test('origin edge gates reads mode to the 70 granted reads, allows active-mode w
 
     // 4. 503 without x-nightmail-not-forwarded on unkeyed POST returns 503 ORIGIN_RESULT_UNKNOWN (retryable: false), never calls local(), and opens circuit.
     let originCalls = 0;
-    const failEnv = makeEnv((async () => { originCalls++; return new Response('down', { status: 503 }); }) as unknown as Fetcher['fetch'], 'active');
+    const failEnv = makeEnv((async (req: Request) => {
+      originCalls++;
+      assert.equal(req.headers.get('authorization'), bearer);
+      assert.equal(req.headers.get('x-nightmail-key-hash'), null);
+      return new Response('down', { status: 503 });
+    }) as unknown as Fetcher['fetch'], 'active');
     const r4 = makeReq('/v1/lists', { method: 'POST', body: payload, headers: jsonHeaders(payload) });
     const res4 = await originOrLocal(originRequest(failEnv, r4, new URL(r4.url), r4.headers)!, failEnv, performance.now(), async () => { localCalls++; return new Response(); });
     assert.equal(res4.status, 503);
@@ -560,6 +605,7 @@ test('origin edge gates reads mode to the 70 granted reads, allows active-mode w
     await originOrLocal(originRequest(failEnv, r4b, new URL(r4b.url), r4b.headers)!, failEnv, performance.now(), async body => {
       assert.equal(body, undefined);
       assert.equal(r4b.bodyUsed, false, 'open circuit must skip buffering');
+      assert.equal(r4b.headers.get('authorization'), bearer);
       localCalls++;
       return new Response(null, { status: 200 });
     });
@@ -595,17 +641,38 @@ test('origin edge gates reads mode to the 70 granted reads, allows active-mode w
     assert.ok(err4c.error.message.includes('Idempotency-Key'));
     assert.equal(localCalls, 0);
 
-    // 4d. GET failure returns ORIGIN_UNAVAILABLE with retryable: true.
+    // 4d. GET failure in explicit reads mode sends only x-nightmail-key-hash, returns ORIGIN_UNAVAILABLE (retryable: true),
+    // and opens the circuit so the next reads-mode request falls back locally without hashing bearerKey.
     now += 11_000;
     localCalls = 0;
-    const failReadsEnv = makeEnv((async () => new Response('down', { status: 503 })) as unknown as Fetcher['fetch']);
+    let readsFailCalls = 0;
+    const failReadsEnv = makeEnv((async (req: Request) => {
+      readsFailCalls++;
+      assert.equal(req.headers.get('x-nightmail-key-hash'), expectedKeyHash);
+      assert.equal(req.headers.get('authorization'), null);
+      return new Response('down', { status: 503 });
+    }) as unknown as Fetcher['fetch'], 'reads');
     const r4d = makeReq('/v1/campaigns');
     const res4d = await originOrLocal(originRequest(failReadsEnv, r4d, new URL(r4d.url), r4d.headers)!, failReadsEnv, performance.now(), async () => { localCalls++; return new Response(); });
     assert.equal(res4d.status, 503);
     const err4d = (await res4d.json()) as { error: { code: string; retryable: boolean } };
     assert.equal(err4d.error.code, 'ORIGIN_UNAVAILABLE');
     assert.equal(err4d.error.retryable, true);
+    assert.equal(readsFailCalls, 1);
     assert.equal(localCalls, 0);
+    const r4e = makeReq('/v1/campaigns');
+    const f4e = originRequest(failReadsEnv, r4e, new URL(r4e.url), r4e.headers)!;
+    const [, openCircuitDigests] = await countDigests(() => originOrLocal(f4e, failReadsEnv, performance.now(), async body => {
+      assert.equal(body, undefined);
+      assert.equal(r4e.headers.get('authorization'), bearer);
+      localCalls++;
+      return new Response(null, { status: 200 });
+    }));
+    assert.equal(openCircuitDigests, 0, 'open circuit must skip hashing bearerKey in reads mode');
+    assert.equal(f4e.headers.get('x-nightmail-key-hash'), null);
+    assert.equal(f4e.headers.get('authorization'), null);
+    assert.equal(readsFailCalls, 1);
+    assert.equal(localCalls, 1);
 
     // 5. 503 x-nightmail-not-forwarded: 1 (no x-request-id) replays exact body into local(body).
     now += 11_000;
@@ -652,20 +719,32 @@ test('origin edge gates reads mode to the 70 granted reads, allows active-mode w
     await originOrLocal(originRequest(mismatchEnv, r7b, new URL(r7b.url), r7b.headers)!, mismatchEnv, performance.now(), async () => new Response());
     assert.equal(originCalls, 1);
 
-    // 8. Reads-mode 204 unowned handoff falls back cleanly without tripping circuit.
+    // 8. Default reads-mode 204 unowned handoff falls back cleanly without tripping circuit,
+    // replacing any caller x-nightmail-key-hash without mutating origin.headers and omitting Authorization.
     now += 11_000;
     let readsOriginCalls = 0;
-    const readsUnownedEnv = makeEnv((async () => {
+    let readsLocalCalls = 0;
+    const readsUnownedEnv = makeEnv((async (req: Request) => {
       readsOriginCalls++;
+      assert.equal(req.headers.get('x-nightmail-key-hash'), expectedKeyHash);
+      assert.equal(req.headers.get('authorization'), null);
       return new Response(null, { status: 204, headers: { 'x-nightmail-origin-unowned': '1' } });
     }) as unknown as Fetcher['fetch']);
-    const r8 = makeReq('/v1/campaigns');
-    const res8 = await originOrLocal(originRequest(readsUnownedEnv, r8, new URL(r8.url), r8.headers)!, readsUnownedEnv, performance.now(), async body => {
+    const r8 = makeReq('/v1/campaigns', { headers: { 'x-nightmail-key-hash': 'f'.repeat(64) } });
+    const f8 = originRequest(readsUnownedEnv, r8, new URL(r8.url), r8.headers)!;
+    assert.equal(f8.headers.get('authorization'), null);
+    assert.equal(f8.headers.get('x-nightmail-key-hash'), null);
+    const res8 = await originOrLocal(f8, readsUnownedEnv, performance.now(), async body => {
+      readsLocalCalls++;
       assert.equal(body, undefined);
+      assert.equal(r8.headers.get('authorization'), bearer);
       return Response.json({ local: true });
     });
+    assert.equal(f8.headers.get('authorization'), null);
+    assert.equal(f8.headers.get('x-nightmail-key-hash'), null);
     assert.equal(res8.status, 200);
     assert.equal(readsOriginCalls, 1);
+    assert.equal(readsLocalCalls, 1);
   } finally {
     Date.now = realNow;
   }
