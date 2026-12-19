@@ -1,0 +1,2483 @@
+//! Pure-Postgres write routes (R5a foundation, 35 public OpenAPI operations across 4 disjoint
+//! submodules).
+//!
+//! Every route here runs ONLY when `!proxy.reads_only()` (never in `NIGHTMAIL_ORIGIN_MODE=reads`,
+//! where `origin.rs` also refuses all non-GET requests with 403) and leaves `NIGHTMAIL_RS_SENDS`
+//! untouched.
+//!
+//! Lifecycle (matching `routes.rs send_email`):
+//! 1. `match_route` + `Target::supported_by` check method, path, query and static config before
+//!    reading any body or touching Postgres.
+//! 2. `prepare` validates the JSON body (when `BodyMode::Json`, up to `MAX_BODY`) and any
+//!    `Idempotency-Key` before admission-failure verdict or DB access; anything outside the stated
+//!    canonical shape returns `None` and passes through to TypeScript with the buffered body.
+//! 3. `execute` authenticates the ordinary bearer API key via `READ_AUTH_ONLY` (charging its minute
+//!    budget and touching `last_used_at` in its own committed statement, matching `authenticate()`
+//!    so a later 4xx/rollback never refunds the budget charge). Sender-bound (`sender_id IS NOT
+//!    NULL`) and MCP-approval-backed (`grant_id IS NOT NULL`) keys are left uncharged/untouched and
+//!    return `Read::Unowned` to pass through to TypeScript.
+//! 4. Accepted keys dispatch into the owning submodule, which performs permission checks, optional
+//!    `sending_idempotency` claim/replay/complete, Postgres mutations, and `audit_events` writes
+//!    inside `WriteTx` (with transaction-local `lock_timeout = '5000'`).
+
+pub(crate) mod audience;
+pub(crate) mod keys_settings;
+pub(crate) mod mailbox_campaigns;
+pub(crate) mod webhooks_endpoints;
+
+use std::net::IpAddr;
+
+use axum::http::header::{HeaderName, HeaderValue};
+use axum::http::{Method, StatusCode};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use tokio::time::Instant;
+use tokio_postgres::types::{Json, ToSql, Type};
+use uuid::Uuid;
+
+use crate::auth::{self, KeyRow};
+use crate::clock;
+use crate::config::Owned;
+use crate::db::{
+    Database, DbError, READ_STATEMENT_DEADLINE, Statement, WriteConn, WriteTx, column, key_columns,
+};
+use crate::emails::{Outcome, Read};
+use crate::reads::audience_campaigns::{js_json, js_number};
+use crate::reads::webhook_crypto::webhook_url_hint;
+use crate::reads::workspace_identity::READ_AUTH_ONLY;
+use crate::reads::{plain_id, row_key_id};
+use crate::respond::{Details, Failure, RequestId};
+use crate::routes::{Answering, Route};
+
+/// Maximum JSON request body accepted natively by R5a write routes (64 KiB, matching `send.rs`).
+/// Larger bodies pass through to TypeScript (which enforces `BODY_LIMITS` / 12 MiB).
+pub(crate) const MAX_BODY: usize = 65_536;
+
+/// Maximum UTF-8 serialized byte length stored in `sending_idempotency.result`
+/// (`api/src/core/idempotency.ts MAX_IDEMPOTENT_RESULT_BYTES`).
+pub(crate) const MAX_IDEMPOTENT_RESULT_BYTES: usize = 256 * 1024;
+
+/// Pending `sending_idempotency` claims at least this old are treated as crashed/unknown
+/// (`api/src/core/idempotency.ts CRASHED_SECONDS`).
+const IDEMPOTENCY_CRASHED_MS: i64 = 600_000;
+
+/// Maximum safe IEEE-754 integer whose JSON formatting is guaranteed identical to ECMAScript
+/// `JSON.stringify` (`Number.MAX_SAFE_INTEGER`).
+const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
+const MAX_SAFE_UINT: u64 = 9_007_199_254_740_991;
+const MAX_CANONICAL_DEPTH: usize = 64;
+
+const IDEMPOTENT_REPLAYED: HeaderName = HeaderName::from_static("idempotent-replayed");
+
+/// Shared `api/src/core/idempotency.ts` claim call (`migration 317`).
+static WRITE_IDEMPOTENCY_CLAIM: Statement = Statement::write(
+    "write_idempotency_claim",
+    &[Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
+    "SELECT idempotency_claim($1, $2, $3, $4, $5, NULL::jsonb) AS state",
+);
+
+/// Shared `api/src/core/idempotency.ts` completion call (`UPDATE sending_idempotency`).
+static WRITE_IDEMPOTENCY_COMPLETE: Statement = Statement::write(
+    "write_idempotency_complete",
+    &[Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::JSONB],
+    "UPDATE sending_idempotency SET result = $5::jsonb WHERE workspace_id = $1 AND actor_key_id = $2 AND path = $3 AND request_key = $4",
+);
+
+/// Shared `api/src/auth/audit.ts auditInsert` for ordinary non-grant API keys (`standard` 1-year
+/// retention, `internal = false`, `actor_type = 'api_key'`, `via = 'api'`, `user_id = NULL`,
+/// `actor_label = NULL`). Returns `at::text AS at_text`.
+static WRITE_AUDIT_INSERT: Statement = Statement::write(
+    "write_audit_insert",
+    &[
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::JSONB,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    "INSERT INTO audit_events(workspace_id, user_id, actor_type, actor_id, actor_label, via, action, target_type, target_id, summary, reason, ticket_ref, request_id, ip_network, user_agent, internal, retain_until) \
+     SELECT left($1::text, 200), NULL, 'api_key', left($2::text, 200), NULL, 'api', $3::text, left($4::text, 40), left($5::text, 200), \
+       (SELECT CASE WHEN octet_length(s::text) > 8000 THEN jsonb_build_object('truncated', true, 'keys', (SELECT jsonb_agg(k) FROM jsonb_object_keys(s) k)) ELSE s END \
+        FROM jsonb_strip_nulls($6::jsonb) s), \
+       NULL, NULL, left($7::text, 64), $8::text, $9::text, false, now() + '1 year'::interval \
+     RETURNING at::text AS at_text",
+);
+
+/// Every statement owned by `writes/` for `nightmail-api --check-statements`.
+pub(crate) fn statements() -> Vec<&'static Statement> {
+    let mut all = vec![
+        &WRITE_IDEMPOTENCY_CLAIM,
+        &WRITE_IDEMPOTENCY_COMPLETE,
+        &WRITE_AUDIT_INSERT,
+    ];
+    all.extend(audience::statements());
+    all.extend(keys_settings::statements());
+    all.extend(webhooks_endpoints::statements());
+    all.extend(mailbox_campaigns::statements());
+    all
+}
+
+/// Request framing expected by a matched write route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BodyMode {
+    None,
+    Json,
+}
+
+/// Per-request metadata carried into `audit_events` (`api/src/auth/audit.ts auditContext`).
+#[derive(Clone)]
+pub(crate) struct AuditMeta {
+    pub(crate) request_id: RequestId,
+    pub(crate) ip_network: Option<String>,
+    pub(crate) user_agent: Option<String>,
+}
+
+/// Authenticated, within-budget, non-sender, non-grant bearer API key.
+#[derive(Debug)]
+pub(crate) struct AuthenticatedKey {
+    pub(crate) id: String,
+    pub(crate) row: KeyRow,
+}
+
+/// Outcome of `authenticate` before dispatching to a write handler.
+pub(crate) enum AuthResult {
+    Ok(Box<AuthenticatedKey>),
+    /// Sender-bound or MCP-approval-backed key: uncharged, untouched; pass through to TypeScript.
+    Unowned,
+    Refused(Failure),
+}
+
+/// Successful write response body plus optional response headers (e.g. `Idempotent-Replayed`).
+pub(crate) struct WriteOk {
+    pub(crate) body: String,
+    pub(crate) headers: Vec<(HeaderName, HeaderValue)>,
+}
+
+impl WriteOk {
+    pub(crate) fn json(body: String) -> Self {
+        Self {
+            body,
+            headers: Vec::new(),
+        }
+    }
+
+    pub(crate) fn replayed(body: String) -> Self {
+        Self {
+            body,
+            headers: vec![(IDEMPOTENT_REPLAYED, HeaderValue::from_static("true"))],
+        }
+    }
+}
+
+/// Authenticates an ordinary bearer API key and charges its minute budget in one committed
+/// statement (`READ_AUTH_ONLY`). Sender-bound and approval-backed keys are left uncharged.
+pub(crate) async fn authenticate(db: &Database, settings: &Owned, key_hash: &str) -> AuthResult {
+    let clock_iso = clock::now_iso();
+    let values: [&(dyn ToSql + Sync); 3] = [&settings.rate_limit, &key_hash, &clock_iso];
+    let rows = match db.query(&READ_AUTH_ONLY, &values).await {
+        Ok(rows) => rows,
+        Err(failure) => return AuthResult::Refused(failure),
+    };
+    if rows.len() > 1 {
+        return AuthResult::Refused(Failure::internal());
+    }
+    let Some(row) = rows.first() else {
+        return match auth::working_key(None) {
+            Ok(_) => AuthResult::Refused(Failure::internal()),
+            Err(failure) => AuthResult::Refused(failure),
+        };
+    };
+    let key = match key_columns(row, Ok(None)).and_then(|k| auth::working_key(Some(k))) {
+        Ok(key) => key,
+        Err(failure) => return AuthResult::Refused(failure),
+    };
+    let unowned = key.sender_id.is_some() || key.grant_id.is_some();
+    match (unowned, key.used) {
+        (true, None) => return AuthResult::Unowned,
+        (false, Some(_)) => {}
+        _ => return AuthResult::Refused(Failure::internal()),
+    }
+    match row_key_id(row) {
+        Ok(id) => AuthResult::Ok(Box::new(AuthenticatedKey { id, row: key })),
+        Err(failure) => AuthResult::Refused(failure),
+    }
+}
+
+/// Opens a write transaction bounded by `READ_STATEMENT_DEADLINE` (5 s) with `lock_timeout = 5000`.
+pub(crate) async fn begin_tx(db: &Database) -> Result<(WriteConn, Instant), Failure> {
+    let deadline = Instant::now() + READ_STATEMENT_DEADLINE;
+    let conn = db.connect_write().await?;
+    Ok((conn, deadline))
+}
+
+/// `api/src/core/errors.ts describeApiFailure` mapping for non-send write statements.
+pub(crate) fn map_db_error(err: DbError) -> Failure {
+    match err.code() {
+        Some("22007" | "22008" | "22009") => Failure::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "VALIDATION_FAILED",
+            "Request fields are invalid: a date is out of range. Use a year from 0001 to 9999 and an offset within ±15:59.",
+        ),
+        Some("23505") if err.constraint.as_deref() == Some("mailboxes_key") => {
+            let mut failure = Failure::new(
+                StatusCode::CONFLICT,
+                "KEY_TAKEN",
+                "Another address in this workspace already uses that key. Choose another.",
+            );
+            failure.field = Some("key");
+            failure
+        }
+        Some("23505") if err.constraint.as_deref() == Some("mailbox_webhooks_key") => {
+            let mut failure = Failure::new(
+                StatusCode::CONFLICT,
+                "KEY_TAKEN",
+                "Another webhook in this workspace already uses that key. Choose another.",
+            );
+            failure.field = Some("key");
+            failure
+        }
+        _ => err.into_failure(),
+    }
+}
+
+/// `api/src/core/idempotency.ts validIdempotencyKey`: 1–200 visible ASCII characters, no spaces.
+pub(crate) fn valid_idempotency_key(key: &str) -> bool {
+    (1..=200).contains(&key.len()) && key.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// `api/src/core/idempotency.ts canonical`: deterministic JSON matching JS `Object.keys().sort()`
+/// (UTF-16 code unit order) and `JSON.stringify`. Returns `None` if nesting exceeds
+/// `MAX_CANONICAL_DEPTH` or an integer/float lies outside the exact ECMAScript safe-number subset,
+/// so the request passes through to TypeScript rather than risking a hash mismatch.
+pub(crate) fn canonical_json(value: &Value) -> Option<String> {
+    let mut out = String::new();
+    write_canonical(value, 0, &mut out)?;
+    Some(out)
+}
+
+fn write_canonical(value: &Value, depth: usize, out: &mut String) -> Option<()> {
+    if depth > MAX_CANONICAL_DEPTH {
+        return None;
+    }
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if !(-MAX_SAFE_INT..=MAX_SAFE_INT).contains(&i) {
+                    return None;
+                }
+                out.push_str(&i.to_string());
+            } else if let Some(u) = n.as_u64() {
+                if u > MAX_SAFE_UINT {
+                    return None;
+                }
+                out.push_str(&u.to_string());
+            } else {
+                let f = n.as_f64()?;
+                if !f.is_finite() {
+                    return None;
+                }
+                out.push_str(&js_number(f)?);
+            }
+        }
+        Value::String(s) => out.push_str(&serde_json::to_string(s).ok()?),
+        Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical(item, depth + 1, out)?;
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            out.push('{');
+            for (idx, &key) in keys.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).ok()?);
+                out.push(':');
+                let entry = map.get(key)?;
+                write_canonical(entry, depth + 1, out)?;
+            }
+            out.push('}');
+        }
+    }
+    Some(())
+}
+
+/// `api/src/core/idempotency.ts requestHash`: SHA-256 hex of `canonical(value)`.
+pub(crate) fn request_hash(value: &Value) -> Option<String> {
+    Some(auth::digest(&canonical_json(value)?))
+}
+
+/// `api/src/core/idempotency.ts idempotentCreates` request hash for an ordinary API key
+/// (`[parsed, principal.permissions, actor.domains, false]`).
+pub(crate) fn create_middleware_hash(raw_body: &Value, key: &KeyRow) -> Option<String> {
+    let envelope = json!([raw_body, key.permissions, key.domains, false]);
+    request_hash(&envelope)
+}
+
+/// `api/src/core/idempotency.ts carriesSecret`: true when a create response contains any
+/// credential field or secret prefix that must never be persisted for replay.
+pub(crate) fn carries_secret(value: &Value, depth: usize) -> bool {
+    if depth > 16 {
+        return true;
+    }
+    match value {
+        Value::String(s) => {
+            s.starts_with("Bearer ")
+                || s.starts_with("nm_")
+                || s.starts_with("bane_")
+                || s.starts_with("whsec_")
+        }
+        Value::Array(items) => items.iter().any(|item| carries_secret(item, depth + 1)),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            let secret_field = matches!(
+                k.as_str(),
+                "secret" | "token" | "verificationToken" | "password"
+            );
+            (secret_field && v.as_str().is_some_and(|s| !s.is_empty()))
+                || carries_secret(v, depth + 1)
+        }),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// Primary key tuple of `sending_idempotency`.
+pub(crate) struct IdempotencyScope<'a> {
+    pub(crate) workspace_id: &'a str,
+    pub(crate) actor_key_id: &'a str,
+    pub(crate) path: &'a str,
+    pub(crate) key: &'a str,
+}
+
+/// Result of `claim_idempotency`.
+pub(crate) enum ClaimOutcome {
+    /// This transaction now owns the key and must store the result with `complete_*_idempotency`
+    /// before committing (or roll back on error/4xx).
+    Owned,
+    /// A finished request with matching hash already recorded this `result` JSON value.
+    Replayed(Value),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaimState {
+    previous: Option<Value>,
+    hash: Option<String>,
+    created_at: Option<String>,
+    #[serde(default)]
+    busy: bool,
+}
+
+fn idempotency_in_progress() -> Failure {
+    Failure::new(
+        StatusCode::CONFLICT,
+        "IDEMPOTENCY_IN_PROGRESS",
+        "Another request with this Idempotency-Key is still running. Retry with the same key after Retry-After; do not repeat the request with a new key.",
+    )
+    .retry("1")
+}
+
+fn oversized_result_error(id: Option<&str>) -> Failure {
+    let suffix = match id {
+        Some(id) => format!(" ({id})"),
+        None => String::new(),
+    };
+    let mut failure = Failure::new(
+        StatusCode::CONFLICT,
+        "IDEMPOTENT_RESPONSE_TOO_LARGE",
+        format!(
+            "This Idempotency-Key already completed{suffix}, but its response exceeded the replay size limit. Fetch the resource instead of repeating the request."
+        ),
+    );
+    if let Some(id) = id {
+        failure.details = Some(Box::new(Details::Json(json!([{ "id": id }]))));
+    }
+    failure
+}
+
+/// Claims `scope` inside `tx` using `idempotency_claim(...)` and enforces `api/src/core/idempotency.ts
+/// replay()` for every non-null returned state.
+pub(crate) async fn claim_idempotency(
+    tx: &mut WriteTx<'_>,
+    scope: &IdempotencyScope<'_>,
+    hash: &str,
+) -> Result<ClaimOutcome, Failure> {
+    let rows = tx
+        .query(
+            &WRITE_IDEMPOTENCY_CLAIM,
+            &[
+                &scope.workspace_id,
+                &scope.actor_key_id,
+                &scope.path,
+                &scope.key,
+                &hash,
+            ],
+        )
+        .await
+        .map_err(map_db_error)?;
+    let Some(row) = rows.first() else {
+        return Err(Failure::internal());
+    };
+    let state: Option<Json<ClaimState>> = column(row, "state")?;
+    let Some(Json(state)) = state else {
+        return Ok(ClaimOutcome::Owned);
+    };
+    if state.busy {
+        return Err(idempotency_in_progress());
+    }
+    if state.hash.as_deref() != Some(hash) {
+        return Err(Failure::new(
+            StatusCode::CONFLICT,
+            "IDEMPOTENCY_CONFLICT",
+            "This Idempotency-Key was already used with a different request. Use a new key for a new request.",
+        ));
+    }
+    let Some(stored) = state.previous else {
+        let elapsed_ms = state
+            .created_at
+            .as_deref()
+            .and_then(clock::ms_from_iso)
+            .map(|created| clock::unix_ms().saturating_sub(created));
+        if elapsed_ms.is_some_and(|ms| ms >= IDEMPOTENCY_CRASHED_MS) {
+            return Err(Failure::new(
+                StatusCode::CONFLICT,
+                "IDEMPOTENCY_OUTCOME_UNKNOWN",
+                "No result was recorded within ten minutes. Check whether the request took effect before starting another.",
+            ));
+        }
+        return Err(idempotency_in_progress());
+    };
+    if stored.get("unknown").and_then(Value::as_bool) == Some(true) {
+        return Err(Failure::new(
+            StatusCode::CONFLICT,
+            "IDEMPOTENCY_OUTCOME_UNKNOWN",
+            "The original request failed after it may have committed. Check whether it took effect before starting another request.",
+        ));
+    }
+    if stored.get("oversized").and_then(Value::as_bool) == Some(true) {
+        let id = stored.get("id").and_then(Value::as_str);
+        return Err(oversized_result_error(id));
+    }
+    Ok(ClaimOutcome::Replayed(stored))
+}
+
+/// Unwraps a replayed `idempotentCreates` receipt (`{ status, body | withheld | oversized, id }`),
+/// verifying `status == expected_status`, applying legacy `/v1/webhooks` URL masking, and setting
+/// `Idempotent-Replayed: true`.
+pub(crate) fn unwrap_create_replay(
+    mut stored: Value,
+    path: &str,
+    expected_status: StatusCode,
+) -> Result<WriteOk, Failure> {
+    if stored.get("withheld").and_then(Value::as_bool) == Some(true) {
+        let name = stored
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("the resource");
+        return Err(Failure::new(
+            StatusCode::CONFLICT,
+            "IDEMPOTENT_SECRET_WITHHELD",
+            format!(
+                "This Idempotency-Key already created {name}. Its secret was shown once and is not stored; revoke it and create another if it was lost."
+            ),
+        ));
+    }
+    if stored.get("oversized").and_then(Value::as_bool) == Some(true) {
+        return Err(oversized_result_error(
+            stored.get("id").and_then(Value::as_str),
+        ));
+    }
+    let status = stored
+        .get("status")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok());
+    if status != Some(expected_status.as_u16()) {
+        return Err(Failure::internal());
+    }
+    let mut body = stored
+        .get_mut("body")
+        .map(Value::take)
+        .unwrap_or(Value::Null);
+    if path == "/v1/webhooks"
+        && let Some(obj) = body.as_object_mut()
+        && let Some(url) = obj.get("url").and_then(Value::as_str).map(str::to_owned)
+    {
+        obj.insert("url".to_owned(), Value::String(webhook_url_hint(&url)));
+    }
+    let mut raw = String::new();
+    write_jsonb_order(&body, &mut raw)?;
+    let serialized = js_json(&raw).unwrap_or(raw);
+    Ok(WriteOk::replayed(serialized))
+}
+
+fn write_jsonb_order(value: &Value, out: &mut String) -> Result<(), Failure> {
+    match value {
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_jsonb_order(item, out)?;
+            }
+            out.push(']');
+        }
+        Value::Object(members) => {
+            let mut names: Vec<&String> = members.keys().collect();
+            names.sort_by(|a, b| {
+                a.len()
+                    .cmp(&b.len())
+                    .then_with(|| a.as_bytes().cmp(b.as_bytes()))
+            });
+            out.push('{');
+            for (index, name) in names.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                let encoded = serde_json::to_string(name).map_err(|_| Failure::internal())?;
+                out.push_str(&encoded);
+                out.push(':');
+                let child = members.get(name).ok_or_else(Failure::internal)?;
+                write_jsonb_order(child, out)?;
+            }
+            out.push('}');
+        }
+        scalar => {
+            let encoded = serde_json::to_string(scalar).map_err(|_| Failure::internal())?;
+            out.push_str(&encoded);
+        }
+    }
+    Ok(())
+}
+
+fn bounded_stored_receipt(receipt: &Value) -> Result<Value, Failure> {
+    let serialized = serde_json::to_string(receipt).map_err(|_| Failure::internal())?;
+    if serialized.len() <= MAX_IDEMPOTENT_RESULT_BYTES {
+        return Ok(receipt.clone());
+    }
+    let id = receipt
+        .get("id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            receipt
+                .get("body")
+                .and_then(|b| b.get("id"))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_owned);
+    let status = receipt.get("status").and_then(Value::as_u64);
+    Ok(match status {
+        Some(status) => json!({ "status": status, "oversized": true, "id": id }),
+        None => json!({ "oversized": true, "id": id }),
+    })
+}
+
+/// Persists the `idempotentCreates` receipt inside `tx`, withholding any response carrying a
+/// secret (`carries_secret`) and capping stored receipts at `MAX_IDEMPOTENT_RESULT_BYTES`.
+pub(crate) async fn complete_create_idempotency(
+    tx: &mut WriteTx<'_>,
+    scope: &IdempotencyScope<'_>,
+    status: StatusCode,
+    body_json: &str,
+) -> Result<(), Failure> {
+    let code = status.as_u16();
+    let receipt = if body_json.len() > MAX_IDEMPOTENT_RESULT_BYTES {
+        let head = &body_json[..body_json.floor_char_boundary(1024.min(body_json.len()))];
+        let id = extract_leading_id(head);
+        json!({ "status": code, "oversized": true, "id": id })
+    } else {
+        let parsed: Value = serde_json::from_str(body_json).map_err(|_| Failure::internal())?;
+        let id = parsed.get("id").and_then(Value::as_str).map(str::to_owned);
+        if carries_secret(&parsed, 0) {
+            json!({ "status": code, "withheld": true, "id": id })
+        } else {
+            bounded_stored_receipt(&json!({ "status": code, "body": parsed }))?
+        }
+    };
+    tx.query(
+        &WRITE_IDEMPOTENCY_COMPLETE,
+        &[
+            &scope.workspace_id,
+            &scope.actor_key_id,
+            &scope.path,
+            &scope.key,
+            &Json(&receipt),
+        ],
+    )
+    .await
+    .map_err(map_db_error)?;
+    Ok(())
+}
+
+/// Persists a direct `idempotent()` result (used by `updateApiKey`, which stores `keyView` without
+/// the `{ status, body }` wrapper).
+pub(crate) async fn complete_direct_idempotency(
+    tx: &mut WriteTx<'_>,
+    scope: &IdempotencyScope<'_>,
+    result: &Value,
+) -> Result<(), Failure> {
+    let stored = bounded_stored_receipt(result)?;
+    tx.query(
+        &WRITE_IDEMPOTENCY_COMPLETE,
+        &[
+            &scope.workspace_id,
+            &scope.actor_key_id,
+            &scope.path,
+            &scope.key,
+            &Json(&stored),
+        ],
+    )
+    .await
+    .map_err(map_db_error)?;
+    Ok(())
+}
+
+fn extract_leading_id(head: &str) -> Option<&str> {
+    let after_key = head.split_once("\"id\"")?.1.trim_start();
+    let after_colon = after_key.strip_prefix(':')?.trim_start();
+    let rest = after_colon.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let id = &rest[..end];
+    ((1..=120).contains(&id.len()) && !id.contains('\\')).then_some(id)
+}
+
+/// Writes one `audit_events` row inside `tx` (applying `redact_summary` and Postgres-side
+/// `jsonb_strip_nulls` + 8000-byte truncation) and returns `at::text`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_audit(
+    tx: &mut WriteTx<'_>,
+    workspace_id: &str,
+    actor_key_id: &str,
+    meta: &AuditMeta,
+    action: &str,
+    target_type: Option<&str>,
+    target_id: Option<&str>,
+    summary: &Value,
+) -> Result<String, DbError> {
+    let redacted = redact_summary(summary, 0);
+    let request_id = meta.request_id.to_string();
+    let ip_net = meta.ip_network.as_deref();
+    let ua = meta.user_agent.as_deref();
+    let rows = tx
+        .query(
+            &WRITE_AUDIT_INSERT,
+            &[
+                &workspace_id,
+                &actor_key_id,
+                &action,
+                &target_type,
+                &target_id,
+                &Json(&redacted),
+                &request_id,
+                &ip_net,
+                &ua,
+            ],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Err(DbError::from_failure(Failure::internal()));
+    };
+    column(row, "at_text").map_err(DbError::from_failure)
+}
+
+/// `api/src/auth/audit.ts redactSummary`.
+pub(crate) fn redact_summary(value: &Value, depth: usize) -> Value {
+    match value {
+        Value::Null => Value::Null,
+        Value::Bool(b) => Value::Bool(*b),
+        Value::Number(n) => Value::Number(n.clone()),
+        Value::String(s) => Value::String(truncate_js_chars(s, 200)),
+        Value::Array(items) => {
+            if depth >= 4 {
+                return Value::String("[nested]".to_owned());
+            }
+            let mut out: Vec<Value> = items
+                .iter()
+                .take(20)
+                .map(|v| redact_summary(v, depth + 1))
+                .collect();
+            if items.len() > 20 {
+                out.push(Value::String(format!("… {} more", items.len() - 20)));
+            }
+            Value::Array(out)
+        }
+        Value::Object(map) => {
+            if depth >= 4 {
+                return Value::String("[nested]".to_owned());
+            }
+            let mut out = Map::new();
+            for (k, v) in map.iter().take(40) {
+                let redacted = if is_secret_audit_key(k) {
+                    if v.is_null() {
+                        Value::Null
+                    } else {
+                        Value::String("[redacted]".to_owned())
+                    }
+                } else if is_content_audit_key(k) {
+                    if v.is_null() {
+                        Value::Null
+                    } else {
+                        Value::String("[content]".to_owned())
+                    }
+                } else if is_url_audit_key(k)
+                    && let Some(s) = v.as_str()
+                {
+                    Value::String(webhook_url_hint(s))
+                } else {
+                    redact_summary(v, depth + 1)
+                };
+                out.insert(k.clone(), redacted);
+            }
+            Value::Object(out)
+        }
+    }
+}
+
+fn truncate_js_chars(s: &str, max_units: usize) -> String {
+    if js_len(s) <= max_units {
+        return s.to_owned();
+    }
+    let keep = max_units.saturating_sub(1);
+    let mut units = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let len = ch.len_utf16();
+        if units + len > keep {
+            break;
+        }
+        units += len;
+        end = idx + ch.len_utf8();
+    }
+    format!("{}…", &s[..end])
+}
+
+fn is_secret_audit_key(key: &str) -> bool {
+    if matches!(
+        key,
+        "has" | "hasSecret" | "secretSet" | "tokenId" | "tokenPrefix" | "keyId" | "hashPrefix"
+    ) {
+        return false;
+    }
+    let lower = key.to_ascii_lowercase();
+    lower.starts_with("dkim")
+        || lower == "header"
+        || lower == "headers"
+        || [
+            "secret",
+            "password",
+            "passwd",
+            "token",
+            "apikey",
+            "api_key",
+            "api-key",
+            "private",
+            "credential",
+            "authorization",
+            "cookie",
+            "signature",
+            "hash",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn is_content_audit_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "html"
+            | "text"
+            | "body"
+            | "bodies"
+            | "content"
+            | "raw"
+            | "mime"
+            | "snippet"
+            | "preview"
+            | "source"
+            | "attachment"
+            | "attachments"
+    )
+}
+
+fn is_url_audit_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    for suffix in ["url", "uri", "endpoint"] {
+        if let Some(prefix) = lower.strip_suffix(suffix)
+            && (prefix.is_empty() || prefix.as_bytes().last().is_some_and(u8::is_ascii_lowercase))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// `api/src/auth/audit.ts ipNetwork`: IPv4 `/24` or IPv6 `/48`, never the full client address.
+pub(crate) fn ip_network(address: &str) -> Option<String> {
+    if address.is_empty() || address == "unknown" {
+        return None;
+    }
+    let stripped = address
+        .strip_prefix("::ffff:")
+        .or_else(|| address.strip_prefix("::FFFF:"))
+        .unwrap_or(address);
+    let ip: IpAddr = stripped.parse().or_else(|_| address.parse()).ok()?;
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            Some(format!("{a}.{b}.{c}.0/24"))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                let [a, b, c, _] = v4.octets();
+                Some(format!("{a}.{b}.{c}.0/24"))
+            } else {
+                let [a, b, c, ..] = v6.segments();
+                Some(format!("{a:x}:{b:x}:{c:x}::/48"))
+            }
+        }
+    }
+}
+
+/// `api/src/auth/audit.ts userAgentFamily`: product family (e.g. `"Chrome 131 on macOS"`,
+/// `"@nightmail/sdk 0.4"`, `"curl"`), truncated to 80 UTF-16 units.
+pub(crate) fn user_agent_family(agent: &str) -> Option<String> {
+    if agent.is_empty() {
+        return None;
+    }
+    let os = if agent.contains("Windows") {
+        Some("Windows")
+    } else if agent.contains("iPhone") || agent.contains("iPad") {
+        Some("iOS")
+    } else if agent.contains("Android") {
+        Some("Android")
+    } else if agent.contains("Mac OS X") || agent.contains("Macintosh") {
+        Some("macOS")
+    } else if agent.contains("Linux") {
+        Some("Linux")
+    } else {
+        None
+    };
+    let find_ver = |marker: &str| -> Option<&str> {
+        let rest = agent.split_once(marker)?.1;
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        (digits > 0).then(|| &rest[..digits])
+    };
+    let browser = find_ver("Edg/")
+        .map(|v| ("Edge", v))
+        .or_else(|| find_ver("Firefox/").map(|v| ("Firefox", v)))
+        .or_else(|| find_ver("Chrome/").map(|v| ("Chrome", v)))
+        .or_else(|| {
+            let after = agent.split_once("Version/")?.1;
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return None;
+            }
+            let tail = after[digits..].trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+            (tail.starts_with(' ') && tail[1..].contains("Safari"))
+                .then(|| ("Safari", &after[..digits]))
+        });
+    if let Some((name, ver)) = browser {
+        return Some(match os {
+            Some(os) => format!("{name} {ver} on {os}"),
+            None => format!("{name} {ver}"),
+        });
+    }
+    let trimmed = agent.trim();
+    let bytes = trimmed.as_bytes();
+    let first = *bytes.first()?;
+    if !(first.is_ascii_alphabetic() || first == b'@') {
+        return None;
+    }
+    let is_name_byte =
+        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'.' | b'/' | b'-');
+    // Greedily capture up to 49 bytes (first + 0..=48), backtracking on `/version` when matched.
+    let max_name = bytes
+        .iter()
+        .take(49)
+        .take_while(|&&b| is_name_byte(b))
+        .count();
+    fn parse_version(slice: &str) -> Option<&str> {
+        let d1 = slice.bytes().take_while(u8::is_ascii_digit).count();
+        if d1 == 0 {
+            return None;
+        }
+        let rest = &slice[d1..];
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            let d2 = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+            if d2 > 0 {
+                return Some(&slice[..d1 + 1 + d2]);
+            }
+        }
+        Some(&slice[..d1])
+    }
+    // JS `^([A-Za-z@][\w@./-]{0,48})(?:\/(\d+(?:\.\d+)?))?` consumes `/` greedily inside the
+    // first group up to 49 bytes, so the optional `/version` group only fires at index 49.
+    let name = &trimmed[..max_name];
+    let formatted = if let Some(after_slash) = trimmed[max_name..].strip_prefix('/')
+        && let Some(ver) = parse_version(after_slash)
+    {
+        format!("{name} {ver}")
+    } else {
+        name.to_owned()
+    };
+    Some(formatted.chars().take(80).collect())
+}
+
+/// `api/src/core/admission.ts id`: `<prefix>_` + 32 lowercase hex chars (UUIDv4).
+pub(crate) fn new_id(prefix: &str) -> String {
+    format!("{prefix}_{}", Uuid::new_v4().simple())
+}
+
+/// `api/src/core/http.ts rowId`: UUIDv7-shaped `<prefix>_<12-hex-ms>7<19-hex-random>`.
+pub(crate) fn row_id(prefix: &str) -> String {
+    let ms = u64::try_from(clock::unix_ms().max(0)).unwrap_or(0) & 0xffff_ffff_ffff;
+    let rand = Uuid::new_v4().simple().to_string();
+    format!("{prefix}_{ms:012x}7{}", &rand[13..])
+}
+
+/// JavaScript `String.prototype.length` (UTF-16 code units).
+pub(crate) fn js_len(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.encode_utf16().count()
+    }
+}
+
+/// JavaScript `String.prototype.trim` (Unicode White_Space minus U+0085, plus `\u{FEFF}`).
+pub(crate) fn js_trim(s: &str) -> &str {
+    s.trim_matches(|c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{feff}')
+}
+
+/// True when `s` matches Zod v4 `z.iso.datetime()` (UTC trailing `Z` only, 0..=6 fractional digits,
+/// strict Gregorian calendar day in `0001..=9999`).
+pub(crate) fn is_iso_datetime_z(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return false;
+    }
+    let Some(rest) = s.get(19..) else {
+        return false;
+    };
+    let Some(frac) = rest.strip_suffix('Z') else {
+        return false;
+    };
+    if !frac.is_empty() {
+        let Some(digits) = frac.strip_prefix('.') else {
+            return false;
+        };
+        if !(1..=6).contains(&digits.len()) || !digits.bytes().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    clock::ms_from_iso(s).is_some()
+}
+
+/// `api/src/sending/outbound-content.ts mailAddress`.
+pub(crate) fn is_valid_mail_address(s: &str) -> bool {
+    if !(1..=254).contains(&s.len()) || !s.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return false;
+    }
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    if local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || !local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'\'' | b'+' | b'.' | b'-'))
+    {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for &label in &labels {
+        let lb = label.as_bytes();
+        if !(1..=63).contains(&lb.len())
+            || !lb.first().is_some_and(u8::is_ascii_alphanumeric)
+            || !lb.last().is_some_and(u8::is_ascii_alphanumeric)
+            || !lb.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    let Some(&tld) = labels.last() else {
+        return false;
+    };
+    let alpha_tld = tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic());
+    let puny_tld = tld.len() >= 6
+        && tld[..4].eq_ignore_ascii_case("xn--")
+        && tld.as_bytes()[4].is_ascii_alphanumeric()
+        && tld.as_bytes()[tld.len() - 1].is_ascii_alphanumeric();
+    alpha_tld || puny_tld
+}
+
+/// Pure-ASCII fast-path subset of `api/src/sending/outbound-content.ts senderDisplayName`
+/// (no RFC 2047 `=?`, no `@`, `<`, `>`, no ASCII control bytes, length `<= 200`). Non-ASCII or `=?`
+/// display names pass through to TypeScript for NFD/NFKC confusable folding and RFC 2047 decoding.
+pub(crate) fn is_ascii_sender_display_name(s: &str) -> bool {
+    s.is_ascii()
+        && s.len() <= 200
+        && !s.contains("=?")
+        && !s
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || matches!(b, b'@' | b'<' | b'>'))
+}
+
+/// `api/src/auth/keys.ts SenderDomains` item, after `trim().toLowerCase()`.
+pub(crate) fn is_sender_domain(s: &str) -> bool {
+    let labels: Vec<&str> = s.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for &label in &labels {
+        let lb = label.as_bytes();
+        if lb.is_empty()
+            || !lb
+                .first()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            || !lb
+                .last()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            || !lb
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    labels
+        .last()
+        .is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
+/// `api/src/mailbox/routing.ts RoutingKey` / `endpoints.ts Name`: `^[a-z0-9][a-z0-9-]{0,62}$`.
+pub(crate) fn is_routing_key(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=63).contains(&b.len())
+        && b.first()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// `api/src/mailbox/inboxes/folders.ts Role`: built-in role or `^fld_[0-9a-f]{32}$`.
+pub(crate) fn is_folder_role(s: &str) -> bool {
+    if matches!(
+        s,
+        "inbox" | "sent" | "junk" | "archive" | "trash" | "drafts"
+    ) {
+        return true;
+    }
+    s.strip_prefix("fld_").is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// Canonical ASCII public HTTPS webhook URL subset whose WHATWG `new URL(s).toString()` is
+/// guaranteed to equal the returned `(normalized_url, host)`. Any non-canonical spelling (uppercase
+/// host, `:443`, `xn--`, IP literal, userinfo, fragment, dot segments, internal TLD, non-ASCII,
+/// etc.) returns `None` and passes through to TypeScript (which either normalizes or returns
+/// `422 INVALID_WEBHOOK_URL`).
+pub(crate) fn canonical_webhook_url(s: &str) -> Option<(String, String)> {
+    if s.len() > 2048 || !s.is_ascii() {
+        return None;
+    }
+    let rest = s.strip_prefix("https://")?;
+    let auth_end = rest
+        .bytes()
+        .position(|b| b == b'/' || b == b'?' || b == b'#')
+        .unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let after_auth = &rest[auth_end..];
+    if authority.is_empty() || authority.contains('@') || authority.contains('[') {
+        return None;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port {
+        if p.is_empty() || p.starts_with('0') || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let num: u16 = p.parse().ok()?;
+        if num == 0 || num == 443 {
+            return None;
+        }
+    }
+    if !is_public_webhook_host(host) {
+        return None;
+    }
+    if after_auth.contains('#') {
+        return None;
+    }
+    let (path, query) = match after_auth.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (after_auth, None),
+    };
+    if !path.is_empty() {
+        if !path.starts_with('/') || path.contains("//") {
+            return None;
+        }
+        if !path.bytes().all(|b| {
+            (0x21..=0x7e).contains(&b)
+                && !matches!(
+                    b,
+                    b'"' | b'<' | b'>' | b'`' | b'{' | b'}' | b'\\' | b'#' | b'?' | b'^'
+                )
+        }) {
+            return None;
+        }
+        for seg in path.split('/').skip(1) {
+            if is_dot_segment(seg) {
+                return None;
+            }
+        }
+    }
+    if let Some(q) = query
+        && !q.bytes().all(|b| {
+            (0x21..=0x7e).contains(&b) && !matches!(b, b'"' | b'<' | b'>' | b'\\' | b'#' | b'\'')
+        })
+    {
+        return None;
+    }
+    let normalized = if path.is_empty() {
+        match query {
+            Some(q) => format!("https://{authority}/?{q}"),
+            None => format!("https://{authority}/"),
+        }
+    } else {
+        s.to_owned()
+    };
+    Some((normalized, host.to_owned()))
+}
+
+fn is_dot_segment(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "." | ".." | "%2e" | ".%2e" | "%2e." | "%2e%2e"
+    )
+}
+
+fn is_public_webhook_host(host: &str) -> bool {
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for &label in &labels {
+        let lb = label.as_bytes();
+        if lb.is_empty()
+            || label.starts_with("xn--")
+            || !lb
+                .first()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            || !lb
+                .last()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            || !lb
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return false;
+    }
+    let Some(&last) = labels.last() else {
+        return false;
+    };
+    if last.bytes().all(|b| b.is_ascii_digit()) || last.starts_with("0x") {
+        return false;
+    }
+    !matches!(
+        last,
+        "localhost" | "local" | "internal" | "invalid" | "test" | "home" | "lan" | "arpa"
+    )
+}
+
+/// True when `host` (lowercase, no trailing dot) matches `PUBLIC_URL`, `PREVIOUS_PUBLIC_URLS`, or
+/// `SES_FEEDBACK_URL` (`api/src/webhooks/crypto.ts webhookUrl`).
+pub(crate) fn is_own_webhook_host(settings: &Owned, host: &str) -> bool {
+    let url_host = |url: &str| -> Option<String> {
+        let rest = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))?;
+        let auth = rest.split(['/', '?', '#']).next()?;
+        let h = auth.split_once(':').map_or(auth, |(h, _)| h);
+        Some(h.trim_end_matches('.').to_ascii_lowercase())
+    };
+    if settings
+        .public_url
+        .as_deref()
+        .and_then(url_host)
+        .is_some_and(|own| own == host)
+    {
+        return true;
+    }
+    if settings
+        .previous_public_hosts
+        .iter()
+        .any(|own| own.trim_end_matches('.') == host)
+    {
+        return true;
+    }
+    settings
+        .ses_feedback_url
+        .as_deref()
+        .and_then(url_host)
+        .is_some_and(|own| own == host)
+}
+
+/// True when any `Value::String` or object key anywhere in `value` contains U+0000.
+pub(crate) fn value_has_nul(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(items) => items.iter().any(value_has_nul),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains('\0') || value_has_nul(v)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// Standard `422 INVALID_WEBHOOK_URL` self-target refusal (`api/src/webhooks/crypto.ts`).
+pub(crate) fn webhook_self_url_refusal() -> Failure {
+    let mut failure = Failure::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "INVALID_WEBHOOK_URL",
+        "Webhook endpoints cannot point back at this installation.",
+    );
+    failure.field = Some("url");
+    failure
+}
+
+/// Standard `api/src/webhooks/crypto.ts WebhookHeaders` validation (returns `Some(pairs)` when the
+/// JSON array is strictly valid, `None` to pass through to TypeScript for exact Zod messages).
+pub(crate) fn parse_webhook_headers(value: &Value) -> Option<Vec<(String, String)>> {
+    let items = value.as_array()?;
+    if items.len() > 10 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    let mut seen: Vec<String> = Vec::with_capacity(items.len());
+    let mut total_bytes = 0usize;
+    for item in items {
+        let obj = item.as_object()?;
+        if obj.len() != 2 {
+            return None;
+        }
+        let name = obj.get("name")?.as_str()?;
+        let val = obj.get("value")?.as_str()?;
+        if !(1..=64).contains(&name.len()) || !name.bytes().all(is_http_token_byte) {
+            return None;
+        }
+        let lower = name.to_ascii_lowercase();
+        if is_reserved_webhook_header(&lower) || seen.contains(&lower) {
+            return None;
+        }
+        if js_len(val) > 2048
+            || !val.chars().all(|c| {
+                c == '\t' || ('\x20'..='\x7e').contains(&c) || ('\u{80}'..='\u{ff}').contains(&c)
+            })
+        {
+            return None;
+        }
+        total_bytes = total_bytes
+            .checked_add(name.len())?
+            .checked_add(val.len())?;
+        if total_bytes > 8192 {
+            return None;
+        }
+        seen.push(lower);
+        out.push((name.to_owned(), val.to_owned()));
+    }
+    Some(out)
+}
+
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_reserved_webhook_header(lower: &str) -> bool {
+    lower.starts_with("proxy-")
+        || matches!(
+            lower,
+            "host"
+                | "content-length"
+                | "content-type"
+                | "content-encoding"
+                | "transfer-encoding"
+                | "connection"
+                | "keep-alive"
+                | "te"
+                | "trailer"
+                | "upgrade"
+                | "http2-settings"
+                | "expect"
+                | "cookie"
+                | "user-agent"
+                | "webhook-id"
+                | "webhook-timestamp"
+                | "webhook-signature"
+                | "nightmail-test"
+                | "bane-test"
+                | "opensend-test"
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Per-submodule target enums, prepared commands, answering tables & dispatch
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum AudienceTarget {
+    CreateTopic,
+    UpdateTopic(String),
+    CreateContactList,
+    UpdateContactList(String),
+    DeleteContactList(String),
+    AddListMembers(String),
+    RemoveListMember { list_id: String, contact_id: String },
+    CreateSegment,
+    UpdateSegment(String),
+    DeleteSegment(String),
+    UpdateContact(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum KeysSettingsTarget {
+    CreateApiKey,
+    UpdateApiKey(String),
+    RevokeApiKey(String),
+    CreateAgentToken,
+    RevokeAgentToken(String),
+    CreateNewsletter,
+    UpdateNewsletter(String),
+    DeleteNewsletter(String),
+    UpdateWorkspaceSettings,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum WebhooksEndpointsTarget {
+    CreateWebhook,
+    UpdateWebhook(String),
+    DeleteWebhook(String),
+    RotateWebhookSecret(String),
+    DeleteInboundWebhook(String),
+    RotateInboundWebhookSecret(String),
+    DeleteEndpoint(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum MailboxCampaignsTarget {
+    CreateCampaignTemplate,
+    SetCampaignTemplateArchived(String),
+    DeleteCampaignTemplate(String),
+    UpdateInbox(String),
+    DeleteInbox(String),
+    CreateInboxFolder(String),
+    UpdateInboxFolder { inbox_id: String, folder: String },
+    DeleteInboxFolder { inbox_id: String, folder: String },
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Target {
+    Audience(AudienceTarget),
+    KeysSettings(KeysSettingsTarget),
+    WebhooksEndpoints(WebhooksEndpointsTarget),
+    MailboxCampaigns(MailboxCampaignsTarget),
+}
+
+pub(crate) enum Prepared {
+    Audience(audience::Command),
+    KeysSettings(keys_settings::Command),
+    WebhooksEndpoints(webhooks_endpoints::Command),
+    MailboxCampaigns(mailbox_campaigns::Command),
+}
+
+macro_rules! ans {
+    ($name:ident, $route:literal, $method:literal, $health:literal, $status:expr) => {
+        const $name: Answering = Answering {
+            route: $route,
+            method: $method,
+            health: $health,
+            success: $status,
+            timing: "budget-db",
+        };
+    };
+}
+
+// w1: audience (11)
+ans!(
+    ANS_CREATE_TOPIC,
+    "/v1/topics",
+    "POST",
+    "POST /v1/topics",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_UPDATE_TOPIC,
+    "/v1/topics/:id",
+    "PATCH",
+    "PATCH /v1/topics/:id",
+    StatusCode::OK
+);
+ans!(
+    ANS_CREATE_LIST,
+    "/v1/lists",
+    "POST",
+    "POST /v1/lists",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_UPDATE_LIST,
+    "/v1/lists/:id",
+    "PATCH",
+    "PATCH /v1/lists/:id",
+    StatusCode::OK
+);
+ans!(
+    ANS_DELETE_LIST,
+    "/v1/lists/:id",
+    "DELETE",
+    "DELETE /v1/lists/:id",
+    StatusCode::OK
+);
+ans!(
+    ANS_ADD_LIST_MEMBERS,
+    "/v1/lists/:id/members",
+    "POST",
+    "POST /v1/lists/:id/members",
+    StatusCode::OK
+);
+ans!(
+    ANS_REMOVE_LIST_MEMBER,
+    "/v1/lists/:id/members/:contactId",
+    "DELETE",
+    "DELETE /v1/lists/:id/members/:contactId",
+    StatusCode::OK
+);
+ans!(
+    ANS_CREATE_SEGMENT,
+    "/v1/segments",
+    "POST",
+    "POST /v1/segments",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_UPDATE_SEGMENT,
+    "/v1/segments/:id",
+    "PATCH",
+    "PATCH /v1/segments/:id",
+    StatusCode::OK
+);
+ans!(
+    ANS_DELETE_SEGMENT,
+    "/v1/segments/:id",
+    "DELETE",
+    "DELETE /v1/segments/:id",
+    StatusCode::OK
+);
+ans!(
+    ANS_UPDATE_CONTACT,
+    "/v1/contacts/:id",
+    "PATCH",
+    "PATCH /v1/contacts/:id",
+    StatusCode::OK
+);
+
+// w2: keys_settings (9)
+ans!(
+    ANS_CREATE_API_KEY,
+    "/v1/api-keys",
+    "POST",
+    "POST /v1/api-keys",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_UPDATE_API_KEY,
+    "/v1/api-keys/:id",
+    "PATCH",
+    "PATCH /v1/api-keys/:id",
+    StatusCode::OK
+);
+ans!(
+    ANS_REVOKE_API_KEY,
+    "/v1/api-keys/:id/revoke",
+    "POST",
+    "POST /v1/api-keys/:id/revoke",
+    StatusCode::OK
+);
+ans!(
+    ANS_CREATE_AGENT_TOKEN,
+    "/v1/agent-tokens",
+    "POST",
+    "POST /v1/agent-tokens",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_REVOKE_AGENT_TOKEN,
+    "/v1/agent-tokens/:id/revoke",
+    "POST",
+    "POST /v1/agent-tokens/:id/revoke",
+    StatusCode::OK
+);
+ans!(
+    ANS_CREATE_NEWSLETTER,
+    "/v1/newsletters",
+    "POST",
+    "POST /v1/newsletters",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_UPDATE_NEWSLETTER,
+    "/v1/newsletters/:id",
+    "PATCH",
+    "PATCH /v1/newsletters/:id",
+    StatusCode::OK
+);
+ans!(
+    ANS_DELETE_NEWSLETTER,
+    "/v1/newsletters/:id",
+    "DELETE",
+    "DELETE /v1/newsletters/:id",
+    StatusCode::OK
+);
+ans!(
+    ANS_UPDATE_WORKSPACE_SETTINGS,
+    "/v1/settings/workspace",
+    "PATCH",
+    "PATCH /v1/settings/workspace",
+    StatusCode::OK
+);
+
+// w3: webhooks_endpoints (7)
+ans!(
+    ANS_CREATE_WEBHOOK,
+    "/v1/webhooks",
+    "POST",
+    "POST /v1/webhooks",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_UPDATE_WEBHOOK,
+    "/v1/webhooks/:id",
+    "PATCH",
+    "PATCH /v1/webhooks/:id",
+    StatusCode::OK
+);
+ans!(
+    ANS_DELETE_WEBHOOK,
+    "/v1/webhooks/:id",
+    "DELETE",
+    "DELETE /v1/webhooks/:id",
+    StatusCode::OK
+);
+ans!(
+    ANS_ROTATE_WEBHOOK_SECRET,
+    "/v1/webhooks/:id/rotate-secret",
+    "POST",
+    "POST /v1/webhooks/:id/rotate-secret",
+    StatusCode::OK
+);
+ans!(
+    ANS_DELETE_INBOUND_WEBHOOK,
+    "/v1/inbound/webhooks/:id",
+    "DELETE",
+    "DELETE /v1/inbound/webhooks/:id",
+    StatusCode::OK
+);
+ans!(
+    ANS_ROTATE_INBOUND_WEBHOOK_SECRET,
+    "/v1/inbound/webhooks/:id/rotate-secret",
+    "POST",
+    "POST /v1/inbound/webhooks/:id/rotate-secret",
+    StatusCode::OK
+);
+ans!(
+    ANS_DELETE_ENDPOINT,
+    "/v1/endpoints/:name",
+    "DELETE",
+    "DELETE /v1/endpoints/:name",
+    StatusCode::OK
+);
+
+// w4: mailbox_campaigns (8)
+ans!(
+    ANS_CREATE_TEMPLATE,
+    "/v1/templates",
+    "POST",
+    "POST /v1/templates",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_ARCHIVE_TEMPLATE,
+    "/v1/templates/:id/archive",
+    "PATCH",
+    "PATCH /v1/templates/:id/archive",
+    StatusCode::OK
+);
+ans!(
+    ANS_DELETE_TEMPLATE,
+    "/v1/templates/:id",
+    "DELETE",
+    "DELETE /v1/templates/:id",
+    StatusCode::OK
+);
+ans!(
+    ANS_UPDATE_INBOX,
+    "/v1/inboxes/:id",
+    "PATCH",
+    "PATCH /v1/inboxes/:id",
+    StatusCode::OK
+);
+ans!(
+    ANS_DELETE_INBOX,
+    "/v1/inboxes/:id",
+    "DELETE",
+    "DELETE /v1/inboxes/:id",
+    StatusCode::ACCEPTED
+);
+ans!(
+    ANS_CREATE_INBOX_FOLDER,
+    "/v1/inboxes/:id/folders",
+    "POST",
+    "POST /v1/inboxes/:id/folders",
+    StatusCode::CREATED
+);
+ans!(
+    ANS_UPDATE_INBOX_FOLDER,
+    "/v1/inboxes/:id/folders/:folder",
+    "PATCH",
+    "PATCH /v1/inboxes/:id/folders/:folder",
+    StatusCode::OK
+);
+ans!(
+    ANS_DELETE_INBOX_FOLDER,
+    "/v1/inboxes/:id/folders/:folder",
+    "DELETE",
+    "DELETE /v1/inboxes/:id/folders/:folder",
+    StatusCode::OK
+);
+
+fn has_webhook_write_config(settings: &Owned) -> bool {
+    settings.webhook_keys.is_some()
+        && settings.public_url.is_some()
+        && !settings.ses_feedback_url_invalid
+        && !settings.r4_config_ambiguous
+}
+
+impl Target {
+    pub(crate) fn supported_by(&self, settings: &Owned) -> bool {
+        match self {
+            Self::KeysSettings(
+                KeysSettingsTarget::UpdateApiKey(_)
+                | KeysSettingsTarget::CreateNewsletter
+                | KeysSettingsTarget::UpdateNewsletter(_),
+            )
+            | Self::MailboxCampaigns(
+                MailboxCampaignsTarget::CreateCampaignTemplate
+                | MailboxCampaignsTarget::SetCampaignTemplateArchived(_),
+            ) => settings.public_url.is_some(),
+            Self::WebhooksEndpoints(
+                WebhooksEndpointsTarget::CreateWebhook | WebhooksEndpointsTarget::UpdateWebhook(_),
+            ) => has_webhook_write_config(settings),
+            Self::WebhooksEndpoints(
+                WebhooksEndpointsTarget::RotateWebhookSecret(_)
+                | WebhooksEndpointsTarget::RotateInboundWebhookSecret(_),
+            ) => settings.webhook_keys.is_some(),
+            _ => true,
+        }
+    }
+
+    pub(crate) fn body_mode(&self) -> BodyMode {
+        match self {
+            Self::Audience(
+                AudienceTarget::DeleteContactList(_)
+                | AudienceTarget::RemoveListMember { .. }
+                | AudienceTarget::DeleteSegment(_),
+            )
+            | Self::KeysSettings(
+                KeysSettingsTarget::RevokeApiKey(_)
+                | KeysSettingsTarget::RevokeAgentToken(_)
+                | KeysSettingsTarget::DeleteNewsletter(_),
+            )
+            | Self::WebhooksEndpoints(
+                WebhooksEndpointsTarget::DeleteWebhook(_)
+                | WebhooksEndpointsTarget::RotateWebhookSecret(_)
+                | WebhooksEndpointsTarget::DeleteInboundWebhook(_)
+                | WebhooksEndpointsTarget::RotateInboundWebhookSecret(_)
+                | WebhooksEndpointsTarget::DeleteEndpoint(_),
+            )
+            | Self::MailboxCampaigns(
+                MailboxCampaignsTarget::DeleteCampaignTemplate(_)
+                | MailboxCampaignsTarget::DeleteInbox(_)
+                | MailboxCampaignsTarget::DeleteInboxFolder { .. },
+            ) => BodyMode::None,
+            _ => BodyMode::Json,
+        }
+    }
+
+    pub(crate) fn supports_idempotency(&self) -> bool {
+        matches!(
+            self,
+            Self::Audience(
+                AudienceTarget::CreateTopic
+                    | AudienceTarget::CreateContactList
+                    | AudienceTarget::CreateSegment
+            ) | Self::KeysSettings(
+                KeysSettingsTarget::CreateApiKey
+                    | KeysSettingsTarget::UpdateApiKey(_)
+                    | KeysSettingsTarget::CreateAgentToken
+                    | KeysSettingsTarget::CreateNewsletter
+            ) | Self::WebhooksEndpoints(WebhooksEndpointsTarget::CreateWebhook)
+                | Self::MailboxCampaigns(
+                    MailboxCampaignsTarget::CreateCampaignTemplate
+                        | MailboxCampaignsTarget::CreateInboxFolder(_)
+                )
+        )
+    }
+
+    pub(crate) fn answering(&self) -> &'static Answering {
+        match self {
+            Self::Audience(t) => match t {
+                AudienceTarget::CreateTopic => &ANS_CREATE_TOPIC,
+                AudienceTarget::UpdateTopic(_) => &ANS_UPDATE_TOPIC,
+                AudienceTarget::CreateContactList => &ANS_CREATE_LIST,
+                AudienceTarget::UpdateContactList(_) => &ANS_UPDATE_LIST,
+                AudienceTarget::DeleteContactList(_) => &ANS_DELETE_LIST,
+                AudienceTarget::AddListMembers(_) => &ANS_ADD_LIST_MEMBERS,
+                AudienceTarget::RemoveListMember { .. } => &ANS_REMOVE_LIST_MEMBER,
+                AudienceTarget::CreateSegment => &ANS_CREATE_SEGMENT,
+                AudienceTarget::UpdateSegment(_) => &ANS_UPDATE_SEGMENT,
+                AudienceTarget::DeleteSegment(_) => &ANS_DELETE_SEGMENT,
+                AudienceTarget::UpdateContact(_) => &ANS_UPDATE_CONTACT,
+            },
+            Self::KeysSettings(t) => match t {
+                KeysSettingsTarget::CreateApiKey => &ANS_CREATE_API_KEY,
+                KeysSettingsTarget::UpdateApiKey(_) => &ANS_UPDATE_API_KEY,
+                KeysSettingsTarget::RevokeApiKey(_) => &ANS_REVOKE_API_KEY,
+                KeysSettingsTarget::CreateAgentToken => &ANS_CREATE_AGENT_TOKEN,
+                KeysSettingsTarget::RevokeAgentToken(_) => &ANS_REVOKE_AGENT_TOKEN,
+                KeysSettingsTarget::CreateNewsletter => &ANS_CREATE_NEWSLETTER,
+                KeysSettingsTarget::UpdateNewsletter(_) => &ANS_UPDATE_NEWSLETTER,
+                KeysSettingsTarget::DeleteNewsletter(_) => &ANS_DELETE_NEWSLETTER,
+                KeysSettingsTarget::UpdateWorkspaceSettings => &ANS_UPDATE_WORKSPACE_SETTINGS,
+            },
+            Self::WebhooksEndpoints(t) => match t {
+                WebhooksEndpointsTarget::CreateWebhook => &ANS_CREATE_WEBHOOK,
+                WebhooksEndpointsTarget::UpdateWebhook(_) => &ANS_UPDATE_WEBHOOK,
+                WebhooksEndpointsTarget::DeleteWebhook(_) => &ANS_DELETE_WEBHOOK,
+                WebhooksEndpointsTarget::RotateWebhookSecret(_) => &ANS_ROTATE_WEBHOOK_SECRET,
+                WebhooksEndpointsTarget::DeleteInboundWebhook(_) => &ANS_DELETE_INBOUND_WEBHOOK,
+                WebhooksEndpointsTarget::RotateInboundWebhookSecret(_) => {
+                    &ANS_ROTATE_INBOUND_WEBHOOK_SECRET
+                }
+                WebhooksEndpointsTarget::DeleteEndpoint(_) => &ANS_DELETE_ENDPOINT,
+            },
+            Self::MailboxCampaigns(t) => match t {
+                MailboxCampaignsTarget::CreateCampaignTemplate => &ANS_CREATE_TEMPLATE,
+                MailboxCampaignsTarget::SetCampaignTemplateArchived(_) => &ANS_ARCHIVE_TEMPLATE,
+                MailboxCampaignsTarget::DeleteCampaignTemplate(_) => &ANS_DELETE_TEMPLATE,
+                MailboxCampaignsTarget::UpdateInbox(_) => &ANS_UPDATE_INBOX,
+                MailboxCampaignsTarget::DeleteInbox(_) => &ANS_DELETE_INBOX,
+                MailboxCampaignsTarget::CreateInboxFolder(_) => &ANS_CREATE_INBOX_FOLDER,
+                MailboxCampaignsTarget::UpdateInboxFolder { .. } => &ANS_UPDATE_INBOX_FOLDER,
+                MailboxCampaignsTarget::DeleteInboxFolder { .. } => &ANS_DELETE_INBOX_FOLDER,
+            },
+        }
+    }
+}
+
+/// Matches a non-GET request's method, path and query against the 35 R5a routes.
+pub(crate) fn match_route(method: &Method, path: &str, query: Option<&str>) -> Option<Target> {
+    let rest = path.strip_prefix("/v1/")?;
+    let segs: Vec<&str> = rest.split('/').collect();
+    // Only DELETE /v1/inbound/webhooks/{id} accepts an optional query (`detach=false`).
+    if query.is_some() {
+        return match (method, segs.as_slice(), query) {
+            (&Method::DELETE, ["inbound", "webhooks", id], Some("detach=false"))
+                if plain_id(id, 120) =>
+            {
+                Some(Target::WebhooksEndpoints(
+                    WebhooksEndpointsTarget::DeleteInboundWebhook((*id).to_owned()),
+                ))
+            }
+            _ => None,
+        };
+    }
+    match (method, segs.as_slice()) {
+        // w1: audience
+        (&Method::POST, ["topics"]) => Some(Target::Audience(AudienceTarget::CreateTopic)),
+        (&Method::PATCH, ["topics", id]) if plain_id(id, 120) => Some(Target::Audience(
+            AudienceTarget::UpdateTopic((*id).to_owned()),
+        )),
+        (&Method::POST, ["lists"]) => Some(Target::Audience(AudienceTarget::CreateContactList)),
+        (&Method::PATCH, ["lists", id]) if plain_id(id, 120) => Some(Target::Audience(
+            AudienceTarget::UpdateContactList((*id).to_owned()),
+        )),
+        (&Method::DELETE, ["lists", id]) if plain_id(id, 120) => Some(Target::Audience(
+            AudienceTarget::DeleteContactList((*id).to_owned()),
+        )),
+        (&Method::POST, ["lists", id, "members"]) if plain_id(id, 120) => Some(Target::Audience(
+            AudienceTarget::AddListMembers((*id).to_owned()),
+        )),
+        (&Method::DELETE, ["lists", list_id, "members", contact_id])
+            if plain_id(list_id, 120) && plain_id(contact_id, 120) =>
+        {
+            Some(Target::Audience(AudienceTarget::RemoveListMember {
+                list_id: (*list_id).to_owned(),
+                contact_id: (*contact_id).to_owned(),
+            }))
+        }
+        (&Method::POST, ["segments"]) => Some(Target::Audience(AudienceTarget::CreateSegment)),
+        (&Method::PATCH, ["segments", id]) if plain_id(id, 120) => Some(Target::Audience(
+            AudienceTarget::UpdateSegment((*id).to_owned()),
+        )),
+        (&Method::DELETE, ["segments", id]) if plain_id(id, 120) => Some(Target::Audience(
+            AudienceTarget::DeleteSegment((*id).to_owned()),
+        )),
+        (&Method::PATCH, ["contacts", id]) if plain_id(id, 120) && *id != "batch" => Some(
+            Target::Audience(AudienceTarget::UpdateContact((*id).to_owned())),
+        ),
+
+        // w2: keys_settings
+        (&Method::POST, ["api-keys"]) => {
+            Some(Target::KeysSettings(KeysSettingsTarget::CreateApiKey))
+        }
+        (&Method::PATCH, ["api-keys", id]) if plain_id(id, 120) && !id.starts_with("mbk_") => Some(
+            Target::KeysSettings(KeysSettingsTarget::UpdateApiKey((*id).to_owned())),
+        ),
+        (&Method::POST, ["api-keys", id, "revoke"]) if plain_id(id, 120) => Some(
+            Target::KeysSettings(KeysSettingsTarget::RevokeApiKey((*id).to_owned())),
+        ),
+        (&Method::POST, ["agent-tokens"]) => {
+            Some(Target::KeysSettings(KeysSettingsTarget::CreateAgentToken))
+        }
+        (&Method::POST, ["agent-tokens", id, "revoke"]) if plain_id(id, 120) => Some(
+            Target::KeysSettings(KeysSettingsTarget::RevokeAgentToken((*id).to_owned())),
+        ),
+        (&Method::POST, ["newsletters"]) => {
+            Some(Target::KeysSettings(KeysSettingsTarget::CreateNewsletter))
+        }
+        (&Method::PATCH, ["newsletters", id]) if plain_id(id, 120) => Some(Target::KeysSettings(
+            KeysSettingsTarget::UpdateNewsletter((*id).to_owned()),
+        )),
+        (&Method::DELETE, ["newsletters", id]) if plain_id(id, 120) => Some(Target::KeysSettings(
+            KeysSettingsTarget::DeleteNewsletter((*id).to_owned()),
+        )),
+        (&Method::PATCH, ["settings", "workspace"]) => Some(Target::KeysSettings(
+            KeysSettingsTarget::UpdateWorkspaceSettings,
+        )),
+
+        // w3: webhooks_endpoints
+        (&Method::POST, ["webhooks"]) => Some(Target::WebhooksEndpoints(
+            WebhooksEndpointsTarget::CreateWebhook,
+        )),
+        (&Method::PATCH, ["webhooks", id]) if plain_id(id, 120) => Some(Target::WebhooksEndpoints(
+            WebhooksEndpointsTarget::UpdateWebhook((*id).to_owned()),
+        )),
+        (&Method::DELETE, ["webhooks", id]) if plain_id(id, 120) => Some(
+            Target::WebhooksEndpoints(WebhooksEndpointsTarget::DeleteWebhook((*id).to_owned())),
+        ),
+        (&Method::POST, ["webhooks", id, "rotate-secret"]) if plain_id(id, 120) => {
+            Some(Target::WebhooksEndpoints(
+                WebhooksEndpointsTarget::RotateWebhookSecret((*id).to_owned()),
+            ))
+        }
+        (&Method::DELETE, ["inbound", "webhooks", id]) if plain_id(id, 120) => {
+            Some(Target::WebhooksEndpoints(
+                WebhooksEndpointsTarget::DeleteInboundWebhook((*id).to_owned()),
+            ))
+        }
+        (&Method::POST, ["inbound", "webhooks", id, "rotate-secret"]) if plain_id(id, 120) => {
+            Some(Target::WebhooksEndpoints(
+                WebhooksEndpointsTarget::RotateInboundWebhookSecret((*id).to_owned()),
+            ))
+        }
+        (&Method::DELETE, ["endpoints", name]) if is_routing_key(name) => Some(
+            Target::WebhooksEndpoints(WebhooksEndpointsTarget::DeleteEndpoint((*name).to_owned())),
+        ),
+
+        // w4: mailbox_campaigns
+        (&Method::POST, ["templates"]) => Some(Target::MailboxCampaigns(
+            MailboxCampaignsTarget::CreateCampaignTemplate,
+        )),
+        (&Method::PATCH, ["templates", id, "archive"]) if plain_id(id, 120) => {
+            Some(Target::MailboxCampaigns(
+                MailboxCampaignsTarget::SetCampaignTemplateArchived((*id).to_owned()),
+            ))
+        }
+        (&Method::DELETE, ["templates", id]) if plain_id(id, 120) => {
+            Some(Target::MailboxCampaigns(
+                MailboxCampaignsTarget::DeleteCampaignTemplate((*id).to_owned()),
+            ))
+        }
+        (&Method::PATCH, ["inboxes", id]) if plain_id(id, 120) => Some(Target::MailboxCampaigns(
+            MailboxCampaignsTarget::UpdateInbox((*id).to_owned()),
+        )),
+        (&Method::DELETE, ["inboxes", id]) if plain_id(id, 120) => Some(Target::MailboxCampaigns(
+            MailboxCampaignsTarget::DeleteInbox((*id).to_owned()),
+        )),
+        (&Method::POST, ["inboxes", id, "folders"]) if plain_id(id, 120) => Some(
+            Target::MailboxCampaigns(MailboxCampaignsTarget::CreateInboxFolder((*id).to_owned())),
+        ),
+        (&Method::PATCH, ["inboxes", inbox_id, "folders", folder])
+            if plain_id(inbox_id, 120) && is_folder_role(folder) =>
+        {
+            Some(Target::MailboxCampaigns(
+                MailboxCampaignsTarget::UpdateInboxFolder {
+                    inbox_id: (*inbox_id).to_owned(),
+                    folder: (*folder).to_owned(),
+                },
+            ))
+        }
+        (&Method::DELETE, ["inboxes", inbox_id, "folders", folder])
+            if plain_id(inbox_id, 120) && is_folder_role(folder) =>
+        {
+            Some(Target::MailboxCampaigns(
+                MailboxCampaignsTarget::DeleteInboxFolder {
+                    inbox_id: (*inbox_id).to_owned(),
+                    folder: (*folder).to_owned(),
+                },
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Validates and parses the request body (and optional `Idempotency-Key`) before auth or DB access.
+/// Returning `None` passes the request through to TypeScript with the buffered bytes untouched.
+pub(crate) fn prepare(
+    target: Target,
+    body: &[u8],
+    idempotency_key: Option<&str>,
+    settings: &Owned,
+) -> Option<Prepared> {
+    match target {
+        Target::Audience(t) => audience::prepare(t, body, idempotency_key).map(Prepared::Audience),
+        Target::KeysSettings(t) => {
+            keys_settings::prepare(t, body, idempotency_key).map(Prepared::KeysSettings)
+        }
+        Target::WebhooksEndpoints(t) => {
+            webhooks_endpoints::prepare(t, body, idempotency_key, settings)
+                .map(Prepared::WebhooksEndpoints)
+        }
+        Target::MailboxCampaigns(t) => {
+            mailbox_campaigns::prepare(t, body, idempotency_key).map(Prepared::MailboxCampaigns)
+        }
+    }
+}
+
+/// Authenticates the ordinary bearer API key (returning `Read::Unowned` uncharged for sender-bound
+/// or MCP-approval-backed keys) and executes the prepared write command.
+pub(crate) async fn execute(
+    db: &Database,
+    settings: &Owned,
+    key_hash: &str,
+    path: &str,
+    prepared: Prepared,
+    audit: AuditMeta,
+) -> Read {
+    let started = Instant::now();
+    let auth_key = match authenticate(db, settings, key_hash).await {
+        AuthResult::Ok(key) => key,
+        AuthResult::Unowned => return Read::Unowned,
+        AuthResult::Refused(failure) => {
+            return Read::Answered(Box::new(Outcome {
+                workspace: None,
+                timing: started.elapsed(),
+                etag: None,
+                status: None,
+                content_type: None,
+                headers: Vec::new(),
+                lease: None,
+                result: Err(failure),
+            }));
+        }
+    };
+    let workspace = Some(auth_key.row.workspace_id.clone());
+    let ran = match prepared {
+        Prepared::Audience(cmd) => {
+            audience::execute(db, settings, &auth_key, path, cmd, &audit).await
+        }
+        Prepared::KeysSettings(cmd) => {
+            keys_settings::execute(db, settings, &auth_key, path, cmd, &audit).await
+        }
+        Prepared::WebhooksEndpoints(cmd) => {
+            webhooks_endpoints::execute(db, settings, &auth_key, path, cmd, &audit).await
+        }
+        Prepared::MailboxCampaigns(cmd) => {
+            mailbox_campaigns::execute(db, settings, &auth_key, path, cmd, &audit).await
+        }
+    };
+    let timing = started.elapsed();
+    let (headers, result) = match ran {
+        Ok(ok) => (ok.headers, Ok(ok.body)),
+        Err(failure) => (Vec::new(), Err(failure)),
+    };
+    Read::Answered(Box::new(Outcome {
+        workspace,
+        timing,
+        etag: None,
+        status: None,
+        content_type: None,
+        headers,
+        lease: None,
+        result,
+    }))
+}
+
+/// Parity ledger entries for the 35 R5a write routes (11 w1 + 9 w2 + 7 w3 + 8 w4).
+pub(crate) const ROUTES: [Route; 35] = [
+    // w1: audience (11)
+    Route {
+        operation_id: "createTopic",
+        method: "POST",
+        path: "/v1/topics",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, optional valid Idempotency-Key (1..=200 visible ASCII, safe JSON numbers), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid TopicInput JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "updateTopic",
+        method: "PATCH",
+        path: "/v1/topics/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid TopicPatch JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "createContactList",
+        method: "POST",
+        path: "/v1/lists",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, optional valid Idempotency-Key (1..=200 visible ASCII, safe JSON numbers), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid ListInput JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "updateContactList",
+        method: "PATCH",
+        path: "/v1/lists/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid partial ListInput JSON including description (bodies omitting description pass through), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "deleteContactList",
+        method: "DELETE",
+        path: "/v1/lists/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "addListMembers",
+        method: "POST",
+        path: "/v1/lists/{id}/members",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid contactIds (1..=100) JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "removeListMember",
+        method: "DELETE",
+        path: "/v1/lists/{id}/members/{contactId}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), IDs of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "createSegment",
+        method: "POST",
+        path: "/v1/segments",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, optional valid Idempotency-Key (1..=200 visible ASCII, safe JSON numbers), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid SegmentInput JSON (depth <= 3, <= 50 rules), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "updateSegment",
+        method: "PATCH",
+        path: "/v1/segments/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid partial SegmentInput JSON (depth <= 3, <= 50 rules), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "deleteSegment",
+        method: "DELETE",
+        path: "/v1/segments/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "updateContact",
+        method: "PATCH",
+        path: "/v1/contacts/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or - (not batch), no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid ContactPatch JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    // w2: keys_settings (9)
+    Route {
+        operation_id: "createApiKey",
+        method: "POST",
+        path: "/v1/api-keys",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, optional valid Idempotency-Key (1..=200 visible ASCII, replay returns 409 IDEMPOTENT_SECRET_WITHHELD), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid workspace KeyInput JSON (access omitted or workspace, no senderId; limited/sender keys and invalid bodies pass through), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "updateApiKey",
+        method: "PATCH",
+        path: "/v1/api-keys/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), workspace key ID of 1 to 120 letters, digits, _ or - (not mbk_*), no query, optional valid Idempotency-Key (1..=200 visible ASCII), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid workspace KeyUpdate JSON without access (mbk_* and invalid bodies pass through), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "revokeApiKey",
+        method: "POST",
+        path: "/v1/api-keys/{id}/revoke",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or - (workspace or mbk_* limited key), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "createAgentToken",
+        method: "POST",
+        path: "/v1/agent-tokens",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, optional valid Idempotency-Key (1..=200 visible ASCII), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid createAgentToken JSON (always 403 PERMISSION_DENIED or MCP_AUTHORIZATION_REQUIRED for API keys), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "revokeAgentToken",
+        method: "POST",
+        path: "/v1/agent-tokens/{id}/revoke",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "createNewsletter",
+        method: "POST",
+        path: "/v1/newsletters",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), no query, optional valid Idempotency-Key (1..=200 visible ASCII), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid CreateNewsletterInput JSON (ASCII fromName without =?), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "updateNewsletter",
+        method: "PATCH",
+        path: "/v1/newsletters/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid UpdateNewsletterInput JSON (ASCII fromName without =?), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "deleteNewsletter",
+        method: "DELETE",
+        path: "/v1/newsletters/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "updateWorkspaceSettings",
+        method: "PATCH",
+        path: "/v1/settings/workspace",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid UpdateWorkspaceSettings JSON (known keys only), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    // w3: webhooks_endpoints (7)
+    Route {
+        operation_id: "createWebhook",
+        method: "POST",
+        path: "/v1/webhooks",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL and valid NIGHTMAIL_ROOT_SECRET set (canonical SES_FEEDBACK_URL and link/builtin env), ordinary bearer API key (not sender-bound or approval-backed), no query, optional valid Idempotency-Key (1..=200 visible ASCII, replay returns 409 IDEMPOTENT_SECRET_WITHHELD), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid CreateWebhook JSON (known keys only, canonical public ASCII HTTPS url, regions omitted or null), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "updateWebhook",
+        method: "PATCH",
+        path: "/v1/webhooks/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL and valid NIGHTMAIL_ROOT_SECRET set (canonical SES_FEEDBACK_URL and link/builtin env), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid UpdateWebhook JSON (known keys only, canonical public ASCII HTTPS url if supplied, regions omitted or null, paused not false), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "deleteWebhook",
+        method: "DELETE",
+        path: "/v1/webhooks/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "rotateWebhookSecret",
+        method: "POST",
+        path: "/v1/webhooks/{id}/rotate-secret",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), valid NIGHTMAIL_ROOT_SECRET set, ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "deleteInboundWebhook",
+        method: "DELETE",
+        path: "/v1/inbound/webhooks/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query or detach=false (detach=true passes through), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "rotateInboundWebhookSecret",
+        method: "POST",
+        path: "/v1/inbound/webhooks/{id}/rotate-secret",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), valid NIGHTMAIL_ROOT_SECRET set, ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "deleteEndpoint",
+        method: "DELETE",
+        path: "/v1/endpoints/{name}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), canonical endpoint name (1..=63 lowercase letters, digits or -), no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    // w4: mailbox_campaigns (8)
+    Route {
+        operation_id: "createCampaignTemplate",
+        method: "POST",
+        path: "/v1/templates",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), no query, optional valid Idempotency-Key (1..=200 visible ASCII), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid CreateCampaignTemplate JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "setCampaignTemplateArchived",
+        method: "PATCH",
+        path: "/v1/templates/{id}/archive",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid TemplateArchive JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "deleteCampaignTemplate",
+        method: "DELETE",
+        path: "/v1/templates/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "updateInbox",
+        method: "PATCH",
+        path: "/v1/inboxes/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid updateInbox JSON (metadata <= 16 KiB, expiresAt UTC Z if set), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "deleteInbox",
+        method: "DELETE",
+        path: "/v1/inboxes/{id}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "createInboxFolder",
+        method: "POST",
+        path: "/v1/inboxes/{id}/folders",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, optional valid Idempotency-Key (1..=200 visible ASCII), Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid createInboxFolder JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "updateInboxFolder",
+        method: "PATCH",
+        path: "/v1/inboxes/{id}/folders/{folder}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, canonical folder role or fld_<32 hex>, no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid updateInboxFolder JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+    Route {
+        operation_id: "deleteInboxFolder",
+        method: "DELETE",
+        path: "/v1/inboxes/{id}/folders/{folder}",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, canonical folder role or fld_<32 hex>, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_json_matches_js_sort_and_numbers() {
+        let v = json!({ "b": 1.0, "a": [true, null, "hi", -0.0], "": 2, "😀": 3 });
+        assert_eq!(
+            canonical_json(&v).as_deref(),
+            Some("{\"a\":[true,null,\"hi\",0],\"b\":1,\"😀\":3,\"\u{e000}\":2}")
+        );
+        assert_eq!(
+            canonical_json(&json!({ "10": 1, "2": 2 })).as_deref(),
+            Some(r#"{"10":1,"2":2}"#)
+        );
+        assert!(canonical_json(&json!(9_007_199_254_740_992_u64)).is_none());
+        assert_eq!(
+            canonical_json(&json!(9_007_199_254_740_991_u64)).as_deref(),
+            Some("9007199254740991")
+        );
+    }
+
+    #[test]
+    fn carries_secret_detects_fields_and_prefixes() {
+        assert!(carries_secret(&json!({"secret": "abc"}), 0));
+        assert!(carries_secret(&json!({"nested": {"token": "x"}}), 0));
+        assert!(carries_secret(&json!({"value": "whsec_123"}), 0));
+        assert!(carries_secret(&json!({"value": "nm_abc"}), 0));
+        assert!(carries_secret(&json!({"value": "Bearer xyz"}), 0));
+        assert!(!carries_secret(
+            &json!({"key": "my-route", "secret": ""}),
+            0
+        ));
+        assert!(!carries_secret(
+            &json!({"id": "lst_1", "name": "Updates"}),
+            0
+        ));
+    }
+
+    #[test]
+    fn audit_helpers_match_typescript() {
+        assert_eq!(
+            ip_network("203.0.113.42").as_deref(),
+            Some("203.0.113.0/24")
+        );
+        assert_eq!(
+            ip_network("::ffff:203.0.113.42").as_deref(),
+            Some("203.0.113.0/24")
+        );
+        assert_eq!(
+            ip_network("2001:0db8:0000:abcd::1").as_deref(),
+            Some("2001:db8:0::/48")
+        );
+        assert_eq!(ip_network("unknown"), None);
+
+        assert_eq!(
+            user_agent_family(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36"
+            )
+            .as_deref(),
+            Some("Chrome 131 on macOS")
+        );
+        assert_eq!(
+            user_agent_family("Mozilla/5.0 (Windows NT 10.0) Chrome/131.0 Edg/131.0").as_deref(),
+            Some("Edge 131 on Windows")
+        );
+        assert_eq!(
+            user_agent_family("curl/8.7.1").as_deref(),
+            Some("curl/8.7.1")
+        );
+        assert_eq!(user_agent_family("   "), None);
+
+        let redacted = redact_summary(
+            &json!({
+                "name": "ok",
+                "headerNames": ["X-Foo"],
+                "headers": [{"name": "X", "value": "secret"}],
+                "url": "https://example.com/hook",
+                "hasSecret": true,
+                "apiKey": "nm_123",
+                "html": "<p>hi</p>"
+            }),
+            0,
+        );
+        assert_eq!(redacted["name"], "ok");
+        assert_eq!(redacted["headerNames"], json!(["X-Foo"]));
+        assert_eq!(redacted["headers"], "[redacted]");
+        assert_eq!(redacted["url"], "••••hook");
+        assert_eq!(redacted["hasSecret"], true);
+        assert_eq!(redacted["apiKey"], "[redacted]");
+        assert_eq!(redacted["html"], "[content]");
+    }
+
+    #[test]
+    fn validators_match_typescript() {
+        assert_eq!(js_trim("\u{0085}\t a \u{feff}\u{2028}"), "\u{0085}\t a");
+        let replayed = unwrap_create_replay(
+            json!({ "status": 201, "body": { "bb": 1, "a": 2, "10": 3, "2": 4 } }),
+            "/v1/lists",
+            StatusCode::CREATED,
+        );
+        assert_eq!(
+            replayed.ok().map(|ok| ok.body).as_deref(),
+            Some(r#"{"2":4,"10":3,"a":2,"bb":1}"#)
+        );
+        assert!(valid_idempotency_key("order-4821_receipt"));
+        assert!(!valid_idempotency_key(""));
+        assert!(!valid_idempotency_key("has space"));
+        assert!(!valid_idempotency_key(&"a".repeat(201)));
+
+        assert!(is_iso_datetime_z("2026-12-18T00:00:00Z"));
+        assert!(is_iso_datetime_z("2026-12-18T00:00:00.123456Z"));
+        assert!(!is_iso_datetime_z("2026-12-18T00:00:00+00:00"));
+        assert!(!is_iso_datetime_z("2023-02-29T00:00:00Z"));
+
+        assert!(is_valid_mail_address("Alice+tag@example.com"));
+        assert!(is_valid_mail_address("a@sub.xn--p1ai"));
+        assert!(!is_valid_mail_address(".a@example.com"));
+        assert!(!is_valid_mail_address("a.@example.com"));
+        assert!(!is_valid_mail_address("a..b@example.com"));
+        assert!(!is_valid_mail_address("a@localhost"));
+
+        assert!(is_ascii_sender_display_name("Acme Support"));
+        assert!(!is_ascii_sender_display_name("Acme <a@b.com>"));
+        assert!(!is_ascii_sender_display_name("a@b.com"));
+        assert!(!is_ascii_sender_display_name("=?utf-8?Q?hi?="));
+        assert!(!is_ascii_sender_display_name("Café"));
+
+        assert_eq!(
+            canonical_webhook_url("https://hooks.example.com"),
+            Some((
+                "https://hooks.example.com/".to_owned(),
+                "hooks.example.com".to_owned()
+            ))
+        );
+        assert_eq!(
+            canonical_webhook_url("https://hooks.example.com/v1/cb?a=1"),
+            Some((
+                "https://hooks.example.com/v1/cb?a=1".to_owned(),
+                "hooks.example.com".to_owned()
+            ))
+        );
+        assert!(canonical_webhook_url("https://hooks.example.com:443/cb").is_none());
+        assert!(canonical_webhook_url("https://HOOKS.example.com/cb").is_none());
+        assert!(canonical_webhook_url("http://hooks.example.com/cb").is_none());
+        assert!(canonical_webhook_url("https://1.2.3.4/cb").is_none());
+        assert!(canonical_webhook_url("https://foo.internal/cb").is_none());
+        assert!(canonical_webhook_url("https://hooks.example.com/a/../b").is_none());
+
+        assert!(is_folder_role("inbox"));
+        assert!(is_folder_role(&format!("fld_{}", "a".repeat(32))));
+        assert!(!is_folder_role(&format!("fld_{}", "A".repeat(32))));
+        assert!(!is_folder_role("custom"));
+    }
+
+    #[test]
+    fn route_matching_covers_all_35_and_rejects_unowned() {
+        assert_eq!(ROUTES.len(), 35);
+        assert!(match_route(&Method::POST, "/v1/topics", None).is_some());
+        assert!(match_route(&Method::PATCH, "/v1/api-keys/key_1", None).is_some());
+        assert!(match_route(&Method::PATCH, "/v1/api-keys/mbk_1", None).is_none());
+        assert!(match_route(&Method::POST, "/v1/api-keys/mbk_1/revoke", None).is_some());
+        assert!(match_route(&Method::PATCH, "/v1/contacts/batch", None).is_none());
+        assert!(match_route(&Method::DELETE, "/v1/inbound/webhooks/mwh_1", None).is_some());
+        assert!(
+            match_route(
+                &Method::DELETE,
+                "/v1/inbound/webhooks/mwh_1",
+                Some("detach=false")
+            )
+            .is_some()
+        );
+        assert!(
+            match_route(
+                &Method::DELETE,
+                "/v1/inbound/webhooks/mwh_1",
+                Some("detach=true")
+            )
+            .is_none()
+        );
+        assert!(match_route(&Method::DELETE, "/v1/endpoints/my-hook", None).is_some());
+        assert!(match_route(&Method::DELETE, "/v1/endpoints/MyHook", None).is_none());
+        assert!(match_route(&Method::POST, "/v1/emails/send", None).is_none());
+    }
+}

@@ -7,9 +7,10 @@ use crate::clock;
 use crate::emails::Found;
 use crate::respond::{
     CONFIGURATION_ONLY, CONFIGURATION_READ, CONFIGURATION_READ_WORKSPACE, CONFIGURATION_WRITE,
-    CONFIGURATION_WRITE_ADMIN, CONFIGURATION_WRITE_WORKSPACE, Details, Failure, PERSON_ADMIN,
-    RECEIVED_MAIL_DELIVERY, RECEIVED_MAIL_READ, RECEIVED_MAIL_READ_WORKSPACE, RECEIVING_RULES_READ,
-    RECEIVING_RULES_READ_WORKSPACE, Required, SEND_EMAIL_ON, SENT_MAIL_READ,
+    CONFIGURATION_WRITE_ADMIN, CONFIGURATION_WRITE_WORKSPACE, CREDENTIAL_SIGN_IN, Details, Failure,
+    PERSON_ADMIN, RECEIVED_MAIL_DELIVERY, RECEIVED_MAIL_READ, RECEIVED_MAIL_READ_WORKSPACE,
+    RECEIVING_RULES_READ, RECEIVING_RULES_READ_WORKSPACE, RECEIVING_RULES_WRITE,
+    RECEIVING_RULES_WRITE_WORKSPACE, Required, SEND_EMAIL_ON, SENT_MAIL_READ,
     SENT_MAIL_READ_WORKSPACE,
 };
 
@@ -204,6 +205,21 @@ pub fn require_read(key: &KeyRow, required: &'static Required) -> Result<(), Fai
     Err(failure)
 }
 
+/// Refuses a key that lacks `send` (or `manage`) for `required` (api/src/core/access.ts actor(c, 'send') + missingPermission).
+pub fn require_send(key: &KeyRow, required: &'static Required) -> Result<(), Failure> {
+    if key.manages() || key.may("send") {
+        return Ok(());
+    }
+    let message = format!(
+        "{} Add Send to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: {FULL_ACCESS_KEY}.{}",
+        limits(key),
+        needs_suffix(required)
+    );
+    let mut failure = Failure::new(StatusCode::FORBIDDEN, "PERMISSION_DENIED", message);
+    failure.required = Some(required);
+    Err(failure)
+}
+
 /// Refuses a key that lacks `manage` for `required` (api/src/core/access.ts actor(c, 'manage') + missingPermission).
 pub fn require_manage(key: &KeyRow, required: &'static Required) -> Result<(), Failure> {
     if key.manages() {
@@ -217,6 +233,37 @@ pub fn require_manage(key: &KeyRow, required: &'static Required) -> Result<(), F
     let mut failure = Failure::new(StatusCode::FORBIDDEN, "PERMISSION_DENIED", message);
     failure.required = Some(required);
     Err(failure)
+}
+
+/// Refuses an ordinary API key on receiving-configuration write routes (`/v1/endpoints*`, etc.),
+/// mirroring `api/src/core/access.ts receivingAdminRefusal(actor, change)`.
+pub fn require_receiving_admin_write(key: &KeyRow) -> Result<(), Failure> {
+    if !key.manages() {
+        return require_manage(key, &RECEIVING_RULES_WRITE);
+    }
+    if !key.domains.is_empty() {
+        let message = format!(
+            "{} Receiving configuration covers every address in the workspace, so it needs a full-access key: {FULL_ACCESS_KEY}.{}",
+            limits(key),
+            needs_suffix(&RECEIVING_RULES_WRITE_WORKSPACE)
+        );
+        let mut failure = Failure::new(StatusCode::FORBIDDEN, "ADMIN_REQUIRED", message);
+        failure.required = Some(&RECEIVING_RULES_WRITE_WORKSPACE);
+        return Err(failure);
+    }
+    Ok(())
+}
+
+/// Refusal for `POST /v1/agent-tokens` when called with an API key
+/// (`api/src/core/access.ts agentTokenMintRefusal`).
+pub fn agent_token_mint_refusal() -> Failure {
+    let mut failure = Failure::new(
+        StatusCode::FORBIDDEN,
+        "MCP_AUTHORIZATION_REQUIRED",
+        "Temporary agent tokens can only be delegated directly from an MCP OAuth approval.",
+    );
+    failure.required = Some(&CREDENTIAL_SIGN_IN);
+    failure
 }
 
 /// Refuses a sender-domain-restricted key on a workspace-wide route (api/src/app.ts unrestrictedRoute middleware).

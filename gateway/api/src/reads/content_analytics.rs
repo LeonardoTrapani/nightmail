@@ -1180,7 +1180,7 @@ fn templates_page(settings: &Owned, limit: i64, rows: &[StoredSummary]) -> Resul
 /// A row of `campaign_templates`, its draft and published revision as stored.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StoredTemplate {
+pub(crate) struct StoredTemplate {
     id: String,
     revision: i32,
     draft: Value,
@@ -1193,7 +1193,10 @@ struct StoredTemplate {
 
 /// getCampaignTemplate's answer: `view`, which is `Template.parse` of the row. A stored draft the schema refuses is a
 /// failure, as a ZodError is.
-fn template_view(settings: &Owned, template: &StoredTemplate) -> Result<String, Failure> {
+pub(crate) fn template_view(
+    settings: &Owned,
+    template: &StoredTemplate,
+) -> Result<String, Failure> {
     let draft = draft_json(&template.draft).ok_or_else(Failure::internal)?;
     let published = match &template.published {
         Some(published) => draft_json(published).ok_or_else(Failure::internal)?,

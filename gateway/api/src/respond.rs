@@ -250,6 +250,87 @@ pub const RECEIVED_MAIL_DELIVERY: Required = Required {
     person: None,
     header: "received_mail=read; scope=\"allAddresses\"; credential=not_delegated",
 };
+/// Writing audience, newsletters, templates and campaigns.
+pub const AUDIENCE_WRITE: Required = Required {
+    permission: Some("audience"),
+    level: Some("write"),
+    scope: None,
+    credential: None,
+    person: None,
+    header: "audience=write",
+};
+/// Writing workspace-wide audience, newsletters, templates and campaigns (unrestricted key required).
+pub const AUDIENCE_WRITE_WORKSPACE: Required = Required {
+    permission: Some("audience"),
+    level: Some("write"),
+    scope: Some("workspace"),
+    credential: None,
+    person: None,
+    header: "audience=write; scope=\"workspace\"",
+};
+/// Writing receiving addresses and agent inboxes (`/v1/inboxes*`, `/v1/inbound/addresses*`).
+pub const INBOXES_WRITE: Required = Required {
+    permission: Some("inboxes"),
+    level: Some("write"),
+    scope: None,
+    credential: None,
+    person: None,
+    header: "inboxes=write",
+};
+/// Writing receiving addresses and agent inboxes on the whole workspace.
+pub const INBOXES_WRITE_WORKSPACE: Required = Required {
+    permission: Some("inboxes"),
+    level: Some("write"),
+    scope: Some("workspace"),
+    credential: None,
+    person: None,
+    header: "inboxes=write; scope=\"workspace\"",
+};
+/// Writing received mail and inbox folders (`/v1/inboxes/{id}/folders*`, `/messages*`).
+pub const RECEIVED_MAIL_WRITE: Required = Required {
+    permission: Some("receivedMail"),
+    level: Some("write"),
+    scope: None,
+    credential: None,
+    person: None,
+    header: "received_mail=write",
+};
+/// Writing received mail and inbox folders on the whole workspace.
+pub const RECEIVED_MAIL_WRITE_WORKSPACE: Required = Required {
+    permission: Some("receivedMail"),
+    level: Some("write"),
+    scope: Some("workspace"),
+    credential: None,
+    person: None,
+    header: "received_mail=write; scope=\"workspace\"",
+};
+/// Writing receiving rules, routing, endpoints and inbound domains.
+pub const RECEIVING_RULES_WRITE: Required = Required {
+    permission: Some("receivingRules"),
+    level: Some("write"),
+    scope: None,
+    credential: None,
+    person: None,
+    header: "receiving_rules=write",
+};
+/// Writing receiving rules, routing, endpoints and inbound domains on the whole workspace.
+pub const RECEIVING_RULES_WRITE_WORKSPACE: Required = Required {
+    permission: Some("receivingRules"),
+    level: Some("write"),
+    scope: Some("workspace"),
+    credential: None,
+    person: None,
+    header: "receiving_rules=write; scope=\"workspace\"",
+};
+/// Minting a temporary agent token (`POST /v1/agent-tokens`): requires an MCP OAuth sign-in.
+pub const CREDENTIAL_SIGN_IN: Required = Required {
+    permission: None,
+    level: None,
+    scope: None,
+    credential: Some("signIn"),
+    person: None,
+    header: "credential=sign_in",
+};
 
 /// One refusal or failure (api/src/core/errors.ts ApiError).
 #[derive(Clone, Debug, PartialEq)]

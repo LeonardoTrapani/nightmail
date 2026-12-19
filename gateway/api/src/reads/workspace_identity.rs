@@ -333,7 +333,7 @@ pub(crate) struct ApprovalOwner {
 /// api/src/auth/audit.ts Row, for what lastChanges answers of it.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StoredLastChange {
+pub(crate) struct StoredLastChange {
     at_text: String,
     action: String,
     actor_type: String,
@@ -376,7 +376,7 @@ struct Access {
 
 /// api/src/auth/audit.ts LastChange.
 #[derive(Debug, Serialize)]
-struct LastChange {
+pub(crate) struct LastChange {
     at: String,
     action: String,
     actor: Actor,
@@ -409,7 +409,7 @@ pub(crate) fn approval(tie: Approval) -> Result<Approval, Failure> {
 }
 
 /// api/src/auth/audit.ts entries, for what lastChanges keeps of one: its time in ISO 8601 UTC, its action and its actor.
-fn last_change(change: StoredLastChange) -> Result<LastChange, Failure> {
+pub(crate) fn last_change(change: StoredLastChange) -> Result<LastChange, Failure> {
     Ok(LastChange {
         at: iso_req(&change.at_text)?,
         action: change.action,

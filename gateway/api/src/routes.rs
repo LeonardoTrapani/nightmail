@@ -12,7 +12,7 @@ use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Extension, Request, State};
 use axum::http::header::{
     ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, EXPECT, HOST,
-    HeaderValue, LINK, TRANSFER_ENCODING, UPGRADE,
+    HeaderValue, LINK, TRANSFER_ENCODING, UPGRADE, USER_AGENT,
 };
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode, Version};
@@ -34,6 +34,7 @@ use crate::reads;
 use crate::respond::{Failure, RequestId, add_timing, respond, respond_body};
 use crate::send::{self, Batch, Send, Submission};
 use crate::server::Peer;
+use crate::writes::{self, AuditMeta, BodyMode};
 use crate::{clock, config};
 
 #[derive(Clone, Copy)]
@@ -269,6 +270,12 @@ async fn guarded(
         && let Some(head) = send_head(&request)
     {
         return send_email(proxy, owned, peer, started, guard, head, request).await;
+    }
+    // Pure-Postgres R5a writes run strictly in reverse-proxy mode (never NIGHTMAIL_ORIGIN_MODE=reads).
+    if !proxy.reads_only()
+        && let Some(head) = write_head(&request, &owned.settings)
+    {
+        return write_request(proxy, owned, peer, started, guard, head, request).await;
     }
     if let Some(target) = get_email_target(&request) {
         let reads_only = proxy.reads_only();
@@ -513,6 +520,111 @@ async fn send_email(
         Ok(None) => pass_through(proxy, owned, peer, &guard, buffered(parts, bytes)).await,
         Err(_) => finish(answers, &request_id, started, None, &owned.health),
     }
+}
+
+/// An owned R5a write route: read any bounded JSON body, parse/validate via `writes::prepare`
+/// before admission-failure verdict or DB access, then authenticate and execute in its own task.
+/// Unowned bodies and sender/approval-backed keys pass through unchanged with the buffered bytes.
+#[allow(clippy::too_many_arguments)]
+async fn write_request(
+    proxy: &Proxy,
+    owned: &Arc<Owned>,
+    peer: SocketAddr,
+    started: Instant,
+    guard: Guard,
+    head: WriteHead,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let bytes = match head.length {
+        Some(length) => match read_whole(body, length, owned.body_deadline).await {
+            Ok(bytes) => bytes,
+            Err(rest) => {
+                return pass_through(proxy, owned, peer, &guard, Request::from_parts(parts, rest))
+                    .await;
+            }
+        },
+        None => Bytes::new(),
+    };
+    let answering = head.target.answering();
+    let Some(prepared) = writes::prepare(
+        head.target,
+        &bytes,
+        head.idempotency_key.as_deref(),
+        &owned.settings,
+    ) else {
+        return pass_through(proxy, owned, peer, &guard, buffered(parts, bytes)).await;
+    };
+    let verdict = match guard.verdict(owned, Some(Lane::Auth)) {
+        Ok(verdict) => verdict,
+        Err(refused) => return *refused,
+    };
+    let request_id = RequestId::new();
+    let client_ip = if proxy.has_origin() {
+        peer.ip().to_string()
+    } else {
+        admission_peer(peer)
+    };
+    let ua_raw = joined_header(&parts.headers, USER_AGENT);
+    let audit = AuditMeta {
+        request_id,
+        ip_network: writes::ip_network(&client_ip),
+        user_agent: ua_raw.as_deref().and_then(writes::user_agent_family),
+    };
+    let path = parts.uri.path().to_owned();
+    let answer = {
+        let (owned, peer_hash, key_hash) = (owned.clone(), guard.peer_hash.clone(), head.key_hash);
+        async move {
+            match writes::execute(
+                &owned.db,
+                &owned.settings,
+                &key_hash,
+                &path,
+                prepared,
+                audit,
+            )
+            .await
+            {
+                emails::Read::Unowned => None,
+                emails::Read::Answered(outcome) => {
+                    let response = finish(
+                        answering,
+                        &request_id,
+                        started,
+                        Some(*outcome),
+                        &owned.health,
+                    );
+                    if Lane::Auth.counts(response.status()) && verdict == Verdict::Counted {
+                        owned
+                            .failures
+                            .failed((owned.clock)(), Lane::Auth, &peer_hash);
+                    }
+                    Some(response)
+                }
+            }
+        }
+    };
+    match tokio::spawn(answer).await {
+        Ok(Some(response)) => response,
+        Ok(None) => pass_through(proxy, owned, peer, &guard, buffered(parts, bytes)).await,
+        Err(_) => finish(answering, &request_id, started, None, &owned.health),
+    }
+}
+
+fn joined_header(headers: &axum::http::HeaderMap, name: axum::http::HeaderName) -> Option<String> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next()?.to_str().ok()?;
+    let Some(second) = values.next() else {
+        return Some(first.to_owned());
+    };
+    let mut out = String::from(first);
+    out.push_str(", ");
+    out.push_str(second.to_str().ok()?);
+    for value in values {
+        out.push_str(", ");
+        out.push_str(value.to_str().ok()?);
+    }
+    Some(out)
 }
 
 /// The request again, with the body that was read.
@@ -875,6 +987,74 @@ fn credential(request: &Request) -> Option<String> {
     Some(digest(bearer_key(only(request, AUTHORIZATION)?)?))
 }
 
+/// An owned R5a write's head: its matched target, bearer key hash, optional `Idempotency-Key`,
+/// and exact `Content-Length` when a JSON body is required.
+#[derive(Debug, PartialEq)]
+struct WriteHead {
+    target: writes::Target,
+    key_hash: String,
+    idempotency_key: Option<String>,
+    length: Option<usize>,
+}
+
+fn write_head(request: &Request, settings: &config::Owned) -> Option<WriteHead> {
+    let method = request.method();
+    if method == Method::GET || method == Method::HEAD || method == Method::OPTIONS {
+        return None;
+    }
+    let uri = request.uri();
+    let target = writes::match_route(method, uri.path(), uri.query())?;
+    if !target.supported_by(settings) {
+        return None;
+    }
+    let length = match target.body_mode() {
+        BodyMode::None => {
+            if !bodiless(request) {
+                return None;
+            }
+            None
+        }
+        BodyMode::Json => {
+            let content_type = only(request, CONTENT_TYPE)?;
+            if !content_type.eq_ignore_ascii_case(b"application/json")
+                && !content_type.eq_ignore_ascii_case(b"application/json; charset=utf-8")
+            {
+                return None;
+            }
+            let raw_len = only(request, CONTENT_LENGTH)?;
+            let digits = raw_len.iter().all(u8::is_ascii_digit) && !raw_len.starts_with(b"0");
+            let length: usize = str::from_utf8(raw_len)
+                .ok()
+                .filter(|_| digits)?
+                .parse()
+                .ok()?;
+            if length > writes::MAX_BODY {
+                return None;
+            }
+            Some(length)
+        }
+    };
+    let idempotency_key = if target.supports_idempotency() {
+        let mut keys = request.headers().get_all("idempotency-key").iter();
+        match (keys.next(), keys.next()) {
+            (None, _) => None,
+            (Some(key), None) => {
+                let text = key.to_str().ok()?;
+                Some(writes::valid_idempotency_key(text).then(|| text.to_owned())?)
+            }
+            (Some(_), Some(_)) => return None,
+        }
+    } else {
+        None
+    };
+    Some(WriteHead {
+        target,
+        key_hash: credential(request)?,
+        idempotency_key,
+        length,
+    })
+}
+
 /// An owned send's head: the key, its Idempotency-Key and the length of the body to read.
 #[derive(Debug, PartialEq)]
 struct SendHead {
@@ -986,9 +1166,13 @@ pub fn ledger(openapi: &Value) -> String {
     let mut read_count = 0usize;
     let mut rows = String::new();
     for (path, method, id) in &ops {
-        let owned = OWNED.iter().chain(&reads::ROUTES).find(|route| {
-            (route.path, route.method, route.operation_id) == (*path, method.as_str(), *id)
-        });
+        let owned = OWNED
+            .iter()
+            .chain(&reads::ROUTES)
+            .chain(&writes::ROUTES)
+            .find(|route| {
+                (route.path, route.method, route.operation_id) == (*path, method.as_str(), *id)
+            });
         let owner = match owned {
             Some(route) => {
                 owned_count += 1;
@@ -1001,11 +1185,12 @@ pub fn ledger(openapi: &Value) -> String {
         };
         rows.push_str(&format!("| {id} | {method} | {path} | {owner} |\n"));
     }
-    let send_count = owned_count - read_count;
+    let write_count = writes::ROUTES.len();
+    let send_count = owned_count - read_count - write_count;
     let ts_count = ops.len() - owned_count;
     let total = ops.len();
     format!(
-        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1–R4 reads [18 R1 + 21 R2 + 27 R3 + 19 R4], of which 2 — `getEmail` and `listEmails` — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
+        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations owned in Rust on their stated request shapes ({read_count} GET reads: 1 existing `getEmail` + {} R1–R4 reads [18 R1 + 21 R2 + 27 R3 + 19 R4], of which 2 — `getEmail` and `listEmails` — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a pure-Postgres writes in reverse-proxy mode only [11 audience + 9 keys/settings + 7 webhooks/endpoints + 8 mailbox/campaigns]; {send_count} POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). {ts_count}/{total} pass through to TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
         reads::ROUTES.len(),
     )
 }
@@ -1060,6 +1245,7 @@ self-hosted simulated mode only:
   request passes through; on the 85 R1–R4 read routes (`reads/`) both approval-backed and child-sender keys are left
   uncharged, untouched and unread and pass through (or answer 204 `x-nightmail-origin-unowned: 1` in `reads` mode);
   `nm_mbx_` inbox keys also pass through on inbound/inbox routes without touching the database.
+  On the 35 R5a pure-Postgres write routes (`writes/`), the same ordinary-key rule applies in reverse-proxy mode only (`!proxy.reads_only()`): bodies outside the stated canonical shape (or exceeding 65,536 bytes, or carrying non-safe JSON numbers under `Idempotency-Key`) pass through with the buffered bytes untouched before touching the database; sender-bound and approval-backed keys pass through uncharged and untouched.
   Never on an error, a timeout or a lost connection, which are answered here.
 - `server-timing` is `admit-db` alone, where the general path has `budget-db, admit-db`: one statement does both.
 - `warnings` come from the typo and role rules and the built-in 60-domain disposable list, which is what a TypeScript
@@ -1376,7 +1562,7 @@ pub(crate) mod tests {
     fn owned_routes_are_the_contracts() {
         let openapi = openapi();
         let operations = operations(&openapi);
-        for route in OWNED.iter().chain(&reads::ROUTES) {
+        for route in OWNED.iter().chain(&reads::ROUTES).chain(&writes::ROUTES) {
             let found: Vec<_> = operations
                 .iter()
                 .filter(|(_, _, id)| *id == route.operation_id)
@@ -2097,6 +2283,27 @@ pub(crate) mod tests {
             let (head, _) = answer.split_once("\r\n\r\n").unwrap();
             assert_eq!(&head[9..12], "403", "{blocked}: {head}");
             assert!(values(head, "x-request-id").is_empty(), "{blocked}: {head}");
+        }
+        // R5a writes must never execute in NIGHTMAIL_ORIGIN_MODE=reads.
+        for (method, blocked) in [
+            ("POST", "/v1/topics"),
+            ("PATCH", "/v1/lists/lst_1"),
+            ("DELETE", "/v1/lists/lst_1"),
+            ("POST", "/v1/api-keys"),
+            ("PATCH", "/v1/settings/workspace"),
+            ("DELETE", "/v1/webhooks/wh_1"),
+            ("DELETE", "/v1/endpoints/my-hook"),
+            ("POST", "/v1/templates"),
+            ("DELETE", "/v1/inboxes/mbx_1"),
+            ("POST", "/v1/inboxes/mbx_1/folders"),
+        ] {
+            let req = format!(
+                "{method} {blocked} HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nx-nightmail-origin-token: {token}\r\nx-nightmail-client-ip: 198.51.100.1\r\nx-nightmail-origin-live: true\r\n\r\n"
+            );
+            let answer = exchange(address, &req).await;
+            let (head, _) = answer.split_once("\r\n\r\n").unwrap();
+            assert_eq!(&head[9..12], "403", "{method} {blocked}: {head}");
+            assert!(values(head, "x-request-id").is_empty(), "{head}");
         }
     }
 

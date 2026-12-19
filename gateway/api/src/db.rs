@@ -6,7 +6,9 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use deadpool_postgres::{Hook, HookError, Manager, ManagerConfig, Object, Pool, RecyclingMethod};
+use deadpool_postgres::{
+    Hook, HookError, Manager, ManagerConfig, Object, Pool, RecyclingMethod, Transaction,
+};
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -52,6 +54,16 @@ pub struct Statement {
 impl Statement {
     /// A non-send statement (bounded by READ_STATEMENT_DEADLINE).
     pub const fn read(name: &'static str, params: &'static [Type], sql: &'static str) -> Self {
+        Self {
+            name,
+            sql,
+            params,
+            admits_send: false,
+        }
+    }
+
+    /// A non-send write statement (bounded by READ_STATEMENT_DEADLINE).
+    pub const fn write(name: &'static str, params: &'static [Type], sql: &'static str) -> Self {
         Self {
             name,
             sql,
@@ -382,6 +394,13 @@ pub static JIT_SETTING: Statement = Statement {
     sql: "SELECT current_setting('jit') AS jit",
 };
 
+/// Transaction-local 5 s lock wait applied at the start of every `WriteTx`, matching `read_statement!`.
+pub(crate) static WRITE_LOCK_TIMEOUT: Statement = Statement::write(
+    "write_lock_timeout",
+    &[],
+    "SELECT set_config('lock_timeout','5000',true)",
+);
+
 /// Everything this server sends, for `--check-statements`.
 pub fn statements() -> Vec<&'static Statement> {
     let mut all = vec![
@@ -393,9 +412,188 @@ pub fn statements() -> Vec<&'static Statement> {
         &HEALTH_LIMITS,
         &HEALTH_MINUTES,
         &JIT_SETTING,
+        &WRITE_LOCK_TIMEOUT,
     ];
     all.extend(crate::reads::statements());
+    all.extend(crate::writes::statements());
     all
+}
+
+/// Structured Postgres error metadata for write handlers that map specific SQLSTATEs or constraints
+/// (never retains or exposes Postgres error message text).
+#[derive(Debug)]
+pub(crate) struct DbError {
+    pub(crate) failure: Box<Failure>,
+    pub(crate) sqlstate: Option<String>,
+    pub(crate) constraint: Option<String>,
+}
+
+impl DbError {
+    pub(crate) fn from_failure(failure: Failure) -> Self {
+        let sqlstate = failure.database_code.clone();
+        Self {
+            failure: Box::new(failure),
+            sqlstate,
+            constraint: None,
+        }
+    }
+
+    pub(crate) fn from_pg(error: &Error) -> Self {
+        let (sqlstate, constraint) = match error.as_db_error() {
+            Some(db) => (
+                Some(db.code().code().to_owned()),
+                db.constraint().map(str::to_owned),
+            ),
+            None => (None, None),
+        };
+        Self {
+            failure: Box::new(failure(error)),
+            sqlstate,
+            constraint,
+        }
+    }
+
+    pub(crate) fn into_failure(self) -> Failure {
+        *self.failure
+    }
+
+    pub(crate) fn code(&self) -> Option<&str> {
+        self.sqlstate.as_deref()
+    }
+
+    pub(crate) fn is_unique(&self, constraint: Option<&str>) -> bool {
+        self.code() == Some("23505")
+            && constraint.is_none_or(|name| self.constraint.as_deref() == Some(name))
+    }
+
+    pub(crate) fn is_check(&self, constraint: &str) -> bool {
+        self.code() == Some("23514") && self.constraint.as_deref() == Some(constraint)
+    }
+
+    pub(crate) fn is_lock_timeout(&self) -> bool {
+        self.code() == Some("55P03")
+    }
+}
+
+/// Checked-out pool connection reserved for one write transaction. Dropping it without calling
+/// `recycle` (after a successful `commit` or `rollback`) closes the connection so an aborted,
+/// timed-out, or uncommitted transaction never leaks back into the pool.
+pub(crate) struct WriteConn {
+    in_flight: InFlight,
+    statements: Statements,
+}
+
+impl WriteConn {
+    /// Opens a transaction and sets `lock_timeout = '5000'` transaction-locally, bounded by `deadline`.
+    pub(crate) async fn transaction(&mut self, deadline: Instant) -> Result<WriteTx<'_>, Failure> {
+        let connection = self.in_flight.0.as_mut().ok_or_else(Failure::internal)?;
+        let tx = match timeout_at(deadline, connection.transaction()).await {
+            Ok(Ok(tx)) => tx,
+            Ok(Err(error)) => return Err(failure(&error)),
+            Err(_) => return Err(unavailable()),
+        };
+        let mut wtx = WriteTx {
+            tx,
+            statements: self.statements,
+            deadline,
+            poisoned: false,
+        };
+        wtx.query(&WRITE_LOCK_TIMEOUT, &[])
+            .await
+            .map_err(DbError::into_failure)?;
+        Ok(wtx)
+    }
+
+    /// Returns a clean connection to the pool. Call only after `WriteTx::commit` succeeded or
+    /// `WriteTx::rollback` returned `true`.
+    pub(crate) fn recycle(self) {
+        let _ = self.in_flight.recycle();
+    }
+}
+
+/// Active Postgres transaction for a non-send write. Enforces `deadline` on every statement, commit,
+/// and rollback; marks itself `poisoned` on timeout or connection-level errors so the caller never
+/// recycles a dirty socket.
+pub(crate) struct WriteTx<'a> {
+    tx: Transaction<'a>,
+    statements: Statements,
+    deadline: Instant,
+    poisoned: bool,
+}
+
+impl WriteTx<'_> {
+    pub(crate) async fn query(
+        &mut self,
+        statement: &Statement,
+        values: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, DbError> {
+        let sent = async {
+            match self.statements {
+                Statements::Unnamed => {
+                    let typed: Vec<_> = values
+                        .iter()
+                        .copied()
+                        .zip(statement.params.iter().cloned())
+                        .collect();
+                    self.tx.query_typed(statement.sql, &typed).await
+                }
+                Statements::Prepared => {
+                    let prepared = self
+                        .tx
+                        .prepare_typed_cached(statement.sql, statement.params)
+                        .await;
+                    match prepared {
+                        Ok(prepared) => self.tx.query(&prepared, values).await,
+                        Err(error) => Err(error),
+                    }
+                }
+            }
+        };
+        let Ok(rows) = timeout_at(self.deadline, sent).await else {
+            self.poisoned = true;
+            tracing::warn!(
+                code = "DATABASE_STATEMENT_DEADLINE",
+                statement = statement.name
+            );
+            return Err(DbError::from_failure(unavailable()));
+        };
+        match rows {
+            Ok(rows) => Ok(rows),
+            Err(error) => {
+                let reusable = error.code().is_some_and(|code| {
+                    code != &SqlState::INVALID_SQL_STATEMENT_NAME && !code.code().starts_with("08")
+                });
+                if !reusable {
+                    self.poisoned = true;
+                }
+                Err(DbError::from_pg(&error))
+            }
+        }
+    }
+
+    /// Commits the transaction within `deadline`. Returns `Ok(())` when safe to recycle `WriteConn`.
+    pub(crate) async fn commit(self) -> Result<(), Failure> {
+        if self.poisoned {
+            return Err(Failure::internal());
+        }
+        match timeout_at(self.deadline, self.tx.commit()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(failure(&error)),
+            Err(_) => Err(unavailable()),
+        }
+    }
+
+    /// Rolls back the transaction within `deadline` unless poisoned. Returns `true` only when the
+    /// rollback completed cleanly and the parent `WriteConn` may be recycled.
+    pub(crate) async fn rollback(self) -> bool {
+        if self.poisoned {
+            return false;
+        }
+        matches!(
+            timeout_at(self.deadline, self.tx.rollback()).await,
+            Ok(Ok(()))
+        )
+    }
 }
 
 /// What S1's one row says: the key, the decision (state.s) and the recipients the send can't go to.
@@ -659,6 +857,15 @@ impl Database {
             } else {
                 failure(&error)
             }
+        })
+    }
+
+    /// Checks out a connection for a transactional write (`WriteConn::transaction`).
+    pub(crate) async fn connect_write(&self) -> Result<WriteConn, Failure> {
+        let connection = self.connection().await?;
+        Ok(WriteConn {
+            in_flight: InFlight(Some(connection)),
+            statements: self.statements,
         })
     }
 

@@ -582,6 +582,7 @@ struct RawContact {
     deleted_at: Option<String>,
     created_at: String,
     updated_at: String,
+    #[serde(default)]
     list_ids: Vec<String>,
     #[serde(default)]
     topics: Vec<TopicState>,
@@ -593,6 +594,10 @@ impl RawContact {
     /// listContacts builds its rows by hand (`api/src/audience/consent.ts mapRawContact`, risk after
     /// suppressionReason), getContact reads the table's columns (risk after updatedAt).
     fn json(&self, detail: bool) -> Option<String> {
+        self.json_shaped(detail, true)
+    }
+
+    fn json_shaped(&self, risk_after_dates: bool, with_lists: bool) -> Option<String> {
         let risk = contact_risk(&self.email, self.risk.as_deref(), self.risk_allowed);
         let mut object = Object::open();
         object.member("id", &self.id)?;
@@ -603,7 +608,7 @@ impl RawContact {
         object.member("marketingConsent", &self.marketing_consent)?;
         object.member("suppressed", &self.suppressed)?;
         object.member("suppressionReason", &self.suppression_reason)?;
-        if !detail {
+        if !risk_after_dates {
             object.member("risk", &risk)?;
         }
         object.member("lastOpenAt", &self.last_open_at)?;
@@ -614,12 +619,14 @@ impl RawContact {
         object.member("deletedAt", &self.deleted_at)?;
         object.member("createdAt", &self.created_at)?;
         object.member("updatedAt", &self.updated_at)?;
-        if detail {
+        if risk_after_dates {
             object.member("risk", &risk)?;
         }
-        object.member("listIds", &self.list_ids)?;
-        if detail {
-            object.member("topics", &self.topics)?;
+        if with_lists {
+            object.member("listIds", &self.list_ids)?;
+            if risk_after_dates {
+                object.member("topics", &self.topics)?;
+            }
         }
         Some(object.close())
     }
@@ -658,6 +665,13 @@ fn contact_detail(item: Value) -> Result<String, Failure> {
         topic.updated_at = iso_opt(topic.updated_at.as_deref())?;
     }
     contact.json(true).ok_or_else(Failure::internal)
+}
+
+/// `api/src/audience/schemas.ts contactBody`: `Contact` without `listIds` or `topics`, risk after `updatedAt`.
+pub(crate) fn contact_body(item: Value) -> Result<String, Failure> {
+    stored::<RawContact>(item)?
+        .json_shaped(true, false)
+        .ok_or_else(Failure::internal)
 }
 
 /// `api/src/audience/schemas.ts Audit`: a row of `audience_consent_audit` as it is.
@@ -840,7 +854,7 @@ fn segments_page(items: Value, limit: i64) -> Result<String, Failure> {
     written_page(&rows, next.is_some())
 }
 
-fn segment(item: Value) -> Result<String, Failure> {
+pub(crate) fn segment(item: Value) -> Result<String, Failure> {
     stored::<RawSegment>(item)?
         .json()
         .ok_or_else(Failure::internal)
@@ -1102,7 +1116,7 @@ fn array_index(quoted: &str) -> Option<u32> {
 /// ECMAScript's Number::toString, as JSON.stringify writes a number: the shortest digits that read back as the same
 /// double, as a plain decimal from 1e-6 up to 1e21 and with an exponent beyond. A number past a double's range parses
 /// to Infinity, which JSON.stringify writes as null.
-fn js_number(value: f64) -> Option<String> {
+pub(crate) fn js_number(value: f64) -> Option<String> {
     if !value.is_finite() {
         return Some("null".to_owned());
     }

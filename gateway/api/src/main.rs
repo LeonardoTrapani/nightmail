@@ -18,6 +18,7 @@ mod respond;
 mod routes;
 mod send;
 mod server;
+mod writes;
 
 use std::env;
 use std::net::SocketAddr;

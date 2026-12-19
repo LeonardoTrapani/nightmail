@@ -302,7 +302,7 @@ fn sending_webhook_access(key: &KeyRow) -> Result<(), Failure> {
 /// A sending webhook's row without its signing secret. Its times stay Postgres's text, as drizzle returns them.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawWebhook {
+pub(crate) struct RawWebhook {
     id: String,
     url: String,
     description: String,
@@ -317,7 +317,7 @@ struct RawWebhook {
 
 /// api/src/webhooks/crypto.ts metadata: the row in its columns' order (the URL as its hint), then the header views and
 /// the approval tie. `manage` is whether the key manages: only then do the views carry hints.
-fn webhook_view(
+pub(crate) fn webhook_view(
     keys: &WebhookKeys,
     workspace_id: &str,
     manage: bool,
@@ -832,7 +832,7 @@ fn endpoint_view(
 }
 
 /// api/src/webhooks/endpoints.ts missingEndpoint.
-fn missing_endpoint(name: &str) -> Failure {
+pub(crate) fn missing_endpoint(name: &str) -> Failure {
     Failure::new(
         StatusCode::NOT_FOUND,
         "NOT_FOUND",

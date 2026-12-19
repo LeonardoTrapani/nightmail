@@ -81,6 +81,10 @@ impl Proxy {
         self.origin.as_ref().is_some_and(Origin::reads_only)
     }
 
+    pub fn has_origin(&self) -> bool {
+        self.origin.is_some()
+    }
+
     pub fn authorize(
         &self,
         peer: SocketAddr,

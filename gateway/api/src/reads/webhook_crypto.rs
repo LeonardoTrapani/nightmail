@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use ring::hkdf;
+use ring::rand::{SecureRandom, SystemRandom};
+use ring::{hkdf, hmac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -47,6 +48,15 @@ impl KeyEntry {
         })
     }
 
+    fn encrypt(&self, iv: &[u8; 12], plaintext: &[u8], binding: &[u8]) -> Option<Vec<u8>> {
+        let mut buf = plaintext.to_vec();
+        let nonce = Nonce::assume_unique_for_key(*iv);
+        self.aead
+            .seal_in_place_append_tag(nonce, Aad::from(binding), &mut buf)
+            .ok()?;
+        Some(buf)
+    }
+
     fn decrypt(&self, iv: &[u8; 12], ciphertext_and_tag: &[u8], binding: &[u8]) -> Option<String> {
         let mut buf = ciphertext_and_tag.to_vec();
         let nonce = Nonce::assume_unique_for_key(*iv);
@@ -56,6 +66,119 @@ impl KeyEntry {
             .ok()?;
         Some(String::from_utf8_lossy(plain).into_owned())
     }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHA[((n >> 18) & 0x3f) as usize] as char);
+        out.push(ALPHA[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHA[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHA[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some(u32::from(b - b'A')),
+            b'a'..=b'z' => Some(u32::from(b - b'a' + 26)),
+            b'0'..=b'9' => Some(u32::from(b - b'0' + 52)),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let (quads, _) = bytes.as_chunks::<4>();
+    for (idx, &[a, b, c, d]) in quads.iter().enumerate() {
+        let last = idx + 1 == quads.len();
+        let v0 = val(a)?;
+        let v1 = val(b)?;
+        match (c, d) {
+            (b'=', b'=') if last => out.push(((v0 << 2) | (v1 >> 4)) as u8),
+            (c, b'=') if last => {
+                let v2 = val(c)?;
+                out.push(((v0 << 2) | (v1 >> 4)) as u8);
+                out.push((((v1 & 0x0f) << 4) | (v2 >> 2)) as u8);
+            }
+            (c, d) => {
+                let v2 = val(c)?;
+                let v3 = val(d)?;
+                out.push(((v0 << 2) | (v1 >> 4)) as u8);
+                out.push((((v1 & 0x0f) << 4) | (v2 >> 2)) as u8);
+                out.push((((v2 & 0x03) << 6) | v3) as u8);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Fills a fixed-size array with OS cryptographic randomness (`ring::rand::SystemRandom`).
+pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N], Failure> {
+    let rng = SystemRandom::new();
+    let mut out = [0u8; N];
+    rng.fill(&mut out).map_err(|_| Failure::internal())?;
+    Ok(out)
+}
+
+/// `api/src/core/http.ts randomSecret`: prefix + 64 lowercase hex characters (32 random bytes).
+pub(crate) fn random_secret(prefix: &str) -> Result<String, Failure> {
+    let bytes = random_bytes::<32>()?;
+    Ok(format!("{prefix}{}", encode_hex(&bytes)))
+}
+
+/// `api/src/webhooks/crypto.ts webhookSecret`: `whsec_` + standard base64 of 32 random bytes.
+pub(crate) fn webhook_secret() -> Result<String, Failure> {
+    let bytes = random_bytes::<32>()?;
+    Ok(format!("whsec_{}", base64_encode(&bytes)))
+}
+
+/// `api/src/webhooks/crypto.ts hmac`: HMAC-SHA256 of `value` keyed with the 32 base64 bytes
+/// after `whsec_`, returned as standard base64.
+pub(crate) fn hmac_sha256_b64(secret: &str, value: &str) -> Result<String, Failure> {
+    let raw = secret
+        .strip_prefix("whsec_")
+        .and_then(base64_decode)
+        .filter(|bytes| bytes.len() == 32)
+        .ok_or_else(|| {
+            Failure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "WEBHOOK_SECRET_ROTATION_REQUIRED",
+                "Rotate this endpoint secret to enable Standard Webhooks signatures.",
+            )
+        })?;
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &raw);
+    let tag = hmac::sign(&key, value.as_bytes());
+    Ok(base64_encode(tag.as_ref()))
 }
 
 /// Active and optional previous AES-256-GCM keys for decrypting stored webhook headers and
@@ -119,6 +242,55 @@ impl WebhookKeys {
             None => None,
         };
         Some(Self { current, previous })
+    }
+
+    /// Mirrors `api/src/webhooks/crypto.ts encrypt`. Produces `v1.<id>.<iv_hex>.<ct_and_tag_hex>`
+    /// with a fresh 96-bit OS-random IV and `binding` as AES-256-GCM AAD.
+    pub(crate) fn encrypt(&self, plaintext: &str, binding: &str) -> Result<String, Failure> {
+        let iv = random_bytes::<12>()?;
+        let sealed = self
+            .current
+            .encrypt(&iv, plaintext.as_bytes(), binding.as_bytes())
+            .ok_or_else(Failure::internal)?;
+        Ok(format!(
+            "v1.{}.{}.{}",
+            self.current.id,
+            encode_hex(&iv),
+            encode_hex(&sealed)
+        ))
+    }
+
+    /// Mirrors `api/src/webhooks/crypto.ts encryptWebhookHeaders`. An empty slice returns `Ok(None)`.
+    pub(crate) fn encrypt_headers(
+        &self,
+        headers: &[(String, String)],
+        binding: &str,
+        updated_at: &str,
+    ) -> Result<Option<String>, Failure> {
+        if headers.is_empty() {
+            return Ok(None);
+        }
+        #[derive(Serialize)]
+        struct Entry<'a> {
+            name: &'a str,
+            value: &'a str,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Payload<'a> {
+            headers: Vec<Entry<'a>>,
+            updated_at: &'a str,
+        }
+        let payload = Payload {
+            headers: headers
+                .iter()
+                .map(|(name, value)| Entry { name, value })
+                .collect(),
+            updated_at,
+        };
+        let encoded = serde_json::to_string(&payload).map_err(|_| Failure::internal())?;
+        self.encrypt(&encoded, &format!("{binding}:headers"))
+            .map(Some)
     }
 
     /// Mirrors `api/src/webhooks/crypto.ts decrypt`. Supports versioned `v1.<id>.<iv>.<ct>` and
@@ -318,5 +490,56 @@ mod tests {
         let dbg = format!("{keys:?}");
         assert!(dbg.contains("be8569c24dffdd6f"));
         assert!(!dbg.contains("7fa07ecb"));
+    }
+
+    #[test]
+    fn encrypt_roundtrip_and_hmac_match_node() {
+        let raw = derive_hkdf(b"0123456789abcdef0123456789abcdef").unwrap();
+        let keys = WebhookKeys::from_raw(raw, None).unwrap();
+        let ct = keys.encrypt("whsec_test", "ws_1:live:wh_1").unwrap();
+        let parts: Vec<&str> = ct.split('.').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], "v1");
+        assert_eq!(parts[1], "57022ed693abd550");
+        assert_eq!(parts[2].len(), 24);
+        assert_eq!(keys.decrypt(&ct, "ws_1:live:wh_1").unwrap(), "whsec_test");
+        assert!(keys.decrypt(&ct, "ws_2:live:wh_1").is_err());
+
+        let enc_headers = keys
+            .encrypt_headers(
+                &[(
+                    "Authorization".to_owned(),
+                    "Bearer tok_123456789".to_owned(),
+                )],
+                "ws_1:live:wh_1",
+                "2026-12-18T00:00:00.000Z",
+            )
+            .unwrap()
+            .unwrap();
+        let views =
+            webhook_header_views_json(&keys, Some(&enc_headers), "ws_1:live:wh_1", true).unwrap();
+        assert_eq!(
+            views,
+            r#"[{"name":"Authorization","hint":"••••6789","updatedAt":"2026-12-18T00:00:00.000Z"}]"#
+        );
+        assert_eq!(
+            keys.encrypt_headers(&[], "ws_1:live:wh_1", "2026-12-18T00:00:00.000Z")
+                .unwrap(),
+            None
+        );
+
+        let secret = "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        assert_eq!(
+            hmac_sha256_b64(secret, "inbound-verification-token").unwrap(),
+            "lo2R1YNYKZUfCc3TlNetId/2V9Dp/u8VKpbaeTO8F5A="
+        );
+        let generated = webhook_secret().unwrap();
+        assert!(generated.starts_with("whsec_"));
+        assert_eq!(generated.len(), "whsec_".len() + 44);
+        assert!(hmac_sha256_b64(&generated, "inbound-verification-token").is_ok());
+
+        let api_key = random_secret("nm_").unwrap();
+        assert!(api_key.starts_with("nm_"));
+        assert_eq!(api_key.len(), 67);
     }
 }
