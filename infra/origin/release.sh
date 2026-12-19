@@ -5,8 +5,8 @@ die() { echo "$*" >&2; exit 1; }
 [[ $# == 2 ]] || die "Usage: release.sh blue|green config|up|down"
 slot=$1 action=$2
 case $slot in
-  blue)  export RUST_PORT=${RUST_PORT:-8788} NODE_PORT=${NODE_PORT:-8787} GATE_PORT=${GATE_PORT:-8789} ;;
-  green) export RUST_PORT=${RUST_PORT:-8888} NODE_PORT=${NODE_PORT:-8887} GATE_PORT=${GATE_PORT:-8889} ;;
+  blue)  export RUST_PORT=${RUST_PORT:-8788} NODE_PORT=${NODE_PORT:-8787} GATE_PORT=${GATE_PORT:-8789} BROWSER_PORT=${BROWSER_PORT:-9122} ;;
+  green) export RUST_PORT=${RUST_PORT:-8888} NODE_PORT=${NODE_PORT:-8887} GATE_PORT=${GATE_PORT:-8889} BROWSER_PORT=${BROWSER_PORT:-9222} ;;
   *) die "Expected blue or green" ;;
 esac
 project=nightmail-origin-$slot
@@ -16,7 +16,8 @@ case ${ORIGIN_ACTIVE_SLOT:-} in
 esac
 here=$(dirname "$(realpath "$0")")
 unset COMPOSE_PROFILES COMPOSE_REMOVE_ORPHANS
-compose() { docker compose --env-file /dev/null -p "$project" -f "$here/compose.yaml" "$@"; }
+compose_args=()
+compose() { docker compose --env-file /dev/null -p "$project" -f "$here/compose.yaml" ${compose_args[@]+"${compose_args[@]}"} "$@"; }
 
 # Rollback must work even if the new images or role files are invalid or no longer available.
 container() {
@@ -44,18 +45,27 @@ case $action in
     drain_failed=0
     drain gate
     drain rust
+    drain browser
     exit "$drain_failed" ;;
   config|up) ;;
   *) die "Unknown release action" ;;
 esac
 
-for port in "$RUST_PORT" "$NODE_PORT" "$GATE_PORT"; do
+for port in "$RUST_PORT" "$NODE_PORT" "$GATE_PORT" "$BROWSER_PORT"; do
   [[ $port =~ ^[1-9][0-9]{3,4}$ && $port -ge 1024 && $port -le 65535 ]] || die "Invalid port"
 done
-[[ $RUST_PORT != "$NODE_PORT" && $GATE_PORT != "$RUST_PORT" && $GATE_PORT != "$NODE_PORT" ]] || die "Gate, Rust and Node need distinct ports"
+[[ $RUST_PORT != "$NODE_PORT" && $GATE_PORT != "$RUST_PORT" && $GATE_PORT != "$NODE_PORT" && $BROWSER_PORT != "$RUST_PORT" && $BROWSER_PORT != "$NODE_PORT" && $BROWSER_PORT != "$GATE_PORT" ]] || die "Gate, Rust, Node and Browser need distinct ports"
 
 [[ ${NIGHTMAIL_ORIGIN_MODE:-} =~ ^(reads|owned)$ ]] || die "Expected NIGHTMAIL_ORIGIN_MODE=reads or owned"
 [[ ${ENABLE_LIVE_SES:-} =~ ^(true|false)$ ]] || die "Select ENABLE_LIVE_SES=true or false to match the edge"
+case ${ORIGIN_ENABLE_BROWSER:-false} in
+  false) services=(rust gate) ;;
+  true)
+    [[ $NIGHTMAIL_ORIGIN_MODE == owned ]] || die "ORIGIN_ENABLE_BROWSER=true requires NIGHTMAIL_ORIGIN_MODE=owned"
+    compose_args=(--profile browser)
+    services=(rust gate browser) ;;
+  *) die "Expected ORIGIN_ENABLE_BROWSER=true or false" ;;
+esac
 
 # Require an immutable image reference.
 label='[a-z0-9]([a-z0-9-]*[a-z0-9])?'
@@ -83,6 +93,7 @@ awk -F= -v mode="$NIGHTMAIL_ORIGIN_MODE" '
     fields="DATABASE_URL DEPLOY_SHA MULTI_TENANT AUTH_ALLOWED_SUBJECTS ACCOUNT_ISSUER API_RATE_LIMIT_PER_MINUTE NIGHTMAIL_ORIGIN_TOKEN NIGHTMAIL_SENDERS NIGHTMAIL_MAX_CONNECTIONS NIGHTMAIL_DB_POOL NIGHTMAIL_DB_IDLE_MS NIGHTMAIL_DB_LIFETIME_MS NIGHTMAIL_DB_STATEMENTS"
     if (mode == "owned") {
       fields=fields " PUBLIC_URL PREVIOUS_PUBLIC_URLS SES_FEEDBACK_URL OAUTH_SCOPE_PREFIX NIGHTMAIL_FLOWS NIGHTMAIL_LINK_HOST NIGHTMAIL_LINK_WARMUP NIGHTMAIL_BUILTIN_DOMAIN NIGHTMAIL_BUILTIN_SEND_SCOPE NIGHTMAIL_ROOT_SECRET PREVIOUS_NIGHTMAIL_ROOT_SECRET ENCRYPTION_KEY DISPATCH_DAILY_HEADROOM_PERCENT"
+      fields=fields " NIGHTMAIL_DOH_URL NIGHTMAIL_DOH_FALLBACK_URL NIGHTMAIL_MAIL_BUCKET S3_BUCKET S3_ENDPOINT S3_REGION S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY STRIPE_SECRET_KEY STRIPE_WEBHOOK_SECRET STRIPE_AUTOMATIC_TAX STRIPE_API_BASE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION NIGHTMAIL_MX_INBOUND_REGION NIGHTMAIL_RECEIVING_MX NIGHTMAIL_RECEIVING_MX_HOST NIGHTMAIL_RS_WEBHOOKS NIGHTMAIL_RS_PUBLIC_IMAGE_IMPORT NIGHTMAIL_RS_SNS NIGHTMAIL_BROWSER_CDP_URL JEVF_API_KEY JEVF_ENDPOINT JEVF_MODEL JEVF_SECONDARY_API_KEY JEVF_SECONDARY_ENDPOINT JEVF_SECONDARY_MODEL JEVF_SCREEN_THRESHOLD JEVF_DEADLINE_MS JEVF_MAX_CONCURRENCY NIGHTMAIL_PLATFORM_AWS_ACCOUNT NIGHTMAIL_CLAIM_FENCE"
     }
     split(fields,keys," ")
     for (i in keys) allowed[keys[i]]=1
@@ -108,11 +119,15 @@ if [[ $action == config ]]; then compose config --quiet; exit; fi
 
 # Never replace a serving process in place. Compose hashes cover the image,
 # resolved role file, live flag and listener ports.
-for role in rust gate; do
+for role in "${services[@]}"; do
   id=$(container "$role")
   if [[ -z $id ]]; then
     # With host networking an overlapping port could make the other slot answer our probe.
-    if [[ $role == rust ]]; then port=$RUST_PORT; else port=$GATE_PORT; fi
+    case $role in
+      rust) port=$RUST_PORT ;;
+      gate) port=$GATE_PORT ;;
+      browser) port=$BROWSER_PORT ;;
+    esac
     if (: <"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then die "Loopback port $port is already in use"; fi
     continue
   fi
@@ -121,7 +136,14 @@ for role in rust gate; do
   [[ $expected =~ ^[a-f0-9]{64}$ && $actual == "$expected" ]] || die "The $role configuration changed; use the other slot or drain this one first"
   [[ $(docker inspect -f '{{.State.Status}}' "$id") == running ]] || die "Drain the stopped $role container before reusing $slot"
 done
-compose up --no-recreate --wait --wait-timeout 90 rust gate
+if [[ ${ORIGIN_ENABLE_BROWSER:-false} != true && -n $(container browser) ]]; then
+  die "The browser configuration changed; use the other slot or drain this one first"
+fi
+compose up --no-recreate --wait --wait-timeout 90 "${services[@]}"
 gate=$(container gate)
 [[ $(docker inspect -f '{{.State.Health.Status}}' "$gate") == healthy ]] || die "Ingress is not ready"
+if [[ ${ORIGIN_ENABLE_BROWSER:-false} == true ]]; then
+  browser=$(container browser)
+  [[ $(docker inspect -f '{{.State.Health.Status}}' "$browser") == healthy ]] || die "Browser is not ready"
+fi
 docker exec "$gate" wget -q -T 4 -O /dev/null "http://127.0.0.1:$GATE_PORT/readyz" || die "Reader is not ready"
