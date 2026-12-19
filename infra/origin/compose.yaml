@@ -49,7 +49,7 @@ services:
         format: raw
     environment:
       HOST: "127.0.0.1"
-      NIGHTMAIL_ORIGIN_MODE: "reads"
+      NIGHTMAIL_ORIGIN_MODE: "${NIGHTMAIL_ORIGIN_MODE:-reads}"
       ENABLE_LIVE_SES: "${ENABLE_LIVE_SES:?Match the Worker stage}"
       PORT: "${RUST_PORT:?Missing Rust port}"
       # Required by the gateway config. Read mode never dispatches to an upstream.

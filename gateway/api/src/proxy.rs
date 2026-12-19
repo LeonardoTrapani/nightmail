@@ -81,6 +81,10 @@ impl Proxy {
         self.origin.as_ref().is_some_and(Origin::reads_only)
     }
 
+    pub fn has_upstream(&self) -> bool {
+        self.origin.as_ref().is_none_or(Origin::has_upstream)
+    }
+
     pub fn has_origin(&self) -> bool {
         self.origin.is_some()
     }
@@ -101,9 +105,9 @@ impl Proxy {
 }
 
 pub async fn forward(proxy: &Proxy, peer: SocketAddr, request: Request) -> Response {
-    // Unowned requests, including sender and approval keys in the read slot, are uncharged.
+    // Unowned requests, including sender and approval keys in a no-upstream slot, are uncharged.
     // Ask the edge to handle them once.
-    if proxy.reads_only() {
+    if !proxy.has_upstream() {
         return (
             StatusCode::NO_CONTENT,
             [
@@ -989,5 +993,63 @@ pub(crate) mod tests {
             assert!(exchange(proxy, &get("/", "")).await.ends_with("ok"));
         }
         finished.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forward_without_upstream_returns_unowned_no_content() {
+        let token = "a".repeat(64);
+        let front = "b".repeat(64);
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upstream: "127.0.0.1:9".parse().unwrap(),
+            header_timeout: WAIT,
+            owned: None,
+        };
+        assert!(Proxy::new(&config).has_upstream());
+
+        let active = Origin::load_from(|name| match name {
+            "NIGHTMAIL_ORIGIN_MODE" => Some("active".into()),
+            "NIGHTMAIL_ORIGIN_TOKEN" => Some(token.clone().into()),
+            "NIGHTMAIL_FRONT_TOKEN" => Some(front.clone().into()),
+            "ENABLE_LIVE_SES" => Some("true".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(Proxy::new(&config).with_origin(active).has_upstream());
+
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        for (mode, method, body) in [
+            ("reads", Method::GET, Body::empty()),
+            ("owned", Method::POST, Body::from(r#"{"email":"a@b.test"}"#)),
+        ] {
+            let origin = Origin::load_from(|name| match name {
+                "NIGHTMAIL_ORIGIN_MODE" => Some(mode.into()),
+                "NIGHTMAIL_ORIGIN_TOKEN" => Some(token.clone().into()),
+                "ENABLE_LIVE_SES" => Some("true".into()),
+                _ => None,
+            })
+            .unwrap();
+            let proxy = Proxy::new(&config).with_origin(origin);
+            assert!(!proxy.has_upstream(), "{mode}");
+            let request = Request::builder()
+                .method(method)
+                .uri("/v1/unowned")
+                .header(HOST, "api.example")
+                .body(body)
+                .unwrap();
+            let response = forward(&proxy, peer, request).await;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{mode}");
+            assert_eq!(
+                response.headers().get("x-nightmail-origin-unowned"),
+                Some(&HeaderValue::from_static("1")),
+                "{mode}"
+            );
+            assert_eq!(
+                response.headers().get("cache-control"),
+                Some(&HeaderValue::from_static("no-store")),
+                "{mode}"
+            );
+            assert!(!response.headers().contains_key("x-request-id"), "{mode}");
+        }
     }
 }

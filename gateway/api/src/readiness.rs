@@ -19,7 +19,7 @@ pub async fn probe(proxy: &Proxy, owned: Option<&Owned>, peer: SocketAddr) -> Re
     // A pass-through server has no Rust pool and cannot certify the two-hop origin.
     let ready = if let Some(owned) = owned {
         let end = Instant::now() + DEADLINE;
-        if proxy.reads_only() {
+        if !proxy.has_upstream() {
             owned.db.ready(end).await
         } else {
             let (database, node) = tokio::join!(

@@ -29,9 +29,10 @@ struct ClientNetwork(HeaderValue);
 
 pub struct Origin {
     edge: CtOutput<Sha256>,
-    // A dedicated read slot has no Node upstream or credential for one.
+    // Dedicated read and owned slots have no Node upstream or credential for one.
     front: Option<HeaderValue>,
     shadow: bool,
+    reads_only: bool,
     live: &'static str,
 }
 
@@ -50,10 +51,12 @@ impl Origin {
         if mode.is_none() && edge.is_none() && front.is_none() {
             return Ok(None);
         }
-        let (shadow, reads) = match mode.as_ref().and_then(|mode| mode.to_str()) {
-            Some("shadow") => (true, false),
-            Some("active") => (false, false),
-            Some("reads") => (false, true),
+        let (shadow, reads_only, has_upstream) = match mode.as_ref().and_then(|mode| mode.to_str())
+        {
+            Some("shadow") => (true, false, true),
+            Some("active") => (false, false, true),
+            Some("reads") => (false, true, false),
+            Some("owned") => (false, false, false),
             _ => return Err(Invalid(MODE)),
         };
         let live = match env(LIVE).as_ref().and_then(|value| value.to_str()) {
@@ -68,7 +71,7 @@ impl Origin {
         let edge = edge
             .and_then(|value| token_hash(value.as_encoded_bytes()))
             .ok_or(Invalid(EDGE))?;
-        if reads {
+        if !has_upstream {
             if front.is_some() {
                 return Err(Invalid(FRONT));
             }
@@ -76,6 +79,7 @@ impl Origin {
                 edge,
                 front: None,
                 shadow,
+                reads_only,
                 live,
             }));
         }
@@ -90,12 +94,17 @@ impl Origin {
             edge,
             front: Some(front),
             shadow,
+            reads_only,
             live,
         }))
     }
 
     pub fn reads_only(&self) -> bool {
-        self.front.is_none()
+        self.reads_only
+    }
+
+    pub fn has_upstream(&self) -> bool {
+        self.front.is_some()
     }
 
     pub fn authorize(
@@ -144,6 +153,16 @@ impl Origin {
                 || uri.scheme().is_some()
                 || uri.authority().is_some()
                 || !request.body().is_end_stream()
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        } else if !self.has_upstream() && !probe {
+            let uri = request.uri();
+            if !matches!(
+                *request.method(),
+                Method::GET | Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+            ) || uri.scheme().is_some()
+                || uri.authority().is_some()
             {
                 return Err(StatusCode::FORBIDDEN);
             }
@@ -316,5 +335,157 @@ pub fn strip_private(headers: &mut HeaderMap) {
         .collect();
     for name in names {
         headers.remove(name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+
+    const EDGE_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const FRONT_TOKEN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn load(mode: &str, live: &str, front: Option<&str>) -> Result<Option<Origin>, Invalid> {
+        Origin::load_from(|name| match name {
+            MODE => Some(OsString::from(mode)),
+            EDGE => Some(OsString::from(EDGE_TOKEN)),
+            FRONT => front.map(OsString::from),
+            LIVE => Some(OsString::from(live)),
+            _ => None,
+        })
+    }
+
+    fn loopback() -> SocketAddr {
+        "127.0.0.1:43210".parse().unwrap()
+    }
+
+    fn edge_request(method: Method, uri: &str, body: Body) -> Request {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(EDGE_HEADER, EDGE_TOKEN)
+            .header(LIVE_HEADER, "true")
+            .header(CLIENT_IP, "198.51.100.7")
+            .body(body)
+            .unwrap()
+    }
+
+    #[test]
+    fn owned_mode_loading_and_flags() {
+        for live in ["true", "false"] {
+            let origin = load("owned", live, None).unwrap().unwrap();
+            assert!(!origin.reads_only());
+            assert!(!origin.has_upstream());
+        }
+        assert!(matches!(
+            load("owned", "true", Some(FRONT_TOKEN)),
+            Err(Invalid(FRONT))
+        ));
+        assert!(matches!(
+            load("owned", "true", Some("")),
+            Err(Invalid(FRONT))
+        ));
+        let with_test_front = Origin::load_from(|name| match name {
+            MODE => Some(OsString::from("owned")),
+            EDGE => Some(OsString::from(EDGE_TOKEN)),
+            LIVE => Some(OsString::from("true")),
+            "NIGHTMAIL_TEST_TRUSTED_FRONT" => Some(OsString::from("1")),
+            _ => None,
+        });
+        assert!(matches!(
+            with_test_front,
+            Err(Invalid("NIGHTMAIL_TEST_TRUSTED_FRONT"))
+        ));
+
+        let reads = load("reads", "true", None).unwrap().unwrap();
+        assert!(reads.reads_only());
+        assert!(!reads.has_upstream());
+
+        let active = load("active", "true", Some(FRONT_TOKEN)).unwrap().unwrap();
+        assert!(!active.reads_only());
+        assert!(active.has_upstream());
+
+        let shadow = load("shadow", "false", Some(FRONT_TOKEN)).unwrap().unwrap();
+        assert!(!shadow.reads_only());
+        assert!(shadow.has_upstream());
+    }
+
+    #[test]
+    fn owned_mode_authorize_rules() {
+        let origin = load("owned", "true", None).unwrap().unwrap();
+        let peer = loopback();
+        let expected_client: SocketAddr = "198.51.100.7:43210".parse().unwrap();
+
+        for method in [
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+        ] {
+            let mut req = edge_request(method, "/v1/contacts?limit=1", Body::from(r#"{"a":1}"#));
+            assert_eq!(origin.authorize(peer, &mut req), Ok(expected_client));
+            assert!(!req.headers().contains_key(EDGE_HEADER));
+            assert!(!req.headers().contains_key(LIVE_HEADER));
+            assert!(!req.headers().contains_key(CLIENT_IP));
+        }
+
+        let mut parts = Request::get("/v1/contacts")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        assert!(origin.authenticate_front(&mut parts).is_none());
+
+        for path in ["/readyz", "/health"] {
+            let mut probe = Request::get(path).body(Body::empty()).unwrap();
+            assert_eq!(origin.authorize(peer, &mut probe), Ok(peer));
+        }
+        let mut post_probe = Request::post("/readyz").body(Body::empty()).unwrap();
+        assert_eq!(
+            origin.authorize(peer, &mut post_probe),
+            Err(StatusCode::FORBIDDEN)
+        );
+
+        for method in [
+            Method::TRACE,
+            Method::CONNECT,
+            Method::OPTIONS,
+            Method::HEAD,
+        ] {
+            let mut req = edge_request(method, "/v1/contacts", Body::empty());
+            assert_eq!(origin.authorize(peer, &mut req), Err(StatusCode::FORBIDDEN));
+        }
+
+        for uri in ["http://api.example/v1/contacts", "api.example:443"] {
+            let mut req = edge_request(Method::GET, uri, Body::empty());
+            assert_eq!(origin.authorize(peer, &mut req), Err(StatusCode::FORBIDDEN));
+        }
+
+        let mut missing_token = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/api-keys")
+            .header(LIVE_HEADER, "true")
+            .header(CLIENT_IP, "198.51.100.7")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            origin.authorize(peer, &mut missing_token),
+            Err(StatusCode::FORBIDDEN)
+        );
+
+        let mut wrong_live = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/contacts")
+            .header(EDGE_HEADER, EDGE_TOKEN)
+            .header(LIVE_HEADER, "false")
+            .header(CLIENT_IP, "198.51.100.7")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            origin.authorize(peer, &mut wrong_live),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
     }
 }

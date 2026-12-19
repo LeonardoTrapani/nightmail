@@ -54,7 +54,7 @@ for port in "$RUST_PORT" "$NODE_PORT" "$GATE_PORT"; do
 done
 [[ $RUST_PORT != "$NODE_PORT" && $GATE_PORT != "$RUST_PORT" && $GATE_PORT != "$NODE_PORT" ]] || die "Gate, Rust and Node need distinct ports"
 
-[[ ${NIGHTMAIL_ORIGIN_MODE:-} == reads ]] || die "Expected NIGHTMAIL_ORIGIN_MODE=reads"
+[[ ${NIGHTMAIL_ORIGIN_MODE:-} =~ ^(reads|owned)$ ]] || die "Expected NIGHTMAIL_ORIGIN_MODE=reads or owned"
 [[ ${ENABLE_LIVE_SES:-} =~ ^(true|false)$ ]] || die "Select ENABLE_LIVE_SES=true or false to match the edge"
 
 # Require an immutable image reference.
@@ -78,9 +78,12 @@ export ORIGIN_ENV_DIR
 # mode, upstream, listener and stage identity are fixed by the slot.
 role=$ORIGIN_ENV_DIR/rust.env
 [[ -f $role && -r $role && ! -L $role ]] || die "Missing or linked rust.env"
-awk -F= '
+awk -F= -v mode="$NIGHTMAIL_ORIGIN_MODE" '
   BEGIN {
     fields="DATABASE_URL DEPLOY_SHA MULTI_TENANT AUTH_ALLOWED_SUBJECTS ACCOUNT_ISSUER API_RATE_LIMIT_PER_MINUTE NIGHTMAIL_ORIGIN_TOKEN NIGHTMAIL_SENDERS NIGHTMAIL_MAX_CONNECTIONS NIGHTMAIL_DB_POOL NIGHTMAIL_DB_IDLE_MS NIGHTMAIL_DB_LIFETIME_MS NIGHTMAIL_DB_STATEMENTS"
+    if (mode == "owned") {
+      fields=fields " PUBLIC_URL PREVIOUS_PUBLIC_URLS SES_FEEDBACK_URL OAUTH_SCOPE_PREFIX NIGHTMAIL_FLOWS NIGHTMAIL_LINK_HOST NIGHTMAIL_LINK_WARMUP NIGHTMAIL_BUILTIN_DOMAIN NIGHTMAIL_BUILTIN_SEND_SCOPE NIGHTMAIL_ROOT_SECRET PREVIOUS_NIGHTMAIL_ROOT_SECRET ENCRYPTION_KEY DISPATCH_DAILY_HEADROOM_PERCENT"
+    }
     split(fields,keys," ")
     for (i in keys) allowed[keys[i]]=1
   }
