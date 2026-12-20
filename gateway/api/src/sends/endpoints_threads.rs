@@ -3024,6 +3024,7 @@ async fn execute_thread(
             {
                 Ok(true) => {}
                 Ok(false) => return ExtendedSent::Unowned,
+                Err(failure) if failure.code == "SCREENING_BUSY" => return ExtendedSent::Unowned,
                 Err(failure) => return answered(None, started, Err(failure)),
             }
         }

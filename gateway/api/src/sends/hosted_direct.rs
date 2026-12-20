@@ -3381,6 +3381,7 @@ async fn live(
             match all_html_supported_bounded(budget, &prepared.items).await {
                 Ok(true) => {}
                 Ok(false) => return HostedSent::Unowned,
+                Err(failure) if failure.code == "SCREENING_BUSY" => return HostedSent::Unowned,
                 Err(failure) => {
                     return answer(
                         None,

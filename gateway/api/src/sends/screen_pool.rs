@@ -2,9 +2,10 @@
 //!
 //! Moves synchronous HTML/CSS inspection, URL validation, block rendering, and screening off Tokio
 //! async worker threads onto `tokio::task::spawn_blocking` under:
-//! - a non-blocking per-workspace concurrency slot ([`SEND_SCREEN_PER_WORKSPACE`]), acquired first
-//!   so one workspace cannot starve others (map capped at [`MAX_WORKSPACE_SLOTS`], shrinking once
-//!   empty above `WORKSPACE_SLOTS_SHRINK_THRESHOLD`);
+//! - a per-workspace concurrency semaphore ([`SEND_SCREEN_PER_WORKSPACE`]), acquired first with
+//!   a bounded wait ([`ACQUIRE_TIMEOUT`]) so bursts drain smoothly while one workspace cannot
+//!   starve others (map capped at [`MAX_WORKSPACE_SLOTS`], per-workspace ref count capped at
+//!   `MAX_WORKSPACE_WAITERS`, shrinking once empty above `WORKSPACE_SLOTS_SHRINK_THRESHOLD`);
 //! - a global concurrency semaphore ([`SEND_SCREEN_CONCURRENCY`]) acquired with a bounded wait
 //!   ([`ACQUIRE_TIMEOUT`]);
 //! - a single shared per-request cooperative wall-clock deadline installed via
@@ -24,11 +25,13 @@ use tokio::sync::Semaphore;
 use crate::respond::Failure;
 
 /// Maximum concurrent send-path HTML screening tasks on Tokio's blocking pool across all workspaces.
-pub(crate) const SEND_SCREEN_CONCURRENCY: usize = 8;
+pub(crate) const SEND_SCREEN_CONCURRENCY: usize = 16;
 /// Maximum concurrent send-path HTML screening tasks allowed per workspace.
-pub(crate) const SEND_SCREEN_PER_WORKSPACE: u8 = 4;
+pub(crate) const SEND_SCREEN_PER_WORKSPACE: u8 = 8;
 /// Hard cap on tracked workspace entries in [`WorkspaceSlots`].
 pub(crate) const MAX_WORKSPACE_SLOTS: usize = 4_096;
+/// Hard cap on concurrent holders + queued waiters for a single workspace.
+const MAX_WORKSPACE_WAITERS: usize = 256;
 /// Shrink the workspace slot map back to `WORKSPACE_SLOTS_SHRINK_TO` when empty above this capacity.
 const WORKSPACE_SLOTS_SHRINK_THRESHOLD: usize = 256;
 const WORKSPACE_SLOTS_SHRINK_TO: usize = 64;
@@ -102,16 +105,28 @@ pub(crate) fn is_screening_overload(failure: &Failure) -> bool {
 }
 
 /// Poison-safe per-workspace active-slot tracker with a hard cap on distinct tracked workspaces.
+struct WorkspaceEntry {
+    sem: Arc<Semaphore>,
+    refs: usize,
+}
+
 struct WorkspaceSlots {
-    active: Arc<Mutex<HashMap<String, u8>>>,
+    active: Arc<Mutex<HashMap<String, WorkspaceEntry>>>,
     per_workspace: u8,
     max_workspaces: usize,
 }
 
-/// RAII guard decrementing or removing a workspace's active entry on return, cancellation, or unwind.
-struct WorkspaceSlot {
-    active: Arc<Mutex<HashMap<String, u8>>>,
+/// RAII ref-count guard keeping a workspace's semaphore entry alive while held or awaited.
+struct WorkspaceRef {
+    active: Arc<Mutex<HashMap<String, WorkspaceEntry>>>,
     workspace: String,
+    sem: Arc<Semaphore>,
+}
+
+/// RAII guard releasing the workspace semaphore permit before decrementing the map entry ref count.
+struct WorkspaceSlot {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    _entry: WorkspaceRef,
 }
 
 impl WorkspaceSlots {
@@ -123,25 +138,66 @@ impl WorkspaceSlots {
         }
     }
 
-    fn try_acquire(&self, workspace: &str) -> Option<WorkspaceSlot> {
+    fn pin(&self, workspace: &str) -> Option<WorkspaceRef> {
+        if self.per_workspace == 0 {
+            return None;
+        }
         let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-        let owned = if let Some(count) = active.get_mut(workspace) {
-            if *count >= self.per_workspace {
+        let (owned, sem) = if let Some(entry) = active.get_mut(workspace) {
+            if entry.refs >= MAX_WORKSPACE_WAITERS {
                 return None;
             }
-            *count += 1;
-            workspace.to_owned()
+            entry.refs += 1;
+            (workspace.to_owned(), Arc::clone(&entry.sem))
         } else {
-            if self.per_workspace == 0 || active.len() >= self.max_workspaces {
+            if active.len() >= self.max_workspaces {
                 return None;
             }
             let owned = workspace.to_owned();
-            active.insert(owned.clone(), 1);
-            owned
+            let sem = Arc::new(Semaphore::new(usize::from(self.per_workspace)));
+            active.insert(
+                owned.clone(),
+                WorkspaceEntry {
+                    sem: Arc::clone(&sem),
+                    refs: 1,
+                },
+            );
+            (owned, sem)
         };
-        Some(WorkspaceSlot {
+        Some(WorkspaceRef {
             active: Arc::clone(&self.active),
             workspace: owned,
+            sem,
+        })
+    }
+
+    async fn acquire_timeout(&self, workspace: &str, wait: Duration) -> Option<WorkspaceSlot> {
+        let entry = self.pin(workspace)?;
+        let permit = match Arc::clone(&entry.sem).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                if wait.is_zero() {
+                    return None;
+                }
+                tokio::time::timeout(wait, Arc::clone(&entry.sem).acquire_owned())
+                    .await
+                    .ok()?
+                    .ok()?
+            }
+        };
+        Some(WorkspaceSlot {
+            _permit: permit,
+            _entry: entry,
+        })
+    }
+
+    #[cfg(test)]
+    fn try_acquire(&self, workspace: &str) -> Option<WorkspaceSlot> {
+        let entry = self.pin(workspace)?;
+        let permit = Arc::clone(&entry.sem).try_acquire_owned().ok()?;
+        Some(WorkspaceSlot {
+            _permit: permit,
+            _entry: entry,
         })
     }
 
@@ -152,12 +208,12 @@ impl WorkspaceSlots {
     }
 }
 
-impl Drop for WorkspaceSlot {
+impl Drop for WorkspaceRef {
     fn drop(&mut self) {
         let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(count) = active.get_mut(&self.workspace) {
-            if *count > 1 {
-                *count -= 1;
+        if let Some(entry) = active.get_mut(&self.workspace) {
+            if entry.refs > 1 {
+                entry.refs -= 1;
             } else {
                 active.remove(&self.workspace);
             }
@@ -221,10 +277,24 @@ impl ScreenPool {
         if remaining.is_zero() {
             return Err(crate::html_screen::timeout_failure());
         }
-        // Acquire the per-workspace slot first (non-blocking) so one workspace cannot starve others.
-        let Some(workspace_slot) = self.workspaces.try_acquire(workspace) else {
-            return Err(workspace_busy_failure());
+        // Acquire the per-workspace slot first (with a bounded wait) so bursts drain smoothly
+        // while one workspace cannot starve others or hold a global permit while queued.
+        let wait_ws = self.acquire_timeout.min(remaining);
+        let Some(workspace_slot) = self.workspaces.acquire_timeout(workspace, wait_ws).await else {
+            return Err(
+                if remaining < self.acquire_timeout && Instant::now() >= deadline {
+                    crate::html_screen::timeout_failure()
+                } else {
+                    workspace_busy_failure()
+                },
+            );
         };
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(crate::html_screen::timeout_failure());
+        };
+        if remaining.is_zero() {
+            return Err(crate::html_screen::timeout_failure());
+        }
         let wait = self.acquire_timeout.min(remaining);
         let global_permit =
             match tokio::time::timeout(wait, Arc::clone(&self.global).acquire_owned()).await {
@@ -442,10 +512,11 @@ mod tests {
             Duration::from_millis(250),
         ));
         let deadline = Instant::now() + Duration::from_secs(5);
-        let entered = Arc::new(Barrier::new(5));
-        let release = Arc::new(Barrier::new(5));
+        let per = usize::from(SEND_SCREEN_PER_WORKSPACE);
+        let entered = Arc::new(Barrier::new(per + 1));
+        let release = Arc::new(Barrier::new(per + 1));
         let mut handles = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..per {
             let p = Arc::clone(&pool);
             let e = Arc::clone(&entered);
             let r = Arc::clone(&release);
@@ -460,12 +531,47 @@ mod tests {
         }
         entered.wait();
 
-        // 5th concurrent task for the same workspace is rejected immediately with 503 SCREENING_BUSY.
-        let fifth = pool
+        // Extra concurrent task for the same workspace fails with 503 SCREENING_BUSY after waiting.
+        let extra = pool
             .run_with_deadline("ws_a", deadline, || Ok(()))
             .await
             .unwrap_err();
-        assert_busy(&fifth);
+        assert_busy(&extra);
+
+        // Waiter succeeds when a slot frees within acquire_timeout.
+        let fast_pool = Arc::new(ScreenPool::new(
+            1,
+            MAX_WORKSPACE_SLOTS,
+            4,
+            Duration::from_millis(300),
+            Duration::from_millis(250),
+        ));
+        let held = fast_pool.workspaces.try_acquire("ws_burst").unwrap();
+        let fp = Arc::clone(&fast_pool);
+        let burst = tokio::spawn(async move {
+            fp.run_with_deadline("ws_burst", Instant::now() + Duration::from_secs(2), || {
+                Ok(99_u8)
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(held);
+        assert_eq!(burst.await.unwrap().unwrap(), 99);
+        assert_eq!(fast_pool.workspaces.stats().0, 0);
+
+        // Dropping a queued waiter cleans up its map entry when the holder exits.
+        let held2 = fast_pool.workspaces.try_acquire("ws_cancel").unwrap();
+        let fp2 = Arc::clone(&fast_pool);
+        let waiter = tokio::spawn(async move {
+            fp2.workspaces
+                .acquire_timeout("ws_cancel", Duration::from_secs(5))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        waiter.abort();
+        assert!(waiter.await.is_err());
+        drop(held2);
+        assert_eq!(fast_pool.workspaces.stats().0, 0);
 
         // An independent workspace succeeds while ws_a is saturated.
         let other = pool.run_with_deadline("ws_b", deadline, || Ok(42)).await;
