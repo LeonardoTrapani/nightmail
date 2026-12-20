@@ -34,7 +34,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use serde::Deserialize;
@@ -62,7 +64,8 @@ use crate::writes::{
 };
 
 use self::lang::{
-    Diag, Inst, Lit, OmenDef, OnError, Op, Program, Regexes, Runnable, Step, Stop, Value,
+    Diag, Inst, Lit, OmenDef, OnError, Op, Program, Regexes, RunControl, Runnable, Step, Stop,
+    Value,
 };
 
 /// What `lang` takes from the rest of the crate.
@@ -86,6 +89,191 @@ const MIME_MAX_BYTES: usize = 256 * 1024;
 const COMPILE_CONCURRENCY: usize = 8;
 static COMPILE_SLOTS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(COMPILE_CONCURRENCY)));
+/// Maximum concurrent `testRules` evaluations on Tokio's blocking pool.
+const RUN_CONCURRENCY: usize = 4;
+/// Maximum concurrent `testRules` evaluations allowed per workspace.
+const PER_WORKSPACE: u8 = 2;
+/// Maximum distinct workspaces tracked concurrently in `WorkspaceSlots`.
+const MAX_WORKSPACE_SLOTS: usize = 4_096;
+/// Maximum time a `testRules` request waits for a global execution slot.
+const RUN_SLOT_WAIT: Duration = Duration::from_millis(100);
+/// Cooperative inner wall-clock deadline enforced while running `testRules`.
+#[cfg(not(test))]
+const RUN_INNER_DEADLINE: Duration = Duration::from_millis(250);
+#[cfg(test)]
+const RUN_INNER_DEADLINE: Duration = Duration::from_millis(2_000);
+/// Outer await timeout wrapping the `testRules` blocking task.
+#[cfg(not(test))]
+const RUN_OUTER_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(test)]
+const RUN_OUTER_TIMEOUT: Duration = Duration::from_millis(2_500);
+static RUN_SLOTS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(RUN_CONCURRENCY)));
+static WORKSPACE_RUN_SLOTS: LazyLock<WorkspaceSlots> = LazyLock::new(WorkspaceSlots::new);
+
+/// Tracks up to `PER_WORKSPACE` in-flight `testRules` executions per workspace.
+struct WorkspaceSlots {
+    active: Arc<Mutex<HashMap<String, u8>>>,
+    per_workspace: u8,
+    max_workspaces: usize,
+}
+
+/// RAII guard decrementing or removing a workspace's active entry on return, cancellation, or unwind.
+struct WorkspaceSlot {
+    active: Arc<Mutex<HashMap<String, u8>>>,
+    workspace: String,
+}
+
+impl WorkspaceSlots {
+    fn new() -> Self {
+        Self::with_limits(PER_WORKSPACE, MAX_WORKSPACE_SLOTS)
+    }
+
+    fn with_limits(per_workspace: u8, max_workspaces: usize) -> Self {
+        Self {
+            active: Arc::new(Mutex::new(HashMap::new())),
+            per_workspace,
+            max_workspaces,
+        }
+    }
+
+    fn try_acquire(&self, workspace: &str) -> Option<WorkspaceSlot> {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let owned = if let Some(count) = active.get_mut(workspace) {
+            if *count >= self.per_workspace {
+                return None;
+            }
+            *count += 1;
+            workspace.to_owned()
+        } else {
+            if self.per_workspace == 0 || active.len() >= self.max_workspaces {
+                return None;
+            }
+            let owned = workspace.to_owned();
+            active.insert(owned.clone(), 1);
+            owned
+        };
+        Some(WorkspaceSlot {
+            active: Arc::clone(&self.active),
+            workspace: owned,
+        })
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
+impl Drop for WorkspaceSlot {
+    fn drop(&mut self) {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = active.get_mut(&self.workspace) {
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                active.remove(&self.workspace);
+            }
+        }
+        if active.is_empty() && active.capacity() > 256 {
+            active.shrink_to(64);
+        }
+    }
+}
+
+/// Signals cooperative cancellation and aborts a queued blocking task if the caller drops or times out.
+struct CancelOnDrop<T> {
+    cancel: Arc<AtomicBool>,
+    handle: tokio::task::JoinHandle<T>,
+}
+
+impl<T> Drop for CancelOnDrop<T> {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.handle.abort();
+    }
+}
+
+fn rule_workspace_busy() -> Failure {
+    Failure::known(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "RULE_TEST_BUSY",
+        "Too many rule tests are already running for this workspace. Retry shortly.",
+    )
+    .retry("1")
+}
+
+fn rule_pool_busy() -> Failure {
+    Failure::known(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "RULE_TEST_BUSY",
+        "Rule testing is temporarily busy. Retry shortly.",
+    )
+    .retry("1")
+}
+
+fn rule_test_timeout() -> Failure {
+    Failure::known(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "RULE_TEST_TIMEOUT",
+        "The rule test exceeded the execution time limit.",
+    )
+}
+
+/// Runs `testRules` CPU work on Tokio's blocking pool while holding both `workspace_slot` and a
+/// permit from `global` inside the closure until the worker thread exits.
+async fn run_bounded<T, F>(
+    workspace_slot: WorkspaceSlot,
+    global: &Arc<Semaphore>,
+    slot_wait: Duration,
+    inner_deadline: Duration,
+    outer_timeout: Duration,
+    work: F,
+) -> Result<T, Failure>
+where
+    T: Send + 'static,
+    F: FnOnce(&RunControl) -> Result<T, Failure> + Send + 'static,
+{
+    let global_permit =
+        match tokio::time::timeout(slot_wait, Arc::clone(global).acquire_owned()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) | Err(_) => return Err(rule_pool_busy()),
+        };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    let handle = tokio::task::spawn_blocking(move || {
+        let _workspace_slot = workspace_slot;
+        let _global_permit = global_permit;
+        let control =
+            RunControl::bounded(std::time::Instant::now() + inner_deadline, worker_cancel);
+        work(&control)
+    });
+    let mut guard = CancelOnDrop { cancel, handle };
+    match tokio::time::timeout(outer_timeout, &mut guard.handle).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_join_error)) => Err(Failure::internal()),
+        Err(_elapsed) => Err(rule_test_timeout()),
+    }
+}
+
+async fn run_test_with_slot<T, F>(workspace_slot: WorkspaceSlot, work: F) -> Result<T, Failure>
+where
+    T: Send + 'static,
+    F: FnOnce(&RunControl) -> Result<T, Failure> + Send + 'static,
+{
+    run_bounded(
+        workspace_slot,
+        &RUN_SLOTS,
+        RUN_SLOT_WAIT,
+        RUN_INNER_DEADLINE,
+        RUN_OUTER_TIMEOUT,
+        work,
+    )
+    .await
+}
 
 /// Runs rule parsing and compilation off async request workers under `COMPILE_SLOTS`.
 /// Returns `None` if the semaphore is closed or the blocking task fails to join.
@@ -1562,7 +1750,7 @@ pub(crate) async fn execute(
                         Err(answer) => return answer,
                     };
                     let ran = match auth::require_receiving_admin(&key.row) {
-                        Ok(()) => test_rules(db, settings, &key, &dry).await,
+                        Ok(()) => test_rules(db, settings, &key, *dry).await,
                         Err(failure) => Err(failure),
                     };
                     (key, ran)
@@ -1805,12 +1993,15 @@ fn js_space(byte: u8) -> bool {
 
 /// `visibleMail`'s plain links: each `/\bhttps?:\/\/[^\s<>"'`]+/gi` of an ASCII text that is a web address,
 /// without what punctuation ends it, once each and twenty at most. Each as `{ text, href, mismatch }`.
-fn plain_links(text: &str) -> Vec<Value> {
+fn plain_links(text: &str, control: Option<&RunControl>) -> Result<Vec<Value>, Failure> {
     let bytes = text.as_bytes();
     let mut links: Vec<Value> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let mut at = 0usize;
     while at < bytes.len() && links.len() < 20 {
+        if control.is_some_and(RunControl::check) {
+            return Err(rule_test_timeout());
+        }
         let bounded = at == 0
             || bytes
                 .get(at - 1)
@@ -1840,20 +2031,49 @@ fn plain_links(text: &str) -> Vec<Value> {
         }
         let mut raw = text.get(at..end).unwrap_or_default();
         at = end;
+        // Pre-count excess closing delimiters in one pass so trailing trimming stays O(n).
+        let (mut paren_excess, mut bracket_excess, mut brace_excess) = (0isize, 0isize, 0isize);
+        for &byte in raw.as_bytes() {
+            match byte {
+                b'(' => paren_excess -= 1,
+                b')' => paren_excess += 1,
+                b'[' => bracket_excess -= 1,
+                b']' => bracket_excess += 1,
+                b'{' => brace_excess -= 1,
+                b'}' => brace_excess += 1,
+                _ => {}
+            }
+        }
         while raw.len() > 8 {
-            let Some(last) = raw.chars().next_back() else {
+            if control.is_some_and(RunControl::check) {
+                return Err(rule_test_timeout());
+            }
+            let Some(last) = raw.as_bytes().last().copied() else {
                 break;
             };
-            let more =
-                |close: char, open: char| raw.matches(close).count() > raw.matches(open).count();
-            let cut = ".,;:!?'\"".contains(last)
-                || (last == ')' && more(')', '('))
-                || (last == ']' && more(']', '['))
-                || (last == '}' && more('}', '{'));
+            let cut = match last {
+                b'.' | b',' | b';' | b':' | b'!' | b'?' | b'\'' | b'"' => true,
+                b')' if paren_excess > 0 => {
+                    paren_excess -= 1;
+                    true
+                }
+                b']' if bracket_excess > 0 => {
+                    bracket_excess -= 1;
+                    true
+                }
+                b'}' if brace_excess > 0 => {
+                    brace_excess -= 1;
+                    true
+                }
+                _ => false,
+            };
             if !cut {
                 break;
             }
-            raw = raw.get(..raw.len() - last.len_utf8()).unwrap_or_default();
+            raw = raw.get(..raw.len() - 1).unwrap_or_default();
+        }
+        if control.is_some_and(RunControl::check_now) {
+            return Err(rule_test_timeout());
         }
         let Ok(url) = url::Url::parse(raw) else {
             continue;
@@ -1871,7 +2091,7 @@ fn plain_links(text: &str) -> Vec<Value> {
             ("mismatch", Value::Bool(false)),
         ]));
     }
-    links
+    Ok(links)
 }
 
 /// `projectEmail`'s `mailbox`.
@@ -1895,7 +2115,15 @@ fn mailbox_values(list: &[Mailbox]) -> Value {
 
 /// `projectEmail` of a pasted message, as testRules gives it one (`routes.ts:488-516`): no verdicts, no
 /// attachments, received now.
-fn email_value(message: &Pasted, recipients: &[String], received: &str) -> Value {
+fn email_value(
+    message: &Pasted,
+    recipients: &[String],
+    received: &str,
+    control: Option<&RunControl>,
+) -> Result<Value, Failure> {
+    if control.is_some_and(RunControl::check_now) {
+        return Err(rule_test_timeout());
+    }
     let mut headers: Vec<(String, Vec<Value>)> = Vec::new();
     for (name, value) in &message.headers {
         let name = name.to_ascii_lowercase();
@@ -1920,14 +2148,17 @@ fn email_value(message: &Pasted, recipients: &[String], received: &str) -> Value
         .unwrap_or(Value::Null);
     let auto_reply = count("auto-submitted") > 0;
     let bulk = count("list-id") > 0;
+    if control.is_some_and(RunControl::check_now) {
+        return Err(rule_test_timeout());
+    }
     let visible = display_text(&message.text);
     let hidden = *visible != *message.text;
-    let links = plain_links(&visible);
+    let links = plain_links(&visible, control)?;
     let from = match &message.from {
         Some((name, address)) => mailbox_value(name.as_deref(), address),
         None => mailbox_value(None, ""),
     };
-    record(vec![
+    Ok(record(vec![
         ("id", Value::text("msg_preview")),
         ("messageId", Value::Undefined),
         ("subject", Value::text(&message.subject)),
@@ -2014,7 +2245,7 @@ fn email_value(message: &Pasted, recipients: &[String], received: &str) -> Value
         ),
         ("parsed", Value::Bool(true)),
         ("truncated", Value::Bool(false)),
-    ])
+    ]))
 }
 
 // ---------- testRules: the claim input (mailbox/routing-match.ts RoutingInput) ----------
@@ -2476,7 +2707,8 @@ fn match_routing(
     received: &str,
     now: i64,
     decisions: Option<&[Decision]>,
-) -> Vec<Routed> {
+    control: Option<&RunControl>,
+) -> Result<Vec<Routed>, Failure> {
     let mut extra_inboxes: Vec<String> = Vec::new();
     let mut webhooks: Vec<String> = Vec::new();
     let at = clock::ms_from_iso(received);
@@ -2507,6 +2739,9 @@ fn match_routing(
     let owners = input.owners.as_ref();
     let mut routed: Vec<Routed> = Vec::with_capacity(addresses.len());
     for address in addresses {
+        if control.is_some_and(RunControl::check_now) {
+            return Err(rule_test_timeout());
+        }
         let Resolved { tier, route, to } = resolve(input, address);
         // `changes[address]`: the last recipient with this address decides for each of them.
         let decided = decisions.and_then(|_| addresses.iter().rposition(|other| other == address));
@@ -2650,7 +2885,7 @@ fn match_routing(
             decided,
         });
     }
-    routed
+    Ok(routed)
 }
 
 // ---------- testRules: the pipeline (rituals/pipeline.ts ritualPipeline, as a dry run) ----------
@@ -2761,6 +2996,7 @@ struct Runs<'a> {
     bytes: usize,
     trace: Vec<String>,
     regexes: Regexes,
+    control: Option<&'a RunControl>,
 }
 
 impl Runs<'_> {
@@ -2813,7 +3049,10 @@ impl Runs<'_> {
         ir: &Compiled,
         decision: &mut Decision,
         failed: &mut bool,
-    ) -> bool {
+    ) -> Result<bool, Failure> {
+        if self.control.is_some_and(RunControl::check_now) {
+            return Err(rule_test_timeout());
+        }
         let key = binding.ritual.as_str();
         let opt = self.opt_in(&routed.address, routed.route.as_deref());
         let mut deps: Vec<String> = vec![format!("ritual:{key}"), binding_key(binding)];
@@ -2837,7 +3076,7 @@ impl Runs<'_> {
                 &[],
                 &[],
             ));
-            return false;
+            return Ok(false);
         }
         let mut grants: Vec<String> = Vec::new();
         for dep in &deps {
@@ -2900,7 +3139,7 @@ impl Runs<'_> {
             root: &ir.root,
             refs: &ir.refs,
         };
-        let result = lang::run_ritual(
+        let result = lang::run_ritual_with_control(
             &runnable,
             self.email,
             &ctx,
@@ -2909,7 +3148,11 @@ impl Runs<'_> {
             lang::MESSAGE_STEPS - self.steps,
             Some(&mut timeline),
             &mut self.regexes,
+            self.control,
         );
+        if result.cancelled {
+            return Err(rule_test_timeout());
+        }
         self.steps += result.steps;
         self.bytes += result.bytes;
         let error = result.error.clone().or_else(|| {
@@ -3009,7 +3252,7 @@ impl Runs<'_> {
                 }
             }
         }
-        !actions.is_empty()
+        Ok(!actions.is_empty())
     }
 }
 
@@ -3022,6 +3265,8 @@ struct Tested {
 }
 
 /// `ritualPipeline` as testRules runs it: a dry run with the scores it was given and no classifier.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn run_rules(
     input: &RouteInput,
     plan: &Plan,
@@ -3031,7 +3276,21 @@ fn run_rules(
     received: &str,
     now: i64,
 ) -> Result<Tested, Failure> {
-    let base = match_routing(input, recipients, received, now, None);
+    run_rules_bounded(input, plan, email, recipients, answers, received, now, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_rules_bounded(
+    input: &RouteInput,
+    plan: &Plan,
+    email: &Value,
+    recipients: &[String],
+    answers: &[(String, f64)],
+    received: &str,
+    now: i64,
+    control: Option<&RunControl>,
+) -> Result<Tested, Failure> {
+    let base = match_routing(input, recipients, received, now, None, control)?;
     let mut runs = Runs {
         input,
         plan,
@@ -3043,6 +3302,7 @@ fn run_rules(
         bytes: 0,
         trace: Vec::new(),
         regexes: Regexes::default(),
+        control,
     };
     runs.lists = plan
         .sender_lists
@@ -3057,6 +3317,9 @@ fn run_rules(
         let mut chosen: Vec<&Attachment> = Vec::new();
         if !routed.dropped {
             for binding in &plan.attachments {
+                if control.is_some_and(RunControl::check) {
+                    return Err(rule_test_timeout());
+                }
                 let attached = binding.target == routed.address
                     || routed.owner.as_deref() == Some(binding.target.as_str())
                     || routed.inboxes.contains(&binding.target);
@@ -3079,6 +3342,9 @@ fn run_rules(
     }
     let mut decisions: Vec<Decision> = Vec::with_capacity(base.len());
     for (routed, chosen) in base.iter().zip(&selected) {
+        if control.is_some_and(RunControl::check_now) {
+            return Err(rule_test_timeout());
+        }
         let mut decision = Decision {
             junk: routed.junk,
             dropped: routed.dropped,
@@ -3102,13 +3368,13 @@ fn run_rules(
             let Some(ir) = plan.rituals.get(&binding.ritual) else {
                 return Err(Failure::internal());
             };
-            if runs.execute(routed, binding, ir, &mut decision, &mut failed) && !binding.next {
+            if runs.execute(routed, binding, ir, &mut decision, &mut failed)? && !binding.next {
                 break;
             }
         }
         decisions.push(decision);
     }
-    let recipients = match_routing(input, recipients, received, now, Some(&decisions));
+    let recipients = match_routing(input, recipients, received, now, Some(&decisions), control)?;
     Ok(Tested {
         recipients,
         decisions,
@@ -3221,7 +3487,7 @@ async fn test_rules(
     db: &Database,
     settings: &Owned,
     key: &AuthenticatedKey,
-    dry: &Dry,
+    dry: Dry,
 ) -> Result<WriteOk, Failure> {
     // `Target::supported_by` hands this over only with both set.
     let (Some(public_url), Some(keys)) = (
@@ -3233,32 +3499,55 @@ async fn test_rules(
     let keys: &WebhookKeys = keys;
     let workspace = key.row.workspace_id.as_str();
     let received = clock::now_iso();
-    let email = email_value(&dry.message, &dry.recipients, &received);
-    let recipients = strings_json(&dry.recipients);
+    let recipients_json = strings_json(&dry.recipients);
     let policy = receiving_policy(settings, public_url);
-    let (mut conn, deadline) = begin_tx(db).await?;
-    let mut tx = conn.transaction(deadline).await?;
-    let read = staged(&mut tx, key, dry, &recipients, &policy).await;
-    // Whatever was read, and saved to read it, the transaction ends rolled back.
-    if tx.rollback().await {
-        conn.recycle();
-    }
-    let (version, text) = read?;
-    let input: RouteInput = serde_json::from_str(&text).map_err(|_| Failure::internal())?;
-    let plan = plan_of(&input.programs);
-    // A concurrent saveRule could introduce a regex between GATE_TEST and staged().
-    if !plan_has_no_regex(&plan) {
-        return Err(rules::raced());
-    }
-    let tested = run_rules(
-        &input,
-        &plan,
-        &email,
-        &dry.recipients,
-        &dry.scores,
-        &received,
-        clock::unix_ms(),
-    )?;
+    let (version, text) = {
+        let (mut conn, deadline) = begin_tx(db).await?;
+        let mut tx = conn.transaction(deadline).await?;
+        let read = staged(&mut tx, key, &dry, &recipients_json, &policy).await;
+        // Whatever was read, and saved to read it, the transaction ends rolled back.
+        if tx.rollback().await {
+            conn.recycle();
+        }
+        read?
+    };
+    // Claim the per-workspace slot only after DB work completes so it guards CPU execution alone.
+    let Some(workspace_slot) = WORKSPACE_RUN_SLOTS.try_acquire(workspace) else {
+        return Err(rule_workspace_busy());
+    };
+    let now = clock::unix_ms();
+    let Dry {
+        message,
+        recipients,
+        scores,
+        ..
+    } = dry;
+    let tested = run_test_with_slot(workspace_slot, move |control| {
+        if control.check_now() {
+            return Err(rule_test_timeout());
+        }
+        let email = email_value(&message, &recipients, &received, Some(control))?;
+        if control.check_now() {
+            return Err(rule_test_timeout());
+        }
+        let input: RouteInput = serde_json::from_str(&text).map_err(|_| Failure::internal())?;
+        let plan = plan_of(&input.programs);
+        // A concurrent saveRule could introduce a regex between GATE_TEST and staged().
+        if !plan_has_no_regex(&plan) {
+            return Err(rules::raced());
+        }
+        run_rules_bounded(
+            &input,
+            &plan,
+            &email,
+            &recipients,
+            &scores,
+            &received,
+            now,
+            Some(control),
+        )
+    })
+    .await?;
     let hooked: Vec<(String, Vec<String>)> = tested
         .recipients
         .iter()
@@ -3292,8 +3581,10 @@ async fn test_rules(
 
 /// The pure half of this module: nothing here reads the database or the network.
 pub(super) mod lang {
+    use std::cell::Cell;
     use std::collections::HashMap;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::ext::{address_glob, closest, js_len, js_number, js_trim};
 
@@ -8460,36 +8751,169 @@ pub(super) mod lang {
         trimmed.parse::<f64>().unwrap_or(f64::NAN)
     }
 
-    /// `String(value)` of anything, as far as `Number()` reads it.
-    fn loose_text(value: &Value, depth: usize) -> String {
-        match value {
-            Value::Undefined => String::from("undefined"),
-            Value::Null => String::from("null"),
-            Value::Bool(flag) => flag.to_string(),
-            Value::Num(number) => number_text(*number),
-            Value::Str(text) => text.to_string(),
-            Value::List(items) if depth < 8 => items
-                .iter()
-                .map(|item| match item {
-                    Value::Undefined | Value::Null => String::new(),
-                    other => loose_text(other, depth + 1),
-                })
-                .collect::<Vec<String>>()
-                .join(","),
-            Value::List(_) => String::new(),
-            Value::Record(_) => String::from("[object Object]"),
+    /// Maximum byte length written while coercing a value (including nested lists) via `loose_text`.
+    const MAX_LOOSE_TEXT_BYTES: usize = BODY_BYTES;
+
+    /// Cooperative wall-clock deadline and cancellation flag shared across one `testRules` run.
+    #[derive(Debug)]
+    pub(crate) struct RunControl {
+        deadline: std::time::Instant,
+        cancel: Arc<AtomicBool>,
+        checks: Cell<u32>,
+    }
+
+    impl RunControl {
+        pub(crate) fn bounded(deadline: std::time::Instant, cancel: Arc<AtomicBool>) -> Self {
+            Self {
+                deadline,
+                cancel,
+                checks: Cell::new(0),
+            }
+        }
+
+        /// Checks cancellation immediately on the first call and every 256 calls thereafter.
+        #[inline]
+        pub(crate) fn check(&self) -> bool {
+            let current = self.checks.get();
+            self.checks.set(current.wrapping_add(1));
+            if current & 0xff != 0 {
+                return false;
+            }
+            self.check_now()
+        }
+
+        /// Checks the cancellation flag and wall-clock deadline immediately.
+        #[inline]
+        pub(crate) fn check_now(&self) -> bool {
+            self.cancel.load(Ordering::Relaxed) || std::time::Instant::now() >= self.deadline
         }
     }
 
-    /// `Number(value)`.
-    fn to_number(value: &Value) -> f64 {
+    /// Execution failure produced inside the rule VM or its value coercions.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum VmErr {
+        Fault(std::borrow::Cow<'static, str>),
+        Cancelled,
+    }
+
+    fn fault<T>(message: &'static str) -> Result<T, VmErr> {
+        Err(VmErr::Fault(std::borrow::Cow::Borrowed(message)))
+    }
+
+    /// Shared step accounting and optional cooperative cancellation handle for a single rule run.
+    pub(super) struct StepBudget<'a> {
+        pub(super) steps: i64,
+        pub(super) limit: i64,
+        pub(super) control: Option<&'a RunControl>,
+    }
+
+    impl<'a> StepBudget<'a> {
+        pub(super) fn new(limit: i64, control: Option<&'a RunControl>) -> Self {
+            Self {
+                steps: 0,
+                limit,
+                control,
+            }
+        }
+
+        fn tick(&mut self, count: i64) -> Result<(), VmErr> {
+            if let Some(control) = self.control {
+                let stop = if count >= 256 {
+                    control.check_now()
+                } else {
+                    control.check()
+                };
+                if stop {
+                    return Err(VmErr::Cancelled);
+                }
+            }
+            self.steps = self.steps.saturating_add(count);
+            if self.steps > self.limit.min(RUN_STEPS) {
+                return fault("Step budget exceeded");
+            }
+            Ok(())
+        }
+
+        fn check_cancel(&self) -> Result<(), VmErr> {
+            if self.control.is_some_and(RunControl::check) {
+                return Err(VmErr::Cancelled);
+            }
+            Ok(())
+        }
+    }
+
+    fn push_bounded(
+        out: &mut String,
+        piece: &str,
+        limit_bytes: usize,
+        budget: &mut StepBudget<'_>,
+    ) -> Result<(), VmErr> {
+        budget.tick(per_32(piece.len()))?;
+        if out.len().saturating_add(piece.len()) > limit_bytes {
+            return fault("String limit");
+        }
+        out.push_str(piece);
+        Ok(())
+    }
+
+    /// Writes `String(value)` into a single bounded buffer, aborting on `limit_bytes`, step budget,
+    /// or cooperative cancellation without materializing intermediate per-element strings.
+    fn write_loose_text(
+        value: &Value,
+        depth: usize,
+        out: &mut String,
+        limit_bytes: usize,
+        budget: &mut StepBudget<'_>,
+    ) -> Result<(), VmErr> {
+        budget.tick(1)?;
         match value {
-            Value::Undefined | Value::Record(_) => f64::NAN,
-            Value::Null => 0.0,
-            Value::Bool(flag) => f64::from(u8::from(*flag)),
-            Value::Num(number) => *number,
-            Value::Str(text) => text_number(text),
-            Value::List(_) => text_number(&loose_text(value, 0)),
+            Value::Undefined => push_bounded(out, "undefined", limit_bytes, budget),
+            Value::Null => push_bounded(out, "null", limit_bytes, budget),
+            Value::Bool(flag) => push_bounded(
+                out,
+                if *flag { "true" } else { "false" },
+                limit_bytes,
+                budget,
+            ),
+            Value::Num(number) => {
+                let text = number_text(*number);
+                push_bounded(out, &text, limit_bytes, budget)
+            }
+            Value::Str(text) => push_bounded(out, text, limit_bytes, budget),
+            Value::List(items) if depth < 8 => {
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        push_bounded(out, ",", limit_bytes, budget)?;
+                    }
+                    match item {
+                        Value::Undefined | Value::Null => budget.tick(1)?,
+                        other => write_loose_text(other, depth + 1, out, limit_bytes, budget)?,
+                    }
+                }
+                Ok(())
+            }
+            Value::List(_) => Ok(()),
+            Value::Record(_) => push_bounded(out, "[object Object]", limit_bytes, budget),
+        }
+    }
+
+    /// `String(value)` of anything, as far as `Number()` reads it, bounded by `MAX_LOOSE_TEXT_BYTES`
+    /// and the VM step/cancellation budget.
+    pub(super) fn loose_text(value: &Value, budget: &mut StepBudget<'_>) -> Result<String, VmErr> {
+        let mut out = String::new();
+        write_loose_text(value, 0, &mut out, MAX_LOOSE_TEXT_BYTES, budget)?;
+        Ok(out)
+    }
+
+    /// `Number(value)`, charging and bounding recursive list coercion.
+    pub(super) fn to_number(value: &Value, budget: &mut StepBudget<'_>) -> Result<f64, VmErr> {
+        match value {
+            Value::Undefined | Value::Record(_) => Ok(f64::NAN),
+            Value::Null => Ok(0.0),
+            Value::Bool(flag) => Ok(f64::from(u8::from(*flag))),
+            Value::Num(number) => Ok(*number),
+            Value::Str(text) => Ok(text_number(text)),
+            Value::List(_) => Ok(text_number(&loose_text(value, budget)?)),
         }
     }
 
@@ -8593,6 +9017,7 @@ pub(super) mod lang {
         pub(crate) bytes: usize,
         pub(crate) trace: Vec<u32>,
         pub(crate) error: Option<String>,
+        pub(crate) cancelled: bool,
     }
 
     /// The patterns one dry run compiled, and what its tests have cost.
@@ -8610,12 +9035,6 @@ pub(super) mod lang {
         pub(crate) refs: &'a [String],
     }
 
-    type Fault = std::borrow::Cow<'static, str>;
-
-    fn fault<T>(message: &'static str) -> Result<T, Fault> {
-        Err(Fault::Borrowed(message))
-    }
-
     fn per_32(units: usize) -> i64 {
         i64::try_from(units.div_ceil(32)).unwrap_or(i64::MAX)
     }
@@ -8630,20 +9049,15 @@ pub(super) mod lang {
         vars: HashMap<String, Value>,
         intents: Vec<Intent>,
         trace: Vec<u32>,
-        steps: i64,
-        limit: i64,
+        budget: StepBudget<'a>,
         bytes: usize,
         returned: bool,
         line: u32,
     }
 
     impl Machine<'_> {
-        fn tick(&mut self, count: i64) -> Result<(), Fault> {
-            self.steps = self.steps.saturating_add(count);
-            if self.steps > self.limit.min(RUN_STEPS) {
-                return fault("Step budget exceeded");
-            }
-            Ok(())
+        fn tick(&mut self, count: i64) -> Result<(), VmErr> {
+            self.budget.tick(count)
         }
 
         fn record(&mut self, step: Step) {
@@ -8655,7 +9069,7 @@ pub(super) mod lang {
         }
 
         /// engine.ts `scalar`.
-        fn scalar(value: &Value) -> Result<String, Fault> {
+        fn scalar(value: &Value) -> Result<String, VmErr> {
             match value {
                 Value::List(_) | Value::Record(_) => fault("Expected a scalar"),
                 Value::Undefined | Value::Null => Ok(String::new()),
@@ -8670,7 +9084,7 @@ pub(super) mod lang {
             arguments: &[Inst],
             position: usize,
             depth: usize,
-        ) -> Result<Value, Fault> {
+        ) -> Result<Value, VmErr> {
             match arguments.get(position) {
                 Some(argument) => self.visit(argument, depth + 1),
                 None => fault("Invalid instruction"),
@@ -8678,7 +9092,7 @@ pub(super) mod lang {
         }
 
         /// engine.ts `regex`: a pattern costs 200 steps the first time a run compiles it.
-        fn regex(&mut self, pattern: &str, flags: &str) -> Result<regex::Regex, Fault> {
+        fn regex(&mut self, pattern: &str, flags: &str) -> Result<regex::Regex, VmErr> {
             let key = format!("{flags}\n{pattern}");
             if let Some(found) = self.regexes.compiled.get(&key) {
                 return Ok(found.clone());
@@ -8707,11 +9121,17 @@ pub(super) mod lang {
         }
 
         /// engine.ts `weigh`: refuses a large output before it is written.
-        fn weigh(value: &Value, size: &mut usize, depth: usize) -> Result<(), Fault> {
+        fn weigh(
+            value: &Value,
+            size: &mut usize,
+            depth: usize,
+            budget: &StepBudget<'_>,
+        ) -> Result<(), VmErr> {
+            budget.check_cancel()?;
             if depth > 64 {
                 return fault("Output nesting limit");
             }
-            let charge = |units: usize, size: &mut usize| -> Result<(), Fault> {
+            let charge = |units: usize, size: &mut usize| -> Result<(), VmErr> {
                 *size = size.saturating_add(units);
                 if *size > BODY_BYTES {
                     return fault("Output budget exceeded");
@@ -8724,13 +9144,13 @@ pub(super) mod lang {
                 Value::List(items) => {
                     for (position, item) in items.iter().enumerate() {
                         charge(position.to_string().len() + 1, size)?;
-                        Self::weigh(item, size, depth + 1)?;
+                        Self::weigh(item, size, depth + 1, budget)?;
                     }
                 }
                 Value::Record(entries) => {
                     for (name, item) in entries.iter() {
                         charge(js_len(name) + 1, size)?;
-                        Self::weigh(item, size, depth + 1)?;
+                        Self::weigh(item, size, depth + 1, budget)?;
                     }
                 }
                 _ => {}
@@ -8739,7 +9159,7 @@ pub(super) mod lang {
         }
 
         /// engine.ts `visit`.
-        fn visit(&mut self, inst: &Inst, depth: usize) -> Result<Value, Fault> {
+        fn visit(&mut self, inst: &Inst, depth: usize) -> Result<Value, VmErr> {
             self.tick(1)?;
             self.line = inst.l;
             if depth > VISIT_DEPTH {
@@ -8819,7 +9239,7 @@ pub(super) mod lang {
                         let text = Self::scalar(&self.visit(piece, depth + 1)?)?;
                         let length = js_len(&text);
                         self.tick(per_32(length))?;
-                        if units + length > BODY_BYTES {
+                        if units.saturating_add(length) > BODY_BYTES {
                             return fault("String limit");
                         }
                         units += length;
@@ -8883,7 +9303,7 @@ pub(super) mod lang {
             operator: &str,
             arguments: &[Inst],
             depth: usize,
-        ) -> Result<Value, Fault> {
+        ) -> Result<Value, VmErr> {
             if depth > VISIT_DEPTH {
                 return fault("Invalid instruction");
             }
@@ -8934,16 +9354,24 @@ pub(super) mod lang {
                 if let (Value::Num(a), Value::Num(b)) = (&left, &right) {
                     return Ok(Value::Num(a + b));
                 }
-                let joined = format!("{}{}", Self::scalar(&left)?, Self::scalar(&right)?);
-                if js_len(&joined) > BODY_BYTES {
+                let left_text = Self::scalar(&left)?;
+                let right_text = Self::scalar(&right)?;
+                if js_len(&left_text).saturating_add(js_len(&right_text)) > BODY_BYTES {
                     return fault("String limit");
                 }
+                let mut joined = String::with_capacity(left_text.len() + right_text.len());
+                joined.push_str(&left_text);
+                joined.push_str(&right_text);
                 return Ok(Value::text(&joined));
             }
             // JavaScript compares two texts by their code units, and anything else as numbers.
             let order = match (&left, &right) {
                 (Value::Str(a), Value::Str(b)) => Some(a.encode_utf16().cmp(b.encode_utf16())),
-                _ => to_number(&left).partial_cmp(&to_number(&right)),
+                _ => {
+                    let lhs = to_number(&left, &mut self.budget)?;
+                    let rhs = to_number(&right, &mut self.budget)?;
+                    lhs.partial_cmp(&rhs)
+                }
             };
             let answer = match (operator, order) {
                 (_, None) => false,
@@ -8960,19 +9388,21 @@ pub(super) mod lang {
             name: &str,
             arguments: &[Inst],
             depth: usize,
-        ) -> Result<Value, Fault> {
+        ) -> Result<Value, VmErr> {
             if depth > VISIT_DEPTH {
                 return fault("Invalid instruction");
             }
             let mut values: Vec<Value> = Vec::with_capacity(arguments.len());
             for argument in arguments {
                 let value = match self.visit(argument, depth + 1)? {
+                    Value::Str(text) if text.len() <= BODY_BYTES => Value::Str(text),
                     Value::Str(text) => Value::text(utf16_prefix(&text, BODY_BYTES)),
                     other => other,
                 };
                 values.push(value);
             }
-            let expected = || Fault::Owned(format!("{name}() expected text"));
+            let expected =
+                || VmErr::Fault(std::borrow::Cow::Owned(format!("{name}() expected text")));
             let Some(Value::Str(text)) = values.first() else {
                 return Err(expected());
             };
@@ -9031,7 +9461,10 @@ pub(super) mod lang {
                         && address_glob(&pattern.to_lowercase(), &text.to_lowercase())
                 })),
                 "text.snippet" => {
-                    let asked = other.map_or(f64::NAN, to_number);
+                    let asked = match other {
+                        Some(value) => to_number(value, &mut self.budget)?,
+                        None => f64::NAN,
+                    };
                     let asked = if asked.is_nan() { 0.0 } else { asked };
                     let most = asked.clamp(0.0, 4096.0).trunc();
                     let mut units = 0usize;
@@ -9062,7 +9495,7 @@ pub(super) mod lang {
             name: &str,
             arguments: &[Inst],
             depth: usize,
-        ) -> Result<Value, Fault> {
+        ) -> Result<Value, VmErr> {
             if depth > VISIT_DEPTH {
                 return fault("Invalid instruction");
             }
@@ -9094,7 +9527,7 @@ pub(super) mod lang {
             }
             let mut size = 0usize;
             for value in &values {
-                Self::weigh(value, &mut size, 0)?;
+                Self::weigh(value, &mut size, 0, &self.budget)?;
             }
             self.tick(per_32(size))?;
             let written = Value::list(values.clone()).json().len();
@@ -9130,6 +9563,7 @@ pub(super) mod lang {
     }
 
     /// engine.ts `runRitual`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_ritual(
         program: &Runnable<'_>,
@@ -9140,6 +9574,24 @@ pub(super) mod lang {
         limit: i64,
         timeline: Option<&mut Vec<Step>>,
         regexes: &mut Regexes,
+    ) -> Outcome {
+        run_ritual_with_control(
+            program, email, ctx, scores, lists, limit, timeline, regexes, None,
+        )
+    }
+
+    /// engine.ts `runRitual` with optional cooperative deadline/cancellation checks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_ritual_with_control(
+        program: &Runnable<'_>,
+        email: &Value,
+        ctx: &Value,
+        scores: &[(String, Value)],
+        lists: &[(String, Vec<String>)],
+        limit: i64,
+        timeline: Option<&mut Vec<Step>>,
+        regexes: &mut Regexes,
+        control: Option<&RunControl>,
     ) -> Outcome {
         let mut machine = Machine {
             refs: program.refs,
@@ -9154,8 +9606,7 @@ pub(super) mod lang {
             ]),
             intents: Vec::new(),
             trace: Vec::new(),
-            steps: 0,
-            limit,
+            budget: StepBudget::new(limit, control),
             bytes: 0,
             returned: false,
             line: 0,
@@ -9168,17 +9619,30 @@ pub(super) mod lang {
         match ran {
             Ok(()) => Outcome {
                 intents: machine.intents,
-                steps: machine.steps,
+                steps: machine.budget.steps,
                 bytes: machine.bytes,
                 trace: machine.trace,
                 error: None,
+                cancelled: false,
             },
-            Err(message) => Outcome {
+            Err(VmErr::Fault(message)) => Outcome {
                 intents: Vec::new(),
-                steps: machine.steps,
+                steps: machine.budget.steps,
                 bytes: 0,
                 trace: machine.trace,
                 error: Some(format!("Line {}: {message}", machine.line)),
+                cancelled: false,
+            },
+            Err(VmErr::Cancelled) => Outcome {
+                intents: Vec::new(),
+                steps: machine.budget.steps,
+                bytes: 0,
+                trace: machine.trace,
+                error: Some(format!(
+                    "Line {}: Execution time limit exceeded",
+                    machine.line
+                )),
+                cancelled: true,
             },
         }
     }
@@ -9540,7 +10004,9 @@ export default function route(email) {
             &message,
             &[String::from("a@x.io")],
             "2026-01-01T00:00:00.000Z",
-        );
+            None,
+        )
+        .unwrap();
         assert_eq!(
             email.get("visibleText").json(),
             r#""Line one\nsee https://example.com/a?b=1.""#
@@ -9973,7 +10439,7 @@ export default function route(email) {
         let recipients = vec![String::from("a@x.io")];
         let received = "2026-06-01T00:00:00.000Z";
         let message = pasted("From: b@y.io\r\nTo: a@x.io\r\nSubject: Hi\r\n\r\nHello").unwrap();
-        let email = email_value(&message, &recipients, received);
+        let email = email_value(&message, &recipients, received, None).unwrap();
         let tested = run_rules(
             &input,
             &plan,
@@ -10195,5 +10661,363 @@ export default function route(email) {
         );
         assert_eq!(outcome_ok.error, None);
         assert!(outcome_ok.intents.is_empty());
+    }
+
+    #[test]
+    fn loose_text_and_to_number_bound_shared_nested_lists_and_preserve_small_values() {
+        let mut budget = lang::StepBudget::new(lang::RUN_STEPS, None);
+        assert_eq!(
+            lang::to_number(
+                &Value::list(vec![Value::list(vec![Value::list(vec![Value::Num(42.0)])])]),
+                &mut budget,
+            ),
+            Ok(42.0)
+        );
+        assert!(
+            lang::to_number(
+                &Value::list(vec![Value::Num(1.0), Value::Num(2.0)]),
+                &mut budget,
+            )
+            .unwrap()
+            .is_nan()
+        );
+        assert_eq!(
+            lang::to_number(&Value::list(vec![Value::Null]), &mut budget),
+            Ok(0.0)
+        );
+        assert_eq!(
+            lang::to_number(&Value::list(Vec::new()), &mut budget),
+            Ok(0.0)
+        );
+        assert_eq!(
+            ran(
+                &rule(r#"label(text.snippet("hello", [[["3"]]]))"#),
+                &message()
+            ),
+            Ok(vec![String::from(r#"{"op":"label","value":"hel"}"#)])
+        );
+
+        // Shared nested list DAG (fan-out 13, depth 13): previously expanded to > 1.5 GiB.
+        let mut dag = Value::list(vec![Value::text("x"); 13]);
+        for _ in 0..13 {
+            dag = Value::list(vec![dag.clone(); 13]);
+        }
+        let started = std::time::Instant::now();
+        let mut loose_budget = lang::StepBudget::new(lang::RUN_STEPS, None);
+        let loose_err = lang::loose_text(&dag, &mut loose_budget).unwrap_err();
+        assert!(
+            matches!(
+                loose_err,
+                lang::VmErr::Fault(ref msg)
+                    if msg == "Step budget exceeded" || msg == "String limit"
+            ),
+            "unexpected loose_text error: {loose_err:?}"
+        );
+        let mut num_budget = lang::StepBudget::new(lang::RUN_STEPS, None);
+        let num_err = lang::to_number(&dag, &mut num_budget).unwrap_err();
+        assert!(
+            matches!(
+                num_err,
+                lang::VmErr::Fault(ref msg)
+                    if msg == "Step budget exceeded" || msg == "String limit"
+            ),
+            "unexpected to_number error: {num_err:?}"
+        );
+
+        // Also exercise the string-byte cap before the step budget runs out (large leaf strings).
+        let big_leaf = Value::text(&"a".repeat(32_768));
+        let three = Value::list(vec![big_leaf.clone(), big_leaf.clone(), big_leaf]);
+        let mut cap_budget = lang::StepBudget::new(lang::RUN_STEPS, None);
+        assert_eq!(
+            lang::loose_text(&three, &mut cap_budget),
+            Err(lang::VmErr::Fault(std::borrow::Cow::Borrowed(
+                "String limit"
+            )))
+        );
+
+        // Full compiled rule dry run passing the K=13 shared DAG (both a7 and a13) to text.snippet.
+        let mut lines7 = vec![format!("const a0 = [{}];", vec!["\"x\""; 13].join(","))];
+        for level in 1..=7 {
+            let prev = format!("a{}", level - 1);
+            lines7.push(format!(
+                "const a{level} = [{}];",
+                vec![prev.as_str(); 13].join(",")
+            ));
+        }
+        lines7.push("text.snippet(\"hello\", a7);".to_owned());
+        let err7 = ran(&rule(&lines7.join(" ")), &message()).unwrap_err();
+        assert!(
+            err7.contains("Step budget exceeded") || err7.contains("String limit"),
+            "unexpected a7 rule error: {err7}"
+        );
+
+        let mut lines = vec![format!("const a0 = [{}];", vec!["\"x\""; 13].join(","))];
+        for level in 1..=13 {
+            let prev = format!("a{}", level - 1);
+            lines.push(format!(
+                "const a{level} = [{}];",
+                vec![prev.as_str(); 13].join(",")
+            ));
+        }
+        lines.push("text.snippet(\"hello\", a13);".to_owned());
+        let src = rule(&lines.join(" "));
+        let err = ran(&src, &message()).unwrap_err();
+        assert!(
+            err.contains("Step budget exceeded") || err.contains("String limit"),
+            "unexpected rule error: {err}"
+        );
+
+        // Narrower width-2 DAG repeated 13+ times stays well under budget and finishes cleanly.
+        let mut narrow_lines = vec![String::from("const n0 = [\"x\", \"x\"];")];
+        for level in 1..=14 {
+            narrow_lines.push(format!(
+                "const n{level} = [n{}, n{}];",
+                level - 1,
+                level - 1
+            ));
+        }
+        narrow_lines.push("text.snippet(\"hello\", n14);".to_owned());
+        assert_eq!(ran(&rule(&narrow_lines.join(" ")), &message()), Ok(vec![]));
+
+        // Cooperative cancellation aborts loose_text immediately.
+        let cancelled = RunControl::bounded(
+            std::time::Instant::now() + Duration::from_secs(10),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let mut cancel_budget = lang::StepBudget::new(lang::RUN_STEPS, Some(&cancelled));
+        assert_eq!(
+            lang::loose_text(&dag, &mut cancel_budget),
+            Err(lang::VmErr::Cancelled)
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "nested list checks took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn plain_links_trims_trailing_delimiters_in_linear_time() {
+        let extract = |text: &str| -> Vec<String> {
+            plain_links(text, None)
+                .unwrap()
+                .into_iter()
+                .map(|item| match item.get("text") {
+                    Value::Str(s) => s.to_string(),
+                    other => panic!("expected text, got {other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(
+            extract("(https://example.com/a_(b))"),
+            vec!["https://example.com/a_(b)"]
+        );
+        assert_eq!(
+            extract("[https://example.com/x[1]]] {https://example.com/y{2}}}"),
+            vec!["https://example.com/x[1]", "https://example.com/y{2}"]
+        );
+        assert_eq!(
+            extract("https://example.com/path))),"),
+            vec!["https://example.com/path"]
+        );
+
+        let huge_parens = format!("https://example.com/{}", ")".repeat(64_000));
+        let huge_brackets = format!("https://example.com/{}", "]".repeat(64_000));
+        let huge_braces = format!("https://example.com/{}", "}".repeat(64_000));
+        let started = std::time::Instant::now();
+        assert_eq!(extract(&huge_parens), vec!["https://example.com/"]);
+        assert_eq!(extract(&huge_brackets), vec!["https://example.com/"]);
+        assert_eq!(extract(&huge_braces), vec!["https://example.com/"]);
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "plain_links on 3x64k delimiters took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn workspace_slots_reject_same_workspace_allow_others_and_clean_up_on_panic() {
+        let slots = WorkspaceSlots::new();
+        assert_eq!(slots.len(), 0);
+        let ws1_a = slots.try_acquire("ws_1").unwrap();
+        let ws1_b = slots.try_acquire("ws_1").unwrap();
+        assert_eq!(slots.len(), 1);
+        assert!(slots.try_acquire("ws_1").is_none());
+        let ws2 = slots.try_acquire("ws_2").unwrap();
+        assert_eq!(slots.len(), 2);
+        drop(ws1_a);
+        assert_eq!(slots.len(), 2);
+        let ws1_c = slots.try_acquire("ws_1").unwrap();
+        assert!(slots.try_acquire("ws_1").is_none());
+        drop(ws2);
+        assert_eq!(slots.len(), 1);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = ws1_b;
+            panic!("boom");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(slots.len(), 1);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = ws1_c;
+            panic!("boom");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(slots.len(), 0);
+        assert!(slots.try_acquire("ws_1").is_some());
+
+        // Map cap rejects new workspaces once full while keeping existing workspaces usable.
+        let capped = WorkspaceSlots::with_limits(PER_WORKSPACE, 2);
+        let a1 = capped.try_acquire("ws_a").unwrap();
+        let b1 = capped.try_acquire("ws_b").unwrap();
+        assert!(capped.try_acquire("ws_c").is_none());
+        let a2 = capped.try_acquire("ws_a").unwrap();
+        assert!(capped.try_acquire("ws_a").is_none());
+        drop(b1);
+        assert_eq!(capped.len(), 1);
+        let c1 = capped.try_acquire("ws_c").unwrap();
+        drop((a1, a2, c1));
+        assert_eq!(capped.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn run_bounded_enforces_deadline_and_cancel_on_drop() {
+        let slots = WorkspaceSlots::new();
+        let global = Arc::new(Semaphore::new(1));
+
+        // Inner deadline trips cleanly and returns RULE_TEST_TIMEOUT.
+        let slot = slots.try_acquire("ws_a").unwrap();
+        let err = run_bounded::<(), _>(
+            slot,
+            &global,
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+            Duration::from_millis(500),
+            |control| {
+                while !control.check() {
+                    std::hint::spin_loop();
+                }
+                Err(rule_test_timeout())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "RULE_TEST_TIMEOUT");
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(slots.len(), 0);
+
+        // Dropping the caller future triggers CancelOnDrop and cancels the blocking worker.
+        let observed_cancel = Arc::new(AtomicBool::new(false));
+        let observed_clone = Arc::clone(&observed_cancel);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let slot = slots.try_acquire("ws_b").unwrap();
+        let worker_global = Arc::clone(&global);
+        let handle = tokio::spawn(async move {
+            run_bounded::<(), _>(
+                slot,
+                &worker_global,
+                Duration::from_millis(50),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                move |control| {
+                    started_tx.send(()).unwrap();
+                    while !control.check_now() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    observed_clone.store(true, Ordering::Relaxed);
+                    done_tx.send(()).unwrap();
+                    Err(rule_test_timeout())
+                },
+            )
+            .await
+        });
+        started_rx.await.unwrap();
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(1), done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(observed_cancel.load(Ordering::Relaxed));
+
+        // Wait briefly for the blocking closure's RAII guards to finish dropping.
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while slots.len() > 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(slots.len(), 0);
+
+        // Global slot contention returns 503 Retry-After: 1 and releases the workspace slot.
+        let _held = Arc::clone(&global).acquire_owned().await.unwrap();
+        let slot = slots.try_acquire("ws_c").unwrap();
+        let busy = run_bounded::<(), _>(
+            slot,
+            &global,
+            Duration::from_millis(10),
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.retry_after, Some("1"));
+        assert_eq!(slots.len(), 0);
+
+        // Second concurrent slot for the same workspace runs while the first is held; third is rejected.
+        drop(_held);
+        let held_ws_1 = slots.try_acquire("ws_d").unwrap();
+        let second_slot = slots.try_acquire("ws_d").unwrap();
+        assert!(slots.try_acquire("ws_d").is_none());
+        assert_eq!(
+            run_bounded(
+                second_slot,
+                &global,
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+                |_| Ok(7),
+            )
+            .await
+            .unwrap(),
+            7
+        );
+        drop(held_ws_1);
+        assert_eq!(slots.len(), 0);
+
+        // Per-workspace busy failure uses 503 with Retry-After: 1 so the client retries.
+        let ws_busy = rule_workspace_busy();
+        assert_eq!(ws_busy.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(ws_busy.code, "RULE_TEST_BUSY");
+        assert_eq!(ws_busy.retry_after, Some("1"));
+
+        // VM and plain_links both abort immediately when already cancelled.
+        let cancelled = RunControl::bounded(
+            std::time::Instant::now() + Duration::from_secs(10),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let program = compiled(&rule(r#"label("ok")"#));
+        let outcome = lang::run_ritual_with_control(
+            &Runnable {
+                current: true,
+                root: &program.root,
+                refs: &program.refs,
+            },
+            &message(),
+            &Value::record(Vec::new()),
+            &[],
+            &[],
+            lang::RUN_STEPS,
+            None,
+            &mut Regexes::default(),
+            Some(&cancelled),
+        );
+        assert!(outcome.cancelled);
+        assert_eq!(
+            plain_links("https://example.com/", Some(&cancelled))
+                .unwrap_err()
+                .code,
+            "RULE_TEST_TIMEOUT"
+        );
     }
 }

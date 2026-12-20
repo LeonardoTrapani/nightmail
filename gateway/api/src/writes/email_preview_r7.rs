@@ -7,20 +7,27 @@
 //! Every shape this module does not answer byte for byte is left to TypeScript **before** the key is charged:
 //! `prepare` returns `None` (no query at all), or the statement's gate predicate is false (`Read::Unowned`, uncharged).
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use regex::Regex;
 use serde_json::Value;
-use tokio_postgres::types::Type;
+use tokio::sync::Semaphore;
+use tokio::time::Instant;
+use tokio_postgres::Row;
+use tokio_postgres::types::{ToSql, Type};
 
-use crate::auth;
+use crate::auth::{self, KeyRow};
+use crate::clock;
 use crate::config::Owned;
-use crate::db::{Database, Statement, column};
-use crate::emails::Read;
+use crate::db::{Database, Statement, column, key_columns};
+use crate::emails::{Outcome, Read};
 use crate::html::{Attr, Doc, Node, NodeKind, Ns, parse_document};
-use crate::reads::{not_found, run_gated};
+use crate::reads::not_found;
 use crate::respond::{Failure, SENT_MAIL_READ};
 use crate::writes::{AuditMeta, EmailPreviewR7Target};
 
@@ -180,10 +187,366 @@ fn prepare_preview(input: &serde_json::Map<String, Value>) -> Option<Command> {
     }
 }
 
-fn render_previews(html: &str, options: &PreviewOptions) -> Result<String, Failure> {
-    emulate_many(html, options)
+/// Maximum concurrent `previewEmail` renders on Tokio's blocking pool.
+const PREVIEW_CONCURRENCY: usize = 4;
+/// Maximum concurrent `previewEmail` renders allowed per workspace.
+const PER_WORKSPACE: u8 = 2;
+/// Maximum distinct workspaces tracked concurrently in `WorkspaceSlots`.
+const MAX_WORKSPACE_SLOTS: usize = 4_096;
+/// Maximum time a `previewEmail` request waits for a global render slot.
+const PREVIEW_SLOT_WAIT: Duration = Duration::from_millis(100);
+/// Cooperative inner wall-clock deadline enforced inside preview loops.
+#[cfg(not(test))]
+const PREVIEW_INNER_DEADLINE: Duration = Duration::from_millis(250);
+#[cfg(test)]
+const PREVIEW_INNER_DEADLINE: Duration = Duration::from_millis(2_000);
+/// Outer await timeout wrapping the `previewEmail` blocking task.
+#[cfg(not(test))]
+const PREVIEW_OUTER_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(test)]
+const PREVIEW_OUTER_TIMEOUT: Duration = Duration::from_millis(2_500);
+static PREVIEW_SLOTS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(PREVIEW_CONCURRENCY)));
+static WORKSPACE_PREVIEW_SLOTS: LazyLock<WorkspaceSlots> = LazyLock::new(WorkspaceSlots::new);
+
+/// Tracks up to `PER_WORKSPACE` in-flight `previewEmail` renders per workspace.
+struct WorkspaceSlots {
+    active: Arc<Mutex<HashMap<String, u8>>>,
+    per_workspace: u8,
+    max_workspaces: usize,
+}
+
+/// RAII guard decrementing or removing a workspace's active entry on return, cancellation, or unwind.
+struct WorkspaceSlot {
+    active: Arc<Mutex<HashMap<String, u8>>>,
+    workspace: String,
+}
+
+impl WorkspaceSlots {
+    fn new() -> Self {
+        Self::with_limits(PER_WORKSPACE, MAX_WORKSPACE_SLOTS)
+    }
+
+    fn with_limits(per_workspace: u8, max_workspaces: usize) -> Self {
+        Self {
+            active: Arc::new(Mutex::new(HashMap::new())),
+            per_workspace,
+            max_workspaces,
+        }
+    }
+
+    fn try_acquire(&self, workspace: &str) -> Option<WorkspaceSlot> {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let owned = if let Some(count) = active.get_mut(workspace) {
+            if *count >= self.per_workspace {
+                return None;
+            }
+            *count += 1;
+            workspace.to_owned()
+        } else {
+            if self.per_workspace == 0 || active.len() >= self.max_workspaces {
+                return None;
+            }
+            let owned = workspace.to_owned();
+            active.insert(owned.clone(), 1);
+            owned
+        };
+        Some(WorkspaceSlot {
+            active: Arc::clone(&self.active),
+            workspace: owned,
+        })
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
+impl Drop for WorkspaceSlot {
+    fn drop(&mut self) {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = active.get_mut(&self.workspace) {
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                active.remove(&self.workspace);
+            }
+        }
+        if active.is_empty() && active.capacity() > 256 {
+            active.shrink_to(64);
+        }
+    }
+}
+
+/// Signals cooperative cancellation and aborts a queued blocking task if the caller drops or times out.
+struct CancelOnDrop<T> {
+    cancel: Arc<AtomicBool>,
+    handle: tokio::task::JoinHandle<T>,
+}
+
+impl<T> Drop for CancelOnDrop<T> {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.handle.abort();
+    }
+}
+
+/// Cooperative deadline and cancellation check threaded through preview HTML/CSS loops.
+#[derive(Debug)]
+struct RenderBudget {
+    deadline: Option<std::time::Instant>,
+    cancel: Option<Arc<AtomicBool>>,
+    checks: Cell<u32>,
+}
+
+impl RenderBudget {
+    fn unbounded() -> Self {
+        Self {
+            deadline: None,
+            cancel: None,
+            checks: Cell::new(0),
+        }
+    }
+
+    fn bounded(deadline: std::time::Instant, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            deadline: Some(deadline),
+            cancel: Some(cancel),
+            checks: Cell::new(0),
+        }
+    }
+
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        if self.deadline.is_none() && self.cancel.is_none() {
+            return false;
+        }
+        let current = self.checks.get();
+        self.checks.set(current.wrapping_add(1));
+        if current & 0xff != 0 {
+            return false;
+        }
+        self.is_cancelled_now()
+    }
+
+    #[inline]
+    fn is_cancelled_now(&self) -> bool {
+        if let Some(cancel) = &self.cancel
+            && cancel.load(Ordering::Relaxed)
+        {
+            return true;
+        }
+        self.deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    }
+
+    #[inline]
+    fn check(&self) -> Result<(), PreviewErr> {
+        if self.is_cancelled() {
+            return Err(PreviewErr::Limit(LIMIT_TIMEOUT));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn check_now(&self) -> Result<(), PreviewErr> {
+        if self.is_cancelled_now() {
+            return Err(PreviewErr::Limit(LIMIT_TIMEOUT));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn check_css(&self) -> Result<(), css::CssErr> {
+        if self.is_cancelled() {
+            return Err(css::CssErr::Timeout);
+        }
+        Ok(())
+    }
+}
+
+fn preview_workspace_busy() -> Failure {
+    Failure::known(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "PREVIEW_BUSY",
+        "Too many previews are already running for this workspace. Retry shortly.",
+    )
+    .retry("1")
+}
+
+fn preview_pool_busy() -> Failure {
+    Failure::known(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "PREVIEW_BUSY",
+        "Preview rendering is temporarily busy. Retry shortly.",
+    )
+    .retry("1")
+}
+
+fn preview_timeout() -> Failure {
+    preview_failure(PreviewErr::Limit(LIMIT_TIMEOUT))
+}
+
+async fn run_preview_bounded<T, F>(
+    workspace_slots: &WorkspaceSlots,
+    global: &Arc<Semaphore>,
+    workspace: &str,
+    slot_wait: Duration,
+    inner_deadline: Duration,
+    outer_timeout: Duration,
+    work: F,
+) -> Result<T, Failure>
+where
+    T: Send + 'static,
+    F: FnOnce(&RenderBudget) -> Result<T, Failure> + Send + 'static,
+{
+    // Claim the per-workspace slot first (non-blocking) so one workspace cannot starve others.
+    let Some(workspace_slot) = workspace_slots.try_acquire(workspace) else {
+        return Err(preview_workspace_busy());
+    };
+    let global_permit =
+        match tokio::time::timeout(slot_wait, Arc::clone(global).acquire_owned()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) | Err(_) => return Err(preview_pool_busy()),
+        };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    let handle = tokio::task::spawn_blocking(move || {
+        let _workspace_slot = workspace_slot;
+        let _global_permit = global_permit;
+        let budget =
+            RenderBudget::bounded(std::time::Instant::now() + inner_deadline, worker_cancel);
+        work(&budget)
+    });
+    let mut guard = CancelOnDrop { cancel, handle };
+    match tokio::time::timeout(outer_timeout, &mut guard.handle).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_join_error)) => Err(Failure::internal()),
+        Err(_elapsed) => Err(preview_timeout()),
+    }
+}
+
+async fn render_previews_bounded(
+    workspace: &str,
+    html: String,
+    redact: bool,
+    options: PreviewOptions,
+) -> Result<String, Failure> {
+    if !redact && html.len() > MAX_BYTES {
+        return Err(preview_failure(PreviewErr::Limit(LIMIT_SIZE)));
+    }
+    run_preview_bounded(
+        &WORKSPACE_PREVIEW_SLOTS,
+        &PREVIEW_SLOTS,
+        workspace,
+        PREVIEW_SLOT_WAIT,
+        PREVIEW_INNER_DEADLINE,
+        PREVIEW_OUTER_TIMEOUT,
+        move |budget| {
+            let html = if redact {
+                crate::emails::redact(&html)
+            } else {
+                html
+            };
+            render_previews_with_budget(&html, &options, budget)
+        },
+    )
+    .await
+}
+
+fn render_previews_with_budget(
+    html: &str,
+    options: &PreviewOptions,
+    budget: &RenderBudget,
+) -> Result<String, Failure> {
+    emulate_many_with_budget(html, options, budget)
         .map(|previews| previews_json(&previews))
         .map_err(preview_failure)
+}
+
+enum Gated<T> {
+    Ready {
+        workspace: String,
+        timing: Duration,
+        value: T,
+    },
+    Done(Read),
+}
+
+fn answered(workspace: Option<String>, timing: Duration, result: Result<String, Failure>) -> Read {
+    Read::Answered(Box::new(Outcome {
+        workspace,
+        timing,
+        etag: None,
+        status: None,
+        content_type: None,
+        headers: Vec::new(),
+        lease: None,
+        result,
+    }))
+}
+
+/// Runs a `read_statement_gated!` query, mirrors `reads::run_gated`'s auth/charge checks, and
+/// releases the DB result before any CPU-bound preview work is dispatched to `spawn_blocking`.
+async fn load_gated<T, F>(
+    db: &Database,
+    settings: &Owned,
+    key_hash: &str,
+    statement: &Statement,
+    extra: &[&(dyn ToSql + Sync)],
+    extract: F,
+) -> Gated<T>
+where
+    F: FnOnce(&KeyRow, &Row) -> Result<T, Failure>,
+{
+    let clock_iso = clock::now_iso();
+    let mut values: Vec<&(dyn ToSql + Sync)> = Vec::with_capacity(3 + extra.len());
+    values.push(&settings.rate_limit);
+    values.push(&key_hash);
+    values.push(&clock_iso);
+    values.extend_from_slice(extra);
+    let started = Instant::now();
+    let rows = db.query(statement, &values).await;
+    let timing = started.elapsed();
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(failure) => return Gated::Done(answered(None, timing, Err(failure))),
+    };
+    if rows.len() > 1 {
+        return Gated::Done(answered(None, timing, Err(Failure::internal())));
+    }
+    let Some(row) = rows.first() else {
+        return match auth::working_key(None) {
+            Ok(_) => Gated::Done(answered(None, timing, Err(Failure::internal()))),
+            Err(failure) => Gated::Done(answered(None, timing, Err(failure))),
+        };
+    };
+    let key = match key_columns(row, Ok(None)).and_then(|k| auth::working_key(Some(k))) {
+        Ok(key) => key,
+        Err(failure) => return Gated::Done(answered(None, timing, Err(failure))),
+    };
+    let gated_ok = match column::<bool>(row, "_r5c_owned") {
+        Ok(ok) => ok,
+        Err(failure) => return Gated::Done(answered(None, timing, Err(failure))),
+    };
+    let unowned = key.sender_id.is_some() || key.grant_id.is_some() || !gated_ok;
+    match (unowned, key.used) {
+        (true, None) => return Gated::Done(Read::Unowned),
+        (false, Some(_)) => {}
+        _ => return Gated::Done(answered(None, timing, Err(Failure::internal()))),
+    }
+    match extract(&key, row) {
+        Ok(value) => Gated::Ready {
+            workspace: key.workspace_id,
+            timing,
+            value,
+        },
+        Err(failure) => Gated::Done(answered(Some(key.workspace_id), timing, Err(failure))),
+    }
 }
 
 /// Executes a prepared `email_preview_r7` command.
@@ -197,14 +560,23 @@ pub(crate) async fn execute(
 ) -> Read {
     match cmd {
         Command::PreviewHtml { html, options } => {
-            run_gated(db, settings, key_hash, &PREVIEW_HTML, &[], |key, _row| {
-                auth::require_read(key, &SENT_MAIL_READ)?;
-                render_previews(&html, &options)
-            })
-            .await
+            let (workspace, timing) =
+                match load_gated(db, settings, key_hash, &PREVIEW_HTML, &[], |key, _row| {
+                    auth::require_read(key, &SENT_MAIL_READ)?;
+                    Ok(())
+                })
+                .await
+                {
+                    Gated::Ready {
+                        workspace, timing, ..
+                    } => (workspace, timing),
+                    Gated::Done(read) => return read,
+                };
+            let result = render_previews_bounded(&workspace, html, false, options).await;
+            answered(Some(workspace), timing, result)
         }
         Command::PreviewEmail { id, options } => {
-            run_gated(
+            let (workspace, timing, (html, redact)) = match load_gated(
                 db,
                 settings,
                 key_hash,
@@ -216,15 +588,8 @@ pub(crate) async fn execute(
                         return Err(not_found("Email"));
                     }
                     // materialize.ts visibleParts for a snapshot that is not sealed: capabilities redacted without manage.
-                    let html = column::<Option<String>>(row, "content_html")?.map(|html| {
-                        if key.manages() {
-                            html
-                        } else {
-                            crate::emails::redact(&html)
-                        }
-                    });
-                    match html {
-                        Some(html) if !html.is_empty() => render_previews(&html, &options),
+                    match column::<Option<String>>(row, "content_html")? {
+                        Some(html) if !html.is_empty() => Ok((html, !key.manages())),
                         _ => {
                             let mut failure = Failure::known(
                                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -238,6 +603,16 @@ pub(crate) async fn execute(
                 },
             )
             .await
+            {
+                Gated::Ready {
+                    workspace,
+                    timing,
+                    value,
+                } => (workspace, timing, value),
+                Gated::Done(read) => return read,
+            };
+            let result = render_previews_bounded(&workspace, html, redact, options).await;
+            answered(Some(workspace), timing, result)
         }
     }
 }
@@ -409,6 +784,7 @@ const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 const LIMIT_SIZE: &str = "HTML exceeds 256 KiB.";
 const LIMIT_TREE: &str = "HTML exceeds the preview complexity budget.";
 const LIMIT_RESULT: &str = "Rendered HTML exceeds 4 MiB. Request fewer clients.";
+const LIMIT_TIMEOUT: &str = "HTML preview exceeded the processing time budget.";
 
 /// index.ts `PreviewLimitError` (its message), or the origin's uncaught `TypeError` (500).
 #[derive(Debug, PartialEq, Eq)]
@@ -417,8 +793,11 @@ pub(crate) enum PreviewErr {
     Crash,
 }
 impl From<css::CssErr> for PreviewErr {
-    fn from(_: css::CssErr) -> Self {
-        Self::Crash
+    fn from(error: css::CssErr) -> Self {
+        match error {
+            css::CssErr::Timeout => Self::Limit(LIMIT_TIMEOUT),
+            css::CssErr::Limit | css::CssErr::MediaDrop | css::CssErr::Crash => Self::Crash,
+        }
     }
 }
 
@@ -535,8 +914,12 @@ fn tag_feature(el: &El<'_>) -> String {
     format!("html-{tag}")
 }
 
-fn parse(html: &str) -> Result<Doc, PreviewErr> {
-    parse_document(html, false).ok_or(PreviewErr::Limit(LIMIT_TREE))
+fn parse(html: &str, budget: &RenderBudget) -> Result<Doc, PreviewErr> {
+    budget.check_now()?;
+    // Cooperative mid-parse cancellation will wire into `html::with_budget` once the parser budget helper lands.
+    let doc = parse_document(html, false).ok_or(PreviewErr::Limit(LIMIT_TREE))?;
+    budget.check_now()?;
+    Ok(doc)
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -584,6 +967,8 @@ fn mso_conditional(data: &str) -> Option<&str> {
 
 /// `/\.([a-z\d]+)(?:[?#].*)?$/i`: its capture.
 fn dotted_extension(value: &str) -> Option<&str> {
+    // Pre-locate the last line terminator so checking `tail` stays O(1) instead of rescanning.
+    let last_break = value.rfind(['\n', '\r', '\u{2028}', '\u{2029}']);
     for (at, _) in value.match_indices('.') {
         let rest = value.get(at + 1..).unwrap_or_default();
         let len = rest.len()
@@ -594,8 +979,10 @@ fn dotted_extension(value: &str) -> Option<&str> {
             continue;
         }
         let (ext, tail) = rest.split_at_checked(len)?;
-        let line_free = |s: &str| !s.contains(['\n', '\r', '\u{2028}', '\u{2029}']);
-        if tail.is_empty() || ((tail.starts_with('?') || tail.starts_with('#')) && line_free(tail))
+        let tail_start = at + 1 + len;
+        if tail.is_empty()
+            || ((tail.starts_with('?') || tail.starts_with('#'))
+                && last_break.is_none_or(|nl| tail_start > nl))
         {
             return Some(ext);
         }
@@ -603,11 +990,16 @@ fn dotted_extension(value: &str) -> Option<&str> {
     None
 }
 
-fn inspect(doc: &Doc, mut conditional: Option<&mut Vec<String>>) -> Vec<String> {
+fn inspect(
+    doc: &Doc,
+    mut conditional: Option<&mut Vec<String>>,
+    budget: &RenderBudget,
+) -> Result<Vec<String>, PreviewErr> {
     let mut found: BTreeSet<String> = BTreeSet::new();
     // A worklist in document order (children pushed in reverse), so conditional comments keep their order.
     let mut pending: Vec<usize> = children(doc, doc.root).iter().rev().copied().collect();
     while let Some(id) = pending.pop() {
+        budget.check()?;
         let Some(node) = doc.get(id) else {
             continue;
         };
@@ -638,15 +1030,16 @@ fn inspect(doc: &Doc, mut conditional: Option<&mut Vec<String>>) -> Vec<String> 
             found.insert(tag_feature(&el));
         }
         if tag == "style" {
-            css::collect_css(&el_text(doc, &el), false, &mut found);
+            css::collect_css(&el_text(doc, &el), false, &mut found, budget)?;
         }
         for a in el.attrs {
+            budget.check()?;
             let (name, value) = (a.name.as_str(), a.value.as_str());
             if in_words(ATTR_FEATURES, name) {
                 found.insert(format!("html-{name}"));
             }
             if name == "style" {
-                css::collect_css(value, true, &mut found);
+                css::collect_css(value, true, &mut found, budget)?;
             }
             if name == "inert" {
                 found.insert("css-inert-attribute".to_owned());
@@ -695,10 +1088,10 @@ fn inspect(doc: &Doc, mut conditional: Option<&mut Vec<String>>) -> Vec<String> 
         }
         pending.extend(el.children.iter().rev().copied());
     }
-    found
+    Ok(found
         .into_iter()
         .filter(|key| MATRIX.contains_key(key))
-        .collect()
+        .collect())
 }
 
 struct Analysis {
@@ -706,13 +1099,13 @@ struct Analysis {
     classic_keys: Vec<String>,
 }
 
-fn analyze(doc: &Doc, classic: bool) -> Result<Analysis, PreviewErr> {
+fn analyze(doc: &Doc, classic: bool, budget: &RenderBudget) -> Result<Analysis, PreviewErr> {
     let mut mso: Vec<String> = Vec::new();
-    let keys = inspect(doc, classic.then_some(&mut mso));
+    let keys = inspect(doc, classic.then_some(&mut mso), budget)?;
     let classic_keys = if mso.is_empty() {
         keys.clone()
     } else {
-        let extra = inspect(&parse(&mso.join("\n"))?, None);
+        let extra = inspect(&parse(&mso.join("\n"), budget)?, None, budget)?;
         let merged: BTreeSet<String> = keys.iter().cloned().chain(extra).collect();
         merged.into_iter().collect()
     };
@@ -766,11 +1159,19 @@ static GMAIL_LINK: LazyLock<Option<Regex>> = LazyLock::new(|| {
     .ok()
 });
 
-/// Gmail web makes visible URLs and bare domains look like links. Never emits a destination.
+#[cfg(test)]
 fn gmail_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 16);
+    let _unused = gmail_text_into(value, &mut out, &RenderBudget::unbounded());
+    out
+}
+
+/// Gmail web makes visible URLs and bare domains look like links. Never emits a destination.
+fn gmail_text_into(value: &str, out: &mut String, budget: &RenderBudget) -> Result<(), PreviewErr> {
+    out.reserve(value.len().min(MAX_RESULT_BYTES));
     let mut rest = value;
     while !rest.is_empty() {
+        budget.check()?;
         let word_at = rest.find(|c: char| !jsws(c)).unwrap_or(rest.len());
         let (space, tail) = rest.split_at_checked(word_at).unwrap_or((rest, ""));
         out.push_str(space);
@@ -810,12 +1211,21 @@ fn gmail_text(value: &str) -> String {
         out.push_str("</a>");
         out.push_str(&escape_text(trailing));
     }
-    out
+    Ok(())
 }
 
 /// `/(?:^|;)\s*(color|background-color)\s*:\s*(#[\da-f]{3,8}|[a-z]+|rgba?\([\d.,%\s]+\))\s*(?:!important\s*)?(?=;|$)/gi`
 /// with `matchAll`, collected as the origin's `Map`: property (lower case) to its last original value, in first-seen order.
+#[cfg(test)]
 fn style_originals(value: &str) -> Vec<(&'static str, String)> {
+    style_originals_with_budget(value, &RenderBudget::unbounded()).unwrap_or_default()
+}
+
+fn style_originals_with_budget(
+    value: &str,
+    budget: &RenderBudget,
+) -> Result<Vec<(&'static str, String)>, PreviewErr> {
+    budget.check()?;
     let s: Vec<char> = value.chars().collect();
     let at = |j: usize| s.get(j).copied();
     let skip_ws = |mut j: usize| {
@@ -899,8 +1309,10 @@ fn style_originals(value: &str) -> Vec<(&'static str, String)> {
     let mut found: Vec<(&'static str, String)> = Vec::new();
     let mut pos = 0;
     'search: while pos <= s.len() {
+        budget.check()?;
         let start_pos = pos;
         for i in start_pos..=s.len() {
+            budget.check()?;
             let mut hit = if i == 0 { attempt(0) } else { None };
             if hit.is_none() && at(i) == Some(';') {
                 hit = attempt(i + 1);
@@ -918,7 +1330,7 @@ fn style_originals(value: &str) -> Vec<(&'static str, String)> {
         }
         break;
     }
-    found
+    Ok(found)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -945,6 +1357,8 @@ struct Renderer<'a> {
     ctx: css::Ctx,
     prefix: &'static str,
     styles: Vec<String>,
+    style_bytes: usize,
+    max_out: usize,
 }
 
 impl Renderer<'_> {
@@ -952,12 +1366,18 @@ impl Renderer<'_> {
         support(feature, self.client) == Sup::No
     }
 
-    fn attrs(&mut self, el: &El<'_>, body_class: &str) -> Result<String, PreviewErr> {
+    fn attrs(
+        &mut self,
+        el: &El<'_>,
+        body_class: &str,
+        budget: &RenderBudget,
+    ) -> Result<String, PreviewErr> {
         let mut result = String::new();
         let mut class_name = body_class.to_owned();
         let linked = el.name == "a" && el.attrs.iter().any(|a| a.name == "href");
         let dark_outlook = self.outlook && self.ctx.dark;
         for a in el.attrs {
+            budget.check()?;
             let (name, value) = (a.name.as_str(), a.value.as_str());
             if a.has_ns || (in_words(ATTR_FEATURES, name) && self.no(&format!("html-{name}"))) {
                 continue;
@@ -973,13 +1393,13 @@ impl Renderer<'_> {
             } else if name == "id" {
                 result.push_str(&attr_text(name, &format!("{}{value}", self.prefix)));
             } else if name == "style" {
-                let inline = css::declarations(value, &self.ctx)?;
+                let inline = css::declarations_with_budget(value, &self.ctx, budget)?;
                 if !inline.is_empty() {
                     result.push_str(&attr_text("style", &inline));
                 }
                 // Outlook exposes the original colors on recolored nodes.
                 if dark_outlook {
-                    for (property, original) in style_originals(value) {
+                    for (property, original) in style_originals_with_budget(value, budget)? {
                         if css::color(&original, property, &self.ctx)? != original {
                             let marker = if property == "color" {
                                 "data-ogsc"
@@ -1046,7 +1466,13 @@ impl Renderer<'_> {
         Ok(result)
     }
 
-    fn style(&mut self, el: &El<'_>, in_head: bool) -> Result<(), PreviewErr> {
+    fn style(
+        &mut self,
+        el: &El<'_>,
+        in_head: bool,
+        budget: &RenderBudget,
+    ) -> Result<(), PreviewErr> {
+        budget.check()?;
         if (self.gmail && !in_head) || self.no("html-style") || self.name.ends_with("-non-google") {
             return Ok(());
         }
@@ -1067,77 +1493,126 @@ impl Renderer<'_> {
             }
             sheet = format!("@media {media}{{{sheet}}}");
         }
-        let filtered = css::stylesheet(&sheet, &self.ctx)?;
+        let filtered = css::stylesheet_with_budget(&sheet, &self.ctx, budget)?;
         if !filtered.is_empty() {
-            self.styles.push(filtered.replace('<', "\\3c "));
+            let escaped = filtered.replace('<', "\\3c ");
+            let sep = usize::from(!self.styles.is_empty());
+            self.style_bytes = self.style_bytes.saturating_add(escaped.len() + sep);
+            if self.style_bytes > self.max_out {
+                return Err(PreviewErr::Limit(LIMIT_RESULT));
+            }
+            self.styles.push(escaped);
         }
         Ok(())
     }
 
-    fn node(&mut self, id: usize, can_link: bool) -> Result<String, PreviewErr> {
+    /// Streams rendered markup directly into `out` to avoid O(depth * size) buffer copying on
+    /// deeply nested trees, enforcing `max_out` and cooperative cancellation throughout.
+    fn node(
+        &mut self,
+        id: usize,
+        can_link: bool,
+        out: &mut String,
+        budget: &RenderBudget,
+    ) -> Result<(), PreviewErr> {
+        budget.check()?;
         let Some(node) = self.doc.get(id) else {
-            return Ok(String::new());
+            return Ok(());
         };
         if let NodeKind::Text(value) = &node.kind {
-            return Ok(if can_link {
-                gmail_text(value)
+            if can_link {
+                gmail_text_into(value, out, budget)?;
             } else {
-                escape_text(value)
-            });
+                out.push_str(&escape_text(value));
+            }
+            if out.len().saturating_add(self.style_bytes) > self.max_out {
+                return Err(PreviewErr::Limit(LIMIT_RESULT));
+            }
+            return Ok(());
         }
         let Some(el) = element(self.doc, id).filter(|el| el.html) else {
-            return Ok(String::new());
+            return Ok(());
         };
         let tag = el.name;
         if tag == "style" {
-            self.style(&el, false)?;
-            return Ok(String::new());
+            return self.style(&el, false, budget);
         }
         if in_words(OMIT_SUBTREE, tag) {
-            return Ok(String::new());
+            return Ok(());
         }
         let inner_link = can_link && tag != "a" && tag != "textarea" && tag != "option";
-        let mut content = String::new();
-        for &child in el.children {
-            content.push_str(&self.node(child, inner_link)?);
-        }
-        if !in_words(LAYOUT_TAGS, tag) {
-            return Ok(content);
-        }
-        if self.gmail && matches!(tag, "details" | "main" | "nav" | "summary" | "picture") {
-            return Ok(format!("<u></u>{content}<u></u>"));
-        }
-        if self.outlook && in_words(SEMANTIC, tag) && tag != "time" {
-            return Ok(content);
-        }
-        if self.no(&tag_feature(&el)) {
-            return Ok(content);
-        }
-        // Only explicit quote wrappers. A bare blockquote can be new content.
-        if self.gmail || self.yahoo {
-            let quotes = if self.gmail {
+        let (open, close) = if !in_words(LAYOUT_TAGS, tag) {
+            (None, None)
+        } else if self.gmail && matches!(tag, "details" | "main" | "nav" | "summary" | "picture") {
+            (Some("<u></u>".to_owned()), Some("<u></u>"))
+        } else if (self.outlook && in_words(SEMANTIC, tag) && tag != "time")
+            || self.no(&tag_feature(&el))
+        {
+            (None, None)
+        } else if (self.gmail || self.yahoo)
+            && js_split_ws(attr_value(&el, "class")).contains(&if self.gmail {
                 "gmail_quote"
             } else {
                 "yahoo_quoted"
+            })
+        {
+            let summary = if self.gmail {
+                "Show trimmed content"
+            } else {
+                "Show original message"
             };
-            if js_split_ws(attr_value(&el, "class")).contains(&quotes) {
-                let summary = if self.gmail {
-                    "Show trimmed content"
-                } else {
-                    "Show original message"
-                };
-                return Ok(format!(
-                    "<details><summary>{summary}</summary>{content}</details>"
-                ));
+            (
+                Some(format!("<details><summary>{summary}</summary>")),
+                Some("</details>"),
+            )
+        } else {
+            let a = self.attrs(&el, "", budget)?;
+            if in_words(VOID_TAGS, tag) {
+                out.push('<');
+                out.push_str(tag);
+                out.push_str(&a);
+                out.push('>');
+                if out.len().saturating_add(self.style_bytes) > self.max_out {
+                    return Err(PreviewErr::Limit(LIMIT_RESULT));
+                }
+                return Ok(());
+            }
+            // No navigable form exists. Keep layout and controls, not an action.
+            let rendered = if tag == "form" { "div" } else { tag };
+            out.push('<');
+            out.push_str(rendered);
+            out.push_str(&a);
+            out.push('>');
+            if out.len().saturating_add(self.style_bytes) > self.max_out {
+                return Err(PreviewErr::Limit(LIMIT_RESULT));
+            }
+            for &child in el.children {
+                self.node(child, inner_link, out, budget)?;
+            }
+            out.push_str("</");
+            out.push_str(rendered);
+            out.push('>');
+            if out.len().saturating_add(self.style_bytes) > self.max_out {
+                return Err(PreviewErr::Limit(LIMIT_RESULT));
+            }
+            return Ok(());
+        };
+        if let Some(prefix) = &open {
+            out.push_str(prefix);
+            if out.len().saturating_add(self.style_bytes) > self.max_out {
+                return Err(PreviewErr::Limit(LIMIT_RESULT));
             }
         }
-        let a = self.attrs(&el, "")?;
-        if in_words(VOID_TAGS, tag) {
-            return Ok(format!("<{tag}{a}>"));
+        for &child in el.children {
+            self.node(child, inner_link, out, budget)?;
         }
-        // No navigable form exists. Keep layout and controls, not an action.
-        let rendered = if tag == "form" { "div" } else { tag };
-        Ok(format!("<{rendered}{a}>{content}</{rendered}>"))
+        if let Some(suffix) = close {
+            out.push_str(suffix);
+            if out.len().saturating_add(self.style_bytes) > self.max_out {
+                return Err(PreviewErr::Limit(LIMIT_RESULT));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1194,6 +1669,8 @@ fn render(
     client: usize,
     options: &PreviewOptions,
     clipped: bool,
+    max_out: usize,
+    budget: &RenderBudget,
 ) -> Result<String, PreviewErr> {
     let client = if client == OUTLOOK_NEW_WINDOWS {
         OUTLOOK_WEB
@@ -1233,6 +1710,7 @@ fn render(
         // Samsung's default auto-fit follows HTML width attributes, not CSS widths.
         let mut pending = vec![body_id];
         while let Some(id) = pending.pop() {
+            budget.check()?;
             let Some(el) = element(doc, id) else {
                 continue;
             };
@@ -1268,17 +1746,21 @@ fn render(
         ctx,
         prefix: css::name_prefix(client),
         styles: Vec::new(),
+        style_bytes: 0,
+        max_out,
     };
     for &id in head.children {
+        budget.check()?;
         if let Some(el) = element(doc, id).filter(|el| el.name == "style") {
-            renderer.style(&el, true)?;
+            renderer.style(&el, true, budget)?;
         }
     }
     let mut content = String::new();
     if let Some(body) = &body {
         let can_link = name == "gmail-web";
         for &child in body.children {
-            content.push_str(&renderer.node(child, can_link)?);
+            budget.check()?;
+            renderer.node(child, can_link, &mut content, budget)?;
         }
     }
     let after = if clipped {
@@ -1347,7 +1829,9 @@ fn render(
     let inner = if webmail {
         let marker = if gmail && has_doctype { "<u></u>" } else { "" };
         let body_attrs = match &body {
-            Some(body) if name != "outlook-mac" => renderer.attrs(body, "bane-mail-body")?,
+            Some(body) if name != "outlook-mac" => {
+                renderer.attrs(body, "bane-mail-body", budget)?
+            }
             _ => " class=\"bane-mail-body\"".to_owned(),
         };
         format!(
@@ -1360,10 +1844,10 @@ fn render(
     let html_attrs = if webmail {
         String::new()
     } else {
-        renderer.attrs(&html, &wrapper)?
+        renderer.attrs(&html, &wrapper, budget)?
     };
     let outer_body = match &body {
-        Some(body) if !webmail => renderer.attrs(body, "")?,
+        Some(body) if !webmail => renderer.attrs(body, "", budget)?,
         _ => String::new(),
     };
     Ok(format!(
@@ -1387,7 +1871,7 @@ pub(crate) fn lint_html(html: &str, track_errors: bool) -> Result<(Vec<Issue>, D
         return Err(PreviewErr::Limit(LIMIT_SIZE));
     }
     let doc = parse_document(html, track_errors).ok_or(PreviewErr::Limit(LIMIT_TREE))?;
-    let analysis = analyze(&doc, true)?;
+    let analysis = analyze(&doc, true, &RenderBudget::unbounded())?;
     let common: BTreeSet<&str> = analysis.keys.iter().map(String::as_str).collect();
     let all: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
     let mut issues = findings(analysis.keys.iter(), &all);
@@ -1402,16 +1886,28 @@ pub(crate) fn lint_html(html: &str, track_errors: bool) -> Result<(Vec<Issue>, D
 }
 
 /// index.ts `emulateMany`: parse and lint once for all requested profiles. Classic Word is lint only.
+#[cfg(test)]
 fn emulate_many(html: &str, options: &PreviewOptions) -> Result<Vec<Preview>, PreviewErr> {
+    emulate_many_with_budget(html, options, &RenderBudget::unbounded())
+}
+
+fn emulate_many_with_budget(
+    html: &str,
+    options: &PreviewOptions,
+    budget: &RenderBudget,
+) -> Result<Vec<Preview>, PreviewErr> {
+    budget.check_now()?;
     if html.len() > MAX_BYTES {
         return Err(PreviewErr::Limit(LIMIT_SIZE));
     }
-    let doc = parse(html)?;
-    let analysis = analyze(&doc, options.clients.contains(&OUTLOOK_CLASSIC))?;
+    let doc = parse(html, budget)?;
+    let analysis = analyze(&doc, options.clients.contains(&OUTLOOK_CLASSIC), budget)?;
     let mut truncated: Option<Doc> = None;
     let mut total = 0usize;
     let mut previews = Vec::with_capacity(options.clients.len());
     for &client in &options.clients {
+        budget.check_now()?;
+        let remaining = MAX_RESULT_BYTES.saturating_sub(total);
         let classic = client == OUTLOOK_CLASSIC;
         let clipped = client_name(client).starts_with("gmail-") && html.len() > CLIP_BYTES;
         let result = if classic {
@@ -1420,14 +1916,14 @@ fn emulate_many(html: &str, options: &PreviewOptions) -> Result<Vec<Preview>, Pr
             // `TextDecoder` in stream mode holds back a sequence the cut splits.
             if truncated.is_none() {
                 let cut = html.floor_char_boundary(CLIP_BYTES);
-                truncated = Some(parse(html.get(..cut).unwrap_or_default())?);
+                truncated = Some(parse(html.get(..cut).unwrap_or_default(), budget)?);
             }
             match &truncated {
-                Some(short) => render(short, client, options, true)?,
+                Some(short) => render(short, client, options, true, remaining, budget)?,
                 None => return Err(PreviewErr::Crash),
             }
         } else {
-            render(&doc, client, options, false)?
+            render(&doc, client, options, false, remaining, budget)?
         };
         total += result.len();
         if total > MAX_RESULT_BYTES {
@@ -1502,7 +1998,7 @@ fn preview_failure(error: PreviewErr) -> Failure {
 // rewriting. Output is re-serialized from tokens, never copied text.
 // ===================================================================================================================
 mod css {
-    use super::{Sup, js_round, js_trim, jsws, support, u16len};
+    use super::{RenderBudget, Sup, js_round, js_trim, jsws, support, u16len};
     use std::collections::{BTreeSet, HashMap, HashSet};
     use std::sync::LazyLock;
 
@@ -1521,6 +2017,7 @@ mod css {
         Limit,
         MediaDrop,
         Crash,
+        Timeout,
     }
     type R<T> = Result<T, CssErr>;
 
@@ -1785,10 +2282,11 @@ mod css {
         }
     }
 
-    fn tokenize(input: &str, comments: Option<&mut bool>) -> R<Vec<Tok>> {
+    fn tokenize(input: &str, comments: Option<&mut bool>, budget: &RenderBudget) -> R<Vec<Tok>> {
         let mut s: Vec<char> = Vec::with_capacity(input.len());
         let mut chars = input.chars().peekable();
         while let Some(c) = chars.next() {
+            budget.check_css()?;
             match c {
                 '\r' => {
                     if chars.peek() == Some(&'\n') {
@@ -1808,6 +2306,7 @@ mod css {
         };
         let mut found_comment = false;
         while lx.i < lx.s.len() {
+            budget.check_css()?;
             let Some(c) = lx.at(lx.i) else { break };
             let start = lx.i;
             if c == '/' && lx.at(lx.i + 1) == Some('*') {
@@ -2017,32 +2516,38 @@ mod css {
     }
 
     /// Component values: blocks and functions nested, depth-bounded. Unclosed blocks end at the end of input.
-    fn components(tokens: Vec<Tok>) -> R<Vec<N>> {
-        fn list(it: &mut std::vec::IntoIter<Tok>, end: Option<K>, depth: usize) -> R<Vec<N>> {
+    fn components(tokens: Vec<Tok>, budget: &RenderBudget) -> R<Vec<N>> {
+        fn list(
+            it: &mut std::vec::IntoIter<Tok>,
+            end: Option<K>,
+            depth: usize,
+            budget: &RenderBudget,
+        ) -> R<Vec<N>> {
             if depth > MAX_DEPTH {
                 return Err(CssErr::Limit);
             }
             let mut items = Vec::new();
             while let Some(t) = it.next() {
+                budget.check_css()?;
                 if end == Some(t.kind) {
                     return Ok(items);
                 }
                 match t.kind {
                     K::LBrace => items.push(N::Block {
                         open: K::LBrace,
-                        items: list(it, Some(K::RBrace), depth + 1)?,
+                        items: list(it, Some(K::RBrace), depth + 1, budget)?,
                     }),
                     K::LBrack => items.push(N::Block {
                         open: K::LBrack,
-                        items: list(it, Some(K::RBrack), depth + 1)?,
+                        items: list(it, Some(K::RBrack), depth + 1, budget)?,
                     }),
                     K::LParen => items.push(N::Block {
                         open: K::LParen,
-                        items: list(it, Some(K::RParen), depth + 1)?,
+                        items: list(it, Some(K::RParen), depth + 1, budget)?,
                     }),
                     K::Function => items.push(N::Fn {
                         name: t.value,
-                        items: list(it, Some(K::RParen), depth + 1)?,
+                        items: list(it, Some(K::RParen), depth + 1, budget)?,
                     }),
                     _ => items.push(N::T(t)),
                 }
@@ -2050,7 +2555,7 @@ mod css {
             Ok(items)
         }
         let mut it = tokens.into_iter();
-        list(&mut it, None, 0)
+        list(&mut it, None, 0, budget)
     }
 
     // ----- Rules and declarations -----
@@ -2112,11 +2617,12 @@ mod css {
     }
 
     /// A list of rules. A qualified rule without a block (end of input) is dropped.
-    fn rules(nodes: &[N], top: bool) -> Vec<Rule> {
+    fn rules(nodes: &[N], top: bool, budget: &RenderBudget) -> R<Vec<Rule>> {
         let mut out = Vec::new();
         let mut prelude: Vec<N> = Vec::new();
         let mut i = 0;
         while let Some(n) = nodes.get(i) {
+            budget.check_css()?;
             let kind = n.k();
             if prelude.is_empty() && (kind == K::Ws || (top && (kind == K::Cdo || kind == K::Cdc)))
             {
@@ -2141,7 +2647,7 @@ mod css {
             }
             i += 1;
         }
-        out
+        Ok(out)
     }
 
     fn kind_at(part: &[N], i: usize) -> Option<K> {
@@ -2207,10 +2713,11 @@ mod css {
     }
 
     /// A style block: declarations, plus nested rules (CSS Nesting) and at-rules.
-    fn contents(nodes: &[N]) -> Contents {
+    fn contents(nodes: &[N], budget: &RenderBudget) -> R<Contents> {
         let (mut decls, mut nested, mut malformed) = (Vec::new(), Vec::new(), false);
         let mut i = 0;
         while let Some(n) = nodes.get(i) {
+            budget.check_css()?;
             if matches!(n.k(), K::Ws | K::Semi) {
                 i += 1;
                 continue;
@@ -2249,11 +2756,11 @@ mod css {
                 None => malformed = true,
             }
         }
-        Contents {
+        Ok(Contents {
             decls,
             rules: nested,
             malformed,
-        }
+        })
     }
 
     fn split_comma(nodes: &[N]) -> Vec<Vec<N>> {
@@ -3121,7 +3628,10 @@ tomato ff6347 turquoise 40e0d0 violet ee82ee wheat f5deb3 white ffffff whitesmok
         } else {
             v.to_owned()
         };
-        let nodes = match tokenize(&legacy, None).and_then(components) {
+        let unbounded = RenderBudget::unbounded();
+        let nodes = match tokenize(&legacy, None, &unbounded)
+            .and_then(|tokens| components(tokens, &unbounded))
+        {
             Ok(nodes) => nodes,
             Err(CssErr::Limit) => return Ok(value.to_owned()),
             Err(other) => return Err(other),
@@ -5114,20 +5624,22 @@ voice-family white-space width word-break word-spacing word-wrap writing-mode zo
     }
 
     /// A media query list evaluated for the emulated device and theme: `(keep, residual condition)`.
-    fn media(prelude: &[N], s: &Scope) -> (bool, Option<String>) {
+    fn media(prelude: &[N], s: &Scope, budget: &RenderBudget) -> R<(bool, Option<String>)> {
         if solid(prelude).is_empty() {
-            return (true, None);
+            return Ok((true, None));
         }
         // Every query is evaluated first: one Gmail rejects removes the whole rule even when another matches.
         let mut results = Vec::new();
         for q in split_comma(prelude) {
+            budget.check_css()?;
             match media_query(&solid_owned(&q), s) {
                 Ok(r) => results.push(r),
-                Err(_) => return (false, None),
+                Err(CssErr::Timeout) => return Err(CssErr::Timeout),
+                Err(_) => return Ok((false, None)),
             }
         }
         if results.iter().any(|r| r.v == 1) {
-            return (true, None);
+            return Ok((true, None));
         }
         let residual: Vec<&str> = results
             .iter()
@@ -5135,31 +5647,33 @@ voice-family white-space width word-break word-spacing word-wrap writing-mode zo
             .map(|r| r.t.as_str())
             .collect();
         if residual.is_empty() {
-            (false, None)
+            Ok((false, None))
         } else {
-            (true, Some(residual.join(",")))
+            Ok((true, Some(residual.join(","))))
         }
     }
 
     // ----- Style sheets -----
 
-    fn emit_block(nodes: &[N], s: &Scope, depth: usize) -> R<String> {
+    fn emit_block(nodes: &[N], s: &Scope, depth: usize, budget: &RenderBudget) -> R<String> {
         if depth > MAX_DEPTH {
             return Err(CssErr::Limit);
         }
-        let c = contents(nodes);
+        let c = contents(nodes, budget)?;
         let mut parts: Vec<String> = Vec::new();
         for d in &c.decls {
+            budget.check_css()?;
             if let Some(t) = filter_decl(d, s)? {
                 parts.push(t);
             }
         }
         let mut nested = String::new();
         for r in &c.rules {
+            budget.check_css()?;
             // Yahoo and AOL remove nested selectors and apply their declarations to the parent.
             if s.nesting == Nesting::Flatten {
                 if let Rule::Style { block, .. } = r {
-                    let inner = emit_block(block, s, depth + 1)?;
+                    let inner = emit_block(block, s, depth + 1, budget)?;
                     if !inner.is_empty() {
                         parts.push(inner);
                     }
@@ -5172,7 +5686,7 @@ voice-family white-space width word-break word-spacing word-wrap writing-mode zo
             match r {
                 Rule::Style { prelude, block } => {
                     if let Some(sel) = selectors(prelude, s, true) {
-                        let inner = emit_block(block, s, depth + 1)?;
+                        let inner = emit_block(block, s, depth + 1, budget)?;
                         if !inner.is_empty() {
                             nested.push_str(&format!("{sel}{{{inner}}}"));
                         }
@@ -5183,9 +5697,9 @@ voice-family white-space width word-break word-spacing word-wrap writing-mode zo
                     prelude,
                     block: Some(block),
                 } if name == "media" && !no(s, "css-at-media") => {
-                    let (keep, cond) = media(prelude, s);
+                    let (keep, cond) = media(prelude, s, budget)?;
                     let inner = if keep {
-                        emit_block(block, s, depth + 1)?
+                        emit_block(block, s, depth + 1, budget)?
                     } else {
                         String::new()
                     };
@@ -5207,7 +5721,13 @@ voice-family white-space width word-break word-spacing word-wrap writing-mode zo
         Ok(format!("{}{separator}{nested}", parts.join(";")))
     }
 
-    fn keyframes(prelude: &[N], block: Option<&[N]>, s: &Scope, depth: usize) -> R<String> {
+    fn keyframes(
+        prelude: &[N],
+        block: Option<&[N]>,
+        s: &Scope,
+        depth: usize,
+        budget: &RenderBudget,
+    ) -> R<String> {
         let Some(block) = block else {
             return Ok(String::new());
         };
@@ -5226,7 +5746,8 @@ voice-family white-space width word-break word-spacing word-wrap writing-mode zo
         let mut frames = s.clone();
         frames.nesting = Nesting::Drop;
         let mut out = String::new();
-        for f in rules(block, false) {
+        for f in rules(block, false, budget)? {
+            budget.check_css()?;
             let Rule::Style { prelude, block } = f else {
                 continue;
             };
@@ -5256,7 +5777,7 @@ voice-family white-space width word-break word-spacing word-wrap writing-mode zo
             let body = if stops.is_empty() {
                 String::new()
             } else {
-                emit_block(&block, &frames, depth + 1)?
+                emit_block(&block, &frames, depth + 1, budget)?
             };
             if !body.is_empty() {
                 out.push_str(&format!("{}{{{body}}}", stops.join(",")));
@@ -5269,18 +5790,25 @@ voice-family white-space width word-break word-spacing word-wrap writing-mode zo
         })
     }
 
-    fn emit_rules(list: &[Rule], s: &Scope, depth: usize, in_media: bool) -> R<String> {
+    fn emit_rules(
+        list: &[Rule],
+        s: &Scope,
+        depth: usize,
+        in_media: bool,
+        budget: &RenderBudget,
+    ) -> R<String> {
         if depth > MAX_DEPTH {
             return Err(CssErr::Limit);
         }
         let mut out = String::new();
         let mut units = 0usize;
         for r in list {
+            budget.check_css()?;
             let piece = match r {
                 Rule::Style { prelude, block } => match selectors(prelude, s, false) {
                     None => String::new(),
                     Some(sel) => {
-                        let body = emit_block(block, s, depth + 1)?;
+                        let body = emit_block(block, s, depth + 1, budget)?;
                         if body.is_empty() {
                             String::new()
                         } else {
@@ -5297,9 +5825,9 @@ voice-family white-space width word-break word-spacing word-wrap writing-mode zo
                     if no(s, "css-at-media") || (in_media && s.fam == Fam::Outlook) {
                         continue;
                     }
-                    let (keep, cond) = media(prelude, s);
+                    let (keep, cond) = media(prelude, s, budget)?;
                     let inner = if keep {
-                        emit_rules(&rules(block, false), s, depth + 1, true)?
+                        emit_rules(&rules(block, false, budget)?, s, depth + 1, true, budget)?
                     } else {
                         String::new()
                     };
@@ -5322,7 +5850,13 @@ voice-family white-space width word-break word-spacing word-wrap writing-mode zo
                     match cond.filter(|cond| !cond.is_empty()) {
                         None => String::new(),
                         Some(cond) => {
-                            let inner = emit_rules(&rules(block, false), s, depth + 1, in_media)?;
+                            let inner = emit_rules(
+                                &rules(block, false, budget)?,
+                                s,
+                                depth + 1,
+                                in_media,
+                                budget,
+                            )?;
                             if inner.is_empty() {
                                 String::new()
                             } else {
@@ -5336,7 +5870,7 @@ voice-family white-space width word-break word-spacing word-wrap writing-mode zo
                     prelude,
                     block,
                 } if name == "keyframes" || name == "-webkit-keyframes" => {
-                    keyframes(prelude, block.as_deref(), s, depth)?
+                    keyframes(prelude, block.as_deref(), s, depth, budget)?
                 }
                 // @font-face, @import and every other at-rule would load or declare outside resources: omitted.
                 Rule::At { .. } => String::new(),
@@ -5356,29 +5890,48 @@ voice-family white-space width word-break word-spacing word-wrap writing-mode zo
             .any(|n| n.k() == K::At || n.items().is_some_and(has_at))
     }
 
-    fn gmail_rejects(list: &[Rule]) -> bool {
-        fn rejects(r: &Rule) -> bool {
+    fn gmail_rejects(list: &[Rule], budget: &RenderBudget) -> R<bool> {
+        fn rejects(r: &Rule, budget: &RenderBudget) -> R<bool> {
+            budget.check_css()?;
             match r {
-                Rule::At { name, block, .. } => block.as_ref().is_some_and(|block| {
-                    has_at(block) || (name == "media" && rules(block, false).iter().any(rejects))
-                }),
+                Rule::At { name, block, .. } => {
+                    let Some(block) = block.as_ref() else {
+                        return Ok(false);
+                    };
+                    if has_at(block) {
+                        return Ok(true);
+                    }
+                    if name == "media" {
+                        for inner in rules(block, false, budget)? {
+                            if rejects(&inner, budget)? {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    Ok(false)
+                }
                 Rule::Style { prelude, block } => {
                     if prelude.iter().any(|n| {
                         matches!(n.k(), K::RBrace | K::RBrack | K::RParen | K::Bad)
                             || n.open_block(K::LParen).is_some()
                     }) {
-                        return true;
+                        return Ok(true);
                     }
                     // Nesting: an at-rule or block inside a rule.
                     if block.iter().any(|n| n.open_block(K::LBrace).is_some()) || has_at(block) {
-                        return true;
+                        return Ok(true);
                     }
-                    let c = contents(block);
-                    c.malformed || c.decls.iter().any(gmail_fatal)
+                    let c = contents(block, budget)?;
+                    Ok(c.malformed || c.decls.iter().any(gmail_fatal))
                 }
             }
         }
-        list.iter().any(rejects)
+        for r in list {
+            if rejects(r, budget)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Outlook.com drops every style after two adjacent closing braces.
@@ -5393,47 +5946,62 @@ voice-family white-space width word-break word-spacing word-wrap writing-mode zo
         tokens
     }
 
-    /// `Limit` empties the result, as the origin's catch does; only `Crash` escapes.
+    /// `Limit` empties the result, as the origin's catch does; `Crash` and `Timeout` escape.
     fn settle(result: R<String>) -> R<String> {
         match result {
-            Err(CssErr::Crash) => Err(CssErr::Crash),
+            Err(error @ (CssErr::Crash | CssErr::Timeout)) => Err(error),
             Err(_) => Ok(String::new()),
             Ok(text) => Ok(text),
         }
     }
 
-    /// A `<style>` sheet as the client applies it, scoped and renamed for the emulated container.
+    #[cfg(test)]
     pub(super) fn stylesheet(css: &str, ctx: &Ctx) -> R<String> {
+        stylesheet_with_budget(css, ctx, &RenderBudget::unbounded())
+    }
+
+    /// A `<style>` sheet as the client applies it, scoped and renamed for the emulated container.
+    pub(super) fn stylesheet_with_budget(css: &str, ctx: &Ctx, budget: &RenderBudget) -> R<String> {
         let s = scope(ctx, false);
         // caniemail html-style: no <style> with non-Google accounts in the Gmail apps.
         if s.ganga || no(&s, "html-style") || u16len(css) > MAX_SHEET {
             return Ok(String::new());
         }
         let run = || -> R<String> {
-            let mut tokens = tokenize(css, None)?;
+            let mut tokens = tokenize(css, None, budget)?;
             if matches!(
                 super::client_name(s.client),
                 "outlook-web" | "outlook-new-windows"
             ) {
                 tokens = truncate_at_double_brace(tokens);
             }
-            let list = rules(&components(tokens)?, true);
-            if s.fam == Fam::Gmail && gmail_rejects(&list) {
+            let list = rules(&components(tokens, budget)?, true, budget)?;
+            if s.fam == Fam::Gmail && gmail_rejects(&list, budget)? {
                 return Ok(String::new());
             }
-            emit_rules(&list, &s, 0, false)
+            emit_rules(&list, &s, 0, false, budget)
         };
         settle(run())
     }
 
-    /// A `style` attribute as the client applies it; empty when it keeps nothing.
+    #[cfg(test)]
     pub(super) fn declarations(css: &str, ctx: &Ctx) -> R<String> {
+        declarations_with_budget(css, ctx, &RenderBudget::unbounded())
+    }
+
+    /// A `style` attribute as the client applies it; empty when it keeps nothing.
+    pub(super) fn declarations_with_budget(
+        css: &str,
+        ctx: &Ctx,
+        budget: &RenderBudget,
+    ) -> R<String> {
         if u16len(css) > MAX_INLINE {
             return Ok(String::new());
         }
         let s = scope(ctx, true);
         let run = || -> R<String> {
-            let c = contents(&components(tokenize(css, None)?)?);
+            let tokens = tokenize(css, None, budget)?;
+            let c = contents(&components(tokens, budget)?, budget)?;
             if s.fam == Fam::Gmail
                 && (c.malformed || !c.rules.is_empty() || c.decls.iter().any(gmail_fatal))
             {
@@ -5441,6 +6009,7 @@ voice-family white-space width word-break word-spacing word-wrap writing-mode zo
             }
             let mut kept = Vec::new();
             for d in &c.decls {
+                budget.check_css()?;
                 if let Some(t) = filter_decl(d, &s)? {
                     kept.push(t);
                 }
@@ -5452,15 +6021,21 @@ voice-family white-space width word-break word-spacing word-wrap writing-mode zo
 
     // ----- Feature collection -----
 
-    fn collect_block(nodes: &[N], found: &mut BTreeSet<String>, depth: usize) -> R<()> {
-        let c = contents(nodes);
+    fn collect_block(
+        nodes: &[N],
+        found: &mut BTreeSet<String>,
+        depth: usize,
+        budget: &RenderBudget,
+    ) -> R<()> {
+        let c = contents(nodes, budget)?;
         for d in &c.decls {
+            budget.check_css()?;
             found.extend(decl_keys(&d.name, &d.value, d.important));
         }
         if !c.rules.is_empty() && depth > 0 {
             found.insert("css-nesting".to_owned());
         }
-        collect_rules(&c.rules, found, depth, true)
+        collect_rules(&c.rules, found, depth, true, budget)
     }
 
     /// `in_style`: the rules are nested in a style rule, so group rules hold declarations as well as rules.
@@ -5469,29 +6044,33 @@ voice-family white-space width word-break word-spacing word-wrap writing-mode zo
         found: &mut BTreeSet<String>,
         depth: usize,
         in_style: bool,
+        budget: &RenderBudget,
     ) -> R<()> {
-        fn walk(nodes: &[N], found: &mut BTreeSet<String>) {
+        fn walk(nodes: &[N], found: &mut BTreeSet<String>, budget: &RenderBudget) -> R<()> {
             for n in nodes {
+                budget.check_css()?;
                 if let Some(v) = n.val(K::Ident) {
                     let key = media_key(&v.to_lowercase());
                     if !key.is_empty() {
                         found.insert(key.to_owned());
                     }
                 } else if let N::Block { items, .. } = n {
-                    walk(items, found);
+                    walk(items, found, budget)?;
                 }
             }
+            Ok(())
         }
         if depth > MAX_DEPTH {
             return Err(CssErr::Limit);
         }
         for r in list {
+            budget.check_css()?;
             let (name, prelude, block) = match r {
                 Rule::Style { prelude, block } => {
                     if let Some(sel) = parse_list(prelude, in_style) {
                         selector_keys(&sel, found);
                     }
-                    collect_block(block, found, depth + 1)?;
+                    collect_block(block, found, depth + 1, budget)?;
                     continue;
                 }
                 Rule::At {
@@ -5503,7 +6082,7 @@ voice-family white-space width word-break word-spacing word-wrap writing-mode zo
             match name {
                 "media" => {
                     found.insert("css-at-media".to_owned());
-                    walk(prelude, found);
+                    walk(prelude, found, budget)?;
                 }
                 "font-face" => {
                     found.insert("css-at-font-face".to_owned());
@@ -5517,9 +6096,12 @@ voice-family white-space width word-break word-spacing word-wrap writing-mode zo
                 }
                 "keyframes" | "-webkit-keyframes" => {
                     found.insert("css-at-keyframes".to_owned());
-                    for f in block.map(|block| rules(block, false)).unwrap_or_default() {
-                        if let Rule::Style { block, .. } = f {
-                            collect_block(&block, found, depth + 1)?;
+                    if let Some(block) = block {
+                        for f in rules(block, false, budget)? {
+                            budget.check_css()?;
+                            if let Rule::Style { block, .. } = f {
+                                collect_block(&block, found, depth + 1, budget)?;
+                            }
                         }
                     }
                     continue;
@@ -5530,32 +6112,56 @@ voice-family white-space width word-break word-spacing word-wrap writing-mode zo
                 continue;
             };
             if name == "font-face" || in_style {
-                collect_block(block, found, depth + 1)?;
+                collect_block(block, found, depth + 1, budget)?;
             } else {
-                collect_rules(&rules(block, false), found, depth + 1, false)?;
+                collect_rules(
+                    &rules(block, false, budget)?,
+                    found,
+                    depth + 1,
+                    false,
+                    budget,
+                )?;
             }
         }
         Ok(())
     }
 
     /// Adds the caniemail feature keys a sheet (or `style` attribute) uses, from parsed syntax.
-    pub(super) fn collect_css(css: &str, inline: bool, found: &mut BTreeSet<String>) {
+    pub(super) fn collect_css(
+        css: &str,
+        inline: bool,
+        found: &mut BTreeSet<String>,
+        budget: &RenderBudget,
+    ) -> R<()> {
         if u16len(css) > if inline { MAX_INLINE } else { MAX_SHEET } {
-            return;
+            return Ok(());
         }
         let mut comments = false;
-        let Ok(nodes) = tokenize(css, Some(&mut comments)).and_then(components) else {
-            return;
+        let nodes = match tokenize(css, Some(&mut comments), budget)
+            .and_then(|tokens| components(tokens, budget))
+        {
+            Ok(nodes) => nodes,
+            Err(CssErr::Timeout) => return Err(CssErr::Timeout),
+            Err(_) => return Ok(()),
         };
         if comments {
             found.insert("css-comments".to_owned());
         }
         // A `Limit` part-way leaves the keys found so far, as the origin's catch does.
-        let _unused = if inline {
-            collect_block(&nodes, found, 0)
+        let outcome = if inline {
+            collect_block(&nodes, found, 0, budget)
         } else {
-            collect_rules(&rules(&nodes, true), found, 0, false)
+            let list = match rules(&nodes, true, budget) {
+                Ok(list) => list,
+                Err(CssErr::Timeout) => return Err(CssErr::Timeout),
+                Err(_) => return Ok(()),
+            };
+            collect_rules(&list, found, 0, false, budget)
         };
+        match outcome {
+            Err(CssErr::Timeout) => Err(CssErr::Timeout),
+            _ => Ok(()),
+        }
     }
 }
 #[cfg(test)]
@@ -5779,5 +6385,253 @@ mod tests {
         );
         assert_eq!(mso_conditional("[if !mso]><p>x</p><![endif]"), None);
         assert_eq!(mso_conditional(" [IF MSO]>x<![ENDIF] "), Some("x"));
+    }
+
+    #[test]
+    fn workspace_slots_reject_same_workspace_allow_others_and_clean_up_on_panic() {
+        let slots = WorkspaceSlots::new();
+        assert_eq!(slots.len(), 0);
+        let ws1_a = slots.try_acquire("ws_1").unwrap();
+        let ws1_b = slots.try_acquire("ws_1").unwrap();
+        assert_eq!(slots.len(), 1);
+        assert!(slots.try_acquire("ws_1").is_none());
+        let ws2 = slots.try_acquire("ws_2").unwrap();
+        assert_eq!(slots.len(), 2);
+        drop(ws1_a);
+        assert_eq!(slots.len(), 2);
+        let ws1_c = slots.try_acquire("ws_1").unwrap();
+        assert!(slots.try_acquire("ws_1").is_none());
+        drop(ws2);
+        assert_eq!(slots.len(), 1);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = ws1_b;
+            panic!("boom");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(slots.len(), 1);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = ws1_c;
+            panic!("boom");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(slots.len(), 0);
+        assert!(slots.try_acquire("ws_1").is_some());
+
+        // Map cap rejects new workspaces once full while keeping existing workspaces usable.
+        let capped = WorkspaceSlots::with_limits(PER_WORKSPACE, 2);
+        let a1 = capped.try_acquire("ws_a").unwrap();
+        let b1 = capped.try_acquire("ws_b").unwrap();
+        assert!(capped.try_acquire("ws_c").is_none());
+        let a2 = capped.try_acquire("ws_a").unwrap();
+        assert!(capped.try_acquire("ws_a").is_none());
+        drop(b1);
+        assert_eq!(capped.len(), 1);
+        let c1 = capped.try_acquire("ws_c").unwrap();
+        drop((a1, a2, c1));
+        assert_eq!(capped.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn run_preview_bounded_enforces_slots_deadline_and_cancel_on_drop() {
+        let slots = WorkspaceSlots::new();
+        let global = Arc::new(Semaphore::new(1));
+
+        // Up to two per workspace succeed; the third fails immediately with 503 PREVIEW_BUSY.
+        let held_ws_1 = slots.try_acquire("ws_1").unwrap();
+        assert_eq!(
+            run_preview_bounded(
+                &slots,
+                &global,
+                "ws_1",
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+                |_| Ok(7),
+            )
+            .await
+            .unwrap(),
+            7
+        );
+        let held_ws_2 = slots.try_acquire("ws_1").unwrap();
+        let same_err = run_preview_bounded::<(), _>(
+            &slots,
+            &global,
+            "ws_1",
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(same_err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(same_err.code, "PREVIEW_BUSY");
+        assert_eq!(same_err.retry_after, Some("1"));
+        assert_eq!(
+            run_preview_bounded(
+                &slots,
+                &global,
+                "ws_2",
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+                |_| Ok(42),
+            )
+            .await
+            .unwrap(),
+            42
+        );
+        drop((held_ws_1, held_ws_2));
+        assert_eq!(slots.len(), 0);
+
+        // New workspace rejected with 503 PREVIEW_BUSY when the workspace map cap is reached.
+        let capped = WorkspaceSlots::with_limits(PER_WORKSPACE, 1);
+        let _held_cap = capped.try_acquire("ws_1").unwrap();
+        let cap_err = run_preview_bounded::<(), _>(
+            &capped,
+            &global,
+            "ws_2",
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cap_err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(cap_err.code, "PREVIEW_BUSY");
+        assert_eq!(cap_err.retry_after, Some("1"));
+
+        // Inner deadline returns 413 EMAIL_PREVIEW_LIMIT_EXCEEDED.
+        let err = run_preview_bounded::<(), _>(
+            &slots,
+            &global,
+            "ws_a",
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+            Duration::from_millis(500),
+            |budget| loop {
+                budget.check().map_err(preview_failure)?;
+                std::hint::spin_loop();
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(err.code, "EMAIL_PREVIEW_LIMIT_EXCEEDED");
+        assert_eq!(slots.len(), 0);
+
+        // Dropping the caller future trips CancelOnDrop and wakes the blocking thread.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let observed = Arc::new(AtomicBool::new(false));
+        let observed_clone = Arc::clone(&observed);
+        let worker_slots = Arc::new(WorkspaceSlots::new());
+        let worker_slots_clone = Arc::clone(&worker_slots);
+        let worker_global = Arc::clone(&global);
+        let handle = tokio::spawn(async move {
+            run_preview_bounded::<(), _>(
+                &worker_slots_clone,
+                &worker_global,
+                "ws_b",
+                Duration::from_millis(50),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                move |budget| {
+                    started_tx.send(()).unwrap();
+                    while !budget.is_cancelled_now() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    observed_clone.store(true, Ordering::Relaxed);
+                    done_tx.send(()).unwrap();
+                    Err(preview_timeout())
+                },
+            )
+            .await
+        });
+        started_rx.await.unwrap();
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(1), done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(observed.load(Ordering::Relaxed));
+
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while worker_slots.len() > 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(worker_slots.len(), 0);
+
+        // Global semaphore contention returns 503 Retry-After: 1 and cleans up the workspace slot.
+        let _permit = Arc::clone(&global).acquire_owned().await.unwrap();
+        let busy = run_preview_bounded::<(), _>(
+            &slots,
+            &global,
+            "ws_c",
+            Duration::from_millis(10),
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.code, "PREVIEW_BUSY");
+        assert_eq!(busy.retry_after, Some("1"));
+        assert_eq!(slots.len(), 0);
+    }
+
+    #[test]
+    fn preview_handles_64kb_paragraph_stress_and_dotted_extension_and_cancellation() {
+        // Repeated .a? followed by a line break stays linear and matches JS trailing-line semantics.
+        assert_eq!(dotted_extension("photo.png?v=1"), Some("png"));
+        assert_eq!(dotted_extension("photo.png?v=1\n"), None);
+        assert_eq!(dotted_extension("photo.png\nnext.webp#top"), Some("webp"));
+        let repeated = format!("{}\n", ".a?".repeat(20_000));
+        let started = std::time::Instant::now();
+        assert_eq!(dotted_extension(&repeated), None);
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "dotted_extension took {:?}",
+            started.elapsed()
+        );
+
+        // Pre-cancelled budget stops inspect/render/css immediately with LIMIT_TIMEOUT.
+        let cancelled = RenderBudget::bounded(
+            std::time::Instant::now() + Duration::from_secs(10),
+            Arc::new(AtomicBool::new(true)),
+        );
+        assert_eq!(
+            emulate_many_with_budget(
+                "<style>.a{color:red}</style><p>hi</p>",
+                &options(&["gmail-web"], false, None),
+                &cancelled,
+            ),
+            Err(PreviewErr::Limit(LIMIT_TIMEOUT))
+        );
+        assert_eq!(
+            css::stylesheet_with_budget(
+                ".a{color:red}",
+                &css::Ctx {
+                    client: OUTLOOK_WEB,
+                    dark: false,
+                    light_only: false,
+                    apple_color_scheme: false,
+                    width: 800.0,
+                },
+                &cancelled,
+            ),
+            Err(css::CssErr::Timeout)
+        );
+
+        // 64 KiB repeated <p> input exceeding MAX_NODES returns LIMIT_TREE cleanly without panicking.
+        let budget_p = "<p>".repeat(21_846);
+        assert!(budget_p.len() > 64 * 1024);
+        assert_eq!(
+            emulate_many(&budget_p, &options(&["gmail-web"], false, None)),
+            Err(PreviewErr::Limit(LIMIT_TREE))
+        );
     }
 }
