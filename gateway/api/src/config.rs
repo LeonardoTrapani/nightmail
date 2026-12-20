@@ -927,6 +927,7 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
     let sends = sends(&env, connection.is_some())?;
     let hosted_sends = parse_hosted_send_mode(&env)?;
     let dispatch_mode = parse_dispatch_mode(&env)?;
+    // Set NIGHTMAIL_DISPATCH_DIRECT_DATABASE_URL explicitly in production so LISTEN does not inherit any statement_timeout from DATABASE_URL.
     let fallback_listen = connection
         .as_ref()
         .and_then(|c| (!c.postgres.get_ports().contains(&6432)).then(|| c.postgres.clone()));
@@ -1064,6 +1065,7 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         multi_tenant,
         live_enabled,
         aws_credentials.is_some(),
+        r6.platform_aws_account.is_some(),
         daily_headroom_percent.as_deref(),
         fallback_listen,
     )?;
@@ -2725,6 +2727,7 @@ fn load_dispatch_config(
     multi_tenant: bool,
     live_enabled: Option<bool>,
     aws_credentials: bool,
+    has_platform_aws_account: bool,
     daily_headroom_raw: Option<&str>,
     fallback_listen: Option<tokio_postgres::Config>,
 ) -> Result<Option<DispatchConfig>, Invalid> {
@@ -2843,6 +2846,9 @@ fn load_dispatch_config(
                 partitions.push(parsed.as_str().to_owned());
             }
         }
+    }
+    if mode.is_on() && !has_platform_aws_account && partitions.is_empty() {
+        return Err(Invalid("NIGHTMAIL_PLATFORM_AWS_ACCOUNT"));
     }
     let pull_batch = parse_dispatch_usize(env, "NIGHTMAIL_DISPATCH_PULL_BATCH", 500, 1, 1_000)?;
     let claim_batch = parse_dispatch_usize(env, "NIGHTMAIL_DISPATCH_CLAIM_BATCH", 32, 1, 100)?;
@@ -4464,10 +4470,17 @@ mod tests {
                     "{mode}/{origin_mode}"
                 );
             }
-            let loaded = base(&[("NIGHTMAIL_RS_DISPATCH", mode)])
-                .unwrap()
-                .owned
-                .unwrap();
+            let loaded = if mode == "on" {
+                base(&[
+                    ("NIGHTMAIL_RS_DISPATCH", mode),
+                    ("NIGHTMAIL_PLATFORM_AWS_ACCOUNT", "123456789012"),
+                ])
+            } else {
+                base(&[("NIGHTMAIL_RS_DISPATCH", mode)])
+            }
+            .unwrap()
+            .owned
+            .unwrap();
             let d = loaded.dispatch.as_ref().unwrap();
             assert_eq!(d.mode.as_str(), mode);
             assert_eq!(d.tag_prefix, DispatchTagPrefix::Nightmail);
@@ -4512,6 +4525,7 @@ mod tests {
             ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
             ("AWS_SECRET_ACCESS_KEY", "secret"),
             ("NIGHTMAIL_RS_DISPATCH", "on"),
+            ("NIGHTMAIL_PLATFORM_AWS_ACCOUNT", "123456789012"),
             (
                 "NIGHTMAIL_DISPATCH_DB_PATH",
                 "/var/lib/nightmail-dispatch/queue.db",
@@ -4595,11 +4609,16 @@ mod tests {
             ("DISPATCH_BULK_SEND", "yes"),
             ("HOSTED_CUSTOMER_SHARE_PERCENT", "101"),
         ] {
-            assert_eq!(
-                base(&[("NIGHTMAIL_RS_DISPATCH", "on"), (k, v)]),
-                Err(Invalid(k)),
-                "{k}={v}"
-            );
+            let extra = if k == "NIGHTMAIL_DISPATCH_PARTITIONS" {
+                vec![("NIGHTMAIL_RS_DISPATCH", "on"), (k, v)]
+            } else {
+                vec![
+                    ("NIGHTMAIL_RS_DISPATCH", "on"),
+                    ("NIGHTMAIL_PLATFORM_AWS_ACCOUNT", "123456789012"),
+                    (k, v),
+                ]
+            };
+            assert_eq!(base(&extra), Err(Invalid(k)), "{k}={v}");
         }
     }
 
@@ -4640,5 +4659,58 @@ mod tests {
         .owned
         .unwrap();
         assert_eq!(ok.dispatch.unwrap().partitions.len(), 3);
+    }
+
+    #[test]
+    fn dispatch_on_requires_platform_account_or_explicit_partitions() {
+        let base = |extra: &[(&str, &str)]| {
+            let mut vars = vec![
+                UPSTREAM,
+                LOCAL,
+                ("MULTI_TENANT", "true"),
+                ("ENABLE_LIVE_SES", "true"),
+                ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+                ("AWS_SECRET_ACCESS_KEY", "secret"),
+                (
+                    "NIGHTMAIL_DISPATCH_DB_PATH",
+                    "/var/lib/nightmail-dispatch/queue.db",
+                ),
+                ("NIGHTMAIL_DISPATCH_TAG_PREFIX", "nightmail"),
+            ];
+            vars.extend_from_slice(extra);
+            load(&vars)
+        };
+
+        assert_eq!(
+            base(&[("NIGHTMAIL_RS_DISPATCH", "on")]),
+            Err(Invalid("NIGHTMAIL_PLATFORM_AWS_ACCOUNT"))
+        );
+        for bad_account in ["", "438095551154"] {
+            assert_eq!(
+                base(&[
+                    ("NIGHTMAIL_RS_DISPATCH", "on"),
+                    ("NIGHTMAIL_PLATFORM_AWS_ACCOUNT", bad_account),
+                ]),
+                Err(Invalid("NIGHTMAIL_PLATFORM_AWS_ACCOUNT")),
+                "{bad_account:?}"
+            );
+        }
+        assert!(
+            base(&[
+                ("NIGHTMAIL_RS_DISPATCH", "on"),
+                ("NIGHTMAIL_PLATFORM_AWS_ACCOUNT", "123456789012"),
+            ])
+            .is_ok()
+        );
+        assert!(
+            base(&[
+                ("NIGHTMAIL_RS_DISPATCH", "on"),
+                ("NIGHTMAIL_DISPATCH_PARTITIONS", "123456789012:us-east-1"),
+            ])
+            .is_ok()
+        );
+        assert!(base(&[("NIGHTMAIL_RS_DISPATCH", "shadow")]).is_ok());
+        assert!(base(&[("NIGHTMAIL_RS_DISPATCH", "off")]).is_ok());
+        assert!(load(&[UPSTREAM, LOCAL]).is_ok());
     }
 }

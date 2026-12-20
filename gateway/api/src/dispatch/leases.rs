@@ -35,10 +35,11 @@ use tokio_postgres::types::Type;
 
 use crate::clock;
 use crate::config::{DispatchConfig, DispatchMode, DispatchSlot};
-use crate::db::{Database, Statement};
+use crate::db::{Database, DbError, READ_STATEMENT_DEADLINE, Statement, WriteTx};
 use crate::dispatch::store::DispatchStore;
 use crate::dispatch::{DEFAULT_LEASE_SAFETY_MARGIN_MS, PartitionKey, ShutdownSignal};
 use crate::log;
+use crate::respond::Failure;
 
 /// Cache TTL and failure backoff for `dispatch.owner` rows (matches `sends/overrides.rs`).
 pub(crate) const OWNER_CACHE_TTL_MS: i64 = 15_000;
@@ -64,8 +65,44 @@ const BYO_SKIP_REMEMBERED: usize = 1_024;
 /// 2^53 milliseconds: the last `expiresAtMs` a `float8` still holds to the millisecond.
 const MAX_EXPIRES_AT_MS: f64 = 9_007_199_254_740_992.0;
 
+const LAYOUT_LOCK_PARAMS: &[Type] = &[Type::TEXT];
+const LAYOUT_CONFLICT_PARAMS: &[Type] = &[Type::TEXT, Type::TEXT, Type::TEXT];
 const ACQUIRE_PARAMS: &[Type] = &[Type::TEXT, Type::TEXT, Type::TEXT, Type::INT8, Type::INT8];
 const RELEASE_PARAMS: &[Type] = &[Type::TEXT, Type::TEXT, Type::TEXT, Type::INT8];
+
+/// Serializes cross-host lease acquisition and shard-layout checks for one `<account>:<region>`
+/// base key for the duration of the enclosing transaction (safe under transaction pooling).
+static LEASE_LAYOUT_LOCK: Statement = Statement::write(
+    "disp_r9_lease_layout_lock",
+    LAYOUT_LOCK_PARAMS,
+    "SELECT pg_advisory_xact_lock(hashtextextended('dispatch-lease:' || $1, 0))",
+);
+
+/// Checks whether any live lease for the same `<account>:<region>` base key uses a conflicting
+/// shard layout, without writing a synthetic base-key row (so `hasLiveDispatchLease` never sees
+/// an unleased shard as leased). `$1` is the canonical base key, `$2` is the `LIKE`-escaped
+/// base key, and `$3` is the shard count as decimal text (or `NULL` when unsharded).
+static LEASE_LAYOUT_CONFLICT: Statement = Statement::read(
+    "disp_r9_lease_layout_conflict",
+    LAYOUT_CONFLICT_PARAMS,
+    r#"SELECT partition_key
+FROM dispatch_partition_leases
+WHERE lease_until > clock_timestamp()
+  AND (
+    ($3::text IS NULL AND partition_key LIKE $2 || ':%' ESCAPE '\')
+    OR (
+      $3::text IS NOT NULL
+      AND (
+        partition_key = $1
+        OR (
+          partition_key LIKE $2 || ':%' ESCAPE '\'
+          AND (split_part(partition_key, '/', 2) <> $3 OR split_part(partition_key, '/', 3) <> '')
+        )
+      )
+    )
+  )
+LIMIT 1"#,
+);
 
 /// Acquires or renews one partition lease. `$1` the partition key, `$2` this host, `$3` this slot,
 /// `$4` the epoch this process holds (`0` when it holds none), `$5` the TTL in milliseconds.
@@ -494,6 +531,12 @@ impl LeaseManager {
         fresh
     }
 
+    /// Returns `true` when `partition` was explicitly configured in `NIGHTMAIL_DISPATCH_PARTITIONS`.
+    #[must_use]
+    pub(crate) fn is_explicit(&self, partition: &PartitionKey) -> bool {
+        self.explicit.binary_search(partition).is_ok()
+    }
+
     /// Returns the latest discovered shared partitions (used by `puller.rs` in `Shadow` mode).
     #[must_use]
     pub(crate) fn snapshot_shadow_partitions(&self) -> Vec<DiscoveredPartition> {
@@ -515,9 +558,11 @@ impl LeaseManager {
 
     /// Attempts to acquire (`current_epoch == 0`) or renew (`current_epoch >= 1`) a partition lease.
     ///
-    /// `Ok(None)` is a lease another owner holds. The lease returned counts its TTL from before the
-    /// statement was sent, so the round trip only ever shortens it. It is not served until the
-    /// lease loop has accepted it.
+    /// Serializes per `<account>:<region>` base key via a transaction-scoped advisory lock and
+    /// refuses acquisition when a live lease holds a conflicting shard layout. `Ok(None)` means
+    /// another owner holds the lease or a conflicting live shard layout exists. The lease returned
+    /// counts its TTL from before the `LEASE_ACQUIRE` statement was sent, so the round trip only
+    /// ever shortens it. It is not served until the lease loop has accepted it.
     pub(crate) async fn acquire_or_renew(
         &self,
         db: &Database,
@@ -527,37 +572,109 @@ impl LeaseManager {
         if !self.mode.is_on() {
             return Err(LeaseError::ShadowMode);
         }
+        let mut conn = match db.connect_write().await {
+            Ok(conn) => conn,
+            Err(failure) => return Err(self.fail_acquire(partition, &failure)),
+        };
+        let deadline = Instant::now() + READ_STATEMENT_DEADLINE;
+        let mut tx = match conn.transaction(deadline).await {
+            Ok(tx) => tx,
+            Err(failure) => return Err(self.fail_acquire(partition, &failure)),
+        };
+        match self.acquire_in_tx(&mut tx, partition, current_epoch).await {
+            Ok(AcquireOutcome::Granted(lease)) => match tx.commit().await {
+                Ok(()) => {
+                    conn.recycle();
+                    Ok(Some(lease))
+                }
+                Err(failure) => Err(self.fail_acquire(partition, &failure)),
+            },
+            Ok(AcquireOutcome::Contended) => {
+                if tx.rollback().await {
+                    conn.recycle();
+                }
+                Ok(None)
+            }
+            Ok(AcquireOutcome::LayoutConflict(conflicting)) => {
+                if tx.rollback().await {
+                    conn.recycle();
+                }
+                if self.should_warn("DISPATCH_LAYOUT_CONFLICT", Instant::now()) {
+                    tracing::warn!(
+                        code = "DISPATCH_LAYOUT_CONFLICT",
+                        partition = partition.as_str(),
+                        conflicting_partition = conflicting.as_deref().unwrap_or(""),
+                        "refusing partition lease due to conflicting live shard layout"
+                    );
+                }
+                Ok(None)
+            }
+            Err(failure) => {
+                if tx.rollback().await {
+                    conn.recycle();
+                }
+                Err(self.fail_acquire(partition, &failure))
+            }
+        }
+    }
+
+    async fn acquire_in_tx(
+        &self,
+        tx: &mut WriteTx<'_>,
+        partition: &PartitionKey,
+        current_epoch: i64,
+    ) -> Result<AcquireOutcome, Failure> {
+        let base = partition.base_key();
+        // Run the advisory lock as its own statement before reading so READ COMMITTED takes a
+        // fresh snapshot after any peer holding the lock for this base key commits.
+        tx.query(&LEASE_LAYOUT_LOCK, &[&base])
+            .await
+            .map_err(DbError::into_failure)?;
+        let base_escaped = escape_like(base);
+        let shard_count = partition.shard().map(|shard| shard.count.to_string());
+        let conflicts = tx
+            .query(
+                &LEASE_LAYOUT_CONFLICT,
+                &[&base, &base_escaped, &shard_count],
+            )
+            .await
+            .map_err(DbError::into_failure)?;
+        if let Some(row) = conflicts.first() {
+            return Ok(AcquireOutcome::LayoutConflict(
+                row.try_get("partition_key").ok(),
+            ));
+        }
         let key = partition.as_str();
         let slot = self.owner_slot.as_str();
         let epoch = current_epoch.max(0);
         let ttl_ms = i64::try_from(self.lease_ttl_ms).unwrap_or(i64::MAX);
         let acquired_at = Instant::now();
-        let rows = match db
+        let rows = tx
             .query(
                 &LEASE_ACQUIRE,
                 &[&key, &self.owner_host, &slot, &epoch, &ttl_ms],
             )
             .await
-        {
-            Ok(rows) => rows,
-            Err(failure) => {
-                self.warn_database(
-                    "DISPATCH_LEASE_ACQUIRE_FAILED",
-                    Some(partition),
-                    failure.database_code.as_deref(),
-                    failure.code,
-                );
-                return Err(LeaseError::Database);
-            }
-        };
+            .map_err(DbError::into_failure)?;
         let Some(row) = rows.first() else {
-            return Ok(None);
+            return Ok(AcquireOutcome::Contended);
         };
-        let granted_epoch: i64 = row.try_get("epoch").map_err(|_| LeaseError::Database)?;
-        let granted_ttl_ms: i64 = row.try_get("ttl_ms").map_err(|_| LeaseError::Database)?;
-        self.lease_from_grant(partition, granted_epoch, granted_ttl_ms, acquired_at)
-            .map(Some)
-            .ok_or(LeaseError::Database)
+        let granted_epoch: i64 = row.try_get("epoch").map_err(|_| Failure::internal())?;
+        let granted_ttl_ms: i64 = row.try_get("ttl_ms").map_err(|_| Failure::internal())?;
+        let lease = self
+            .lease_from_grant(partition, granted_epoch, granted_ttl_ms, acquired_at)
+            .ok_or_else(Failure::internal)?;
+        Ok(AcquireOutcome::Granted(lease))
+    }
+
+    fn fail_acquire(&self, partition: &PartitionKey, failure: &Failure) -> LeaseError {
+        self.warn_database(
+            "DISPATCH_LEASE_ACQUIRE_FAILED",
+            Some(partition),
+            failure.database_code.as_deref(),
+            failure.code,
+        );
+        LeaseError::Database
     }
 
     /// Expires `lease_until = clock_timestamp()` for `(partition, owner_host, owner_slot, epoch)`.
@@ -1337,9 +1454,29 @@ fn merge_discovered(
     merged.into_values().collect()
 }
 
+enum AcquireOutcome {
+    Granted(OwnedLease),
+    Contended,
+    LayoutConflict(Option<String>),
+}
+
+/// Escapes `\`, `%`, and `_` for a `LIKE ... ESCAPE '\'` prefix match.
+fn escape_like(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
 /// Every Postgres statement owned by `leases.rs` (prefix `disp_r9_lease_`).
 pub(crate) fn statements() -> Vec<&'static Statement> {
     vec![
+        &LEASE_LAYOUT_LOCK,
+        &LEASE_LAYOUT_CONFLICT,
         &LEASE_ACQUIRE,
         &LEASE_RELEASE,
         &LEASE_OWNER_OVERRIDES,
@@ -1998,6 +2135,9 @@ mod tests {
 
         let configured = leases(DispatchMode::On, &[SHARD, SHARD, BASE]);
         assert_eq!(configured.candidates(&discovered), [key(BASE), key(SHARD)]);
+        assert!(configured.is_explicit(&key(BASE)));
+        assert!(configured.is_explicit(&key(SHARD)));
+        assert!(!configured.is_explicit(&key(ELSEWHERE)));
     }
 
     #[tokio::test]
@@ -2118,6 +2258,8 @@ mod tests {
         assert_eq!(
             names,
             [
+                "disp_r9_lease_layout_lock",
+                "disp_r9_lease_layout_conflict",
                 "disp_r9_lease_acquire",
                 "disp_r9_lease_release",
                 "disp_r9_lease_owner_overrides",
@@ -2140,8 +2282,19 @@ mod tests {
                 statement.name
             );
         }
+        assert_eq!(LEASE_LAYOUT_LOCK.params.len(), 1);
+        assert_eq!(LEASE_LAYOUT_CONFLICT.params.len(), 3);
         assert_eq!(LEASE_ACQUIRE.params.len(), 5);
         assert_eq!(LEASE_RELEASE.params.len(), 4);
+        assert!(LEASE_LAYOUT_LOCK.sql.contains("pg_advisory_xact_lock("));
+        assert!(LEASE_LAYOUT_CONFLICT.sql.contains("clock_timestamp()"));
+        assert!(!LEASE_LAYOUT_CONFLICT.sql.contains("now()"));
+        assert!(!LEASE_LAYOUT_CONFLICT.sql.contains("INSERT"));
+        assert_eq!(
+            escape_like("123456789012:us-east-1"),
+            "123456789012:us-east-1"
+        );
+        assert_eq!(escape_like(r"a%b_c\d"), r"a\%b\_c\\d");
     }
 
     #[test]

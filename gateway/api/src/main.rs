@@ -185,10 +185,19 @@ async fn run(config: config::Config, limits: server::Limits) -> Result<(), Stopp
         .transpose()?;
     // In the hosted slot let a send already at Node finish its response before replacing
     // the front. Bound the total below the slot's three-minute stop grace.
-    let drain = if origin.is_some() {
+    let http_drain = if origin.is_some() {
         config.header_timeout.clamp(DRAIN, Duration::from_secs(150))
     } else {
         DRAIN
+    };
+    let drain = if config
+        .owned
+        .as_ref()
+        .is_some_and(|owned| owned.dispatch.is_some())
+    {
+        http_drain.max(dispatch::DRAIN_BUDGET)
+    } else {
+        http_drain
     };
     let proxy = proxy::Proxy::new(&config).with_origin(origin);
     let owned = match config.owned {
@@ -231,7 +240,7 @@ async fn run(config: config::Config, limits: server::Limits) -> Result<(), Stopp
         listener,
         routes::router(proxy, owned.clone()),
         stop,
-        drain,
+        http_drain,
         limits,
     );
     let Some(owned) = owned else {

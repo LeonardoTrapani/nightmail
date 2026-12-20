@@ -33,7 +33,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -318,14 +318,16 @@ const CLAIM_GROUP_PARAMS: &[Type] = &[
 /// region. `$7`: `receivingPolicy`. `$8`: `platformPolicy`. `$9`: the platform domain workspace
 /// (or null). `$10`: the account issuer.
 ///
-/// `lease_ok` is read where `input` is built: when the lease is not this host's at this epoch,
-/// `input` has no rows, so every CTE reached from it locks nothing, `hosted_burst_ok` is never
-/// called and the update matches nothing. The update repeats the check.
+/// `lease_ok` takes `FOR SHARE` on the matching lease row before `input` is built so a peer's
+/// `ON CONFLICT DO UPDATE` waits for this statement to commit instead of taking over mid-claim.
+/// When the lease is not this host's at this epoch, `input` has no rows, so nothing is locked,
+/// `hosted_burst_ok` is never called and the update matches nothing. The update repeats the check.
 const CLAIM_GROUP_SQL: &str = r##"WITH lease_ok AS MATERIALIZED (
   SELECT EXISTS (
     SELECT 1 FROM dispatch_partition_leases dpl
     WHERE dpl.partition_key = $1 AND dpl.owner_host = $2 AND dpl.owner_slot = $3 AND dpl.epoch = $4
       AND dpl.lease_until > clock_timestamp()
+    FOR SHARE
   ) AS ok
 ), before AS MATERIALIZED (SELECT current_setting('lock_timeout') AS lock),
 input AS MATERIALIZED (
@@ -799,6 +801,27 @@ struct WorkerInner {
     /// every replay.
     unparked: Mutex<Vec<NewDlqEntry>>,
     dlq_running: AtomicBool,
+    active_waves: Arc<AtomicUsize>,
+}
+
+/// RAII counter guard for one dispatched wave spawned into the worker's `JoinSet`.
+/// Incrementing before `spawn` ensures a wave aborted before its first poll is still counted
+/// while queued and decremented on completion, abort, or panic.
+pub(crate) struct ActiveWaveGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ActiveWaveGuard {
+    pub(crate) fn enter(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter }
+    }
+}
+
+impl Drop for ActiveWaveGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Concurrent paced dispatch worker pool consuming [`DispatchStore`].
@@ -841,8 +864,15 @@ impl WorkerPool {
                 gates: Mutex::new(HashMap::new()),
                 unparked: Mutex::new(Vec::new()),
                 dlq_running: AtomicBool::new(false),
+                active_waves: Arc::new(AtomicUsize::new(0)),
             }),
         }
+    }
+
+    /// Shared counter of currently active dispatch waves in `run_on`.
+    #[must_use]
+    pub(crate) fn active_waves(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.inner.active_waves)
     }
 
     /// Runs startup recovery/replay (in `On` mode) and then drives paced dispatch waves, local
@@ -1195,13 +1225,15 @@ impl WorkerInner {
         if self.with_gate(key, |gate| gate.not_before.is_some_and(|until| until > now)) {
             return false;
         }
-        // The platform credentials send for the platform's own account only.
+        // The platform credentials send for the platform's own account only (or an explicit
+        // partition when no platform account is configured; config validation also rejects that
+        // combination on discovery at startup).
         let settings = &self.owned.settings;
-        if settings
-            .platform_aws_account
-            .as_deref()
-            .is_some_and(|account| account != partition.account_id())
-        {
+        let account_refused = match settings.platform_aws_account.as_deref() {
+            Some(account) => account != partition.account_id(),
+            None => !self.leases.is_explicit(partition),
+        };
+        if account_refused {
             let logged = self.with_gate(key, |gate| {
                 std::mem::replace(&mut gate.refusal_logged, true)
             });
@@ -1263,7 +1295,9 @@ impl WorkerInner {
         let inner = Arc::clone(self);
         let lease = lease.clone();
         let rows = batch.rows;
+        let wave_guard = ActiveWaveGuard::enter(Arc::clone(&self.active_waves));
         waves.spawn(async move {
+            let _wave_guard = wave_guard;
             inner.dispatch_wave(&lease, &creds, &bucket, rows).await;
             drop(permit);
         });
@@ -5023,6 +5057,7 @@ mod tests {
         assert!(lease < input && input < gate && gate < burst && burst < update);
         assert!(sql.contains("dpl.partition_key = $1 AND dpl.owner_host = $2 AND dpl.owner_slot = $3 AND dpl.epoch = $4"));
         assert!(sql.contains("dpl.lease_until > clock_timestamp()"));
+        assert!(sql[lease..input].contains("FOR SHARE"));
         // The election itself: only a row still queued at the leased version, under the lease.
         let election = &sql[update..];
         assert!(

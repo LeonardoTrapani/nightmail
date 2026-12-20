@@ -29,6 +29,7 @@ pub(crate) mod worker;
 
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -62,6 +63,11 @@ const LEASE_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Upper bound on waiting for the SQLite writer thread to checkpoint and exit during shutdown.
 const STORE_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Minimum drain grace when dispatch is enabled: `SES_TIMEOUT` (15 s) + 4 `recordOutcomes` attempts
+/// (`1 + RECORD_MAX_RETRIES`, 15 s each) + max backoff (1.4 s) + lease release (5 s) + store close
+/// (5 s) = 86.4 s, rounded to 90 s (inside the 180 s `stop_grace_period` and 150 s drain cap).
+pub(crate) const DRAIN_BUDGET: Duration = Duration::from_secs(90);
 
 /// Optional active-active shard suffix (`<index>/<count>`) on a [`PartitionKey`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -337,6 +343,7 @@ pub(crate) struct DispatchRuntime {
     slot: DispatchSlot,
     local_stop: Option<watch::Sender<bool>>,
     tasks: Vec<(&'static str, JoinHandle<()>)>,
+    active_waves: Arc<AtomicUsize>,
     leases: Arc<leases::LeaseManager>,
     store: Arc<store::DispatchStore>,
     owned: Arc<Owned>,
@@ -393,6 +400,7 @@ impl DispatchRuntime {
             Arc::clone(&leases),
             node_id.clone(),
         ));
+        let active_waves = worker.active_waves();
 
         let (local_stop, local_rx) = watch::channel(false);
         let signal = ShutdownSignal::new(shutdown, local_rx);
@@ -445,6 +453,7 @@ impl DispatchRuntime {
                 ("puller", puller_task),
                 ("worker", worker_task),
             ],
+            active_waves,
             leases,
             store,
             owned,
@@ -462,9 +471,13 @@ impl DispatchRuntime {
         }
 
         let mut timed_out = false;
+        let mut aborted_waves = 0usize;
         let tasks = std::mem::take(&mut self.tasks);
         for (name, mut handle) in tasks {
             if timed_out {
+                if name == "worker" {
+                    aborted_waves = self.active_waves.load(Ordering::Acquire);
+                }
                 handle.abort();
                 continue;
             }
@@ -482,6 +495,9 @@ impl DispatchRuntime {
                 Ok(Err(_)) => {}
                 Err(_) => {
                     timed_out = true;
+                    if name == "worker" {
+                        aborted_waves = self.active_waves.load(Ordering::Acquire);
+                    }
                     handle.abort();
                     crate::log::write(
                         "warn",
@@ -530,22 +546,30 @@ impl DispatchRuntime {
             timed_out = true;
         }
 
-        let (level, code) = if timed_out || remaining_ses > 0 {
-            ("warn", "DISPATCH_DRAIN_EXPIRED")
+        if timed_out || remaining_ses > 0 {
+            tracing::warn!(
+                code = "DISPATCH_DRAIN_EXPIRED",
+                mode = self.mode.as_str(),
+                slot = self.slot.as_str(),
+                nodeId = self.node_id.as_str(),
+                releasedLeases = u64::try_from(released_leases).unwrap_or(u64::MAX),
+                aborted_waves = u64::try_from(aborted_waves).unwrap_or(u64::MAX),
+                ses_in_flight = u64::try_from(remaining_ses).unwrap_or(u64::MAX),
+                "dispatch shutdown drain deadline expired"
+            );
         } else {
-            ("info", "DISPATCH_STOPPED")
-        };
-        crate::log::write(
-            level,
-            vec![
-                ("code", code.into()),
-                ("mode", self.mode.as_str().into()),
-                ("slot", self.slot.as_str().into()),
-                ("nodeId", self.node_id.clone().into()),
-                ("releasedLeases", released_leases.into()),
-                ("sesInFlight", remaining_ses.into()),
-            ],
-        );
+            crate::log::write(
+                "info",
+                vec![
+                    ("code", "DISPATCH_STOPPED".into()),
+                    ("mode", self.mode.as_str().into()),
+                    ("slot", self.slot.as_str().into()),
+                    ("nodeId", self.node_id.clone().into()),
+                    ("releasedLeases", released_leases.into()),
+                    ("sesInFlight", remaining_ses.into()),
+                ],
+            );
+        }
     }
 }
 
@@ -736,5 +760,66 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), all.len());
+    }
+
+    #[test]
+    fn drain_budget_covers_ses_and_record_retries_within_stop_grace() {
+        let max_backoff_ms: u64 = (0..worker::RECORD_MAX_RETRIES)
+            .map(|attempt| 200_u64 << attempt)
+            .sum();
+        let required = sends::sesv2::SES_TIMEOUT
+            + crate::db::STATEMENT_DEADLINE * (1 + worker::RECORD_MAX_RETRIES)
+            + Duration::from_millis(max_backoff_ms)
+            + LEASE_RELEASE_TIMEOUT
+            + STORE_CLOSE_TIMEOUT;
+        assert!(
+            DRAIN_BUDGET >= required,
+            "DRAIN_BUDGET ({DRAIN_BUDGET:?}) < required ({required:?})"
+        );
+        assert!(
+            DRAIN_BUDGET <= Duration::from_secs(150),
+            "DRAIN_BUDGET ({DRAIN_BUDGET:?}) exceeds 150 s drain cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_wave_guard_tracks_completion_abort_and_panic() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        {
+            let _a = worker::ActiveWaveGuard::enter(Arc::clone(&counter));
+            let _b = worker::ActiveWaveGuard::enter(Arc::clone(&counter));
+            assert_eq!(counter.load(Ordering::Acquire), 2);
+        }
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+
+        let panic_counter = Arc::clone(&counter);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = worker::ActiveWaveGuard::enter(panic_counter);
+            assert_eq!(counter.load(Ordering::Acquire), 1);
+            panic!("boom");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+
+        // Spawn two waves (one left unpolled, one running) and abort both.
+        let mut set = tokio::task::JoinSet::new();
+        let started = Arc::new(Notify::new());
+        let g1 = worker::ActiveWaveGuard::enter(Arc::clone(&counter));
+        let s1 = Arc::clone(&started);
+        set.spawn(async move {
+            let _g = g1;
+            s1.notify_one();
+            std::future::pending::<()>().await;
+        });
+        started.notified().await;
+        let g2 = worker::ActiveWaveGuard::enter(Arc::clone(&counter));
+        set.spawn(async move {
+            let _g = g2;
+            std::future::pending::<()>().await;
+        });
+        assert_eq!(counter.load(Ordering::Acquire), 2);
+        set.abort_all();
+        while set.join_next().await.is_some() {}
+        assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 }
