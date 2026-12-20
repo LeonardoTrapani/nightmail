@@ -4,12 +4,12 @@ import { eq, sql, isNull, lt, desc, and } from 'drizzle-orm';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import { isIP } from 'node:net';
 import { actor, lasting, WEBHOOK_CHANGE, webhookUrlHint } from '../core/access.js';
-import { unrestrictedRequired, restrictedArea, requiredOf, wrapModuleLoad, ApiError } from '../core/errors.js';
+import { unrestrictedRequired, restrictedArea, requiredOf, wrapModuleLoad, ApiError, transientDatabaseError, databaseConflict } from '../core/errors.js';
 import { digest, rowId } from '../core/http.js';
 import { log } from '../log.js';
 import { type Actor, type Ctx, type Permission, type DbExecutor, type Runtime, type Config, type Database, withoutVerdict } from '../core/types.js';
 import { JobDeferred, noteEnqueued } from '../core/jobs.js';
-import { beforeSending, ORIGIN_TLS_HOLD_MS, statusRetryAfterMs } from '../rituals/retry.js';
+import { ActionRetry, beforeSending, failedBeforeSending, ORIGIN_TLS_HOLD_MS, retryDelay, statusRetryAfterMs } from '../rituals/retry.js';
 import { webhookSecretBinding as mailboxSecretBinding } from '../mailbox/events.js';
 import { jobs } from '../db/core.js';
 import { endpoints } from '../db/mailbox.js';
@@ -66,7 +66,10 @@ export function webhookUrl(runtime: Pick<Runtime, 'config'>, value: string) {
   if (own.includes(host)) throw new ApiError(422, 'INVALID_WEBHOOK_URL', 'Webhook endpoints cannot point back at this installation.', 'url');
   return url.toString();
 }
-const hookTimeouts=new Map<string,{count:number;until:number}>();
+type BreakerEntry = { count: number; until: number; holdMs: number };
+export type OpenWebhookBreaker = { until: number; holdMs: number };
+const BREAKER_BACKOFF_CAP_MS = 12 * 3600_000;
+const hookTimeouts = new Map<string, BreakerEntry>();
 const TLS_ERROR_CODE = /^(?:ERR_TLS_\w+|CERT_\w+|UNABLE_TO_\w+|DEPTH_ZERO_\w+|SELF_SIGNED_\w+)$/;
 const NETWORK_ERROR_CODE = /^(?:E[A-Z0-9_]+|UND_ERR_\w+)$/;
 function networkFailureHoldMs(error: unknown, aborted: boolean): number | null {
@@ -79,14 +82,50 @@ function networkFailureHoldMs(error: unknown, aborted: boolean): number | null {
   if (error instanceof TypeError || (code !== null && NETWORK_ERROR_CODE.test(code))) return 0;
   return null;
 }
+/** Returns the active isolate-local breaker window for an endpoint (normalized URL), or null when closed. */
+export async function webhookBreaker(binding: string, url: string, at = Date.now()): Promise<OpenWebhookBreaker | null> {
+  const prior = hookTimeouts.get(await digest(binding + '\n' + url));
+  return prior && prior.count >= 3 && prior.until > at ? { until: prior.until, holdMs: prior.holdMs } : null;
+}
+/** Computes the next jittered, backed-off wakeup for a webhook job deferred behind an open breaker.
+ *  Spreads siblings across [until, until + holdMs], honours prior attempt backoff and exponential backoff across
+ *  repeated breaker deferrals (up to 12 h), and returns null once the job has spanned its full budget (at least two
+ *  deferrals and priorAttempts + deferrals >= maxAttempts) so it performs one live probe instead of spinning forever. */
+export function breakerDeferral(
+  breaker: OpenWebhookBreaker,
+  payload: Record<string, unknown>,
+  priorAttempts: number,
+  maxAttempts: number,
+  at = Date.now(),
+  random = Math.random,
+): JobDeferred | null {
+  const prev = payload._breakerDeferrals;
+  const deferrals = (typeof prev === 'number' && Number.isInteger(prev) && prev > 0 ? prev : 0) + 1;
+  if (deferrals >= 2 && priorAttempts + deferrals >= maxAttempts) return null;
+  const remaining = Math.max(0, breaker.until - at);
+  const hold = Math.max(5_000, Math.min(breaker.holdMs, ORIGIN_TLS_HOLD_MS));
+  const remainingJitter = remaining + Math.round(random() * hold);
+  const deferBackoff = Math.min(BREAKER_BACKOFF_CAP_MS, Math.max(15_000, breaker.holdMs) * 4 ** Math.min(10, deferrals - 1));
+  const spread = Math.round(deferBackoff * (0.75 + 0.25 * random()));
+  const attemptBackoff = priorAttempts > 0 ? retryDelay(priorAttempts, { capMs: BREAKER_BACKOFF_CAP_MS, random }) : 0;
+  const delay = Math.max(remaining, Math.min(BREAKER_BACKOFF_CAP_MS, Math.max(remainingJitter, attemptBackoff, spread)));
+  return new JobDeferred(new Date(at + delay).toISOString(), { ...payload, _breakerDeferrals: deferrals }, true);
+}
+/** True when a probe failure reflects the remote endpoint/transport rather than a local DB/storage/config error. */
+export const isEndpointFailure = (statusCode: number | null, error: unknown): boolean =>
+  statusCode !== null || error instanceof ActionRetry
+  || (error !== undefined && !(error instanceof ApiError) && !failedBeforeSending(error) && !transientDatabaseError(error) && !databaseConflict(error));
 /** The one outbound transport for sending and inbound webhooks: no redirects, five-second budget, response bodies discarded.
  *  Three consecutive 429, 5xx, timeout or network failures hold every delivery to the endpoint for 30 s, its Retry-After,
  *  or 15 min for origin TLS failures (525/526 or TLS certificate errors). */
-export async function postWebhook(runtime: Runtime, url: string, headers: Record<string, string>, body: string, encryptedHeaders: string | null, binding: string, timeoutSeconds=5) {
+export async function postWebhook(runtime: Runtime, url: string, headers: Record<string, string>, body: string, encryptedHeaders: string | null, binding: string, timeoutSeconds=5, bypassBreaker=false) {
   const key=await digest(binding+'\n'+url),prior=hookTimeouts.get(key);
-  // Nothing leaves while the breaker is open: return only this claim's attempt. Resetting the count let every delivery to an
-  // endpoint that always times out retry forever (three real tries per window, the rest deferred back to attempt 0).
-  if(prior && prior.count>=3 && prior.until>Date.now())throw new JobDeferred(new Date(prior.until).toISOString(),undefined,true);
+  // Nothing leaves while the breaker is open: return only this claim's attempt. Jitter avoids waking every queued
+  // delivery to the same endpoint on the exact same millisecond (webhook jobs also call breakerDeferral up front).
+  if(!bypassBreaker && prior && prior.count>=3 && prior.until>Date.now()){
+    const jitter=Math.round(Math.random()*Math.max(5_000,Math.min(prior.holdMs,ORIGIN_TLS_HOLD_MS)));
+    throw new JobDeferred(new Date(prior.until+jitter).toISOString(),undefined,true);
+  }
   const custom = await beforeSending(() => readWebhookHeaders(runtime, encryptedHeaders, binding));
   const merged = new Headers();
   for (const { name, value } of custom.headers) if (!reservedHeader.test(name)) merged.set(name, value);
@@ -94,10 +133,11 @@ export async function postWebhook(runtime: Runtime, url: string, headers: Record
   merged.set('Content-Type', 'application/json');
   const init = { method: 'POST' as const, headers: Object.fromEntries(merged), body, signal: AbortSignal.timeout(timeoutSeconds*1000) };
   const trip=(holdMs:number)=>{
-    const last=hookTimeouts.get(key), count=1+(last && last.until>Date.now()?last.count:0);
+    const at=Date.now(), last=hookTimeouts.get(key), active=Boolean(last && last.until>at), count=1+(active?last!.count:0);
+    const hold=Math.max(30000+timeoutSeconds*1000,Math.min(holdMs,ORIGIN_TLS_HOLD_MS));
     if(!last && hookTimeouts.size>=1024)hookTimeouts.delete(hookTimeouts.keys().next().value!);
     // A later timeout or 5xx never shortens a window an endpoint's Retry-After or TLS hold already asked for.
-    hookTimeouts.set(key,{count,until:Math.max(last?.until??0,Date.now()+Math.max(30000+timeoutSeconds*1000,Math.min(holdMs,ORIGIN_TLS_HOLD_MS)))});
+    hookTimeouts.set(key,{count,until:Math.max(last?.until??0,at+hold),holdMs:Math.max(active?last!.holdMs:0,hold)});
   };
   try {
     const result=runtime.webhookFetch?await runtime.webhookFetch(url,init):await fetch(url,{...init,redirect:'manual'});

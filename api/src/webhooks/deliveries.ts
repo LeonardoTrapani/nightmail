@@ -13,7 +13,7 @@ import { withRegionSettings } from '../ses/region-state.js';
 import { eventTypes, webhookSecretAudit, deliveries, webhooks, type PublishedEvent, deliveryAttempts } from '../db/operations.js';
 import { webhookUserAgent, webhookTestHeaders } from '../brand.js';
 import { eventSchema } from '../ses/feedback.js';
-import { WebhookHeaderViews, WebhookHeaders, outwardEvent, scoped, webhookUrl, now, workspaceActor, metadata, webhookManager, secretBinding, webhookSecret, encrypt, encryptWebhookHeaders, ownWebhook, decrypt, hmac, postWebhook } from './crypto.js';
+import { WebhookHeaderViews, WebhookHeaders, outwardEvent, scoped, webhookUrl, now, workspaceActor, metadata, webhookManager, secretBinding, webhookSecret, encrypt, encryptWebhookHeaders, ownWebhook, decrypt, hmac, postWebhook, webhookBreaker, breakerDeferral, isEndpointFailure } from './crypto.js';
 import { notSentTls } from './endpoint-delivery.js';
 
 const webhookSchema = z.object({ id: z.string(), url: WebhookUrlHint, description: z.string(), eventTypes: z.array(z.enum(eventTypes)), regions: z.array(z.string()).nullable(), paused: z.boolean(), headers: WebhookHeaderViews, createdAt: z.string(), updatedAt: z.string(), approval: approvalField }).openapi('Webhook');
@@ -200,21 +200,28 @@ export const webhookJob: JobHandler = async (runtime, payload, job) => {
     SELECT ${job.id}::text id,${job.workspaceId}::text workspace_id,${JSON.stringify(payload)}::jsonb payload,'operation.webhook'::text type
   ), ${webhookClaimCtes} ${claimedWithWebhooks}`)).rows[0]?.webhook;
   if (!delivery) return;
-  const start = Date.now(); let statusCode: number | null = null, error: string | null = null, retryable = true, afterMs = 0;
+  const start = Date.now(); let statusCode: number | null = null, error: string | null = null, retryable = true, afterMs = 0, breakerExhausted = false, caught: unknown;
   // A webhook tied to an approval is posted to only while that approval is active, like a request from a key the
   // approval created. Otherwise the delivery fails here, unsent; it can be retried by hand once the approval is active.
   // Every approval that owns it must be active: the rule getWebhook reports as approval.active (approval-ties.ts).
   const inactive = !!delivery.owned && !(await runtime.db.execute<{ allowed: boolean }>(sql`SELECT ${tieAllows(runtime.config, job.workspaceId, delivery.webhook_id, 'webhook')} AS allowed`)).rows[0]!.allowed;
   if (inactive) { error = 'APPROVAL_INACTIVE'; retryable = false; }
   else try {
-    const url = webhookUrl(runtime, delivery.url), binding = secretBinding(job, delivery.webhook_id), secret = await decrypt(runtime, delivery.encrypted_secret, binding);
+    const url = webhookUrl(runtime, delivery.url), binding = secretBinding(job, delivery.webhook_id);
+    const open = await webhookBreaker(binding, url);
+    if (open) {
+      const deferred = breakerDeferral(open, payload, Math.max(0, job.attempts - 1), WEBHOOK_ATTEMPTS);
+      if (deferred) throw deferred;
+      breakerExhausted = true;
+    }
+    const secret = await decrypt(runtime, delivery.encrypted_secret, binding);
     const body = JSON.stringify(outwardEvent(eventSchema.parse(delivery.payload), runtime.config.senders === true)), timestamp = String(Math.floor(Date.now() / 1000));
     const signature = await hmac(secret, `${delivery.event_id}.${timestamp}.${body}`);
-    const result = await postWebhook(runtime, url, { 'Webhook-Id': delivery.event_id, 'Webhook-Timestamp': timestamp, 'Webhook-Signature': `v1,${signature}`, 'User-Agent': webhookUserAgent, ...(delivery.synthetic ? Object.fromEntries(webhookTestHeaders.map(name => [name, 'true'])) : {}) }, body, delivery.encrypted_headers, binding);
+    const result = await postWebhook(runtime, url, { 'Webhook-Id': delivery.event_id, 'Webhook-Timestamp': timestamp, 'Webhook-Signature': `v1,${signature}`, 'User-Agent': webhookUserAgent, ...(delivery.synthetic ? Object.fromEntries(webhookTestHeaders.map(name => [name, 'true'])) : {}) }, body, delivery.encrypted_headers, binding, 5, breakerExhausted);
     statusCode = result.status;
     if (statusCode < 200 || statusCode >= 300) { error = 'WEBHOOK_HTTP_ERROR'; retryable = !refusedForGood(statusCode); afterMs = statusRetryAfterMs(statusCode, result.retryAfter); }
-  } catch (e) { if(e instanceof JobDeferred)throw e; error = e instanceof ApiError ? e.code : 'WEBHOOK_NETWORK_ERROR'; retryable = !(e instanceof ApiError) || e.retryable; if (!(e instanceof ApiError) && notSentTls(e)) afterMs = ORIGIN_TLS_HOLD_MS; }
-  const retry = Boolean(error) && retryable && job.attempts < WEBHOOK_ATTEMPTS;
+  } catch (e) { caught = e; if(e instanceof JobDeferred)throw e; error = e instanceof ApiError ? e.code : 'WEBHOOK_NETWORK_ERROR'; retryable = !(e instanceof ApiError) || e.retryable; if (!(e instanceof ApiError) && notSentTls(e)) afterMs = ORIGIN_TLS_HOLD_MS; }
+  const retry = Boolean(error) && retryable && !(breakerExhausted && isEndpointFailure(statusCode, caught)) && job.attempts < WEBHOOK_ATTEMPTS;
   const records = sql`attempt AS (INSERT INTO operation_delivery_attempts(id,workspace_id,delivery_id,status_code,error,duration_ms)
     SELECT ${id('wha')},${job.workspaceId},${delivery.delivery_id},${statusCode}::int,${error}::text,${Date.now()-start}::int FROM settled),
     recorded AS (UPDATE operation_deliveries SET attempt_count=attempt_count+1,status=${!error ? 'delivered' : retry ? 'pending' : 'failed'},

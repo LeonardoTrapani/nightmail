@@ -205,7 +205,7 @@ async function loadMessage(runtime: Runtime, w: string, messageId: string, withR
   }
   return { message: row.message as RenderMessage, parts: row.parts, raw };
 }
-async function send(runtime: Runtime, w: string, h: ClaimedWebhook, secret: string, example?: typeof EXAMPLE) {
+async function send(runtime: Runtime, w: string, h: ClaimedWebhook, secret: string, example?: typeof EXAMPLE, bypassBreaker = false) {
   const event = h.payload as Event,
     format = h.format ?? legacyWebhookFormat,
     include = h.include ?? [];
@@ -255,12 +255,12 @@ async function send(runtime: Runtime, w: string, h: ClaimedWebhook, secret: stri
     'Webhook-Timestamp': timestamp,
     'Webhook-Signature': 'v1,' + (await hmac(secret, `${event.id}.${timestamp}.${body}`)),
   });
-  return postWebhook(runtime, h.url, headers, body, h.encrypted_headers, webhookSecretBinding(w, h.webhook_id), h.timeout_seconds ?? 5);
+  return postWebhook(runtime, h.url, headers, body, h.encrypted_headers, webhookSecretBinding(w, h.webhook_id), h.timeout_seconds ?? 5, bypassBreaker);
 }
 /** Renders a claimed webhook delivery in its webhook's format, signs it and posts it through the SSRF-guarded transport. */
-export async function deliverInboundWebhook(runtime: Runtime, w: string, h: ClaimedWebhook) {
+export async function deliverInboundWebhook(runtime: Runtime, w: string, h: ClaimedWebhook, bypassBreaker = false) {
   const url = webhookUrl(runtime, h.url);
-  return send(runtime, w, { ...h, url }, await decrypt(runtime, h.encrypted_secret, webhookSecretBinding(w, h.webhook_id)));
+  return send(runtime, w, { ...h, url }, await decrypt(runtime, h.encrypted_secret, webhookSecretBinding(w, h.webhook_id)), undefined, bypassBreaker);
 }
 /** A synthetic message.received for the example message. An override URL gets a throwaway secret and none of the endpoint's custom headers. */
 export async function sendTestWebhook(runtime: Runtime, hook: EndpointRecord, input: { format?: 'bane' | 'inbound'; overrideUrl?: string }) {
