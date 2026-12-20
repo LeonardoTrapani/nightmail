@@ -42,3 +42,7 @@ Docker, Cloudflare, and local development have separate setup instructions in `a
 - Keep tests in `api/api.acceptance.test.ts`; do not add separate test files. It also drives some dashboard modules (the support chat's `store.ts`) through untyped dynamic imports that no type check follows, so grep it for a field or export before renaming or removing one. Run acceptance tests only with an isolated synthetic database/configuration, never production credentials or data.
 - A deploy that changes the tools an MCP session is listed ends that session: its next request gets 404 and the client initializes again and lists the new tools (OpenCode does this itself). Only a client connected before sessions carried the catalog, or one that ignores the 404, needs `opencode2 api post /api/mcp/nightmail/disconnect` followed by `opencode2 api post /api/mcp/nightmail/connect`.
 - Use the operator's own deployment resources. Keep credentials, private configuration, database dumps, and real mail out of Git. Ask before provisioning infrastructure, deploying, migrating a live database, or sending real email.
+
+## Chat updates
+
+Keep every message in this project human-readable and extremely concise. Give brief plain-English summaries of outcomes, current status, and anything that needs input or a decision. Skip internal implementation play-by-play, raw IDs/hashes, and low-level details — handle them quietly and put technical detail in files, commits, or PR descriptions.
