@@ -448,9 +448,9 @@ test('origin edge gates reads mode to the 70 granted reads, allows active-mode w
   assert.equal(ownedPost?.bearerKey, rawKey);
   assert.equal(ownedPost?.headers.get('idempotency-key'), 'idem-owned');
   assert.equal(forwarded('/v1/emails/send', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv), undefined, 'owned mode excludes hosted sends');
-  assert.equal(forwarded('/v1/emails/check', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv), undefined, 'owned mode keeps checkEmail on Worker');
-  assert.equal(forwarded('/v1/emails/preview', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv), undefined, 'owned mode keeps previewEmail on Worker');
-  assert.equal(forwarded('/v1/rules/test', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv), undefined, 'owned mode keeps testRules on Worker');
+  assert.equal(forwarded('/v1/emails/check', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv)?.target, `${target}/v1/emails/check`, 'owned mode routes checkEmail to origin');
+  assert.equal(forwarded('/v1/emails/preview', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv)?.target, `${target}/v1/emails/preview`, 'owned mode routes previewEmail to origin');
+  assert.equal(forwarded('/v1/rules/test', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv)?.target, `${target}/v1/rules/test`, 'owned mode routes testRules to origin');
 
   // Active (reverse-proxy) mode: eligible reads and writes.
   assert.equal(forwarded('/v1/emails/em_1')?.target, `${target}/v1/emails/em_1`);
@@ -510,7 +510,7 @@ test('origin edge gates reads mode to the 70 granted reads, allows active-mode w
 
   // Excluded paths (including 3xx redirects and non-JSON/binary GET routes) stay directly on TypeScript in active mode.
   for (const [method, path] of [
-    ['POST', '/v1/emails'], ['POST', '/v1/emails/check'], ['POST', '/v1/emails/preview'], ['POST', '/v1/rules/test'], ['POST', '/v1/emails/send'], ['POST', '/v1/emails/batch'],
+    ['POST', '/v1/emails'], ['POST', '/v1/emails/send'], ['POST', '/v1/emails/batch'],
     ['GET', '/v1/inbound/events'], ['POST', '/v1/events/ses'],
     ['GET', '/v1/campaigns/cmp_1/room'], ['GET', '/v1/attachments/att_1/content'],
     ['POST', '/v1/attachments'], ['POST', '/v1/attachments/upload'],
