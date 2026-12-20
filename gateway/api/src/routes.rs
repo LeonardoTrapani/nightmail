@@ -656,6 +656,12 @@ async fn send_hosted(
         if is_shadow {
             return shadow_noop(&RequestId::new());
         }
+        tracing::info!(
+            code = "HOSTED_SEND_UNOWNED",
+            reason = "prepare",
+            path = head.sending.path(),
+            bytes = bytes.len()
+        );
         return pass_through(proxy, owned, peer, &guard, buffered(parts, bytes)).await;
     };
     let verdict = if is_shadow {

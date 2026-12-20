@@ -535,6 +535,12 @@ pub(crate) fn is_missing_doctype_error(msg: &str) -> bool {
     msg.starts_with("Unexpected token ") && msg.ends_with(" in insertion mode Initial")
 }
 
+/// Missing or non-conforming/XHTML doctype diagnostic (e.g. `Bad DOCTYPE: ...`), ignored on send
+/// routes that do not report `parse5` parse-error diagnostics.
+pub(crate) fn is_doctype_error(msg: &str) -> bool {
+    is_missing_doctype_error(msg) || msg == "Bad DOCTYPE" || msg.starts_with("Bad DOCTYPE:")
+}
+
 #[derive(Clone, Copy, Default)]
 struct Budget {
     nodes: usize,

@@ -94,7 +94,17 @@ pub(crate) enum HtmlSupport {
 
 /// Checks byte size, bounded document tree limits, and non-doctype parse errors (plus control chars
 /// and Unicode noncharacters). Callers must run this only after authenticating the request.
+/// Like [`inspect_html_supported`], also allowing non-conforming/XHTML doctype warnings for send
+/// routes that do not surface parse-error diagnostics (such as `sendEmail`).
+pub(crate) fn inspect_send_html_supported(html: &str) -> HtmlSupport {
+    inspect_html_inner(html, true)
+}
+
 pub(crate) fn inspect_html_supported(html: &str) -> HtmlSupport {
+    inspect_html_inner(html, false)
+}
+
+fn inspect_html_inner(html: &str, allow_bad_doctype: bool) -> HtmlSupport {
     if html.is_empty() {
         return HtmlSupport::Ok;
     }
@@ -112,11 +122,13 @@ pub(crate) fn inspect_html_supported(html: &str) -> HtmlSupport {
         if !check_budget_now() {
             return HtmlSupport::TimedOut;
         }
-        if doc
-            .parse_errors
-            .iter()
-            .any(|e| !is_missing_doctype_error(e))
-        {
+        if doc.parse_errors.iter().any(|e| {
+            if allow_bad_doctype {
+                !crate::html::is_doctype_error(e)
+            } else {
+                !is_missing_doctype_error(e)
+            }
+        }) {
             return HtmlSupport::PassThrough;
         }
         // Guard against minor `html5ever` vs `parse5` diagnostic differences on control chars,

@@ -449,6 +449,13 @@ pub(crate) async fn execute(
     shadow: Option<ShadowDigest>,
 ) -> HostedSent {
     let Some(site) = Site::of(settings) else {
+        if shadow.is_none() {
+            tracing::info!(
+                code = "HOSTED_SEND_UNOWNED",
+                reason = "site",
+                batch = prepared.kind.is_batch()
+            );
+        }
         return HostedSent::Unowned;
     };
     // A built-in domain's mail has pre-queries of its own (builtin-*.sql): TypeScript's until they are owned.
@@ -458,6 +465,13 @@ pub(crate) async fn execute(
         .iter()
         .any(|mail| overrides::is_builtin_host(builtin, mail.host()))
     {
+        if shadow.is_none() {
+            tracing::info!(
+                code = "HOSTED_SEND_UNOWNED",
+                reason = "builtin",
+                batch = prepared.kind.is_batch()
+            );
+        }
         return HostedSent::Unowned;
     }
     match shadow {
@@ -3257,7 +3271,7 @@ fn inspect_all_html<'a>(htmls: impl IntoIterator<Item = &'a str>) -> Result<bool
         if !crate::html::check_budget_now() {
             return Err(html_screen::timeout_failure());
         }
-        match html_screen::inspect_html_supported(html) {
+        match html_screen::inspect_send_html_supported(html) {
             HtmlSupport::PassThrough => return Ok(false),
             HtmlSupport::TimedOut => return Err(html_screen::timeout_failure()),
             HtmlSupport::Ok | HtmlSupport::OverLimit => {}
@@ -3362,7 +3376,15 @@ async fn live(
     if has_html {
         let probe_workspace = match probe_html_auth(db, site.settings, key_hash).await {
             HtmlProbe::Allow(workspace) => workspace,
-            HtmlProbe::Unowned => return HostedSent::Unowned,
+            HtmlProbe::Unowned => {
+                tracing::info!(
+                    code = "HOSTED_SEND_UNOWNED",
+                    reason = "probe",
+                    batch,
+                    html_count
+                );
+                return HostedSent::Unowned;
+            }
             HtmlProbe::Refused(failure) => {
                 return answer(
                     None,
@@ -3380,8 +3402,24 @@ async fn live(
             ));
             match all_html_supported_bounded(budget, &prepared.items).await {
                 Ok(true) => {}
-                Ok(false) => return HostedSent::Unowned,
-                Err(failure) if failure.code == "SCREENING_BUSY" => return HostedSent::Unowned,
+                Ok(false) => {
+                    tracing::info!(
+                        code = "HOSTED_SEND_UNOWNED",
+                        reason = "html_unsupported",
+                        batch,
+                        html_count
+                    );
+                    return HostedSent::Unowned;
+                }
+                Err(failure) if failure.code == "SCREENING_BUSY" => {
+                    tracing::info!(
+                        code = "HOSTED_SEND_UNOWNED",
+                        reason = "screening_busy",
+                        batch,
+                        html_count
+                    );
+                    return HostedSent::Unowned;
+                }
                 Err(failure) => {
                     return answer(
                         None,
@@ -3395,7 +3433,15 @@ async fn live(
     let key = authenticate(db, site.settings, key_hash, mails).await;
     let timing = started.elapsed();
     let caller = match key {
-        Key::Unowned => return HostedSent::Unowned,
+        Key::Unowned => {
+            tracing::info!(
+                code = "HOSTED_SEND_UNOWNED",
+                reason = "auth_unowned",
+                batch,
+                html_count
+            );
+            return HostedSent::Unowned;
+        }
         Key::Refused(failure) => {
             return answer(None, timing, Reply::failure(failure).render(&request_id));
         }
