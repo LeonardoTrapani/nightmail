@@ -916,8 +916,10 @@ fn tag_feature(el: &El<'_>) -> String {
 
 fn parse(html: &str, budget: &RenderBudget) -> Result<Doc, PreviewErr> {
     budget.check_now()?;
-    // Cooperative mid-parse cancellation will wire into `html::with_budget` once the parser budget helper lands.
-    let doc = parse_document(html, false).ok_or(PreviewErr::Limit(LIMIT_TREE))?;
+    let doc = crate::html::with_budget(budget.deadline, budget.cancel.clone(), || {
+        parse_document(html, false)
+    })
+    .ok_or(PreviewErr::Limit(LIMIT_TREE))?;
     budget.check_now()?;
     Ok(doc)
 }
