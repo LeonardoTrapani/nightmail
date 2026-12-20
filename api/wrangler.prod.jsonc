@@ -152,6 +152,7 @@
     "SIMULATED_SES_RATE": "5000",
     "DISPATCH_SHARDS": "8",
     "DISPATCH_RATE_FACTOR": "1.05",
+    "NIGHTMAIL_DISPATCH_RUST_PARTITIONS": "009882681002:us-east-2",
     "API_RATE_LIMIT_PER_MINUTE": "10000",
     "WORK_QUEUE_NAME": "nightmail-prod-work",
     "WEBHOOK_QUEUE_NAME": "nightmail-prod-webhooks",
