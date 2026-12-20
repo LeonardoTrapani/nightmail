@@ -149,11 +149,13 @@ function pieces(value: string): Piece[] {
     const name = unescapeCss(ident[0]), after = i + ident[0].length;
     if (value[after] !== '(') { out.push({ ident: name }); i = after; continue; }
     // A function: its name decoded and folded, its arguments read by the same rules.
-    const close = argumentsEnd(value, after + 1), argument = value.slice(after + 1, close), comma = topComma(argument), fn = name.toLowerCase();
-    const fallback = comma < 0 ? undefined : pieces(argument.slice(comma + 1));
-    if (fn === 'attr') out.push({ attr: leadingIdent(argument).toLowerCase(), ...(fallback ? { fallback } : {}) });
-    else if (fn === 'var') out.push({ variable: leadingIdent(argument), ...(fallback ? { fallback } : {}) });
-    else if (fn !== 'url') out.push(...pieces(argument));
+    const close = argumentsEnd(value, after + 1), argument = value.slice(after + 1, close), fn = name.toLowerCase();
+    if (fn === 'attr' || fn === 'var') {
+      const comma = topComma(argument), fallback = comma < 0 ? undefined : pieces(argument.slice(comma + 1));
+      out.push(fn === 'attr'
+        ? { attr: leadingIdent(argument).toLowerCase(), ...(fallback ? { fallback } : {}) }
+        : { variable: leadingIdent(argument), ...(fallback ? { fallback } : {}) });
+    } else if (fn !== 'url') out.push(...pieces(argument));
     i = close + 1;
   }
   return out;

@@ -332,6 +332,19 @@ test('mail gateway: private admission binds the credential lane and append metad
   const response=await fetch(BASE+path,{method:'POST',body:'{}',redirect:'error'});
   assert.equal(response.status,403);
 });
+test('classifier readHtml parses nested CSS functions in linear time without double-parsing fallbacks',async()=>{
+  const { readHtml } = await import('./src/screening/classifier.js');
+  const nested = '<style>p::before{content:' + 'f(x,'.repeat(60) + '"hi"' + ')'.repeat(60) + '}</style><p></p>';
+  const t0 = performance.now();
+  const res = await readHtml(nested);
+  assert.ok(performance.now() - t0 < 2000, 'nested CSS functions must not blow up exponentially');
+  assert.match(res.text, /hi/);
+  assert.match((await readHtml('<style>p::before{content:attr(data-x,"fb")}</style><p data-x="ok"></p>')).text, /ok/);
+  assert.match((await readHtml('<style>p{--a:"ok"}p::before{content:var(--a,"fb")}</style><p></p>')).text, /ok/);
+  assert.match((await readHtml('<style>p::before{content:var(--missing,"fb")}</style><p></p>')).text, /fb/);
+  assert.ok((await readHtml('<style>p::before{content:url(https://example.com/a,b)}</style><p></p>')).hosts.has('example.com'));
+});
+
 test('origin edge gates reads mode to the 70 granted reads, allows active-mode writes and JSON reads, and falls back safely',async()=>{
   const { originOrLocal, originRequest, workerResponse } = await import('./src/adapters/origin-edge.js');
   const site = 'https://edge-reads.example', target = 'http://127.0.0.1:8789';
@@ -424,6 +437,7 @@ test('origin edge gates reads mode to the 70 granted reads, allows active-mode w
   assert.equal(ownedPost?.bearerKey, rawKey);
   assert.equal(ownedPost?.headers.get('idempotency-key'), 'idem-owned');
   assert.equal(forwarded('/v1/emails/send', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv), undefined, 'owned mode excludes hosted sends');
+  assert.equal(forwarded('/v1/emails/check', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv), undefined, 'owned mode keeps checkEmail on Worker');
 
   // Active (reverse-proxy) mode: eligible reads and writes.
   assert.equal(forwarded('/v1/emails/em_1')?.target, `${target}/v1/emails/em_1`);
@@ -483,7 +497,7 @@ test('origin edge gates reads mode to the 70 granted reads, allows active-mode w
 
   // Excluded paths (including 3xx redirects and non-JSON/binary GET routes) stay directly on TypeScript in active mode.
   for (const [method, path] of [
-    ['POST', '/v1/emails'], ['POST', '/v1/emails/send'], ['POST', '/v1/emails/batch'],
+    ['POST', '/v1/emails'], ['POST', '/v1/emails/check'], ['POST', '/v1/emails/send'], ['POST', '/v1/emails/batch'],
     ['GET', '/v1/inbound/events'], ['POST', '/v1/events/ses'],
     ['GET', '/v1/campaigns/cmp_1/room'], ['GET', '/v1/attachments/att_1/content'],
     ['POST', '/v1/attachments'], ['POST', '/v1/attachments/upload'],
