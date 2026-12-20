@@ -68,13 +68,13 @@ const SEND_CAMPAIGN: Route = Route {
     operation_id: "sendCampaign",
     method: "POST",
     path: "/v1/campaigns/{id}/send",
-    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; reverse-proxy and owned modes, not NIGHTMAIL_ORIGIN_MODE=reads or shadow; requires MULTI_TENANT, ENABLE_LIVE_SES, PUBLIC_URL, AWS credentials, canonical link/built-in settings, and NIGHTMAIL_RAMP unset): ordinary bearer API key (not sender-bound or approval-backed; ready BYO connections pass through uncharged), ID 1..=120, no query, at most one valid Idempotency-Key (replays and in-flight duplicates pass through uncharged), Content-Type application/json (or charset=utf-8), Content-Length 1..=65,536, valid CampaignSend JSON without senderId; refusal-only (answers 401/429, 403, 404, 409, 422 CAMPAIGN_INCOMPLETE) for drafts without HTML, attachments, or segmented/prioritized audiences, while every draft with non-blank HTML or a built-in domain sender passes through uncharged (the campaign launch and audience-capture success path remains on TypeScript), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; reverse-proxy and owned modes, not NIGHTMAIL_ORIGIN_MODE=reads or shadow; requires MULTI_TENANT, ENABLE_LIVE_SES, PUBLIC_URL, AWS credentials, canonical link/built-in/headroom settings, and NIGHTMAIL_RAMP unset): ordinary bearer API key (sender-bound and approval-backed keys and ready BYO connections pass through uncharged; domain-restricted keys and keys without manage/send are refused 403), ID 1..=120, no query, at most one valid Idempotency-Key (replays and in-flight duplicates pass through uncharged; fresh launches store CampaignQueued directly in the launch transaction), Content-Type application/json (or charset=utf-8), Content-Length 1..=65,536, valid CampaignSend JSON without senderId (plain numbers up to 15 chars without exponents, no NUL or U+0085 in consent.source); runs natively (202 queued with x-nightmail-job-wake: 12 on authenticated edge responses, plus 4xx/5xx refusals) for drafts with blank/missing HTML (refusals) or canonical block HTML up to 65,536 bytes and 256 `<` delimiters without `{{` placeholders (including tag-split `{{`) in HTML, subject, or previewText, plain-ASCII trimmed name/fromName, lowercase plain-ASCII from/replyTo, no attachments, no unsubscribePageUrl, plain `{}` or `{ listId }` audience (sync snapshot for lists up to 5,000 members; bounded estimate/deferred capture for larger unsegmented lists), optional topicId and requiredNotice, defaults up to 32 KiB with string/boolean/null scalars, and workspace postal address up to 8,192 bytes; block HTML rendering, override refresh, and screen-size measurement run strictly post-auth and outside Postgres transactions (one out-of-transaction retry on concurrent change, then retryable 503 DATABASE_CONFLICT); built-in domain senders (configured or workspace builtin_domains), non-canonical/larger HTML, `{{` templates, segments/exclusions/priority, attachments, unsubscribePageUrl, and unknown draft fields pass through uncharged, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
 };
 const SCHEDULE_CAMPAIGN: Route = Route {
     operation_id: "scheduleCampaign",
     method: "POST",
     path: "/v1/campaigns/{id}/schedule",
-    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; same installation, header, key, and uncharged pass-through rules as sendCampaign): valid CampaignSchedule JSON without senderId and UTC Z scheduledAt (second or millisecond precision); refusal-only (answers 401/429, 403, 404, 409, 422 INVALID_SCHEDULE, 422 CAMPAIGN_INCOMPLETE) for drafts without HTML, while every draft with non-blank HTML passes through uncharged (the campaign schedule launch success path remains on TypeScript)",
+    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; same installation, header, key, draft, transaction-safety, and uncharged pass-through rules as sendCampaign): valid CampaignSchedule JSON without senderId and UTC Z scheduledAt (second or millisecond precision); runs the canonical 202 queued schedule launch path and all 4xx/5xx refusals (including 422 INVALID_SCHEDULE) natively with campaign.run queued immediately and sending.campaignStats scheduled at scheduledAt",
 };
 const TEST_CAMPAIGN: Route = Route {
     operation_id: "testCampaign",
@@ -1806,8 +1806,13 @@ never active in `reads` or `shadow` origin modes), the remaining 6 public POST s
   HTML) as well as blank-HTML refusals; non-string/non-null or non-canonical/larger HTML, subjects over 8,192 bytes
   alongside HTML, drafts with `{{` in HTML or subject alongside HTML, attachments, and built-in domains pass through
   uncharged.
-- `sendCampaign` and `scheduleCampaign` remain refusal-only for drafts without HTML; the campaign launch and
-  audience-capture success path remains on TypeScript.
+- `sendCampaign` and `scheduleCampaign` run both blank-HTML refusals and the canonical 202 launch/schedule
+  success path natively (with block HTML rendering, runtime override refresh, and screen-size measurement executed
+  strictly post-auth and outside Postgres transactions; sync audience snapshot for lists up to 5,000 members and
+  bounded estimate/deferred capture for larger unsegmented lists; untuned send readiness with `NIGHTMAIL_RAMP`
+  unset; non-canonical/larger HTML, `{{` placeholders, segments/exclusions/priority, attachments,
+  `unsubscribePageUrl`, built-in domain senders, sender-bound/approval-backed keys, ready BYO connections, and
+  idempotency replays/in-flight duplicates pass through uncharged).
 
 Remaining public operations solely on TypeScript: 0 of 110 public GETs and 0 of 259 public OpenAPI operations (100% registered in Rust on their stated request shapes).
 
