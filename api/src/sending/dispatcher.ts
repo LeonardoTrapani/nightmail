@@ -15,9 +15,10 @@ import { outbound } from '../screening/calls.js';
 import { SEND_LIMITS } from './limits.js';
 import { SesBodyError } from '../ses/body.js';
 import { withMemory, sendReservation } from '../core/isolate-memory.js';
-import { type GateState, type Prepared, type Outcome, jittered, THROTTLE_MS, THROTTLE_MAX_MS, type Pacing, type Mail, type Trace, txReadyAt, mktReadyAt, reserve, brake, OUTAGE_MAX_MS, OUTAGE_MS, type Leased, type Owner, observeQuota, ensureQuota, QUOTA_STALE_MS, QUOTA_RETRY_MS, dailyRemaining, STORAGE_MS, STORAGE_MAX_MS, requeued, CLAIM_BUSY_MS, MAX_PRE_SEND_MS, shardRate, marketingShardRate, shardLeaseSize, loadDispatchTransport, initialGate } from './quota.js';
+import { type DispatchTransport, type GateState, type Prepared, type Outcome, jittered, THROTTLE_MS, THROTTLE_MAX_MS, type Pacing, type Mail, type Trace, txReadyAt, mktReadyAt, reserve, brake, OUTAGE_MAX_MS, OUTAGE_MS, type Leased, type Owner, observeQuota, ensureQuota, QUOTA_STALE_MS, QUOTA_RETRY_MS, dailyRemaining, STORAGE_MS, STORAGE_MAX_MS, requeued, CLAIM_BUSY_MS, MAX_PRE_SEND_MS, shardRate, marketingShardRate, shardLeaseSize, loadDispatchTransport, initialGate } from './quota.js';
 import { type SendUnit, type BulkPlan, sendUnits, bulkKey, bulkRequest, emailTags, trackingOverrides, BULK_MAX_ENTRIES, BULK_REFUSED_MS } from './bulk.js';
-import { redactDenial, type DeferredStream, type CampaignRef, batchAttachments, prepareMail, HeldForScreen, rejectPreflight, recordOutcomes, interleaveByOwner, claimGroup, originDecisions, deferBurst, finishSettledCampaigns, type Allowance, MAX_ENVELOPE, leaseDue } from './claim.js';
+import { redactDenial, type DeferredStream, type CampaignRef, batchAttachments, prepareMail, HeldForScreen, rejectPreflight, recordOutcomes, interleaveByOwner, claimGroup, originDecisions, deferBurst, finishSettledCampaigns, type Allowance, MAX_ENVELOPE, leaseDue, rustDispatchResidualSql } from './claim.js';
+export { rustDispatchResidualSql };
 
 // The dispatcher is a long-lived loop, hosted by a Durable Object on Cloudflare and by the
 // runner process on Node. PostgreSQL remains the only source of truth: a row is sent at most
@@ -655,13 +656,17 @@ export async function runDispatcher(runtime: Runtime, options: DispatcherOptions
     logDispatchOwnerSkipped(ownerPartition);
     return true;
   };
-  if (await ownedByRust()) {
-    return { claimed: 0, sent: 0, deferred: 0, skipped: 0, batches: 0, idle: true, durationMs: Date.now() - started, timings: {}, statements: 0, owner: 'rust' };
-  }
-  // Resolve every transport module before leasing or transitioning any row to attempting.
-  const transport = await loadDispatchTransport(runtime);
+  let rustOwned = await ownedByRust();
+  let transport: DispatchTransport | undefined;
+  let transportPromise: Promise<DispatchTransport> | undefined;
+  const getTransport = () => transportPromise ??= loadDispatchTransport(runtime)
+    .then(loaded => (transport = loaded))
+    .catch(error => { transportPromise = undefined; throw error; });
+  // Resolve every transport module before leasing when Worker owns the partition. When Rust owns it, load
+  // transport lazily only if a residual-only lease actually returns rows so idle residual ticks stay cheap.
+  if (!rustOwned) await getTransport();
   const gate = options.gate ?? initialGate();
-  const counters: DispatcherReport = { claimed: 0, sent: 0, deferred: 0, skipped: 0, batches: 0, idle: true, durationMs: 0, timings: {}, statements: 0 };
+  const counters: DispatcherReport = { claimed: 0, sent: 0, deferred: 0, skipped: 0, batches: 0, idle: true, durationMs: 0, timings: {}, statements: 0, ...(rustOwned ? { owner: 'rust' as const } : {}) };
   const phase = async <T>(name: string, work: () => Promise<T>): Promise<T> => {
     const startedAt = Date.now();
     try { return await work(); } finally { counters.timings[name] = (counters.timings[name] ?? 0) + Date.now() - startedAt; if (name !== 'send' && name !== 'pace' && name !== 'prepare') counters.statements++; }
@@ -690,10 +695,17 @@ export async function runDispatcher(runtime: Runtime, options: DispatcherOptions
   } : undefined;
   // The allowance became known or smaller: rows a lease returned unaffordable are now skipped.
   const tighter = (now: Allowance | undefined, before: Allowance | undefined) => !!now && (!before || now.marketing < before.marketing || now.transactional < before.transactional || now.customer < before.customer);
-  const leaseAllowance = new WeakMap<Leased[], Allowance | undefined>();
+  const RESIDUAL_LEASE_CAP = 32;
+  const leaseMeta = new WeakMap<Leased[], { allowance: Allowance | undefined; targetSize: number }>();
   const lease = async (priorityOnly = !!options.priorityOnly, first = false) => {
-    if (options.stop?.() || counters.owner === 'rust') return [];
-    if (!first && await ownedByRust()) { counters.owner = 'rust'; return []; }
+    if (options.stop?.()) return [];
+    if (!first) {
+      rustOwned = await ownedByRust();
+      if (rustOwned) counters.owner = 'rust';
+      else delete counters.owner;
+    }
+    const residualOnly = rustOwned;
+    if (!residualOnly && !transport) await getTransport();
     const now = Date.now();
     const txAt = txReadyAt(gate, now);
     const mktAt = mktReadyAt(gate);
@@ -708,7 +720,8 @@ export async function runDispatcher(runtime: Runtime, options: DispatcherOptions
     const caps = allowance();
     // Mail the allowance skips waits for a new sample: an idle run still wakes when it can change.
     if (caps && Object.values(caps).some(n => n < MAX_ENVELOPE)) counters.quotaRetryAt ??= quotaRetry(gate, lane.options.quotaRefreshMs);
-    const leaseOnce = (size = lane.options.batchSize) => phase('lease', () => leaseDue(runtime, transport, options.region, size, gate,lane.deferred, runClients, options.accountId, priorityOnly, first && (!gate.quota || now >= (gate.refreshAt ?? 0)), caps));
+    const targetSize = residualOnly ? Math.min(lane.options.batchSize, RESIDUAL_LEASE_CAP) : lane.options.batchSize;
+    const leaseOnce = (size = targetSize) => phase('lease', () => leaseDue(runtime, transport ?? getTransport, options.region, size, gate, lane.deferred, runClients, options.accountId, priorityOnly, !residualOnly && first && (!gate.quota || now >= (gate.refreshAt ?? 0)), caps, residualOnly));
     const deferredBefore = lane.deferred.length;
     const fromCursor = gate.ownerCursor !== undefined;
     if (!fromCursor) { passStart = lane.advanced; passAllowance = caps; }
@@ -716,17 +729,19 @@ export async function runDispatcher(runtime: Runtime, options: DispatcherOptions
     if (fromCursor && !rows.length && gate.ownerCursor === undefined && (passStart < 0 || lane.advanced > passStart || tighter(caps, passAllowance))) { passStart = lane.advanced; passAllowance = caps; rows = await leaseOnce(); }
     // Slots that went to a stream the burst check just deferred (a full burst window: fit/due dropped its rows) leave the
     // lease short with other mail due, and transactional rows rank first: look again past the deferred streams at once.
-    for (let seen = deferredBefore; rows.length < lane.options.batchSize && lane.deferred.length > seen;) {
+    for (let seen = deferredBefore; rows.length < targetSize && lane.deferred.length > seen;) {
       seen = lane.deferred.length;
-      rows = rows.concat(await leaseOnce(lane.options.batchSize - rows.length));
+      rows = rows.concat(await leaseOnce(targetSize - rows.length));
     }
-    leaseAllowance.set(rows, caps);
+    leaseMeta.set(rows, { allowance: caps, targetSize });
     return rows;
   };
   let blocked = false;
   const drainLane = async (batch: Leased[]) => {
     for (;;) {
-      const caps = leaseAllowance.get(batch);
+      const meta = leaseMeta.get(batch);
+      const caps = meta?.allowance;
+      const targetSize = meta?.targetSize ?? lane.options.batchSize;
       const { processed, blocked: exhausted, advanced } = await dispatchBatch(runtime, lane, batch);
       counters.batches++;
       if (exhausted) blocked = true;
@@ -736,7 +751,7 @@ export async function runDispatcher(runtime: Runtime, options: DispatcherOptions
       // now skips what it could not afford. Whatever the batch size or owner count, end there.
       const stalled = batch.length > 0 && advanced === 0 && !gate.ownerCursor && !tighter(allowance(), caps);
       // A short batch means the queue is draining: settle completed campaigns before this lane stops.
-      if (counters.owner === 'rust' || blocked || stalled || batch.length < lane.options.batchSize && (!gate.ownerCursor || gate.nextAllowedAt>=Date.now()+MAX_PRE_SEND_MS || dailyRemaining(gate)<=0)) { await flushFinishing(runtime, lane); return; }
+      if (blocked || stalled || batch.length < targetSize && (!gate.ownerCursor || gate.nextAllowedAt>=Date.now()+MAX_PRE_SEND_MS || dailyRemaining(gate)<=0)) { await flushFinishing(runtime, lane); return; }
       if (options.until !== undefined && Date.now() >= options.until || options.stop?.()) { counters.idle = false; await flushFinishing(runtime, lane); return; }
       batch = await lease();
     }
@@ -749,22 +764,24 @@ export async function runDispatcher(runtime: Runtime, options: DispatcherOptions
   options.priorityWake?.addEventListener(key, wake);
   const priority = async () => {
     if (!options.priorityWake) return;
-    while (!done && !blocked && counters.owner !== 'rust' && !options.stop?.()) { // Keep serving priority wakes while the last normal batch drains past the lease budget.
+    while (!done && !blocked && !options.stop?.()) { // Keep serving priority wakes while the last normal batch drains past the lease budget.
       if (!dirty) await new Promise<void>(resolve => { resume = resolve; });
       if (done || blocked) return;
       resume = undefined; dirty = false;
       const batch = await lease(true);
+      const targetSize = leaseMeta.get(batch)?.targetSize ?? lane.options.batchSize;
       const result = await dispatchBatch(runtime, lane, batch);
       if (result.blocked) blocked = true;
       if (result.processed) { counters.batches++; await options.onGate?.(gate); }
-      if (batch.length === lane.options.batchSize) dirty = true;
+      if (batch.length === targetSize) dirty = true;
     }
   };
   let first: Leased[];
   try { first = await lease(undefined,true); } catch(error) { options.priorityWake?.removeEventListener(key,wake); throw error; }
   const normal = async () => {
     try {
-      const lanes = first.length === lane.options.batchSize ? Math.max(1, options.lanes ?? 2) : 1;
+      const firstTarget = leaseMeta.get(first)?.targetSize ?? lane.options.batchSize;
+      const lanes = !rustOwned && first.length === firstTarget ? Math.max(1, options.lanes ?? 2) : 1;
       const results = await Promise.allSettled(Array.from({ length: lanes }, async (_, i) => drainLane(i === 0 ? first : await lease())));
       for (const result of results) if (result.status === 'rejected') throw result.reason;
     } finally { done = true; options.priorityWake?.removeEventListener(key, wake); resume?.(); }
@@ -772,7 +789,7 @@ export async function runDispatcher(runtime: Runtime, options: DispatcherOptions
   const results = await Promise.allSettled([normal(), priority()]);
   for (const result of results) if (result.status === 'rejected') throw result.reason;
   await flushFinishing(runtime, lane);
-  if (blocked || counters.owner === 'rust') counters.idle = true;
+  if (blocked) counters.idle = true;
   const paceUntil = Math.max(gate.nextAllowedAt, gate.marketingAllowedAt ?? 0);
   // Paced far ahead: the run sleeps until the pace ends, or until an earlier retry (storage back, a busy claim's mail due)
   // if transactional mail could go by then.

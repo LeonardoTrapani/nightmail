@@ -1222,7 +1222,7 @@ test('origin edge strips wake/shadow headers, fires 202 wakes, uses 20s send tim
   }
 });
 
-test('dispatch.owner runtime override: schema parity with leases.rs, precedence, expiry, fail-closed worker, and dispatcher/DO skip behavior', async t => {
+test('dispatch.owner runtime override: schema parity with leases.rs, precedence, expiry, fail-closed worker, and dispatcher/DO residual drain behavior', async t => {
   const {
     OVERRIDE_KEYS,
     RuntimeOverrideInput,
@@ -1403,13 +1403,18 @@ test('dispatch.owner runtime override: schema parity with leases.rs, precedence,
   await setRuntimeOverride(fakeTx, { key: 'dispatch.owner', value: 'rust', scope: { partition: BASE }, minutes: 10, reason }, 'op');
   assert.deepEqual(seenScopeParams, [null, JSON.stringify({ partition: BASE })]);
 
-  // 4. runDispatcher skips only for 'shared' partitions when rust-owned AND holding a live dispatch_partition_leases row.
+  // 4. runDispatcher restricts leaseDue to residual-only rows (never skipping the lease) only for 'shared' partitions
+  //    when rust-owned AND holding a live dispatch_partition_leases row.
+  const { PgDialect } = await import('drizzle-orm/pg-core');
+  const dialect = new PgDialect();
+  const compile = (query: unknown) => dialect.sqlToQuery(query as import('drizzle-orm').SQL);
   const logs: Array<Record<string, unknown>> = [];
   t.mock.method(console, 'info', (line: string) => { try { logs.push(JSON.parse(line)); } catch {} });
   t.mock.method(console, 'warn', () => {});
   const sqlText = (query: unknown) => JSON.stringify(query);
   const queryParams = (query: unknown) => ((query as { queryChunks?: unknown[] }).queryChunks ?? []).filter((c): c is string => typeof c === 'string');
   const queries: string[] = [];
+  const leaseSqls: string[] = [];
   const rustScope = {};
   const liveLeaseKeys = new Map<string, number>([[BASE, Date.now() + 30_000]]);
   let leaseQueryCount = 0;
@@ -1427,34 +1432,44 @@ test('dispatch.owner runtime override: schema parity with leases.rs, precedence,
       const matched = queryParams(query).some(k => (liveLeaseKeys.get(k) ?? 0) > nowMs);
       return { rows: matched ? [{ '?column?': 1 }] : [] };
     }
+    const compiled = compile(query).sql;
+    leaseSqls.push(compiled);
+    if (compiled.includes('rust_conn_supported')) return { rows: [{ cursor: null, blocked_streams: null }] };
     throw new Error('LEASE_REACHED');
   }, undefined, rustScope);
   try {
-    // Shared shard owned by rust with a live base-key lease yields without calling leaseDue; caches stay warm.
+    // Shared shard owned by rust with a live base-key lease runs 1 residual-only lease query (no provider_account_limits); caches stay warm.
     assert.equal(peekLiveDispatchLease(rustScope, SHARD), false, 'cold lease cache fails closed');
     const r1 = await runDispatcher(rustRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared', shard: { index: 0, count: 4 } });
     assert.equal(r1.owner, 'rust');
     assert.equal(r1.idle, true);
     assert.equal(r1.claimed, 0);
-    assert.equal(queries.length, 2, '1 override query + 1 partition lease lookup');
+    assert.equal(queries.length, 3, '1 override query + 1 partition lease lookup + 1 residual-only lease query');
+    assert.equal(leaseSqls.length, 1);
+    assert.ok(leaseSqls[0]!.includes('NOT coalesce(((') && leaseSqls[0]!.includes('rust_conn_supported'), 'rust-owned lease carries residual predicate');
+    assert.equal(leaseSqls[0]!.includes('provider_account_limits'), false, 'idle residual lease skips provider_account_limits');
     assert.equal(leaseQueryCount, 1);
     assert.equal(peekLiveDispatchLease(rustScope, SHARD), true);
     assert.equal(peekLiveDispatchLease(rustScope, SHARD, Date.now() + 10_000), false, 'stale lease cache fails closed');
     const r2 = await runDispatcher(rustRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared', shard: { index: 0, count: 4 } });
     assert.equal(r2.owner, 'rust');
-    assert.equal(queries.length, 2, 'second call uses warm override and lease caches');
+    assert.equal(r2.idle, true);
+    assert.equal(queries.length, 4, 'second call uses warm override and lease caches (only 1 residual-only lease query)');
     assert.equal(logs.filter(l => l.code === 'DISPATCH_OWNED_BY_RUST' && l.partition === SHARD).length, 1, 'skip log is throttled');
-    // Unmatched sibling shard resolves to 'worker': 0 extra lease queries and proceeds into leaseDue.
+    // Unmatched sibling shard resolves to 'worker': 0 extra lease queries and proceeds into full-partition leaseDue.
     await assert.rejects(() => runDispatcher(rustRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared', shard: { index: 1, count: 4 } }), /LEASE_REACHED/);
+    assert.equal(leaseSqls.at(-1)!.includes('rust_conn_supported'), false, 'worker-owned shard uses full-partition lease');
     assert.equal(leaseQueryCount, 1, 'worker-owned shard never queries dispatch_partition_leases');
 
-    // Global rust + live lease: BYO and omitted kind NEVER yield and NEVER query dispatch_partition_leases.
+    // Global rust + live lease: BYO and omitted kind NEVER restrict to residual-only and NEVER query dispatch_partition_leases.
     ownerRowsForRun = [{ id: 'ovr_g', key: 'dispatch.owner', value: 'rust', scope: null, expiresAtMs: liveFuture, version: 2 }];
     liveLeaseKeys.set(ELSEWHERE, Date.now() + 30_000);
     clearRuntimeOverridesCache(rustRt);
     leaseQueryCount = 0;
     await assert.rejects(() => runDispatcher(rustRt, { region: 'us-west-2', accountId: '999999999999', kind: 'byo' }), /LEASE_REACHED/, 'BYO partition never yields');
+    assert.equal(leaseSqls.at(-1)!.includes('rust_conn_supported'), false);
     await assert.rejects(() => runDispatcher(rustRt, { region: 'us-west-2', accountId: '999999999999' }), /LEASE_REACHED/, 'unknown-kind partition never yields');
+    assert.equal(leaseSqls.at(-1)!.includes('rust_conn_supported'), false);
     assert.equal(leaseQueryCount, 0, 'non-shared partitions never query dispatch_partition_leases');
 
     // Base-key lease warms peekLiveDispatchLease for both base and shard keys.
@@ -1462,10 +1477,11 @@ test('dispatch.owner runtime override: schema parity with leases.rs, precedence,
     assert.equal(peekLiveDispatchLease(rustScope, BASE), true);
     assert.equal(peekLiveDispatchLease(rustScope, SHARD), true);
 
-    // Shared + rust + missing lease, expired lease, or lease query error: keep dispatching.
+    // Shared + rust + missing lease, expired lease, or lease query error: keep full-partition dispatching.
     liveLeaseKeys.clear();
     clearRuntimeOverridesCache(rustRt);
     await assert.rejects(() => runDispatcher(rustRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared' }), /LEASE_REACHED/, 'missing lease keeps worker dispatching');
+    assert.equal(leaseSqls.at(-1)!.includes('rust_conn_supported'), false);
 
     liveLeaseKeys.set(BASE, Date.now() - 1000);
     clearRuntimeOverridesCache(rustRt);
@@ -1482,6 +1498,7 @@ test('dispatch.owner runtime override: schema parity with leases.rs, precedence,
   const failRt = makeRuntime(async query => {
     if (sqlText(query).includes('runtime_overrides')) throw new Error('DB_DOWN');
     if (sqlText(query).includes('dispatch_partition_leases')) throw new Error('SHOULD_NOT_QUERY_LEASE_ON_OVERRIDE_FAILURE');
+    assert.equal(compile(query).sql.includes('rust_conn_supported'), false);
     throw new Error('LEASE_REACHED');
   }, undefined, {});
   try {
@@ -1493,6 +1510,7 @@ test('dispatch.owner runtime override: schema parity with leases.rs, precedence,
   const simRt = makeRuntime(async query => {
     if (sqlText(query).includes('runtime_overrides')) throw new Error('SHOULD_NOT_LOAD_OVERRIDES_IN_SIMULATED');
     if (sqlText(query).includes('dispatch_partition_leases')) throw new Error('SHOULD_NOT_QUERY_LEASE_IN_SIMULATED');
+    assert.equal(compile(query).sql.includes('rust_conn_supported'), false);
     throw new Error('LEASE_REACHED');
   }, { liveEnabled: false }, {});
   seedRuntimeOverrides(simRt, [row('rust', null, liveFuture)]);
@@ -1502,7 +1520,8 @@ test('dispatch.owner runtime override: schema parity with leases.rs, precedence,
     clearRuntimeOverridesCache(simRt);
   }
 
-  // 5. DispatcherShard skips without leasing/persisting gate and schedules a 60s recheck alarm only when shared + rust + live lease.
+  // 5. DispatcherShard invokes runDispatcher for residual-only drain without persisting an unchanged gate or logging
+  //    placement on idle Rust-owned ticks, and schedules a <=60s recheck alarm (resuming full dispatch on fail-closed).
   const { registerHooks } = await import('node:module');
   const hook = registerHooks({
     resolve(specifier, context, next) {
@@ -1517,6 +1536,7 @@ test('dispatch.owner runtime override: schema parity with leases.rs, precedence,
   let alarm: number | null = null;
   let gatePuts = 0;
   let leaseAttempts = 0;
+  let residualLeaseAttempts = 0;
   let doLeaseQueries = 0;
   let doLeaseState: 'live' | 'none' | 'error' = 'live';
   let activeOwnerRow: Array<Record<string, unknown>> = [{ id: 'ovr_do', key: 'dispatch.owner', value: 'rust', scope: null, expiresAtMs: liveFuture, version: 1 }];
@@ -1530,6 +1550,12 @@ test('dispatch.owner runtime override: schema parity with leases.rs, precedence,
       return { rows: doLeaseState === 'live' ? [{ '?column?': 1 }] : [] };
     }
     leaseAttempts++;
+    const compiled = compile(query).sql;
+    if (compiled.includes('rust_conn_supported')) {
+      residualLeaseAttempts++;
+      assert.equal(compiled.includes('provider_account_limits'), false, 'DO idle residual lease skips provider_account_limits');
+      return { rows: [{ cursor: null, blocked_streams: null }] };
+    }
     throw new Error('LEASE_REACHED');
   }, undefined, doScope);
   const ctx = {
@@ -1552,60 +1578,448 @@ test('dispatch.owner runtime override: schema parity with leases.rs, precedence,
     const before = Date.now();
     alarm = null;
     await shard.alarm();
-    assert.equal(leaseAttempts, 0);
-    assert.equal(gatePuts, 0);
+    assert.equal(leaseAttempts, 1, 'DO invokes runDispatcher even while Rust-owned');
+    assert.equal(residualLeaseAttempts, 1, 'lease is residual-only while Rust-owned');
+    assert.equal(gatePuts, 0, 'idle unchanged gate is not persisted');
     assert.equal(doLeaseQueries, 1);
     assert.ok(alarm !== null && alarm >= before + 59_000 && alarm <= Date.now() + 61_000, `expected ~60s recheck alarm, got ${alarm}`);
 
-    // A follow-up wake omitting kind preserves 'shared' on the same shard.
+    // A follow-up wake omitting kind preserves 'shared' on the same shard and stays residual-only.
     await shard.fetch(new Request('https://dispatcher/wake?region=us-east-1&account=123456789012&shard=0&count=2'));
     alarm = null;
     await shard.alarm();
-    assert.equal(leaseAttempts, 0);
+    assert.equal(leaseAttempts, 2);
+    assert.equal(residualLeaseAttempts, 2);
+    assert.equal(gatePuts, 0);
 
-    // Without a live lease (e.g. Rust down or in shadow mode), the DO dispatches normally.
+    // Without a live lease (e.g. Rust down or in shadow mode), the DO dispatches the full partition.
     doLeaseState = 'none';
     doLeaseQueries = 0;
-    clearRuntimeOverridesCache(doRt);
-    alarm = null;
-    await shard.alarm();
-    assert.equal(doLeaseQueries, 1, 'runDispatcher reuses cached false lease lookup');
-    assert.ok(leaseAttempts >= 1, 'dispatches when no live lease exists');
-
-    // Lease query failure fails closed and keeps dispatching.
-    doLeaseState = 'error';
+    residualLeaseAttempts = 0;
     leaseAttempts = 0;
     clearRuntimeOverridesCache(doRt);
     alarm = null;
     await shard.alarm();
+    assert.equal(doLeaseQueries, 1, 'runDispatcher checks partition lease once');
+    assert.equal(residualLeaseAttempts, 0, 'full-partition lease when no live lease exists');
+    assert.ok(leaseAttempts >= 1, 'dispatches when no live lease exists');
+
+    // Lease query failure fails closed and keeps full-partition dispatching.
+    doLeaseState = 'error';
+    leaseAttempts = 0;
+    residualLeaseAttempts = 0;
+    clearRuntimeOverridesCache(doRt);
+    alarm = null;
+    await shard.alarm();
+    assert.equal(residualLeaseAttempts, 0);
     assert.ok(leaseAttempts >= 1, 'dispatches when lease lookup fails');
 
-    // Once the override expires, the DO dispatches without querying dispatch_partition_leases.
+    // Once the override expires, the DO dispatches full partition without querying dispatch_partition_leases.
     doLeaseState = 'live';
     doLeaseQueries = 0;
     leaseAttempts = 0;
+    residualLeaseAttempts = 0;
     activeOwnerRow = [{ id: 'ovr_do_exp', key: 'dispatch.owner', value: 'rust', scope: { partition: BASE }, expiresAtMs: Date.now() - 1000, version: 1 }];
     clearRuntimeOverridesCache(doRt);
     alarm = null;
     await shard.alarm();
     assert.equal(doLeaseQueries, 0, 'expired override does not query dispatch_partition_leases');
+    assert.equal(residualLeaseAttempts, 0);
     assert.ok(leaseAttempts >= 1, 'resumes dispatch once dispatch.owner expires');
     assert.ok(alarm !== null, 're-arms after sentinel failure');
 
-    // BYO DO never yields and never queries dispatch_partition_leases even under global rust + live lease.
+    // BYO DO never restricts to residual-only and never queries dispatch_partition_leases even under global rust + live lease.
     activeOwnerRow = [{ id: 'ovr_do_global', key: 'dispatch.owner', value: 'rust', scope: null, expiresAtMs: liveFuture, version: 2 }];
     doLeaseState = 'live';
     doLeaseQueries = 0;
     leaseAttempts = 0;
+    residualLeaseAttempts = 0;
     clearRuntimeOverridesCache(doRt);
     await shard.fetch(new Request('https://dispatcher/wake?region=us-west-2&account=999999999999&kind=byo&shard=0&count=1'));
     alarm = null;
     await shard.alarm();
     assert.equal(doLeaseQueries, 0, 'BYO DO never queries dispatch_partition_leases');
+    assert.equal(residualLeaseAttempts, 0);
     assert.ok(leaseAttempts >= 1, 'BYO DO never yields');
     await Promise.allSettled(pending);
   } finally {
     clearRuntimeOverridesCache(doRt);
+  }
+});
+test('dispatch.owner=rust residual-only drain: puller.rs SQL parity, NULL safety, lazy transport, burst/lease-loss, and worker wakes', async t => {
+  const { PgDialect } = await import('drizzle-orm/pg-core');
+  const { registerHooks } = await import('node:module');
+  const { rustDispatchResidualSql } = await import('./src/sending/dispatcher.js');
+  const { TAG_PREFIX } = await import('./src/core/resource-tags.js');
+  const { clearRuntimeOverridesCache, hasLiveDispatchLease, seedRuntimeOverrides } = await import('./src/operator/overrides.js');
+  const { initialGate } = await import('./src/sending/quota.js');
+  type Runtime = import('./src/core/types.js').Runtime;
+  const dialect = new PgDialect();
+
+  // 1. Exact SQL parity with gateway/api/src/dispatch/puller.rs (jsonb_falsy_sql, supported_sql, connection_supported_sql).
+  const pullerSrc = await readFile(new URL('../gateway/api/src/dispatch/puller.rs', import.meta.url), 'utf8');
+  const extractBody = (fnName: string) => {
+    const start = pullerSrc.indexOf(`fn ${fnName}`);
+    assert.ok(start >= 0, `missing ${fnName} in puller.rs`);
+    const end = pullerSrc.indexOf('\n}\n', start);
+    return pullerSrc.slice(start, end);
+  };
+  assert.ok(extractBody('jsonb_falsy_sql').includes('({expr} IS NULL OR {expr} IN (\'null\'::jsonb, \'false\'::jsonb, \'0\'::jsonb, \'\\"\\"\'::jsonb))'));
+  assert.ok(extractBody('supported_sql').includes('(NOT coalesce({alias}.simulated, true) AND NOT starts_with(coalesce({alias}.actor_key_id, \'\'), \'mcp_\') AND {deferred} AND CASE WHEN jsonb_typeof({alias}.snapshot->\'attachments\') = \'array\' THEN jsonb_array_length({alias}.snapshot->\'attachments\') = 0 ELSE true END AND {mime} AND {raw})'));
+  assert.ok(extractBody('connection_supported_sql').includes('pc.template_version IS DISTINCT FROM \'v5\' AND pc.feedback_topic_arn = \'arn:aws:sns:\' || $1 || \':\' || $2 || \':\' || $7 || CASE WHEN pc.legacy_names = false AND coalesce(pc.pool_tier, \'\') <> \'\' THEN \'-\' || pc.pool_tier ELSE \'\' END || \'-feedback\''));
+
+  const falsy = (expr: string) => `(${expr} IS NULL OR ${expr} IN ('null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb))`;
+  const expectedRow = (a: string) => `(NOT coalesce(${a}.simulated, true) AND NOT starts_with(coalesce(${a}.actor_key_id, ''), 'mcp_') AND ${falsy(`${a}.snapshot->'deferredCampaign'`)} AND CASE WHEN jsonb_typeof(${a}.snapshot->'attachments') = 'array' THEN jsonb_array_length(${a}.snapshot->'attachments') = 0 ELSE true END AND ${falsy(`${a}.snapshot->'mime'`)} AND ${falsy(`${a}.snapshot->'raw'`)})`;
+  const expectedConn = (pc: string) => `(${pc}.template_version IS DISTINCT FROM 'v5' AND ${pc}.feedback_topic_arn = 'arn:aws:sns:' || ${pc}.region || ':' || ${pc}.aws_account_id || ':' || $1 || CASE WHEN ${pc}.legacy_names = false AND coalesce(${pc}.pool_tier, '') <> '' THEN '-' || ${pc}.pool_tier ELSE '' END || '-feedback')`;
+
+  const compiledNightmail = dialect.sqlToQuery(rustDispatchResidualSql('e', 'pc', 'nightmail'));
+  assert.equal(compiledNightmail.sql, `NOT coalesce((${expectedRow('e')} AND ${expectedConn('pc')}), false)`);
+  assert.deepEqual(compiledNightmail.params, ['nightmail']);
+  const compiledDefault = dialect.sqlToQuery(rustDispatchResidualSql());
+  assert.deepEqual(compiledDefault.params, [TAG_PREFIX]);
+  assert.throws(() => rustDispatchResidualSql('e; DROP TABLE sending_emails', 'pc'), /Invalid SQL alias/);
+
+  // 2. Three-valued SQL truth table: Rust (WHERE rowSupported AND connSupported) and Worker (NOT coalesce((...), false))
+  //    form a disjoint partition, and every NULL fails safe to the Worker.
+  type Tri = boolean | null;
+  const and3 = (a: Tri, b: Tri): Tri => (a === false || b === false ? false : a === null || b === null ? null : true);
+  const eq3 = (a: string | null, b: string | null): Tri => (a === null || b === null ? null : a === b);
+  const jsonbFalsy3 = (v: unknown): boolean => v === undefined || v === null || v === false || v === 0 || v === '';
+  const evalRow = (r: { simulated: boolean | null; actorKeyId: string | null; snapshot: Record<string, unknown> | null }): boolean => {
+    const snap = r.snapshot;
+    const att = snap?.attachments;
+    const attOk = Array.isArray(att) ? att.length === 0 : true;
+    return !(r.simulated ?? true) && !(r.actorKeyId ?? '').startsWith('mcp_') && jsonbFalsy3(snap?.deferredCampaign) && attOk && jsonbFalsy3(snap?.mime) && jsonbFalsy3(snap?.raw);
+  };
+  const evalConn = (c: { templateVersion: string | null; feedbackTopicArn: string | null; region: string | null; accountId: string | null; legacyNames: boolean | null; poolTier: string | null }, tag: string): Tri => {
+    const tplOk = c.templateVersion !== 'v5';
+    const expected = c.region === null || c.accountId === null ? null : `arn:aws:sns:${c.region}:${c.accountId}:${tag}${c.legacyNames === false && (c.poolTier ?? '') !== '' ? `-${c.poolTier}` : ''}-feedback`;
+    return and3(tplOk, eq3(c.feedbackTopicArn, expected));
+  };
+  const okRow = { simulated: false as boolean | null, actorKeyId: 'nm_key' as string | null, snapshot: { kind: 'transactional' } as Record<string, unknown> | null };
+  const okConn = { templateVersion: 'v4' as string | null, feedbackTopicArn: 'arn:aws:sns:us-east-1:123456789012:nightmail-feedback' as string | null, region: 'us-east-1' as string | null, accountId: '123456789012' as string | null, legacyNames: true as boolean | null, poolTier: 'trusted' as string | null };
+  const cases: Array<[string, typeof okRow, typeof okConn, boolean]> = [
+    ['standard supported row', okRow, okConn, false],
+    ['null actor_key_id is supported', { ...okRow, actorKeyId: null }, okConn, false],
+    ['null template_version is supported', okRow, { ...okConn, templateVersion: null }, false],
+    ['empty attachments array is supported', { ...okRow, snapshot: { attachments: [] } }, okConn, false],
+    ['non-array attachments stays with Rust (Corrupt)', { ...okRow, snapshot: { attachments: 'bad' } }, okConn, false],
+    ['falsy jsonb flags are supported', { ...okRow, snapshot: { deferredCampaign: false, mime: 0, raw: '' } }, okConn, false],
+    ['trusted non-legacy matching topic', okRow, { ...okConn, legacyNames: false, poolTier: 'trusted', feedbackTopicArn: 'arn:aws:sns:us-east-1:123456789012:nightmail-trusted-feedback' }, false],
+    ['null simulated fails safe to worker', { ...okRow, simulated: null }, okConn, true],
+    ['simulated=true -> worker', { ...okRow, simulated: true }, okConn, true],
+    ['mcp_ origin -> worker', { ...okRow, actorKeyId: 'mcp_grant_1' }, okConn, true],
+    ['non-empty attachments -> worker', { ...okRow, snapshot: { attachments: ['att_1'] } }, okConn, true],
+    ['deferredCampaign truthy -> worker', { ...okRow, snapshot: { deferredCampaign: true } }, okConn, true],
+    ['mime truthy -> worker', { ...okRow, snapshot: { mime: 'raw-mime' } }, okConn, true],
+    ['raw truthy -> worker', { ...okRow, snapshot: { raw: { key: 'x' } } }, okConn, true],
+    ['template_version=v5 -> worker', okRow, { ...okConn, templateVersion: 'v5' }, true],
+    ['NULL feedback_topic_arn -> worker', okRow, { ...okConn, feedbackTopicArn: null }, true],
+    ['mismatched bane topic under nightmail -> worker', okRow, { ...okConn, feedbackTopicArn: 'arn:aws:sns:us-east-1:123456789012:bane-feedback' }, true],
+    ['NULL region -> worker', okRow, { ...okConn, region: null }, true],
+    ['NULL aws_account_id -> worker', okRow, { ...okConn, accountId: null }, true],
+  ];
+  for (const [label, r, c, wantWorker] of cases) {
+    const combined = and3(evalRow(r), evalConn(c, 'nightmail'));
+    const rustTakes = combined === true;
+    const workerTakes = !(combined ?? false);
+    assert.equal(rustTakes && workerTakes, false, `${label}: disjoint`);
+    assert.equal(rustTakes || workerTakes, true, `${label}: exhaustive`);
+    assert.equal(workerTakes, wantWorker, label);
+  }
+
+  // 3. runDispatcher: lazy transport (0 loads on idle), batchSize cap (32), drains mcp_ + attachment rows, and
+  //    mid-run lease loss drops residualOnly immediately.
+  t.mock.method(console, 'info', () => {});
+  t.mock.method(console, 'warn', () => {});
+  t.mock.method(console, 'error', () => {});
+  let transportLoads = 0, getAccountCalls = 0;
+  const sentEmails: Array<{ from: string; to: string[]; attachments: number }> = [];
+  const spyKey = '__nightmailResidualDispatchSpy';
+  (globalThis as Record<string, unknown>)[spyKey] = {
+    async loadDispatchTransport() {
+      transportLoads++;
+      class SendEmailCommand { constructor(public readonly input: { FromEmailAddress: string; Destination: { ToAddresses: string[] }; Content: { Simple?: { Attachments?: unknown[] } } }) {} }
+      class SendBulkEmailCommand { constructor(public readonly input: unknown) {} }
+      class GetAccountCommand { constructor(public readonly input: unknown) {} }
+      return {
+        SendEmailCommand, SendBulkEmailCommand, GetAccountCommand,
+        clientFor: () => ({
+          async send(cmd: unknown) {
+            if (cmd instanceof GetAccountCommand) { getAccountCalls++; return { SendQuota: { Max24HourSend: 1000, MaxSendRate: 50, SentLast24Hours: 0 } }; }
+            if (cmd instanceof SendEmailCommand) {
+              sentEmails.push({ from: cmd.input.FromEmailAddress, to: cmd.input.Destination.ToAddresses, attachments: cmd.input.Content.Simple?.Attachments?.length ?? 0 });
+              return { MessageId: `msg_${sentEmails.length}` };
+            }
+            throw new Error('UNEXPECTED_SES_COMMAND');
+          },
+        }),
+      };
+    },
+    originAllowed: async () => true,
+  };
+  const dispBase = new URL('./src/sending/dispatcher.ts', import.meta.url).href;
+  const claimBase = new URL('./src/sending/claim.ts', import.meta.url).href;
+  const quotaUrl = new URL('./src/sending/quota.ts', import.meta.url).href;
+  const eventsUrl = new URL('./src/sending/events.ts', import.meta.url).href;
+  const dispHook = registerHooks({
+    resolve(specifier, context, next) {
+      const parent = context.parentURL ?? '';
+      if (parent.includes('residualDisp=1')) {
+        if (specifier === './quota.js') return { shortCircuit: true, url: `data:text/javascript,export * from ${JSON.stringify(quotaUrl)}; export const loadDispatchTransport = () => globalThis[${JSON.stringify(spyKey)}].loadDispatchTransport();` };
+        if (specifier === './claim.js') return { shortCircuit: true, url: `${claimBase}?residualDisp=1` };
+        if (specifier === './events.js') return { shortCircuit: true, url: `data:text/javascript,export * from ${JSON.stringify(eventsUrl)}; export const originAllowed = () => globalThis[${JSON.stringify(spyKey)}].originAllowed();` };
+      }
+      return next(specifier, context);
+    },
+  });
+  const BASE = '123456789012:us-east-1';
+  const scope = {};
+  const attBytes = new TextEncoder().encode('hello attachment');
+  const attChecksum = createHash('sha256').update(attBytes).digest('hex');
+  const attRow = { id: 'att_1', workspaceId: 'ws_1', filename: 'note.txt', contentType: 'text/plain', size: attBytes.length, disposition: 'attachment', contentId: null, storageKey: 'uploads/ws_1/att_1', checksum: attChecksum, sourceTemplateAssetId: null, createdAt: new Date() };
+  const makeLeasedRow = (id: string, actorKeyId: string, to: string, attachmentIds: string[]) => ({
+    cursor: null, blocked_streams: null,
+    id, workspaceId: 'ws_1', actorKeyId, senderId: null, campaignId: null, reviewId: null, reviewOrdinal: null,
+    region: 'us-east-1', from: 'sender@example.com', to: [to], cc: [], bcc: [], subject: `Sub ${id}`,
+    status: 'queued', simulated: false, screened: true, dispatchVersion: 0,
+    scheduledAt: null, leaseUntil: null, attemptStartedAt: null, errorCode: null, accountPauseStartedAt: null,
+    createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    snapshot: { kind: 'transactional', region: 'us-east-1', from: 'sender@example.com', to: [to], cc: [], bcc: [], replyTo: [], subject: `Sub ${id}`, text: 'body', headers: [], attachments: attachmentIds },
+    snapshot_bytes: 200, installation_id: 'inst_1', default_region: 'us-east-1', enabled_regions: ['us-east-1'], ready: true,
+    connection: { id: 'conn_1', kind: 'shared', region: 'us-east-1', aws_account_id: '123456789012', role_arn: '', external_id: '', feedback_topic_arn: 'arn:aws:sns:us-east-1:123456789012:nightmail-feedback', tenant_state: 'ready', paused_at: null, legacy_names: true, pool_tier: 'trusted', managed_tenant: false, template_version: 'v4', pool_tenant_name: 'tenant-ws1' },
+    rate_retries: 0, bulk_refused: false, quota_sample: null, on_probation: false, outside: false,
+    review_version: null, review_draft: null, review_rendered: null, review_assets: null, review_screen: null, review_hash: null, review_content_hash: null, review_recipient: null,
+  });
+  let queuedBatches: Array<Array<Record<string, unknown>>> = [];
+  let leaseLive = true;
+  const recordedLeases: Array<{ sql: string; params: unknown[] }> = [];
+  const fakeExecute = async (query: unknown) => {
+    const { sql: q, params } = dialect.sqlToQuery(query as import('drizzle-orm').SQL);
+    if (q.includes('runtime_overrides')) return { rows: [{ id: 'ovr_res', key: 'dispatch.owner', value: 'rust', scope: null, expiresAtMs: Date.now() + 300_000, version: 1 }] };
+    if (q.includes('dispatch_partition_leases')) return { rows: leaseLive ? [{ '?column?': 1 }] : [] };
+    if (q.includes('WITH RECURSIVE') && q.includes('queued_owners')) {
+      recordedLeases.push({ sql: q, params });
+      const rows = queuedBatches.shift() ?? [{ cursor: null, blocked_streams: null }];
+      return { rows };
+    }
+    if (q.includes('lock_timeout')) {
+      const inputJson = params.find((p): p is string => typeof p === 'string' && p.startsWith('[{"id":'));
+      const items = JSON.parse(inputJson!) as Array<{ id: string }>;
+      return { rows: items.map(item => ({ id: item.id, status: 'attempting', error_code: null, webhooks: 0 })) };
+    }
+    if (q.includes('sending_email_events')) return { rows: [{ events: 1, updated: 1, webhooks: 0, simulated: 0 }] };
+    return { rows: [] };
+  };
+  const db = {
+    execute: fakeExecute,
+    transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn({ execute: fakeExecute }),
+    select: () => ({ from: () => ({ where: () => ({ orderBy: () => ({ execute: async () => [attRow] }) }) }) }),
+  };
+  const rt = {
+    db, jwksCacheScope: scope,
+    storage: { get: async (k: string) => k === attRow.storageKey ? { body: attBytes } : null },
+    config: {
+      multiTenant: true, liveEnabled: true, hostedScreen: false,
+      aws: { accessKeyId: 'AKIAEXAMPLE', secretAccessKey: 'secret' },
+      publicUrl: 'https://residual-drain.example',
+      simulatedSes: { deliveryDelayMs: 0 },
+      dispatch: { rateFactor: 1, dailyHeadroomPercent: 10, customerSharePercent: 50, bulk: false },
+    },
+  } as unknown as Runtime;
+  const freshGate = () => ({ ...initialGate(), quota: { maxSendRate: 50, max24HourSend: 1000, sentLast24Hours: 0, checkedAt: Date.now() }, refreshAt: Date.now() + 60_000 });
+  try {
+    const { runDispatcher: runDisp } = await import(`${dispBase}?residualDisp=1`) as typeof import('./src/sending/dispatcher.js');
+    // Idle residual tick: batchSize 48 capped to 32, 0 transport loads, 0 GetAccount calls.
+    const idle = await runDisp(rt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared', batchSize: 48, gate: freshGate() });
+    assert.deepEqual([idle.owner, idle.idle, idle.claimed, idle.sent], ['rust', true, 0, 0]);
+    assert.equal(transportLoads, 0, 'transport must not load when 0 residual rows are leased');
+    assert.equal(getAccountCalls, 0, 'GetAccount must not run when 0 residual rows are leased');
+    assert.ok(recordedLeases[0]!.params.includes(32), 'residual lease caps batchSize at 32');
+    assert.equal(recordedLeases[0]!.params.includes(48), false);
+
+    // Active residual tick: drains both an mcp_ email and an attachment email; loads transport once.
+    queuedBatches = [[
+      makeLeasedRow('em_mcp', 'mcp_tok_1', 'mcp@example.com', []),
+      makeLeasedRow('em_att', 'nm_key_1', 'att@example.com', ['att_1']),
+    ]];
+    const active = await runDisp(rt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared', batchSize: 48, gate: freshGate() });
+    assert.deepEqual([active.owner, active.idle, active.claimed, active.sent], ['rust', true, 2, 2]);
+    assert.equal(transportLoads, 1, 'transport loads once when residual rows are leased');
+    assert.equal(getAccountCalls, 0);
+    assert.deepEqual(sentEmails.map(e => [e.to[0], e.attachments]), [['mcp@example.com', 0], ['att@example.com', 1]]);
+
+    // Burst interrupted by stop() while rust-owned reports idle: false so DO re-arms immediately.
+    let stopNow = false;
+    queuedBatches = [[makeLeasedRow('em_b1', 'mcp_tok_1', 'b1@example.com', [])]];
+    const burst = await runDisp(rt, {
+      region: 'us-east-1', accountId: '123456789012', kind: 'shared', batchSize: 1, gate: freshGate(),
+      onGate: () => { stopNow = true; },
+      stop: () => stopNow,
+    });
+    assert.deepEqual([burst.owner, burst.idle, burst.claimed], ['rust', false, 1]);
+
+    // Mid-run lease loss: batch 1 is residual-only, lease expires before batch 2, batch 2 drops residual filter.
+    recordedLeases.length = 0;
+    queuedBatches = [[makeLeasedRow('em_flip', 'mcp_tok_1', 'flip@example.com', [])], [{ cursor: null, blocked_streams: null }]];
+    const flipped = await runDisp(rt, {
+      region: 'us-east-1', accountId: '123456789012', kind: 'shared', batchSize: 1, gate: freshGate(),
+      onGate: () => { leaseLive = false; clearRuntimeOverridesCache(rt); },
+    });
+    assert.equal(recordedLeases.length, 2);
+    assert.equal(recordedLeases[0]!.sql.includes('rust_conn_supported'), true, 'batch 1 uses residual filter');
+    assert.equal(recordedLeases[1]!.sql.includes('rust_conn_supported'), false, 'batch 2 resumes full partition after lease loss');
+    assert.equal(flipped.owner, undefined);
+    assert.equal(flipped.idle, true);
+
+    // DispatcherShard re-arm: idle residual -> ~60s; paced retry 5s -> ~5s; paced retry 300s -> capped at ~60s; burst idle=false -> immediate.
+    let stubReport: Partial<import('./src/sending/dispatcher.js').DispatcherReport> = { owner: 'rust', idle: true, claimed: 0 };
+    const doSpyKey = '__nightmailResidualDoSpy';
+    (globalThis as Record<string, unknown>)[doSpyKey] = { runDispatcher: async () => stubReport };
+    const doBase = new URL('./src/sending/dispatcher-do.ts', import.meta.url).href;
+    const doHook = registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier === 'cloudflare:workers') return { shortCircuit: true, url: 'data:text/javascript,export class DurableObject {constructor(ctx,env){this.ctx=ctx;this.env=env}} export class WorkerEntrypoint {constructor(ctx,env){this.ctx=ctx;this.env=env}}' };
+        if ((context.parentURL ?? '').includes('residualDo=1') && specifier === './dispatcher.js') {
+          return { shortCircuit: true, url: `data:text/javascript,export const dispatchWakeKey=(r,a)=>\`\${a??''}:\${r}\`; export const runDispatcher=(...args)=>globalThis[${JSON.stringify(doSpyKey)}].runDispatcher(...args);` };
+        }
+        return next(specifier, context);
+      },
+    });
+    try {
+      const { DispatcherShard } = await import(`${doBase}?residualDo=1`) as typeof import('./src/sending/dispatcher-do.js');
+      let alarm: number | null = null, gatePuts = 0;
+      const store = new Map<string, unknown>([['identity', { region: 'us-east-1', accountId: '123456789012', kind: 'shared', shard: { index: 0, count: 1 } }]]);
+      const shard = new DispatcherShard({
+        waitUntil: () => {},
+        storage: { get: async (k: string) => store.get(k), put: async (k: string, v: unknown) => { if (k === 'gate') gatePuts++; store.set(k, v); }, delete: async (k: string) => store.delete(k), getAlarm: async () => alarm, setAlarm: async (at: number) => { alarm = at; } },
+      } as unknown as DurableObjectState, {} as Env);
+      Object.assign(shard, { runtime: async () => rt, closePool: async () => {}, flushCounts: async () => {}, logPlacement: async () => {} });
+      const now = Date.now();
+      stubReport = { owner: 'rust', idle: true, claimed: 0, paceRetryAt: now + 5_000 };
+      alarm = null; await shard.alarm();
+      assert.ok(alarm !== null && alarm >= now + 4_500 && alarm <= now + 6_000, 'short retry re-arms promptly');
+      stubReport = { owner: 'rust', idle: true, claimed: 0, paceRetryAt: now + 300_000 };
+      alarm = null; await shard.alarm();
+      assert.ok(alarm !== null && alarm <= Date.now() + 61_000, 'long retry capped at 60s recheck');
+      stubReport = { owner: 'rust', idle: false, claimed: 32 };
+      alarm = null; await shard.alarm();
+      assert.ok(alarm !== null && alarm <= Date.now() + 100, 'active residual burst re-arms immediately');
+      assert.equal(gatePuts, 1, 'gate persisted when residual rows were claimed');
+    } finally {
+      doHook.deregister();
+      delete (globalThis as Record<string, unknown>)[doSpyKey];
+    }
+  } finally {
+    dispHook.deregister();
+    delete (globalThis as Record<string, unknown>)[spyKey];
+    clearRuntimeOverridesCache(rt);
+  }
+
+  // 4. worker.ts wake routing: origin 202 onWake skips rust-owned shards (with live lease), while local
+  //    runtime.dispatch and scheduled() still wake them so residual rows drain immediately.
+  const woken: string[] = [];
+  const hyperdrive = { connectionString: 'postgres://unreachable.invalid/never' };
+  const seedRt = {
+    db: { execute: async () => ({ rows: [{ '?column?': 1 }] }) },
+    jwksCacheScope: hyperdrive,
+    config: { multiTenant: true, publicUrl: 'https://edge-wake.example' },
+  } as unknown as Runtime;
+  let vpcHits = 0;
+  const wakeSpyKey = '__nightmailResidualWakeSpy';
+  const wakeSpy = { appHits: 0, poolQueries: 0 };
+  (globalThis as Record<string, unknown>)[wakeSpyKey] = wakeSpy;
+  const workerBase = new URL('./src/worker.ts', import.meta.url).href;
+  const originEdgeBase = new URL('./src/adapters/origin-edge.ts', import.meta.url).href;
+  const workerHook = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === 'cloudflare:workers') return { shortCircuit: true, url: 'data:text/javascript,export class DurableObject {constructor(ctx,env){this.ctx=ctx;this.env=env}} export class WorkerEntrypoint {constructor(ctx,env){this.ctx=ctx;this.env=env}}' };
+      if ((context.parentURL ?? '').includes('residualWake=1')) {
+        // Fresh origin-edge instance so circuit-breaker state left open by earlier origin tests cannot mask onWake.
+        if (specifier === './adapters/origin-edge.js') return { shortCircuit: true, url: `${originEdgeBase}?residualWake=1` };
+        if (specifier === './app.js') return { shortCircuit: true, url: `data:text/javascript,export const app = { async fetch(_req, runtime) { globalThis[${JSON.stringify(wakeSpyKey)}].appHits++; await runtime.dispatch?.('us-east-1', '123456789012', 1, 'shared', true, 25); return new Response('ok', { status: 202 }); } };` };
+        if (specifier === './dispatch.js') return { shortCircuit: true, url: `data:text/javascript,export const dispatchPartitions = async () => [{ region: 'us-east-1', accountId: '123456789012', kind: 'shared', maxSendRate: 25 }]; export const drainJobs = async () => 0;` };
+        if (specifier === 'pg') return { shortCircuit: true, url: `data:text/javascript,export class Pool { on(){} async end(){} async query(){ globalThis[${JSON.stringify(wakeSpyKey)}].poolQueries++; return { rows: [] }; } async connect(){ return { query: async () => { globalThis[${JSON.stringify(wakeSpyKey)}].poolQueries++; return { rows: [] }; }, release(){} }; } }` };
+      }
+      return next(specifier, context);
+    },
+  });
+  const baseEnv = (originTraffic: 'canary' | 'off') => ({
+    PUBLIC_URL: 'https://edge-wake.example', BANE_ROOT_SECRET: 's'.repeat(32), MULTI_TENANT: 'true',
+    ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', DEFAULT_SES_REGION: 'us-east-1', ENABLE_LIVE_SES: 'true',
+    AWS_ACCESS_KEY_ID: 'AKIAEXAMPLE', AWS_SECRET_ACCESS_KEY: 'secret', DISPATCH_SHARDS: '1',
+    WORK_QUEUE_NAME: 'work', FEEDBACK_QUEUE_NAME: 'feedback',
+    NIGHTMAIL_ORIGIN_TRAFFIC: originTraffic, NIGHTMAIL_ORIGIN_SAMPLE_RATE: '1',
+    NIGHTMAIL_ORIGIN_MODE: 'owned', NIGHTMAIL_ORIGIN_SENDS: 'on',
+    NIGHTMAIL_ORIGIN_URL: 'http://127.0.0.1:8889', NIGHTMAIL_ORIGIN_TOKEN: 'a'.repeat(64),
+    NIGHTMAIL_ORIGIN_VPC: {
+      async fetch() {
+        vpcHits++;
+        return Response.json({ id: 'em_origin' }, {
+          status: 202,
+          headers: { 'x-request-id': `req_${'1'.repeat(32)}`, 'x-nightmail-dispatch-wake': '123456789012:us-east-1:1:1' },
+        });
+      },
+    },
+    HYPERDRIVE: hyperdrive,
+    ADMISSION: { async limit() { return { success: true }; } },
+    ATTACHMENTS: { async put() {}, async get() { return null; }, async delete() {} },
+    WAKE_QUEUE: { async send() {} },
+    FEEDBACK_QUEUE: { async send() {}, async sendBatch() {} },
+    DISPATCHER: {
+      idFromName: (name: string) => name,
+      get: () => ({ async fetch(url: string) { woken.push(url); return new Response('ok'); } }),
+    },
+  });
+  const runWithCtx = async (fn: (ctx: { waitUntil(p: Promise<unknown>): void }) => Promise<unknown>) => {
+    const tasks: Promise<unknown>[] = [];
+    await fn({ waitUntil: p => tasks.push(p) });
+    while (tasks.length) await Promise.allSettled(tasks.splice(0));
+  };
+  try {
+    const worker = (await import(`${workerBase}?residualWake=1`)).default as unknown as {
+      fetch(req: Request, env: unknown, ctx: unknown): Promise<Response>;
+      scheduled(ctrl: unknown, env: unknown, ctx: unknown): Promise<void>;
+    };
+    const sendBody = JSON.stringify({ from: 'a@example.com', to: ['b@example.com'], subject: 'hi', text: 'hello' });
+    const makeSendReq = () => new Request('https://edge-wake.example/v1/emails/send', {
+      method: 'POST', body: sendBody,
+      headers: { authorization: `Bearer nm_${'d'.repeat(64)}`, 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(sendBody)), 'cf-connecting-ip': '203.0.113.21' },
+    });
+    // Seed rust owner + live lease on hyperdrive scope.
+    seedRuntimeOverrides(seedRt, [{ id: 'ovr_w', key: 'dispatch.owner', value: 'rust', scope: { partition: BASE }, expiresAtMs: Date.now() + 300_000, version: 1 }]);
+    assert.equal(await hasLiveDispatchLease(seedRt, BASE), true);
+
+    // 4a. Origin 202 onWake skips rust-owned shard with live cached lease (and runs 0 DB queries).
+    await runWithCtx(async ctx => { assert.equal((await worker.fetch(makeSendReq(), baseEnv('canary'), ctx)).status, 202); });
+    assert.equal(vpcHits, 1, '4a must route through origin');
+    assert.equal(wakeSpy.appHits, 0, '4a must not fall back to local app');
+    assert.equal(wakeSpy.poolQueries, 0, 'skipped origin onWake must not open a DB query');
+    assert.equal(woken.length, 0, 'origin 202 onWake skips rust-owned shard with live lease');
+
+    // 4b. Local runtime.dispatch STILL wakes rust-owned shard for residual rows.
+    await runWithCtx(async ctx => { assert.equal((await worker.fetch(makeSendReq(), baseEnv('off'), ctx)).status, 202); });
+    assert.equal(wakeSpy.appHits, 1);
+    assert.equal(woken.length, 1, 'local runtime.dispatch wakes rust-owned shard immediately');
+    assert.ok(woken[0]!.includes('region=us-east-1') && woken[0]!.includes('kind=shared'));
+
+    // 4c. scheduled() STILL wakes rust-owned shard on the minute sweep.
+    woken.length = 0;
+    await runWithCtx(ctx => worker.scheduled({ cron: '* * * * *', scheduledTime: Date.now(), noRetry() {} }, baseEnv('off'), ctx));
+    assert.ok(woken.length >= 1, 'scheduled() wakes rust-owned shard on minute sweep');
+    assert.ok(woken[0]!.includes('region=us-east-1') && woken[0]!.includes('kind=shared'));
+
+    // 4d. Origin 202 onWake fails closed (wakes DO) when the cached lease is absent.
+    woken.length = 0;
+    clearRuntimeOverridesCache(seedRt);
+    seedRuntimeOverrides(seedRt, [{ id: 'ovr_w', key: 'dispatch.owner', value: 'rust', scope: { partition: BASE }, expiresAtMs: Date.now() + 300_000, version: 1 }]);
+    await runWithCtx(async ctx => { assert.equal((await worker.fetch(makeSendReq(), baseEnv('canary'), ctx)).status, 202); });
+    assert.equal(vpcHits, 2, '4d must route through origin');
+    assert.equal(woken.length, 1, 'origin 202 onWake wakes shard when lease cache is cold');
+  } finally {
+    workerHook.deregister();
+    delete (globalThis as Record<string, unknown>)[wakeSpyKey];
+    clearRuntimeOverridesCache(seedRt);
   }
 });
 test('Cloudflare static files: build files and fonts get a lifetime, and a missing one is the Worker\'s 404',async()=>{

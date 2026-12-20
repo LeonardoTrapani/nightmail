@@ -98,6 +98,12 @@ let nextShard: number | undefined;
 let lastPriorityLagWrite = 0, lastPriorityLagHigh = false;
 const rateCache = new Map<string, { rate: number; until: number }>();
 const RATE_CACHE_MS = 60_000;
+async function lookupDispatchRate(db: Runtime['db'], sql: Awaited<ReturnType<typeof loadRuntimeDeps>>['sql'], region: string, accountId?: string) {
+  const { rows: [lim] } = await db.execute<{ rate: number | null }>(accountId
+    ? sql`SELECT max_send_rate AS rate FROM provider_account_limits WHERE aws_account_id=${accountId} AND region=${region} AND max_send_rate>0`
+    : sql`SELECT max(max_send_rate) AS rate FROM sending_region_limits WHERE region=${region} AND max_send_rate>0`);
+  return typeof lim?.rate === 'number' && lim.rate > 0 ? lim.rate : undefined;
+}
 async function wakeDispatchers(env: Env, region: string, accountId?: string, emails?: number, kind?: 'shared' | 'byo', priority = false, maxSendRate?: number, lookupRate?: (region: string, accountId?: string) => Promise<number | undefined>, checkOwner = false) {
   let ownerRows: readonly import('./operator/overrides.js').CachedOverride[] = [];
   let ownerMod: Pick<typeof import('./operator/overrides.js'), 'dispatchPartitionKey' | 'resolveDispatchOwner' | 'peekLiveDispatchLease'> | undefined;
@@ -391,12 +397,9 @@ async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, 
         throw error;
       }
       core.log('info', { code: 'QUEUE_WAKE', readyJobs, messages: 1 });
-    }, dispatch: (region, accountId, emails, kind, priority, maxSendRate) => wakeDispatchers(env, region, accountId, emails, kind, priority, maxSendRate, async (r, a) => {
-      const { rows: [lim] } = await db.execute<{ rate: number | null }>(a
-        ? sql`SELECT max_send_rate AS rate FROM provider_account_limits WHERE aws_account_id=${a} AND region=${r} AND max_send_rate>0`
-        : sql`SELECT max(max_send_rate) AS rate FROM sending_region_limits WHERE region=${r} AND max_send_rate>0`);
-      return typeof lim?.rate === 'number' && lim.rate > 0 ? lim.rate : undefined;
-    }, config.multiTenant && config.liveEnabled && Boolean(config.aws)), feedback: feedbackSink(env.FEEDBACK_QUEUE, config.authSecret, env.FEEDBACK_PRIORITY_QUEUE), renderHtmlImage: browserImageRenderer(env.BROWSER), importPublicImage: publicImageImporter() });
+    // Local Worker dispatch queues residual mail (mcp_, attachments, raw, deferredCampaign, v5, etc.)
+    // that Rust skips, so wake shards even while dispatch.owner === 'rust'.
+    }, dispatch: (region, accountId, emails, kind, priority, maxSendRate) => wakeDispatchers(env, region, accountId, emails, kind, priority, maxSendRate, (r, a) => lookupDispatchRate(db, sql, r, a)), feedback: feedbackSink(env.FEEDBACK_QUEUE, config.authSecret, env.FEEDBACK_PRIORITY_QUEUE), renderHtmlImage: browserImageRenderer(env.BROWSER), importPublicImage: publicImageImporter() });
   } finally {
     if (client) {
       if (ctx) ctx.waitUntil(client.end().catch(() => {}));
@@ -646,8 +649,27 @@ export default {
         () => origin ? originOrLocal(origin, env, runtimeStarted, local, {
           waitUntil,
           onWake: wake => afterwards(env, ctx, async runtime => {
+            // Origin 202 wakes only come from Rust-native sends, so skip shards owned by Rust with a live cached lease.
+            // Warm the 15s override and 10s lease isolate caches here (0 DB queries while warm).
+            const checkOwner = runtime.config.multiTenant && runtime.config.liveEnabled && Boolean(runtime.config.aws);
+            if (checkOwner && wake.dispatch.length) {
+              const ov = await import('./operator/overrides.js').catch(() => undefined);
+              if (ov) {
+                const rows = await ov.loadRuntimeOverrides(runtime).catch(() => []);
+                if (rows.some(r => r.key === 'dispatch.owner' && r.value === 'rust')) {
+                  const bases = new Set<string>();
+                  for (const target of wake.dispatch) {
+                    if (!target.accountId) continue;
+                    const base = ov.dispatchPartitionKey(target.region, target.accountId);
+                    if (base) bases.add(base);
+                  }
+                  if (bases.size) await Promise.allSettled([...bases].map(base => ov.hasLiveDispatchLease(runtime, base)));
+                }
+              }
+            }
+            const lookupRate = async (r: string, a?: string) => lookupDispatchRate(runtime.db, (await loadRuntimeDeps()).sql, r, a);
             for (const target of wake.dispatch) {
-              try { await runtime.dispatch?.(target.region, target.accountId, target.count, 'shared', target.priority); }
+              try { await wakeDispatchers(env, target.region, target.accountId, target.count, 'shared', target.priority, undefined, lookupRate, checkOwner); }
               catch { logging.log('warn', { requestId: wake.requestId, code: 'DISPATCH_WAKE_FAILED', message: 'Queued mail is durable; the dispatcher polls and the scheduler pings it.' }); }
             }
             if (wake.jobs > 0) {
@@ -825,24 +847,9 @@ export default {
       try { await (await core.wrapModuleLoad(() => import('./sending/held-screen.js'))).screenHeldMail(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'HELD_SCREEN_SWEEP_FAILED' }); }
       // Received mail queued for the refilling budget comes due within minutes; the drain below runs its release.
       try { await (await core.wrapModuleLoad(() => import('./mailbox/ingest/staging.js'))).scheduleHoldRelease(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'MAILBOX_HOLD_RELEASE_FAILED' }); }
-      try {
-        const due = await dispatchPartitions(runtime, true);
-        const checkOwner = runtime.config.multiTenant && runtime.config.liveEnabled && Boolean(runtime.config.aws);
-        if (checkOwner && due.some(p => p.kind === 'shared')) {
-          const ov = await import('./operator/overrides.js');
-          const rows = await ov.loadRuntimeOverrides(runtime);
-          if (rows.some(r => r.key === 'dispatch.owner' && r.value === 'rust')) {
-            const bases = new Set<string>();
-            for (const { region, accountId, kind } of due) {
-              if (kind !== 'shared' || !accountId) continue;
-              const base = ov.dispatchPartitionKey(region, accountId);
-              if (base && !bases.has(base) && ov.resolveDispatchOwner(rows, base) === 'rust') bases.add(base);
-            }
-            if (bases.size) await Promise.allSettled([...bases].map(base => ov.hasLiveDispatchLease(runtime, base)));
-          }
-        }
-        await Promise.allSettled(due.map(({ region, accountId, kind, maxSendRate }) => wakeDispatchers(env, region, accountId, undefined, kind, false, maxSendRate, undefined, checkOwner)));
-      }
+      // Still wake shared shards while Rust owns dispatch so residual rows (mcp_, attachments, etc.)
+      // and expired Rust leases are picked up on the minute sweep.
+      try { await Promise.allSettled((await dispatchPartitions(runtime, true)).map(({ region, accountId, kind, maxSendRate }) => wakeDispatchers(env, region, accountId, undefined, kind, false, maxSendRate))); }
       catch (error) { core.logError(error, { code: 'DISPATCH_PARTITIONS_FAILED' }); }
       } finally {
         // Health (src/operator/health/routes.ts), once dispatch recovery has run or failed: what is falling behind, on the Health page and as

@@ -22,6 +22,7 @@ import { claimsOnly } from './scope.js';
 import { heldStream, probationReason } from './hosted-sending.js';
 import { credentialFingerprint, discoveryTarget } from '../ses/region-state.js';
 import { setupResources, POOL_INSTALLATION, mxResourceName } from '../ses/setup.js';
+import { TAG_PREFIX } from '../core/resource-tags.js';
 import { type ReadyConnection, forDelivery } from '../ses/byo/credentials.js';
 import { wakeWebhooks } from '../core/jobs.js';
 import type { CampaignScreen } from '../screening/classifier.js';
@@ -36,12 +37,38 @@ export type DeferredStream = { workspace_id: string; stream: EmailSnapshot['kind
 // workspace's marketing, under the customer share as well.
 export type Allowance = { transactional: number; marketing: number; customer: number };
 export const MAX_ENVELOPE = 50;
-export async function leaseDue(runtime: Runtime, transport: DispatchTransport, region: string, limit: number, gate:GateState, deferred: DeferredStream[], runClients: Map<string, SESv2Client>, accountId?: string, priorityOnly = false, readQuota = false, allowance?: Allowance): Promise<Leased[]> {
+const SQL_ALIAS = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const sqlAlias = (alias: string) => {
+  if (!SQL_ALIAS.test(alias)) throw new Error(`Invalid SQL alias: ${alias}`);
+  return alias;
+};
+const jsonbFalsySql = (expr: string) =>
+  `(${expr} IS NULL OR ${expr} IN ('null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb))`;
+const rustRowSupportedSql = (alias: string) => {
+  const a = sqlAlias(alias);
+  return `(NOT coalesce(${a}.simulated, true) AND NOT starts_with(coalesce(${a}.actor_key_id, ''), 'mcp_') AND ${jsonbFalsySql(`${a}.snapshot->'deferredCampaign'`)} AND CASE WHEN jsonb_typeof(${a}.snapshot->'attachments') = 'array' THEN jsonb_array_length(${a}.snapshot->'attachments') = 0 ELSE true END AND ${jsonbFalsySql(`${a}.snapshot->'mime'`)} AND ${jsonbFalsySql(`${a}.snapshot->'raw'`)})`;
+};
+const rustConnectionSupportedSql = (connAlias: string, tagPrefix: string): SQL => {
+  const pc = sql.raw(sqlAlias(connAlias));
+  return sql`(${pc}.template_version IS DISTINCT FROM 'v5' AND ${pc}.feedback_topic_arn = 'arn:aws:sns:' || ${pc}.region || ':' || ${pc}.aws_account_id || ':' || ${tagPrefix} || CASE WHEN ${pc}.legacy_names = false AND coalesce(${pc}.pool_tier, '') <> '' THEN '-' || ${pc}.pool_tier ELSE '' END || '-feedback')`;
+};
+/** Exact SQL complement of `gateway/api/src/dispatch/puller.rs` (`supported_sql` + `connection_supported_sql`),
+ *  wrapped in `NOT coalesce((...), false)` so any SQL NULL fails safe to the Worker and never strands a row. */
+export function rustDispatchResidualSql(emailAlias = 'e', connAlias = 'pc', tagPrefix: string = TAG_PREFIX): SQL {
+  return sql`NOT coalesce((${sql.raw(rustRowSupportedSql(emailAlias))} AND ${rustConnectionSupportedSql(connAlias, tagPrefix)}), false)`;
+}
+export async function leaseDue(runtime: Runtime, transport: DispatchTransport | (() => Promise<DispatchTransport>), region: string, limit: number, gate:GateState, deferred: DeferredStream[], runClients: Map<string, SESv2Client>, accountId?: string, priorityOnly = false, readQuota = false, allowance?: Allowance, residualOnly = false): Promise<Leased[]> {
   const queued = sql`region = ${region} AND status = 'queued' AND screened`;
   const available = sql`(lease_until IS NULL OR lease_until < statement_timestamp())`;
   const transactional = sql`(e.snapshot->>'kind' = 'transactional')`;
   const priority = sql`ORDER BY ${transactional} DESC, created_at, id`;
   const mx=runtime.config.multiTenant, liveMx=mx && !isSimulatedSes(runtime);
+  const filterResidual = residualOnly && liveMx;
+  const residualRow = filterResidual ? sql`NOT coalesce(${sql.raw(rustRowSupportedSql('sending_emails'))}, false)` : sql``;
+  const rustUnsupportedWsCte = filterResidual
+    ? sql`rust_unsupported_ws AS MATERIALIZED (SELECT DISTINCT pc.workspace_id FROM ${sendingConnections(runtime)} pc WHERE pc.region = ${region} AND pc.aws_account_id = ${accountId} AND pc.paused_at IS NULL AND NOT coalesce(${rustConnectionSupportedSql('pc', TAG_PREFIX)}, false)), `
+    : sql``;
+  const residualExists = filterResidual ? sql`(${residualRow} OR sending_emails.workspace_id IN (SELECT workspace_id FROM rust_unsupported_ws))` : sql``;
   const cost=sql`jsonb_array_length(e.to_addresses||e.cc_addresses||e.bcc_addresses)`;
   const domain=sql`lower(split_part(e.from_address,'@',2))`;
   const tick=sql`date_trunc('minute',statement_timestamp())`;
@@ -53,7 +80,8 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport, r
     ${allowance && Object.values(allowance).some(n => n < MAX_ENVELOPE) ? sql`AND ${cost} <= CASE WHEN ${transactional} THEN ${allowance.transactional}::int WHEN o.customer THEN ${allowance.customer}::int ELSE ${allowance.marketing}::int END` : sql``}
     ${deferred.length ? sql`AND ${transactional} BETWEEN (o.workspace_id=ANY(${sql.param(deferred.filter(d=>d.stream==='marketing').map(d=>d.workspace_id))}::text[])) AND NOT (o.workspace_id=ANY(${sql.param(deferred.filter(d=>d.stream==='transactional').map(d=>d.workspace_id))}::text[]))` : sql``}
     -- A paused child sender's queued mail waits for it to be resumed: never a candidate here, so never locked.
-    AND ${senderSends(sql`e`)}`;
+    AND ${senderSends(sql`e`)}
+    ${filterResidual ? sql`AND NOT coalesce((${sql.raw(rustRowSupportedSql('e'))} AND o.rust_conn_supported), false)` : sql``}`;
   // Look up each due stream separately: the immediate ordered index contains no future mail,
   // and the scheduled index can stop at this statement's cutoff. Merge only bounded pages.
   const page = (size: SQL, lock = false, exclude = sql``) => {
@@ -73,11 +101,13 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport, r
       -- This window is the region's oldest transactional rows, so a paused sender's backlog at its
       -- head would hide every other workspace's transactional mail from a priority-only run.
       AND ${senderSends(sql`sending_emails`)}
+      ${filterResidual ? sql`AND ${residualExists}` : sql`` }
     ORDER BY created_at, id LIMIT ${limit}
   ) t`;
+  const seekResidual = filterResidual ? sql`AND ${available} AND ${residualExists}` : sql``;
   const seek=(after:SQL)=>sql`SELECT workspace_id FROM (
-    (SELECT workspace_id FROM sending_emails WHERE ${queued} AND scheduled_at IS NULL AND workspace_id>${after} ORDER BY workspace_id LIMIT 1) UNION ALL
-    (SELECT workspace_id FROM sending_emails WHERE ${queued} AND scheduled_at<=statement_timestamp() AND workspace_id>${after} ORDER BY workspace_id LIMIT 1)
+    (SELECT workspace_id FROM sending_emails WHERE ${queued} AND scheduled_at IS NULL AND workspace_id>${after} ${seekResidual} ORDER BY workspace_id LIMIT 1) UNION ALL
+    (SELECT workspace_id FROM sending_emails WHERE ${queued} AND scheduled_at<=statement_timestamp() AND workspace_id>${after} ${seekResidual} ORDER BY workspace_id LIMIT 1)
     ) heads ORDER BY workspace_id LIMIT 1`;
   const queuedOwners = priorityOnly ? sql`SELECT NULL::text AS workspace_id, 0 AS step WHERE false` : sql`SELECT n.workspace_id,1 FROM (${seek(sql`${gate.ownerCursor??''}`)}) n
       UNION ALL SELECT n.workspace_id,o.step+1 FROM queued_owners o CROSS JOIN LATERAL (${seek(sql`o.workspace_id`)}) n WHERE o.step<${limit}`;
@@ -86,7 +116,7 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport, r
   // Transactional has buckets of its own only where marketing paces at the full pool rate (owners.split_tx, migration 457).
   const split = sql`(o.split_tx AND ${txUnheld})`;
   const ownersSql = mx ? sql`SELECT q.workspace_id,hosted_marketing_held(q.workspace_id) AS marketing_held,${liveMx?sql`(pc.kind='shared' AND NOT w.exempt_hosted_quotas)`:sql`false`} AS customer ${liveMx?sql`,p.cap,p.tx_cap,coalesce(p.pool_paced AND g.key IS NULL,false) AS split_tx,p.cap-coalesce(bm.used,0) AS mkt_remaining,p.tx_cap-coalesce(bt.used,0) AS tx_remaining,g.cap-g.used AS growth_left,pc.kind='shared' AS required_screen,
-    (${!!runtime.config.trustedPool} AND pc.pool_tier='trusted' AND NOT pc.legacy_names) AS trusted`:sql``}
+    (${!!runtime.config.trustedPool} AND pc.pool_tier='trusted' AND NOT pc.legacy_names) AS trusted${filterResidual ? sql`,${rustConnectionSupportedSql('pc', TAG_PREFIX)} AS rust_conn_supported` : sql``}`:sql``}
     FROM all_owners q JOIN ${sendingConnections(runtime)} pc USING(workspace_id)
     ${liveMx?sql`LEFT JOIN workspaces w ON w.id=q.workspace_id
       LEFT JOIN hosted_burst_windows bm ON bm.workspace_id=q.workspace_id AND bm.scope='' AND bm.minute=${tick}
@@ -98,7 +128,7 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport, r
       LEFT JOIN LATERAL hosted_growth(q.workspace_id) g ON pc.kind='shared'`:sql``}
     WHERE pc.region=${region} AND pc.aws_account_id=${accountId} AND pc.paused_at IS NULL AND hosted_sponsor_hold(q.workspace_id) IS DISTINCT FROM 'pause'
       ${liveMx?sql`AND (p.cap IS NULL OR p.cap-coalesce(bm.used,0)>0 OR (p.pool_paced AND g.key IS NULL AND p.tx_cap-coalesce(bt.used,0)>0)) AND (g.key IS NULL OR g.cap-g.used>0)`:sql``}` : sql`SELECT workspace_id,false AS marketing_held,false AS customer FROM all_owners`;
-  const result = await runtime.db.execute<Record<string, unknown>>(sql`WITH RECURSIVE queued_owners(workspace_id,step) AS (${queuedOwners}), tx_owners AS (${txOwners}), all_owners AS (${allOwners}), owners AS MATERIALIZED (${ownersSql}), candidates AS (
+  const result = await runtime.db.execute<Record<string, unknown>>(sql`WITH RECURSIVE ${rustUnsupportedWsCte}queued_owners(workspace_id,step) AS (${queuedOwners}), tx_owners AS (${txOwners}), all_owners AS (${allOwners}), owners AS MATERIALIZED (${ownersSql}), candidates AS (
       SELECT o.workspace_id, row_number() OVER (ORDER BY q.transactional DESC, q.turn, q.created_at, q.id) AS place FROM owners o CROSS JOIN LATERAL (
         SELECT p.*,row_number() OVER (ORDER BY transactional DESC,created_at,id) AS turn FROM (${page(sql`${limit}`)}) p
       ) q
@@ -177,6 +207,7 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport, r
   gate.ownerCursor=result.rows[0]?.cursor as string || undefined;
   for(const d of (result.rows[0]?.blocked_streams??[]) as DeferredStream[]) deferBurst(deferred,d.workspace_id,d.stream);
   if (!result.rows[0]?.id) return [];
+  const resolvedTransport = typeof transport === 'function' ? await transport() : transport;
   const owners = new Map<string, Owner>();
   const reviews = new Map<string, Pick<Review, 'version' | 'draft' | 'rendered' | 'assets' | 'screen' | 'reviewHash'>>();
   const reviewKey = (row: Record<string, unknown>) => JSON.stringify([row.workspaceId, row.campaignId, row.reviewId]);
@@ -203,8 +234,8 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport, r
       const namespace=pc?.legacy_names===false ? pc.kind==='shared' ? pc.pool_tier : 'byo' : undefined;
       const { transactional, marketing } = setupResources(pc?.kind === 'shared' ? POOL_INSTALLATION : pc?.id ?? installation_id as string,namespace);
       const scoped = { ...runtime, config: { ...runtime.config, workspaceId, regions: [default_region as string, ...(enabled_regions as string[]).filter(r => r !== default_region),...(pc?[region]:[])], configurationSets: { transactional, marketing } } };
-      owner = { runtime: scoped, poolTier: pc?.pool_tier, legacyNames: pc?.legacy_names, probation:on_probation===true, customer:outside===true, a: { workspaceId, keyId: 'worker', domains: [], permissions: ['manage'] }, transport, ses: transport.clientFor(scoped, region, forDelivery(pc,{purpose:'quota'}), runClients),
-        sendClient:pc?.template_version==='v5'?domainId=>transport.clientFor(scoped,region,forDelivery(pc,{purpose:'send',domainId}),runClients):undefined,
+      owner = { runtime: scoped, poolTier: pc?.pool_tier, legacyNames: pc?.legacy_names, probation:on_probation===true, customer:outside===true, a: { workspaceId, keyId: 'worker', domains: [], permissions: ['manage'] }, transport: resolvedTransport, ses: resolvedTransport.clientFor(scoped, region, forDelivery(pc,{purpose:'quota'}), runClients),
+        sendClient:pc?.template_version==='v5'?domainId=>resolvedTransport.clientFor(scoped,region,forDelivery(pc,{purpose:'send',domainId}),runClients):undefined,
         tenantName: pc?.kind === 'shared' ? pc.pool_tenant_name ?? (pc.managed_tenant ? mxResourceName(workspaceId) : `bane-${workspaceId}`) : undefined, feedbackTopic: pc?.feedback_topic_arn,
         bulk: runtime.config.dispatch.bulk === true && pc?.kind !== 'byo' };
       owners.set(workspaceId, owner);
