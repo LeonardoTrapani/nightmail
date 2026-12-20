@@ -42,13 +42,14 @@ use crate::send;
 use crate::writes;
 
 use super::jevf::{
-    self, ScreenCallContext, ScreenError, ScreenOptions, ScreenRefusal, ScreenRequest,
-    ScreenResult, ScreenScope, ScreenSnapshot,
+    self, ScreenCallContext, ScreenError, ScreenMeasure, ScreenOptions, ScreenRefusal,
+    ScreenRequest, ScreenResult, ScreenScope, ScreenSnapshot,
 };
 use super::overrides::{
     self, ClassifierMode, ContentRules, ContentRulesMode, OverrideExec, PolicyConfig, PolicyInput,
     ScreenPolicyOverrides,
 };
+use super::screen_pool::{self, SendScreenBudget};
 use super::{CAMPAIGN_TEST_MAX_BODY, ExtendedSent, hosted_direct};
 
 /// `api/src/sending/hosted-sending.ts CAMPAIGN_TESTS.perHour`.
@@ -888,7 +889,7 @@ fn push_json(out: &mut String, text: &str) {
 // ---------- the draft and its copy ----------
 
 /// What a test reads of a canonical draft (`CampaignDraftFields`), as `not_read!` left it.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Draft {
     from: String,
     from_name: Option<String>,
@@ -1263,25 +1264,17 @@ impl Message {
 
     /// `screenRefusal`: the screen's size refusal, with the campaign limit a test has. None while
     /// an override bypasses the Hosted classifier (`hostedClassifierBypassed`).
-    fn oversize(
+    /// For HTML messages on the async request path, callers compute `MeasuredItem` on the blocking
+    /// pool and pass it to [`oversize_for_message`].
+    fn oversize_plain(
         &self,
         hs: &HostedSendConfig,
         ovr: &ScreenPolicyOverrides,
     ) -> Result<Option<ScreenRefusal>, Failure> {
-        let bypassed = matches!(
-            ovr.classifier_mode,
-            Some(ClassifierMode::BypassHosted | ClassifierMode::BypassAll)
-        );
-        if !hs.hosted_screen || bypassed {
+        if !hs.hosted_screen || is_screen_bypassed(ovr) {
             return Ok(None);
         }
-        let measure = match jevf::measure_screen(self.html.as_deref(), self.text.as_deref(), None) {
-            Ok(measure) => measure,
-            Err(ReadHtmlError::OverLimit) => {
-                return Ok(Some(ScreenRefusal::Unreadable { index: None }));
-            }
-            Err(ReadHtmlError::TimedOut) => return Err(html_screen::timeout_failure()),
-        };
+        let measure = jevf::measure_plain_screen(self.text.as_deref(), None);
         Ok(jevf::assert_screenable(
             &measure,
             hs.screen_limits.campaign_bytes,
@@ -1603,6 +1596,40 @@ struct Accepted {
 /// screen: the accept's precheck, eligibility and screen run where Hosted screening is on (an
 /// override that bypasses the classifier still stamps its verdict) or an override turns the
 /// content rules on.
+type MeasuredItem = Result<ScreenMeasure, ReadHtmlError>;
+
+fn is_screen_bypassed(ovr: &ScreenPolicyOverrides) -> bool {
+    matches!(
+        ovr.classifier_mode,
+        Some(ClassifierMode::BypassHosted | ClassifierMode::BypassAll)
+    )
+}
+
+fn oversize_for_message(
+    message: &Message,
+    hs: &HostedSendConfig,
+    ovr: &ScreenPolicyOverrides,
+    cached: Option<&MeasuredItem>,
+) -> Result<Option<ScreenRefusal>, Failure> {
+    if !hs.hosted_screen || is_screen_bypassed(ovr) {
+        return Ok(None);
+    }
+    let Some(measured) = cached else {
+        return message.oversize_plain(hs, ovr);
+    };
+    match measured {
+        Ok(measure) => Ok(jevf::assert_screenable(
+            measure,
+            hs.screen_limits.campaign_bytes,
+            ScreenScope::Campaign,
+            None,
+        )
+        .err()),
+        Err(ReadHtmlError::OverLimit) => Ok(Some(ScreenRefusal::Unreadable { index: None })),
+        Err(ReadHtmlError::TimedOut) => Err(html_screen::timeout_failure()),
+    }
+}
+
 fn runs_accept_policy(hosted_screen: bool, ovr: &ScreenPolicyOverrides) -> bool {
     hosted_screen
         || matches!(
@@ -2097,6 +2124,7 @@ impl Run<'_> {
     /// overrides snapshot, then the classifier, asked outside every lock and before anything
     /// enters `sending_emails`. A rejection refuses the request; an outage holds the mail. A
     /// probation sender's test goes out as the copy the screen read.
+    #[allow(clippy::too_many_arguments)]
     async fn screen(
         &self,
         ovr: &ScreenPolicyOverrides,
@@ -2104,6 +2132,8 @@ impl Run<'_> {
         probation: bool,
         id: &str,
         message: &mut Message,
+        current_measure: &mut Option<MeasuredItem>,
+        screen_budget: &mut Option<SendScreenBudget>,
     ) -> Result<Mark, Stop> {
         let hs = self.site.hs;
         let cfg = PolicyConfig {
@@ -2130,17 +2160,77 @@ impl Run<'_> {
         )
         .screened;
         let rules = policy.rules.map(ContentRules::as_str);
-        let copy = match policy.rules {
-            Some(ContentRules::Probation) => message
-                .hosted_copy(true)
-                .map_err(|err| self.refuse(err.into_failure(None)))?,
-            Some(ContentRules::Standard) => {
-                message
-                    .hosted_copy(false)
-                    .map_err(|err| self.refuse(err.into_failure(None)))?;
-                None
+        let measure_needed = hs.hosted_screen && !is_screen_bypassed(ovr);
+        let has_html = message.html.as_deref().is_some_and(|h| !h.is_empty());
+        let (copy, copy_measure) = if has_html
+            && (policy.rules.is_some() || (policy.screened && current_measure.is_none()))
+        {
+            let budget =
+                screen_budget.get_or_insert_with(|| SendScreenBudget::single(self.workspace));
+            let msg = message.clone();
+            let policy_rules = policy.rules;
+            let screened = policy.screened;
+            let measure_copy = policy.screened
+                || (ovr.classifier_override_id.is_some() && unforced && measure_needed);
+            let need_raw = current_measure.is_none();
+            let (copy, copy_measure, raw_measure) = budget
+                .run(move || {
+                    let copy = match policy_rules {
+                        Some(ContentRules::Probation) => msg
+                            .hosted_copy(true)
+                            .map_err(|err| err.into_failure(None))?,
+                        Some(ContentRules::Standard) => {
+                            msg.hosted_copy(false)
+                                .map_err(|err| err.into_failure(None))?;
+                            None
+                        }
+                        None => None,
+                    };
+                    let copy_measure = if measure_copy
+                        && let Some(ref c) = copy
+                        && c.html.as_deref().is_some_and(|h| !h.is_empty())
+                    {
+                        if !crate::html::check_budget_now() {
+                            return Err(html_screen::timeout_failure());
+                        }
+                        let m = jevf::measure_screen(c.html.as_deref(), c.text.as_deref(), None);
+                        if matches!(m, Err(ReadHtmlError::TimedOut)) {
+                            return Err(html_screen::timeout_failure());
+                        }
+                        Some(m)
+                    } else {
+                        None
+                    };
+                    let raw_measure = if copy.is_none() && screened && need_raw {
+                        if !crate::html::check_budget_now() {
+                            return Err(html_screen::timeout_failure());
+                        }
+                        let m =
+                            jevf::measure_screen(msg.html.as_deref(), msg.text.as_deref(), None);
+                        if matches!(m, Err(ReadHtmlError::TimedOut)) {
+                            return Err(html_screen::timeout_failure());
+                        }
+                        Some(m)
+                    } else {
+                        None
+                    };
+                    Ok((copy, copy_measure, raw_measure))
+                })
+                .await
+                .map_err(|failure| self.refuse(failure))?;
+            if let Some(m) = raw_measure {
+                *current_measure = Some(m);
             }
-            None => None,
+            (copy, copy_measure)
+        } else {
+            // Plain-text message (or non-screened HTML with no content rules): no pool hop.
+            let copy = match policy.rules {
+                Some(ContentRules::Probation) => message
+                    .hosted_copy(true)
+                    .map_err(|err| self.refuse(err.into_failure(None)))?,
+                Some(ContentRules::Standard) | None => None,
+            };
+            (copy, None)
         };
         let mut mark = Mark::default();
         if !policy.screened {
@@ -2156,6 +2246,7 @@ impl Run<'_> {
                 mark.summary = Some("skipped");
                 if let Some(copy) = copy {
                     *message = copy;
+                    *current_measure = copy_measure;
                 }
             }
             return Ok(mark);
@@ -2163,6 +2254,11 @@ impl Run<'_> {
         let asked = {
             let current: &Message = message;
             let snapshot = copy.as_ref().unwrap_or(current).screen_snapshot();
+            let precomputed_measure = if copy.is_some() {
+                copy_measure.as_ref()
+            } else {
+                current_measure.as_ref()
+            };
             // The call record is the one TypeScript writes for any accept: it names no campaign.
             let call = ScreenCallContext {
                 email_id: Some(id),
@@ -2186,6 +2282,8 @@ impl Run<'_> {
                     is_campaign_test: true,
                     ..ScreenOptions::default()
                 },
+                precomputed_measure,
+                screen_budget: screen_budget.as_ref(),
             };
             self.shared.jevf.screen_snapshot(request).await
         };
@@ -2220,6 +2318,7 @@ impl Run<'_> {
                 mark.count_screened = policy.hosted;
                 if let Some(copy) = copy {
                     *message = copy;
+                    *current_measure = copy_measure;
                 }
             }
             Err(ScreenError::Unavailable { message: why }) => {
@@ -2248,6 +2347,10 @@ impl Run<'_> {
             Err(ScreenError::TimedOut) => {
                 self.shared.jevf.flush_calls(self.db).await;
                 return Err(self.refuse(html_screen::timeout_failure()));
+            }
+            Err(ScreenError::Busy) => {
+                self.shared.jevf.flush_calls(self.db).await;
+                return Err(self.refuse(screen_pool::pool_busy_failure()));
             }
         }
         self.shared.jevf.flush_calls(self.db).await;
@@ -2429,25 +2532,68 @@ impl Run<'_> {
             )));
         }
         let regional = site.settings.regional_sending == Some(true);
-        let rendered = rendered_text(&found.draft).map_err(|failure| self.refuse(failure))?;
-        let composed = compose(
-            &found.draft,
-            &prepared.to,
-            &prepared.data,
-            rendered.html.as_deref(),
-            rendered.text.as_deref(),
-            regional,
-        );
-        let mut message = match composed.map_err(content_refusal) {
-            Ok(message) => message,
-            Err(Refusal::Failure(failure)) => return Err(self.refuse(failure)),
-            Err(Refusal::Exact(refusal)) => return Err(Stop::release(self.exact(&refusal))),
+        let has_draft_html = found
+            .draft
+            .html
+            .as_deref()
+            .is_some_and(|html| !previews_r6b::is_blank_html(html));
+        let mut screen_budget = has_draft_html.then(|| SendScreenBudget::single(self.workspace));
+        let mut message = if let Some(budget) = screen_budget.as_ref() {
+            let draft = found.draft.clone();
+            let to = prepared.to.clone();
+            let data = prepared.data.clone();
+            let composed = budget
+                .run(move || {
+                    let rendered = rendered_text(&draft)?;
+                    if !crate::html::check_budget_now() {
+                        return Err(html_screen::timeout_failure());
+                    }
+                    let message = match compose(
+                        &draft,
+                        &to,
+                        &data,
+                        rendered.html.as_deref(),
+                        rendered.text.as_deref(),
+                        regional,
+                    ) {
+                        Ok(message) => message,
+                        Err(err) => return Ok(Err(err)),
+                    };
+                    if let Some(html) = message.html.as_deref().filter(|h| !h.is_empty()) {
+                        if !crate::html::check_budget_now() {
+                            return Err(html_screen::timeout_failure());
+                        }
+                        html_screen::validate_html_urls(html)
+                            .map_err(|err| err.into_failure(None))?;
+                    }
+                    Ok(Ok(message))
+                })
+                .await
+                .map_err(|failure| self.refuse(failure))?;
+            match composed.map_err(content_refusal) {
+                Ok(message) => message,
+                Err(Refusal::Failure(failure)) => return Err(self.refuse(failure)),
+                Err(Refusal::Exact(refusal)) => return Err(Stop::release(self.exact(&refusal))),
+            }
+        } else {
+            let rendered = RenderedContent {
+                html: None,
+                text: None,
+            };
+            let composed = compose(
+                &found.draft,
+                &prepared.to,
+                &prepared.data,
+                rendered.html.as_deref(),
+                rendered.text.as_deref(),
+                regional,
+            );
+            match composed.map_err(content_refusal) {
+                Ok(message) => message,
+                Err(Refusal::Failure(failure)) => return Err(self.refuse(failure)),
+                Err(Refusal::Exact(refusal)) => return Err(Stop::release(self.exact(&refusal))),
+            }
         };
-        if let Some(html) = message.html.as_deref()
-            && let Err(err) = html_screen::validate_html_urls(html)
-        {
-            return Err(self.refuse(err.into_failure(None)));
-        }
         self.own_address().await?;
         // The footer as recipients get it, its link the placeholder on the link origin found with
         // the campaign, else PUBLIC_URL (an installation without link hosts): a required notice
@@ -2459,17 +2605,44 @@ impl Run<'_> {
                 .filter(|origin| !origin.is_empty())
                 .unwrap_or(site.public_url)
         });
-        if let Some(html) = message.html.as_mut() {
+        let measure_needed = site.hs.hosted_screen && !is_screen_bypassed(ovr);
+        let mut current_measure: Option<MeasuredItem> = None;
+        if let Some(mut html) = message.html.take() {
+            let budget =
+                screen_budget.get_or_insert_with(|| SendScreenBudget::single(self.workspace));
             let url = unsubscribe_placeholder(origin.unwrap_or(site.public_url));
-            previews_r6b::add_campaign_footer(
-                html,
-                &mut message.text,
-                &url,
-                None,
-                found.postal_address.as_deref(),
-                found.notice,
-            )
-            .map_err(|failure| self.refuse(failure))?;
+            let mut text = message.text.take();
+            let postal = found.postal_address.clone();
+            let notice = found.notice;
+            let (html, text, measured) = budget
+                .run(move || {
+                    previews_r6b::add_campaign_footer(
+                        &mut html,
+                        &mut text,
+                        &url,
+                        None,
+                        postal.as_deref(),
+                        notice,
+                    )?;
+                    if !crate::html::check_budget_now() {
+                        return Err(html_screen::timeout_failure());
+                    }
+                    let measured = if measure_needed {
+                        let m = jevf::measure_screen(Some(&html), text.as_deref(), None);
+                        if matches!(m, Err(ReadHtmlError::TimedOut)) {
+                            return Err(html_screen::timeout_failure());
+                        }
+                        Some(m)
+                    } else {
+                        None
+                    };
+                    Ok((html, text, measured))
+                })
+                .await
+                .map_err(|failure| self.refuse(failure))?;
+            message.html = Some(html);
+            message.text = text;
+            current_measure = measured;
         } else {
             let link = origin.map(unsubscribe_placeholder);
             let mut text = message.text.clone().unwrap_or_default();
@@ -2485,8 +2658,7 @@ impl Run<'_> {
         let id = send::email_id(millis, uuid::Uuid::new_v4().into_bytes());
         let mut mark = Mark::default();
         if runs_accept_policy(site.hs.hosted_screen, ovr) {
-            let oversize = message
-                .oversize(site.hs, ovr)
+            let oversize = oversize_for_message(&message, site.hs, ovr, current_measure.as_ref())
                 .map_err(|failure| self.refuse(failure))?;
             let mail = message.policy_mail(oversize.is_some());
             let check = self.policy("none", mail, None);
@@ -2496,13 +2668,21 @@ impl Run<'_> {
             self.eligible().await?;
             let route = route(&pre.decision).ok_or_else(|| self.refuse(Failure::internal()))?;
             mark = self
-                .screen(ovr, &route, pre.probation, &id, &mut message)
+                .screen(
+                    ovr,
+                    &route,
+                    pre.probation,
+                    &id,
+                    &mut message,
+                    &mut current_measure,
+                    &mut screen_budget,
+                )
                 .await?;
         }
 
-        // admitSends measures and sizes the copy the mail goes out as.
-        let oversize = message
-            .oversize(site.hs, ovr)
+        // admitSends measures and sizes the copy the mail goes out as, reusing the cached
+        // blocking-pool measurement when HTML was rendered or rewritten.
+        let oversize = oversize_for_message(&message, site.hs, ovr, current_measure.as_ref())
             .map_err(|failure| self.refuse(failure))?;
         let mail = message.policy_mail(oversize.is_some());
         let take = self.policy("take", mail, Some(found.revision));

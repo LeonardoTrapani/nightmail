@@ -34,6 +34,7 @@ use crate::outbound::{self, HttpPhase, OutboundError, PooledError, PooledRespons
 use crate::respond::{Details, Failure, ScreenLimit};
 
 use super::overrides::{ClassifierTarget, OverridesCache};
+use super::screen_pool::SendScreenBudget;
 
 pub(crate) const MAX_BODY_BYTES: usize = 8_000;
 pub(crate) const OVERLAP_BYTES: usize = 256;
@@ -142,6 +143,8 @@ pub(crate) enum ScreenError {
     Refused(ScreenRefusal),
     /// Cooperative HTML/CSS screening budget expired (`503 SCREENING_TIMEOUT`).
     TimedOut,
+    /// Send screening blocking pool or per-workspace concurrency slot saturated (`503 SCREENING_BUSY`).
+    Busy,
     /// Classifier unreachable, timed out, returned non-2xx, or returned an invalid score.
     Unavailable { message: String },
 }
@@ -199,6 +202,12 @@ pub(crate) struct ScreenRequest<'a> {
     pub(crate) required: bool,
     pub(crate) call: Option<ScreenCallContext<'a>>,
     pub(crate) options: ScreenOptions,
+    /// Pre-measured snapshot result from the caller's blocking screening pass, avoiding duplicate
+    /// HTML parsing inside `lookup`.
+    pub(crate) precomputed_measure:
+        Option<&'a Result<ScreenMeasure, crate::html_screen::ReadHtmlError>>,
+    /// Shared per-request blocking-pool budget used if `lookup` must measure HTML itself.
+    pub(crate) screen_budget: Option<&'a SendScreenBudget>,
 }
 
 /// What a flight's followers wait for: nothing until its leader has an answer.
@@ -513,14 +522,41 @@ impl JevfState {
         } else {
             (req.limits.message_bytes, ScreenScope::Message)
         };
-        let measure = measure_screen(snapshot.html, snapshot.text, snapshot.raw).map_err(
-            |err| match err {
-                crate::html_screen::ReadHtmlError::OverLimit => {
-                    ScreenError::Refused(ScreenRefusal::Unreadable { index: None })
+        let map_read_err = |err: crate::html_screen::ReadHtmlError| match err {
+            crate::html_screen::ReadHtmlError::OverLimit => {
+                ScreenError::Refused(ScreenRefusal::Unreadable { index: None })
+            }
+            crate::html_screen::ReadHtmlError::TimedOut => ScreenError::TimedOut,
+        };
+        let measure: std::borrow::Cow<'_, ScreenMeasure> = match req.precomputed_measure {
+            Some(Ok(measure)) => std::borrow::Cow::Borrowed(measure),
+            Some(Err(err)) => return Err(map_read_err(*err)),
+            None => match snapshot.html.filter(|h| !h.is_empty()) {
+                Some(html) => {
+                    if !crate::html::check_budget_now() {
+                        return Err(ScreenError::TimedOut);
+                    }
+                    let html = html.to_owned();
+                    let text = snapshot.text.map(str::to_owned);
+                    let raw = snapshot.raw.map(str::to_owned);
+                    let work =
+                        move || Ok(measure_screen(Some(&html), text.as_deref(), raw.as_deref()));
+                    let measured = match req.screen_budget {
+                        Some(budget) => budget.run(work).await,
+                        None => SendScreenBudget::single(req.workspace_id).run(work).await,
+                    }
+                    .map_err(|failure| {
+                        if failure.code == "SCREENING_BUSY" {
+                            ScreenError::Busy
+                        } else {
+                            ScreenError::TimedOut
+                        }
+                    })?;
+                    std::borrow::Cow::Owned(measured.map_err(map_read_err)?)
                 }
-                crate::html_screen::ReadHtmlError::TimedOut => ScreenError::TimedOut,
+                None => std::borrow::Cow::Owned(measure_plain_screen(snapshot.text, snapshot.raw)),
             },
-        )?;
+        };
         assert_screenable(&measure, limit_bytes, scope, None).map_err(ScreenError::Refused)?;
         let links = measure.signals.join("\n");
         let bodies = complete_bodies(&measure.content, &links, limit_bytes, scope, None)
@@ -2303,6 +2339,8 @@ mod tests {
             required: true,
             call: None,
             options: ScreenOptions::default(),
+            precomputed_measure: None,
+            screen_budget: None,
         }
     }
 
@@ -3394,6 +3432,18 @@ mod tests {
             .await
         };
         assert_eq!(timed_res, Err(ScreenError::TimedOut));
+        let expired_budget = SendScreenBudget::with_deadline(
+            "ws_test",
+            std::time::Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .unwrap(),
+        );
+        let mut expired_req = request(&cfg, &limits, &overrides, &simple_html);
+        expired_req.screen_budget = Some(&expired_budget);
+        assert_eq!(
+            state.screen_snapshot(expired_req).await,
+            Err(ScreenError::TimedOut)
+        );
 
         let text = "x".repeat(65_537);
         let large = plain("Hello", &text);

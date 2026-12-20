@@ -59,12 +59,13 @@ use super::ExtendedSent;
 use super::hosted_direct::{admission_policy_base, format_http_date};
 use super::mailbox_core::{
     AutoSubmitted, MailAddress, MailHeader, MailboxActor, MailboxKind, MailboxRow,
-    MailboxSendError, MailboxSendResult, OutgoingMailboxMessage, Prescreen, RetentionMode,
-    SendLimits, StoredMessage, count_screen_rejection, finish_mailbox_archive,
+    MailboxSendError, MailboxSendResult, OutgoingMailboxMessage, PreparedHtml, Prescreen,
+    RetentionMode, SendLimits, StoredMessage, count_screen_rejection, finish_mailbox_archive,
     is_permanent_mailbox, is_reply_only_inbox, precompute_html_only, prescreen_mailbox_send,
     send_from_mailbox,
 };
 use super::overrides::is_builtin_host;
+use super::screen_pool::SendScreenBudget;
 
 /// Whether the HTML part of a forward's confirmation request can be screened natively
 /// (`readHtml`, `hostedCopy`).
@@ -2225,6 +2226,9 @@ fn thread_html_supported(raw_html: &str, quote: bool) -> Result<bool, Failure> {
         HtmlSupport::Ok | HtmlSupport::OverLimit => {}
     }
     if quote {
+        if !crate::html::check_budget_now() {
+            return Err(html_screen::timeout_failure());
+        }
         let mut combined = String::with_capacity(raw_html.len() + QUOTED_HTML_SENTINEL.len());
         combined.push_str(raw_html);
         combined.push_str(QUOTED_HTML_SENTINEL);
@@ -2865,7 +2869,7 @@ async fn queue(
 }
 
 enum HtmlProbe {
-    Allow,
+    Allow(String),
     Unowned,
     Refused(Failure),
 }
@@ -2900,7 +2904,7 @@ async fn probe_thread_html_auth(db: &Database, settings: &Owned, key_hash: &str)
         return HtmlProbe::Unowned;
     }
     match column::<bool>(row, "allow_parse") {
-        Ok(true) => HtmlProbe::Allow,
+        Ok(true) => HtmlProbe::Allow(key.workspace_id),
         Ok(false) => HtmlProbe::Unowned,
         Err(failure) => HtmlProbe::Refused(failure),
     }
@@ -2910,6 +2914,30 @@ async fn probe_thread_html_auth(db: &Database, settings: &Owned, key_hash: &str)
 /// `inspect_html_supported` on the resolved combined HTML (and any `extra_html` captured from a
 /// rolled-back cache miss) so a concurrently arriving parent with unsupported characters returns
 /// `raced()` instead of being parsed unsupported.
+/// Inspects parser support and precomputes HTML validation/screening in one blocking-pool task.
+async fn inspect_and_precompute_thread_html(
+    budget: &SendScreenBudget,
+    html: String,
+) -> Result<Prescreen, Failure> {
+    budget
+        .run(move || {
+            match html_screen::inspect_html_supported(&html) {
+                HtmlSupport::PassThrough => return Err(raced()),
+                HtmlSupport::TimedOut => return Err(html_screen::timeout_failure()),
+                HtmlSupport::Ok | HtmlSupport::OverLimit => {}
+            }
+            if !crate::html::check_budget_now() {
+                return Err(html_screen::timeout_failure());
+            }
+            let pre = precompute_html_only(&html);
+            if pre.html_cache.values().any(PreparedHtml::has_timeout) {
+                return Err(html_screen::timeout_failure());
+            }
+            Ok(pre)
+        })
+        .await
+}
+
 async fn prepare_thread_prescreen(
     db: &Database,
     settings: &Owned,
@@ -2917,17 +2945,31 @@ async fn prepare_thread_prescreen(
     site: &Site<'_>,
     request: &Request,
     extra_html: Option<&str>,
+    screen_budget: &mut Option<SendScreenBudget>,
 ) -> Result<Option<Prescreen>, Failure> {
     let (mut prescreen, resolved_html) = match resolve(&mut Exec::Pool(db), site, request).await {
         Ok(outgoing) => {
-            if let Some(h) = outgoing.html.as_deref() {
-                match html_screen::inspect_html_supported(h) {
-                    HtmlSupport::PassThrough => return Err(raced()),
-                    HtmlSupport::TimedOut => return Err(html_screen::timeout_failure()),
-                    HtmlSupport::Ok | HtmlSupport::OverLimit => {}
-                }
-            }
-            let pre = prescreen_mailbox_send(db, settings, shared, &outgoing).await;
+            let precomputed_html =
+                if let Some(h) = outgoing.html.as_deref().filter(|h| !h.is_empty()) {
+                    let budget = screen_budget
+                        .get_or_insert_with(|| SendScreenBudget::single(site.workspace));
+                    Some(
+                        inspect_and_precompute_thread_html(budget, h.to_owned())
+                            .await?
+                            .html_cache,
+                    )
+                } else {
+                    None
+                };
+            let pre = prescreen_mailbox_send(
+                db,
+                settings,
+                shared,
+                &outgoing,
+                precomputed_html,
+                screen_budget,
+            )
+            .await?;
             (pre, outgoing.html)
         }
         Err(_) => (None, None),
@@ -2936,12 +2978,8 @@ async fn prepare_thread_prescreen(
         && !html.is_empty()
         && resolved_html.as_deref() != Some(html)
     {
-        match html_screen::inspect_html_supported(html) {
-            HtmlSupport::PassThrough => return Err(raced()),
-            HtmlSupport::TimedOut => return Err(html_screen::timeout_failure()),
-            HtmlSupport::Ok | HtmlSupport::OverLimit => {}
-        }
-        let extra = precompute_html_only(html);
+        let budget = screen_budget.get_or_insert_with(|| SendScreenBudget::single(site.workspace));
+        let extra = inspect_and_precompute_thread_html(budget, html.to_owned()).await?;
         match &mut prescreen {
             Some(existing) => existing.html_cache.extend(extra.html_cache),
             None => prescreen = Some(extra),
@@ -2968,18 +3006,26 @@ async fn execute_thread(
         Request::Reply { body, .. } => (body.compose.html.as_deref(), body.quote),
         Request::Verification { .. } => return ExtendedSent::Unowned,
     };
+    let mut screen_budget: Option<SendScreenBudget> = None;
     if let Some(raw_html) = incoming_html {
-        match probe_thread_html_auth(db, settings, key_hash).await {
-            HtmlProbe::Allow => {}
+        let probe_workspace = match probe_thread_html_auth(db, settings, key_hash).await {
+            HtmlProbe::Allow(workspace) => workspace,
             HtmlProbe::Unowned => return ExtendedSent::Unowned,
             HtmlProbe::Refused(failure) => return answered(None, started, Err(failure)),
-        }
+        };
         // Only inspect HTML after the non-charging probe authenticates an active eligible key.
         // For quoted replies, inspect the combined `html + quote` wrapper before charging.
-        match thread_html_supported(raw_html, quote_html) {
-            Ok(true) => {}
-            Ok(false) => return ExtendedSent::Unowned,
-            Err(failure) => return answered(None, started, Err(failure)),
+        if !raw_html.is_empty() || quote_html {
+            let budget = screen_budget.insert(SendScreenBudget::single(probe_workspace));
+            let owned = raw_html.to_owned();
+            match budget
+                .run(move || thread_html_supported(&owned, quote_html))
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => return ExtendedSent::Unowned,
+                Err(failure) => return answered(None, started, Err(failure)),
+            }
         }
     }
     let builtin = settings.builtin_domain.as_deref();
@@ -3053,7 +3099,16 @@ async fn execute_thread(
     // key is claimed. If the locked read sees HTML that missed the cache (e.g. a prefetch miss or
     // a newer reply target arrived), `queue` rolls back without parsing HTML and we precompute and
     // retry once outside the transaction.
-    let prescreen = match prepare_thread_prescreen(db, settings, shared, &site, request, None).await
+    let prescreen = match prepare_thread_prescreen(
+        db,
+        settings,
+        shared,
+        &site,
+        request,
+        None,
+        &mut screen_budget,
+    )
+    .await
     {
         Ok(pre) => pre,
         Err(failure) => {
@@ -3089,6 +3144,7 @@ async fn execute_thread(
                 &site,
                 request,
                 Some(&retry_html),
+                &mut screen_budget,
             )
             .await
             {
@@ -3583,32 +3639,71 @@ fn take_matching_verification(
     }
 }
 
+async fn prepare_verification_html_bounded(
+    budget: &SendScreenBudget,
+    public_url: &str,
+    target: VerificationTarget,
+) -> Result<PreparedVerification, Failure> {
+    let public_url = public_url.to_owned();
+    budget
+        .run(move || {
+            let prepared = prepare_verification_html(&public_url, target)?;
+            if prepared
+                .prescreen
+                .html_cache
+                .values()
+                .any(PreparedHtml::has_timeout)
+            {
+                return Err(html_screen::timeout_failure());
+            }
+            Ok(prepared)
+        })
+        .await
+}
+
 async fn prefetch_verification_html(
     db: &Database,
     asking: &Asking<'_>,
     name: &str,
     from: Option<&str>,
-) -> Option<PreparedVerification> {
+    screen_budget: &SendScreenBudget,
+) -> Result<Option<PreparedVerification>, Failure> {
     let workspace = asking.workspace;
-    let rows = db
-        .query(&ENDPOINT_PREFETCH, &[&workspace, &name])
-        .await
-        .ok()?;
-    let row = rows.first()?;
-    let endpoint_id: String = column(row, "id").ok()?;
-    let kind: String = column(row, "type").ok()?;
-    let verified: bool = column(row, "verified").ok()?;
-    let sealed: Option<String> = column(row, "encrypted_target").ok()?;
+    let Ok(rows) = db.query(&ENDPOINT_PREFETCH, &[&workspace, &name]).await else {
+        return Ok(None);
+    };
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let Ok(endpoint_id) = column::<String>(row, "id") else {
+        return Ok(None);
+    };
+    let Ok(kind) = column::<String>(row, "type") else {
+        return Ok(None);
+    };
+    let Ok(verified) = column::<bool>(row, "verified") else {
+        return Ok(None);
+    };
+    let Ok(sealed) = column::<Option<String>>(row, "encrypted_target") else {
+        return Ok(None);
+    };
     if kind != "forward" || verified {
-        return None;
+        return Ok(None);
     }
+    let Some(sealed) = sealed.as_deref() else {
+        return Ok(None);
+    };
     let binding = format!("{workspace}:endpoint:{endpoint_id}");
-    let to = asking.keys.decrypt(sealed.as_deref()?, &binding).ok()?;
-    let mailbox = sender_box(&mut Exec::Pool(db), asking.settings, workspace, from)
-        .await
-        .ok()?;
+    let Ok(to) = asking.keys.decrypt(sealed, &binding) else {
+        return Ok(None);
+    };
+    let Ok(mailbox) = sender_box(&mut Exec::Pool(db), asking.settings, workspace, from).await
+    else {
+        return Ok(None);
+    };
     let origin = format!("https://{}", asking.link_host);
-    prepare_verification_html(
+    prepare_verification_html_bounded(
+        screen_budget,
         asking.public_url,
         VerificationTarget {
             endpoint_id,
@@ -3617,7 +3712,8 @@ async fn prefetch_verification_html(
             origin,
         },
     )
-    .ok()
+    .await
+    .map(Some)
 }
 
 async fn request_confirmation(
@@ -3799,7 +3895,9 @@ async fn verify(
     // Precompute HTML validation and screening strictly outside the transaction (zero JevF call,
     // matching TS). On prefetch miss or target mismatch under locks, roll back, rebuild and
     // precompute outside the transaction, and retry once.
-    let mut precomputed = prefetch_verification_html(db, asking, name, from).await;
+    let screen_budget = SendScreenBudget::single(asking.workspace);
+    let mut precomputed =
+        prefetch_verification_html(db, asking, name, from, &screen_budget).await?;
     let mut confirmed = None;
     for attempt in 0..2 {
         let (mut conn, deadline) = begin_tx_with_timeout(db, db::STATEMENT_DEADLINE).await?;
@@ -3810,9 +3908,18 @@ async fn verify(
                 Err(ConfirmStop::NeedsPrecompute(target)) => {
                     if tx.rollback().await {
                         conn.recycle();
+                    } else {
+                        drop(conn);
                     }
                     if attempt == 0 {
-                        precomputed = Some(prepare_verification_html(asking.public_url, target)?);
+                        precomputed = Some(
+                            prepare_verification_html_bounded(
+                                &screen_budget,
+                                asking.public_url,
+                                target,
+                            )
+                            .await?,
+                        );
                         continue;
                     }
                     return Err(Refused::Failure(raced()));

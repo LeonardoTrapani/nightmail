@@ -13,6 +13,7 @@ pub(crate) mod hosted_direct;
 pub(crate) mod jevf;
 pub(crate) mod mailbox_core;
 pub(crate) mod overrides;
+pub(crate) mod screen_pool;
 pub(crate) mod sesv2;
 
 use std::sync::atomic::{AtomicUsize, Ordering};

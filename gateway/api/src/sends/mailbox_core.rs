@@ -46,6 +46,7 @@ use super::overrides::{
     self, CachedOverride, ClassifierMode, ContentRules, ContentRulesMode, OverrideExec,
     PolicyConfig, PolicyInput, ScreenPolicyOverrides,
 };
+use super::screen_pool::{self, SendScreenBudget};
 
 /// What `sealCapabilities` writes in place of a single-use capability.
 const WITHHELD: &str = "[link withheld: only the recipient can use it]";
@@ -175,6 +176,15 @@ pub(crate) struct PreparedHtml {
     pub(crate) probation: Option<Result<String, HtmlScreenError>>,
 }
 
+impl PreparedHtml {
+    pub(crate) fn has_timeout(&self) -> bool {
+        matches!(self.validation, Some(Err(ValidateHtmlError::TimedOut)))
+            || matches!(self.read, Some(Err(ReadHtmlError::TimedOut)))
+            || matches!(self.standard, Some(Err(HtmlScreenError::TimedOut)))
+            || matches!(self.probation, Some(Err(HtmlScreenError::TimedOut)))
+    }
+}
+
 pub(crate) type HtmlCache = HashMap<(String, usize), PreparedHtml>;
 
 #[derive(Clone, Debug, Default)]
@@ -210,13 +220,29 @@ pub(crate) fn precompute_html_only(html: &str) -> Prescreen {
         ..PreparedHtml::default()
     };
     if entry.validation == Some(Ok(())) {
-        entry.read = Some(html_screen::read_html_signals(html).map(|r| {
-            let mut signals = r.mismatches;
-            signals.extend(r.hosts);
-            (r.text, signals)
-        }));
-        entry.standard = Some(html_screen::assert_kept_images(html));
-        entry.probation = Some(html_screen::screened_html(html, None));
+        let read = if !crate::html::check_budget_now() {
+            Err(ReadHtmlError::TimedOut)
+        } else {
+            html_screen::read_html_signals(html).map(|r| {
+                let mut signals = r.mismatches;
+                signals.extend(r.hosts);
+                (r.text, signals)
+            })
+        };
+        let timed_out = matches!(read, Err(ReadHtmlError::TimedOut));
+        entry.read = Some(read);
+        let standard = if timed_out || !crate::html::check_budget_now() {
+            Err(HtmlScreenError::TimedOut)
+        } else {
+            html_screen::assert_kept_images(html)
+        };
+        let timed_out = timed_out || matches!(standard, Err(HtmlScreenError::TimedOut));
+        entry.standard = Some(standard);
+        entry.probation = Some(if timed_out || !crate::html::check_budget_now() {
+            Err(HtmlScreenError::TimedOut)
+        } else {
+            html_screen::screened_html(html, None)
+        });
     }
     let mut html_cache = HashMap::new();
     html_cache.insert(html_cache_key(html), entry);
@@ -225,6 +251,27 @@ pub(crate) fn precompute_html_only(html: &str) -> Prescreen {
         html_cache,
         collect: false,
     }
+}
+
+/// Runs [`precompute_html_only`] on the shared send-screening blocking pool under `budget`,
+/// turning any cooperative timeout into `503 SCREENING_TIMEOUT`.
+async fn precompute_html_only_bounded(
+    budget: &SendScreenBudget,
+    html: String,
+) -> Result<Prescreen, Failure> {
+    if html.is_empty() {
+        return Ok(precompute_html_only(&html));
+    }
+    budget
+        .run(move || {
+            let pre = precompute_html_only(&html);
+            if pre.html_cache.values().any(PreparedHtml::has_timeout) {
+                Err(html_screen::timeout_failure())
+            } else {
+                Ok(pre)
+            }
+        })
+        .await
 }
 
 /// Input to [`prescreen_mailbox_send`] and [`send_from_mailbox`]
@@ -1646,6 +1693,7 @@ enum Pass<'a, 'b> {
         db: &'a Database,
         verdicts: &'a mut HashMap<String, ScreenResult>,
         html_cache: &'a mut HtmlCache,
+        budget: Option<&'a SendScreenBudget>,
     },
     /// Under the locks: takes a verdict asked before them, never the classifier's, and queues.
     Locked {
@@ -1711,7 +1759,26 @@ impl Pass<'_, '_> {
         region: &str,
     ) -> Result<Option<ScreenResult>, ScreenError> {
         match self {
-            Self::Collect { verdicts, .. } => {
+            Self::Collect {
+                verdicts,
+                html_cache,
+                budget,
+                ..
+            } => {
+                let precomputed = asked
+                    .html
+                    .filter(|h| !h.is_empty())
+                    .and_then(|h| html_cache.get(&html_cache_key(h)))
+                    .and_then(|entry| entry.read.as_ref())
+                    .map(|read| match read {
+                        Ok((rendered, signals)) => Ok(jevf::measure_screen_parts(
+                            rendered,
+                            signals.clone(),
+                            asked.text,
+                            asked.raw,
+                        )),
+                        Err(err) => Err(*err),
+                    });
                 let request = ScreenRequest {
                     cfg: &site.hs.screen,
                     limits: &site.hs.screen_limits,
@@ -1731,6 +1798,8 @@ impl Pass<'_, '_> {
                         required: Some(required),
                     }),
                     options: ScreenOptions::default(),
+                    precomputed_measure: precomputed.as_ref(),
+                    screen_budget: *budget,
                 };
                 match site.shared.jevf.screen_snapshot(request).await {
                     Ok(result) => {
@@ -1750,46 +1819,90 @@ impl Pass<'_, '_> {
         }
     }
 
-    fn validate_html(
+    async fn run_html<T, F>(
+        budget: Option<&SendScreenBudget>,
+        workspace: &str,
+        work: F,
+    ) -> Result<T, Stop>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        match budget {
+            Some(budget) => budget.run(move || Ok(work())).await,
+            None => {
+                SendScreenBudget::single(workspace)
+                    .run(move || Ok(work()))
+                    .await
+            }
+        }
+        .map_err(Stop::Failure)
+    }
+
+    async fn validate_html(
         &mut self,
+        workspace: &str,
         html: &str,
-    ) -> Result<Result<(), ValidateHtmlError>, HtmlCacheMiss> {
+    ) -> Result<Result<(), ValidateHtmlError>, Stop> {
         match self {
-            Self::Collect { html_cache, .. } => {
-                let entry = html_cache.entry(html_cache_key(html)).or_default();
-                if let Some(res) = entry.validation {
+            Self::Collect {
+                html_cache, budget, ..
+            } => {
+                let key = html_cache_key(html);
+                if let Some(res) = html_cache.get(&key).and_then(|e| e.validation) {
                     return Ok(res);
                 }
-                let res = html_screen::validate_html_urls(html);
-                entry.validation = Some(res);
+                let res = if html.is_empty() {
+                    Ok(())
+                } else {
+                    let owned = html.to_owned();
+                    Self::run_html(*budget, workspace, move || {
+                        html_screen::validate_html_urls(&owned)
+                    })
+                    .await?
+                };
+                if matches!(res, Err(ValidateHtmlError::TimedOut)) {
+                    return Err(html_screen::timeout_failure().into());
+                }
+                html_cache.entry(key).or_default().validation = Some(res);
                 Ok(res)
             }
-            Self::Locked { html_cache, .. } => cached_html(*html_cache, html)?
+            Self::Locked { html_cache, .. } => Ok(cached_html(*html_cache, html)?
                 .validation
-                .ok_or(HtmlCacheMiss),
+                .ok_or(HtmlCacheMiss)?),
         }
     }
 
-    fn measure_screen(
+    async fn measure_screen(
         &mut self,
+        workspace: &str,
         html: Option<&str>,
         text: Option<&str>,
-    ) -> Result<Result<jevf::ScreenMeasure, ReadHtmlError>, HtmlCacheMiss> {
-        let Some(html) = html else {
+    ) -> Result<Result<jevf::ScreenMeasure, ReadHtmlError>, Stop> {
+        let Some(html) = html.filter(|h| !h.is_empty()) else {
             return Ok(Ok(jevf::measure_plain_screen(text, None)));
         };
         let read = match self {
-            Self::Collect { html_cache, .. } => {
-                let entry = html_cache.entry(html_cache_key(html)).or_default();
-                if let Some(res) = &entry.read {
+            Self::Collect {
+                html_cache, budget, ..
+            } => {
+                let key = html_cache_key(html);
+                if let Some(res) = html_cache.get(&key).and_then(|e| e.read.as_ref()) {
                     res.clone()
                 } else {
-                    let res = html_screen::read_html_signals(html).map(|r| {
-                        let mut signals = r.mismatches;
-                        signals.extend(r.hosts);
-                        (r.text, signals)
-                    });
-                    entry.read = Some(res.clone());
+                    let owned = html.to_owned();
+                    let res = Self::run_html(*budget, workspace, move || {
+                        html_screen::read_html_signals(&owned).map(|r| {
+                            let mut signals = r.mismatches;
+                            signals.extend(r.hosts);
+                            (r.text, signals)
+                        })
+                    })
+                    .await?;
+                    if matches!(res, Err(ReadHtmlError::TimedOut)) {
+                        return Err(html_screen::timeout_failure().into());
+                    }
+                    html_cache.entry(key).or_default().read = Some(res.clone());
                     res
                 }
             }
@@ -1808,47 +1921,67 @@ impl Pass<'_, '_> {
         )))
     }
 
-    fn screened_html(
+    async fn screened_html(
         &mut self,
+        workspace: &str,
         html: &str,
-    ) -> Result<Result<String, HtmlScreenError>, HtmlCacheMiss> {
+    ) -> Result<Result<String, HtmlScreenError>, Stop> {
         match self {
-            Self::Collect { html_cache, .. } => {
-                let entry = html_cache.entry(html_cache_key(html)).or_default();
-                if let Some(res) = &entry.probation {
+            Self::Collect {
+                html_cache, budget, ..
+            } => {
+                let key = html_cache_key(html);
+                if let Some(res) = html_cache.get(&key).and_then(|e| e.probation.as_ref()) {
                     return Ok(res.clone());
                 }
-                let res = html_screen::screened_html(html, None);
-                entry.probation = Some(res.clone());
+                let owned = html.to_owned();
+                let res = Self::run_html(*budget, workspace, move || {
+                    html_screen::screened_html(&owned, None)
+                })
+                .await?;
+                if matches!(res, Err(HtmlScreenError::TimedOut)) {
+                    return Err(html_screen::timeout_failure().into());
+                }
+                html_cache.entry(key).or_default().probation = Some(res.clone());
                 Ok(res)
             }
-            Self::Locked { html_cache, .. } => cached_html(*html_cache, html)?
+            Self::Locked { html_cache, .. } => Ok(cached_html(*html_cache, html)?
                 .probation
                 .as_ref()
                 .cloned()
-                .ok_or(HtmlCacheMiss),
+                .ok_or(HtmlCacheMiss)?),
         }
     }
 
-    fn assert_kept_images(
+    async fn assert_kept_images(
         &mut self,
+        workspace: &str,
         html: &str,
-    ) -> Result<Result<(), HtmlScreenError>, HtmlCacheMiss> {
+    ) -> Result<Result<(), HtmlScreenError>, Stop> {
         match self {
-            Self::Collect { html_cache, .. } => {
-                let entry = html_cache.entry(html_cache_key(html)).or_default();
-                if let Some(res) = &entry.standard {
+            Self::Collect {
+                html_cache, budget, ..
+            } => {
+                let key = html_cache_key(html);
+                if let Some(res) = html_cache.get(&key).and_then(|e| e.standard.as_ref()) {
                     return Ok(res.clone());
                 }
-                let res = html_screen::assert_kept_images(html);
-                entry.standard = Some(res.clone());
+                let owned = html.to_owned();
+                let res = Self::run_html(*budget, workspace, move || {
+                    html_screen::assert_kept_images(&owned)
+                })
+                .await?;
+                if matches!(res, Err(HtmlScreenError::TimedOut)) {
+                    return Err(html_screen::timeout_failure().into());
+                }
+                html_cache.entry(key).or_default().standard = Some(res.clone());
                 Ok(res)
             }
-            Self::Locked { html_cache, .. } => cached_html(*html_cache, html)?
+            Self::Locked { html_cache, .. } => Ok(cached_html(*html_cache, html)?
                 .standard
                 .as_ref()
                 .cloned()
-                .ok_or(HtmlCacheMiss),
+                .ok_or(HtmlCacheMiss)?),
         }
     }
 }
@@ -1904,7 +2037,7 @@ async fn queue_mailbox_email(
     let text = message.text.as_deref().filter(|t| !t.is_empty());
     let html = message.html.as_deref().filter(|h| !h.is_empty());
     if let Some(raw_html) = html
-        && let Err(err) = pass.validate_html(raw_html)?
+        && let Err(err) = pass.validate_html(workspace, raw_html).await?
     {
         return Err(err.into_failure(None).into());
     }
@@ -1927,7 +2060,7 @@ async fn queue_mailbox_email(
     );
     let oversize = if hs.hosted_screen && !bypassed {
         let limit = hs.screen_limits.message_bytes;
-        match pass.measure_screen(html, text)? {
+        match pass.measure_screen(workspace, html, text).await? {
             Ok(measure) => {
                 jevf::assert_screenable(&measure, limit, ScreenScope::Message, None).err()
             }
@@ -2130,7 +2263,8 @@ async fn queue_mailbox_email(
             Some(ContentRules::Probation) => {
                 let screened_html = match html {
                     Some(raw_html) => Some(
-                        pass.screened_html(raw_html)?
+                        pass.screened_html(workspace, raw_html)
+                            .await?
                             .map_err(|err| err.into_failure(None))?,
                     ),
                     None => None,
@@ -2144,7 +2278,8 @@ async fn queue_mailbox_email(
             }
             Some(ContentRules::Standard) => {
                 if let Some(raw_html) = html {
-                    pass.assert_kept_images(raw_html)?
+                    pass.assert_kept_images(workspace, raw_html)
+                        .await?
                         .map_err(|err| err.into_failure(None))?;
                 }
                 None
@@ -2181,6 +2316,7 @@ async fn queue_mailbox_email(
                     return Err(jevf::screen_refusal_to_failure(&refusal).into());
                 }
                 Err(ScreenError::TimedOut) => return Err(html_screen::timeout_failure().into()),
+                Err(ScreenError::Busy) => return Err(screen_pool::pool_busy_failure().into()),
                 Err(ScreenError::Unavailable { .. }) => return Err(Failure::internal().into()),
             };
             match found {
@@ -2444,10 +2580,14 @@ pub(crate) async fn prescreen_mailbox_send(
     settings: &Owned,
     shared: &SharedState,
     message: &OutgoingMailboxMessage,
-) -> Option<Prescreen> {
-    let site = Site::of(settings, shared)?;
+    precomputed_html: Option<HtmlCache>,
+    screen_budget: &mut Option<SendScreenBudget>,
+) -> Result<Option<Prescreen>, Failure> {
+    let Some(site) = Site::of(settings, shared) else {
+        return Ok(None);
+    };
     if unsupported(settings, message).is_some() {
-        return None;
+        return Ok(None);
     }
     // screensMailboxSend: queueMailboxEmail's own test, under the overrides that apply to all mail.
     let active = shared
@@ -2455,13 +2595,24 @@ pub(crate) async fn prescreen_mailbox_send(
         .load(OverrideExec::Pool(db), settings.multi_tenant)
         .await;
     let mode = overrides::screen_policy_overrides_from(&active, None, None).classifier_mode;
-    let raw_html = message.html.as_deref().filter(|h| !h.is_empty());
-    if !may_screen_at_accept(site.hs.hosted_screen, mode, message.screen == Some(true)) {
-        return raw_html.map(precompute_html_only);
+    let mut html_cache = precomputed_html.unwrap_or_default();
+    if let Some(raw_html) = message.html.as_deref().filter(|h| !h.is_empty())
+        && !html_cache.contains_key(&html_cache_key(raw_html))
+    {
+        let budget = screen_budget
+            .get_or_insert_with(|| SendScreenBudget::single(&message.actor.workspace_id));
+        html_cache.extend(
+            precompute_html_only_bounded(budget, raw_html.to_owned())
+                .await?
+                .html_cache,
+        );
     }
-    let mut html_cache = HashMap::new();
-    if let Some(raw_html) = raw_html {
-        html_cache = precompute_html_only(raw_html).html_cache;
+    if !may_screen_at_accept(site.hs.hosted_screen, mode, message.screen == Some(true)) {
+        return Ok((!html_cache.is_empty()).then_some(Prescreen {
+            verdicts: HashMap::new(),
+            html_cache,
+            collect: false,
+        }));
     }
     let (thread, recipients) = (thread_of(message), lowered(message));
     let values: [&(dyn ToSql + Sync); 4] = [
@@ -2473,26 +2624,26 @@ pub(crate) async fn prescreen_mailbox_send(
     let rows = match db.query(&MAILBOX_READ, &values).await {
         Ok(rows) => rows,
         Err(_) => {
-            return (!html_cache.is_empty()).then_some(Prescreen {
+            return Ok((!html_cache.is_empty()).then_some(Prescreen {
                 verdicts: HashMap::new(),
                 html_cache,
                 collect: false,
-            });
+            }));
         }
     };
     let Some(first) = rows.first() else {
-        return (!html_cache.is_empty()).then_some(Prescreen {
+        return Ok((!html_cache.is_empty()).then_some(Prescreen {
             verdicts: HashMap::new(),
             html_cache,
             collect: false,
-        });
+        }));
     };
     let Ok(current) = read_mailbox(first) else {
-        return (!html_cache.is_empty()).then_some(Prescreen {
+        return Ok((!html_cache.is_empty()).then_some(Prescreen {
             verdicts: HashMap::new(),
             html_cache,
             collect: false,
-        });
+        }));
     };
     drop(rows);
     let mut verdicts = HashMap::new();
@@ -2500,20 +2651,26 @@ pub(crate) async fn prescreen_mailbox_send(
         db,
         verdicts: &mut verdicts,
         html_cache: &mut html_cache,
+        budget: screen_budget.as_ref(),
     };
     let lifecycle = Lifecycle::of(&current.row);
     let asked = queue_requests(&mut pass, &site, message, &current, lifecycle).await;
     shared.jevf.flush_calls(db).await;
-    // Keep any already-computed `html_cache` (and whatever verdicts were collected before an
-    // error) so `Pass::Locked` does not miss on HTML; missing verdict keys hold unscreened.
-    if asked.is_err() && html_cache.is_empty() {
-        return None;
+    match asked {
+        Ok(_) => {}
+        Err(Stop::Failure(failure)) if screen_pool::is_screening_overload(&failure) => {
+            return Err(failure);
+        }
+        // Keep any already-computed `html_cache` (and whatever verdicts were collected before an
+        // error) so `Pass::Locked` does not miss on HTML; missing verdict keys hold unscreened.
+        Err(_) if html_cache.is_empty() => return Ok(None),
+        Err(_) => {}
     }
-    Some(Prescreen {
+    Ok(Some(Prescreen {
         verdicts,
         html_cache,
         collect: false,
-    })
+    }))
 }
 
 /// A stopped send as the caller answers it.

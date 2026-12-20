@@ -77,6 +77,7 @@ use crate::writes::{
 
 use super::jevf::{self, ScreenRefusal, ScreenScope};
 use super::overrides::{self, ClassifierMode, OverrideExec};
+use super::screen_pool::SendScreenBudget;
 use super::{ExtendedSent, hosted_direct};
 use crate::html_screen::{self, ReadHtmlError};
 
@@ -1945,16 +1946,20 @@ fn precompute_draft(
 
 /// Loads runtime overrides from the pool (never inside a transaction) and precomputes the rendered
 /// campaign copy and oversize verdict for `(raw_draft, postal_address)`.
+#[allow(clippy::too_many_arguments)]
 async fn precompute_with_overrides(
     db: &Database,
     hs: &HostedSendConfig,
     shared: &SharedState,
+    screen_budget: &SendScreenBudget,
     workspace: &str,
     public_url: &str,
     raw_draft: Value,
     postal_address: Option<String>,
-) -> Option<Precomputed> {
-    let draft = ReadyDraft::from_value(&raw_draft)?;
+) -> Result<Option<Precomputed>, Failure> {
+    let Some(draft) = ReadyDraft::from_value(&raw_draft) else {
+        return Ok(None);
+    };
     let active = shared.overrides.load(OverrideExec::Pool(db), true).await;
     let ovr = overrides::screen_policy_overrides_from(&active, Some(workspace), Some("campaign"));
     let screened = hs.hosted_screen
@@ -1962,29 +1967,43 @@ async fn precompute_with_overrides(
             ovr.classifier_mode,
             Some(ClassifierMode::BypassHosted | ClassifierMode::BypassAll)
         );
-    Some(precompute_draft(
-        raw_draft,
-        &draft,
-        postal_address,
-        public_url,
-        screened,
-        hs.screen_limits.campaign_bytes,
-    ))
+    if previews_r6b::is_blank_html(&draft.html) {
+        return Ok(Some(precompute_draft(
+            raw_draft,
+            &draft,
+            postal_address,
+            public_url,
+            screened,
+            hs.screen_limits.campaign_bytes,
+        )));
+    }
+    let public_url = public_url.to_owned();
+    let campaign_bytes = hs.screen_limits.campaign_bytes;
+    let computed = screen_budget
+        .run(move || {
+            Ok(precompute_draft(
+                raw_draft,
+                &draft,
+                postal_address,
+                &public_url,
+                screened,
+                campaign_bytes,
+            ))
+        })
+        .await?;
+    Ok(Some(computed))
 }
 
 /// Reads the campaign outside any transaction after authentication and precomputes HTML only when
 /// the campaign looks ready to pass all pre-render refusals.
 #[allow(clippy::too_many_arguments)]
-async fn prefetch_and_precompute(
+async fn prefetch_candidate(
     db: &Database,
     settings: &Owned,
-    hs: &HostedSendConfig,
-    shared: &SharedState,
     key: &AuthenticatedKey,
     path: &str,
-    public_url: &str,
     prepared: &Prepared,
-) -> Option<Precomputed> {
+) -> Option<(Value, Option<String>)> {
     if schedule_refusal(prepared.scheduled_ms, clock::unix_ms()).is_some() {
         return None;
     }
@@ -2033,16 +2052,7 @@ async fn prefetch_and_precompute(
     if required_notice && (!required_notices || !prepared.confirm_required_notice) {
         return None;
     }
-    precompute_with_overrides(
-        db,
-        hs,
-        shared,
-        workspace,
-        public_url,
-        raw_draft,
-        postal_address,
-    )
-    .await
+    Some((raw_draft, postal_address))
 }
 
 // ---------- audience snapshot & estimate ----------
@@ -4023,8 +4033,29 @@ async fn run_launch(
         return answered_failure(Some(workspace.to_owned()), started, failure);
     }
 
-    let mut precomputed =
-        prefetch_and_precompute(db, settings, hs, shared, key, path, public_url, prepared).await;
+    let screen_budget = SendScreenBudget::single(workspace);
+    let mut precomputed = match prefetch_candidate(db, settings, key, path, prepared).await {
+        Some((raw_draft, postal_address)) => {
+            match precompute_with_overrides(
+                db,
+                hs,
+                shared,
+                &screen_budget,
+                workspace,
+                public_url,
+                raw_draft,
+                postal_address,
+            )
+            .await
+            {
+                Ok(pre) => pre,
+                Err(failure) => {
+                    return answered_failure(Some(workspace.to_owned()), started, failure);
+                }
+            }
+        }
+        None => None,
+    };
 
     for attempt in 0..2_u8 {
         let (mut conn, deadline) = match begin_tx_with_timeout(db, LAUNCH_DEADLINE).await {
@@ -4094,20 +4125,29 @@ async fn run_launch(
             }) => {
                 if tx.rollback().await {
                     conn.recycle();
+                } else {
+                    drop(conn);
                 }
                 if attempt == 1 {
                     return answered_failure(Some(workspace.to_owned()), started, raced());
                 }
-                precomputed = precompute_with_overrides(
+                precomputed = match precompute_with_overrides(
                     db,
                     hs,
                     shared,
+                    &screen_budget,
                     workspace,
                     public_url,
                     raw_draft,
                     postal_address,
                 )
-                .await;
+                .await
+                {
+                    Ok(pre) => pre,
+                    Err(failure) => {
+                        return answered_failure(Some(workspace.to_owned()), started, failure);
+                    }
+                };
             }
         }
     }

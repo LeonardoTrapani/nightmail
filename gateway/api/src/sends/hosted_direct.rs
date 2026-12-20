@@ -44,13 +44,14 @@ use crate::send::{self, Submission};
 use crate::writes;
 
 use super::jevf::{
-    self, ScreenCallContext, ScreenError, ScreenOptions, ScreenRefusal, ScreenRequest,
-    ScreenResult, ScreenScope, ScreenSnapshot,
+    self, ScreenCallContext, ScreenError, ScreenMeasure, ScreenOptions, ScreenRefusal,
+    ScreenRequest, ScreenResult, ScreenScope, ScreenSnapshot,
 };
 use super::overrides::{
     self, ClassifierMode, ContentRules, OverrideExec, PolicyConfig, PolicyInput,
     ScreenPolicyOverrides,
 };
+use super::screen_pool::{self, SendScreenBudget};
 
 pub(crate) const BATCH_SCREEN_CONCURRENCY: usize = 4;
 pub(crate) const BULK_RECIPIENTS: usize = 10;
@@ -2609,6 +2610,9 @@ fn lay_out<'a>(
     let mut tasks = Vec::new();
     let listed = items.iter().zip(plan.routes).zip(plan.ids);
     for (index, ((mail, route), id)) in listed.enumerate() {
+        if !crate::html::check_budget_now() {
+            return Err(Reply::failure(html_screen::timeout_failure()));
+        }
         let input = PolicyInput {
             shared: route.shared,
             pool_tier: route.pool_tier.as_deref(),
@@ -2675,6 +2679,328 @@ fn lay_out<'a>(
     Ok((marks, tasks))
 }
 
+type MeasuredItem = Result<ScreenMeasure, ReadHtmlError>;
+
+fn is_screen_bypassed(ovr: &ScreenPolicyOverrides) -> bool {
+    matches!(
+        ovr.classifier_mode,
+        Some(ClassifierMode::BypassHosted | ClassifierMode::BypassAll)
+    )
+}
+
+fn refusal_from_measure(
+    measured: &MeasuredItem,
+    limit_bytes: usize,
+    item: Option<usize>,
+) -> Result<Option<ScreenRefusal>, Failure> {
+    match measured {
+        Ok(measure) => {
+            Ok(jevf::assert_screenable(measure, limit_bytes, ScreenScope::Message, item).err())
+        }
+        Err(ReadHtmlError::OverLimit) => Ok(Some(ScreenRefusal::Unreadable { index: None })),
+        Err(ReadHtmlError::TimedOut) => Err(html_screen::timeout_failure()),
+    }
+}
+
+struct LaidOut<'a> {
+    marks: Vec<Mark>,
+    tasks: Vec<Task<'a>>,
+    /// Measured rewritten probation HTML per item index (populated when `cleaned.html` is non-empty
+    /// and needed by JevF or post-screen `oversize`).
+    cleaned_measures: Vec<Option<MeasuredItem>>,
+    /// Pre-measured snapshot aligned with `tasks`, avoiding inline HTML parsing inside JevF.
+    task_measures: Vec<Option<MeasuredItem>>,
+}
+
+enum HtmlLayoutJob {
+    Copy {
+        index: usize,
+        item: Option<u16>,
+        raw: String,
+        probation: bool,
+        cleaned_text: Option<String>,
+        raw_text: Option<String>,
+        measure_cleaned: bool,
+        measure_raw: bool,
+    },
+    MeasureRaw {
+        index: usize,
+        raw: String,
+        text: Option<String>,
+    },
+}
+
+#[derive(Default)]
+struct HtmlLayoutOut {
+    rewritten: Option<String>,
+    cleaned_measure: Option<MeasuredItem>,
+    raw_measure: Option<MeasuredItem>,
+}
+
+struct ResolvedItem {
+    hosted: bool,
+    required: bool,
+    rules: Option<ContentRules>,
+    screened: bool,
+    override_skipped: bool,
+}
+
+async fn run_with_budget<T, F>(
+    budget: Option<&SendScreenBudget>,
+    workspace: &str,
+    batch: bool,
+    html_count: usize,
+    work: F,
+) -> Result<T, Failure>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, Failure> + Send + 'static,
+{
+    match budget {
+        Some(budget) => budget.run(work).await,
+        None => {
+            SendScreenBudget::for_request(workspace, batch, html_count)
+                .run(work)
+                .await
+        }
+    }
+}
+
+/// Runs [`lay_out`]'s HTML copy/check work (plus any needed `measure_screen` calls for JevF and
+/// post-screen `oversize`) in a single blocking-pool call under the shared request deadline.
+/// Skips the blocking pool completely when no item needs HTML work.
+#[allow(clippy::too_many_arguments)]
+async fn lay_out_bounded<'a>(
+    budget: Option<&SendScreenBudget>,
+    workspace: &str,
+    cfg: &PolicyConfig<'_>,
+    plan: &ScreenPlan<'a>,
+    items: &'a [Mail],
+    batch: bool,
+    measure_needed: bool,
+    pre_measures: Option<&[MeasuredItem]>,
+) -> Result<LaidOut<'a>, Reply> {
+    let mut resolved = Vec::with_capacity(items.len());
+    let mut jobs = Vec::new();
+    let mut first_format_refusal: Option<Failure> = None;
+    for (index, (mail, route)) in items.iter().zip(plan.routes).enumerate() {
+        let input = PolicyInput {
+            shared: route.shared,
+            pool_tier: route.pool_tier.as_deref(),
+            legacy_names: route.legacy_names,
+            from: &mail.from,
+            probation: plan.probation,
+            simulated: false,
+            kind: "transactional",
+            screen: false,
+        };
+        let policy = overrides::resolve_hosted_content_policy(cfg, &input, plan.ovr);
+        if let Some(mut failure) = overrides::shared_format_refusal(false, false, &policy) {
+            if batch {
+                failure.item = u16::try_from(index).ok();
+            }
+            first_format_refusal = Some(failure);
+            break;
+        }
+        let override_skipped = !policy.screened
+            && plan.ovr.classifier_override_id.is_some()
+            && overrides::resolve_hosted_content_policy(
+                cfg,
+                &input,
+                &ScreenPolicyOverrides::default(),
+            )
+            .screened;
+        let item = batch.then(|| u16::try_from(index).ok()).flatten();
+        if let Some(raw) = mail.html.as_deref().filter(|h| !h.is_empty()) {
+            if let Some(rules) = policy.rules {
+                let probation = rules == ContentRules::Probation;
+                let measure_cleaned =
+                    probation && (policy.screened || (override_skipped && measure_needed));
+                let measure_raw = !probation && policy.screened && pre_measures.is_none();
+                jobs.push(HtmlLayoutJob::Copy {
+                    index,
+                    item,
+                    raw: raw.to_owned(),
+                    probation,
+                    cleaned_text: measure_cleaned
+                        .then(|| mail.text.as_deref().map(screened_text))
+                        .flatten(),
+                    raw_text: measure_raw.then(|| mail.text.clone()).flatten(),
+                    measure_cleaned,
+                    measure_raw,
+                });
+            } else if policy.screened && pre_measures.is_none() {
+                jobs.push(HtmlLayoutJob::MeasureRaw {
+                    index,
+                    raw: raw.to_owned(),
+                    text: mail.text.clone(),
+                });
+            }
+        }
+        resolved.push(ResolvedItem {
+            hosted: policy.hosted,
+            required: policy.required,
+            rules: policy.rules,
+            screened: policy.screened,
+            override_skipped,
+        });
+    }
+    if jobs.is_empty() {
+        let (marks, tasks) = lay_out(cfg, plan, items, batch)?;
+        let task_measures = tasks
+            .iter()
+            .map(|task| {
+                let has_html = task
+                    .cleaned
+                    .as_ref()
+                    .map_or(task.mail.html.as_deref(), |c| c.html.as_deref())
+                    .is_some_and(|h| !h.is_empty());
+                if has_html && task.cleaned.is_none() {
+                    pre_measures.and_then(|pm| pm.get(task.index).cloned())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        return Ok(LaidOut {
+            marks,
+            tasks,
+            cleaned_measures: vec![None; items.len()],
+            task_measures,
+        });
+    }
+    let item_count = items.len();
+    let html_count = jobs.len();
+    let outputs = run_with_budget(budget, workspace, batch, html_count, move || {
+        let mut out: Vec<HtmlLayoutOut> =
+            (0..item_count).map(|_| HtmlLayoutOut::default()).collect();
+        for job in jobs {
+            if !crate::html::check_budget_now() {
+                return Err(html_screen::timeout_failure());
+            }
+            match job {
+                HtmlLayoutJob::Copy {
+                    index,
+                    item,
+                    raw,
+                    probation,
+                    cleaned_text,
+                    raw_text,
+                    measure_cleaned,
+                    measure_raw,
+                } => {
+                    let rewritten = html_screen::hosted_copy_html(&raw, None, probation)
+                        .map_err(|err| err.into_failure(item))?;
+                    let cleaned_measure =
+                        if measure_cleaned && rewritten.as_deref().is_some_and(|h| !h.is_empty()) {
+                            if !crate::html::check_budget_now() {
+                                return Err(html_screen::timeout_failure());
+                            }
+                            let m = jevf::measure_screen(
+                                rewritten.as_deref(),
+                                cleaned_text.as_deref(),
+                                None,
+                            );
+                            if matches!(m, Err(ReadHtmlError::TimedOut)) {
+                                return Err(html_screen::timeout_failure());
+                            }
+                            Some(m)
+                        } else {
+                            None
+                        };
+                    let raw_measure = if measure_raw {
+                        if !crate::html::check_budget_now() {
+                            return Err(html_screen::timeout_failure());
+                        }
+                        let m = jevf::measure_screen(Some(&raw), raw_text.as_deref(), None);
+                        if matches!(m, Err(ReadHtmlError::TimedOut)) {
+                            return Err(html_screen::timeout_failure());
+                        }
+                        Some(m)
+                    } else {
+                        None
+                    };
+                    if let Some(slot) = out.get_mut(index) {
+                        slot.rewritten = rewritten;
+                        slot.cleaned_measure = cleaned_measure;
+                        slot.raw_measure = raw_measure;
+                    }
+                }
+                HtmlLayoutJob::MeasureRaw { index, raw, text } => {
+                    let m = jevf::measure_screen(Some(&raw), text.as_deref(), None);
+                    if matches!(m, Err(ReadHtmlError::TimedOut)) {
+                        return Err(html_screen::timeout_failure());
+                    }
+                    if let Some(slot) = out.get_mut(index) {
+                        slot.raw_measure = Some(m);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(Reply::failure)?;
+    if let Some(failure) = first_format_refusal {
+        return Err(Reply::failure(failure));
+    }
+    let mut marks = Vec::with_capacity(items.len());
+    let mut tasks = Vec::new();
+    let mut cleaned_measures = Vec::with_capacity(items.len());
+    let mut task_measures = Vec::new();
+    let listed = items
+        .iter()
+        .zip(plan.routes)
+        .zip(plan.ids)
+        .zip(resolved)
+        .zip(outputs);
+    for (index, ((((mail, route), id), policy), html_out)) in listed.enumerate() {
+        let probation = policy.rules == Some(ContentRules::Probation);
+        let cleaned = probation.then(|| Cleaned::of(mail, html_out.rewritten));
+        let mut mark = Mark::default();
+        if policy.screened {
+            let task_measure = if cleaned.is_some() {
+                html_out.cleaned_measure.clone()
+            } else if mail.html.as_deref().is_some_and(|h| !h.is_empty()) {
+                pre_measures
+                    .and_then(|pm| pm.get(index).cloned())
+                    .or(html_out.raw_measure)
+            } else {
+                None
+            };
+            tasks.push(Task {
+                index,
+                mail,
+                id,
+                region: route.region.as_deref(),
+                hosted: policy.hosted,
+                required: policy.required,
+                rules: policy.rules,
+                cleaned,
+            });
+            task_measures.push(task_measure);
+        } else if policy.override_skipped
+            && let Some(by) = &plan.ovr.classifier_override_id
+        {
+            mark.verdict = Some(json!({
+                "status": "skipped",
+                "reason": format!("override:{by}"),
+                "rules": policy.rules.map(ContentRules::as_str),
+            }));
+            mark.summary = Some("skipped");
+            mark.cleaned = cleaned;
+        }
+        cleaned_measures.push(html_out.cleaned_measure);
+        marks.push(mark);
+    }
+    Ok(LaidOut {
+        marks,
+        tasks,
+        cleaned_measures,
+        task_measures,
+    })
+}
+
 /// `spam >= threshold && !flagOnly && (required || mode === 'reject')`.
 fn rejects(hs: &HostedSendConfig, result: &ScreenResult, flag_only: bool, required: bool) -> bool {
     result.spam >= result.threshold
@@ -2693,12 +3019,15 @@ enum Verdict {
     Refused(ScreenRefusal),
     /// Cooperative HTML/CSS wall-clock screening budget expired (retryable 503).
     TimedOut,
+    /// Send screening blocking pool or per-workspace concurrency slot saturated (retryable 503).
+    Busy,
 }
 
 /// What the batch's workers share: the next task, the unavailable answers since the last verdict,
 /// and each task's verdict.
 struct Bench<'a> {
     tasks: &'a [Task<'a>],
+    measures: &'a [Option<MeasuredItem>],
     flag_only: bool,
     next: AtomicUsize,
     failing: AtomicUsize,
@@ -2878,10 +3207,11 @@ struct Run<'a> {
     request_id: RequestId,
     workspace: &'a str,
     caller: &'a Caller,
+    screen_budget: Option<&'a SendScreenBudget>,
 }
 
 enum HtmlProbe {
-    Allow,
+    Allow(String),
     Unowned,
     Refused(Failure),
 }
@@ -2916,33 +3246,99 @@ async fn probe_html_auth(db: &Database, settings: &Owned, key_hash: &str) -> Htm
         return HtmlProbe::Unowned;
     }
     match column::<bool>(row, "allow_parse") {
-        Ok(true) => HtmlProbe::Allow,
+        Ok(true) => HtmlProbe::Allow(key.workspace_id),
         Ok(false) => HtmlProbe::Unowned,
         Err(failure) => HtmlProbe::Refused(failure),
     }
 }
 
-fn all_html_supported(items: &[Mail]) -> Result<bool, Failure> {
-    for mail in items {
-        if let Some(html) = mail.html.as_deref() {
-            match html_screen::inspect_html_supported(html) {
-                HtmlSupport::PassThrough => return Ok(false),
-                HtmlSupport::TimedOut => return Err(html_screen::timeout_failure()),
-                HtmlSupport::Ok | HtmlSupport::OverLimit => {}
-            }
+fn inspect_all_html<'a>(htmls: impl IntoIterator<Item = &'a str>) -> Result<bool, Failure> {
+    for html in htmls {
+        if !crate::html::check_budget_now() {
+            return Err(html_screen::timeout_failure());
+        }
+        match html_screen::inspect_html_supported(html) {
+            HtmlSupport::PassThrough => return Ok(false),
+            HtmlSupport::TimedOut => return Err(html_screen::timeout_failure()),
+            HtmlSupport::Ok | HtmlSupport::OverLimit => {}
         }
     }
     Ok(true)
 }
 
-fn validate_all_html_urls(items: &[Mail], batch: bool) -> Result<(), Failure> {
-    for (index, mail) in items.iter().enumerate() {
-        if let Some(html) = mail.html.as_deref() {
-            let item = batch.then(|| u16::try_from(index).ok()).flatten();
-            html_screen::validate_html_urls(html).map_err(|err| err.into_failure(item))?;
+fn validate_indexed_html_urls<'a>(
+    entries: impl IntoIterator<Item = (usize, &'a str)>,
+    batch: bool,
+) -> Result<(), Failure> {
+    for (index, html) in entries {
+        if !crate::html::check_budget_now() {
+            return Err(html_screen::timeout_failure());
         }
+        let item = batch.then(|| u16::try_from(index).ok()).flatten();
+        html_screen::validate_html_urls(html).map_err(|err| err.into_failure(item))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn all_html_supported(items: &[Mail]) -> Result<bool, Failure> {
+    inspect_all_html(items.iter().filter_map(|mail| mail.html.as_deref()))
+}
+
+#[cfg(test)]
+fn validate_all_html_urls(items: &[Mail], batch: bool) -> Result<(), Failure> {
+    validate_indexed_html_urls(
+        items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, mail)| mail.html.as_deref().map(|html| (index, html))),
+        batch,
+    )
+}
+
+async fn all_html_supported_bounded(
+    budget: &SendScreenBudget,
+    items: &[Mail],
+) -> Result<bool, Failure> {
+    let htmls: Vec<String> = items
+        .iter()
+        .filter_map(|mail| mail.html.as_deref().filter(|h| !h.is_empty()))
+        .map(str::to_owned)
+        .collect();
+    if htmls.is_empty() {
+        return Ok(true);
+    }
+    budget
+        .run(move || inspect_all_html(htmls.iter().map(String::as_str)))
+        .await
+}
+
+async fn validate_all_html_urls_bounded(
+    budget: &SendScreenBudget,
+    items: &[Mail],
+    batch: bool,
+) -> Result<(), Failure> {
+    let entries: Vec<(usize, String)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, mail)| {
+            mail.html
+                .as_deref()
+                .filter(|h| !h.is_empty())
+                .map(|html| (index, html.to_owned()))
+        })
+        .collect();
+    if entries.is_empty() {
+        return Ok(());
+    }
+    budget
+        .run(move || {
+            validate_indexed_html_urls(
+                entries.iter().map(|(index, html)| (*index, html.as_str())),
+                batch,
+            )
+        })
+        .await
 }
 
 async fn live(
@@ -2955,10 +3351,17 @@ async fn live(
 ) -> HostedSent {
     let mails = prepared.mails.submission();
     let started = Instant::now();
+    let batch = prepared.kind.is_batch();
     let has_html = prepared.items.iter().any(|mail| mail.html.is_some());
+    let html_count = prepared
+        .items
+        .iter()
+        .filter(|mail| mail.html.as_deref().is_some_and(|h| !h.is_empty()))
+        .count();
+    let mut screen_budget: Option<SendScreenBudget> = None;
     if has_html {
-        match probe_html_auth(db, site.settings, key_hash).await {
-            HtmlProbe::Allow => {}
+        let probe_workspace = match probe_html_auth(db, site.settings, key_hash).await {
+            HtmlProbe::Allow(workspace) => workspace,
             HtmlProbe::Unowned => return HostedSent::Unowned,
             HtmlProbe::Refused(failure) => {
                 return answer(
@@ -2967,17 +3370,24 @@ async fn live(
                     Reply::failure(failure).render(&request_id),
                 );
             }
-        }
+        };
         // Only inspected after the non-charging probe authenticated an active eligible key.
-        match all_html_supported(&prepared.items) {
-            Ok(true) => {}
-            Ok(false) => return HostedSent::Unowned,
-            Err(failure) => {
-                return answer(
-                    None,
-                    started.elapsed(),
-                    Reply::failure(failure).render(&request_id),
-                );
+        if html_count > 0 {
+            let budget = screen_budget.insert(SendScreenBudget::for_request(
+                probe_workspace,
+                batch,
+                html_count,
+            ));
+            match all_html_supported_bounded(budget, &prepared.items).await {
+                Ok(true) => {}
+                Ok(false) => return HostedSent::Unowned,
+                Err(failure) => {
+                    return answer(
+                        None,
+                        started.elapsed(),
+                        Reply::failure(failure).render(&request_id),
+                    );
+                }
             }
         }
     }
@@ -2996,10 +3406,12 @@ async fn live(
     if let Err(failure) = auth::may_send(&caller.row) {
         return answered(Reply::failure(failure));
     }
-    if has_html
-        && let Err(failure) = validate_all_html_urls(&prepared.items, prepared.kind.is_batch())
-    {
-        return answered(Reply::failure(failure));
+    if html_count > 0 {
+        let budget = screen_budget
+            .get_or_insert_with(|| SendScreenBudget::for_request(&workspace, batch, html_count));
+        if let Err(failure) = validate_all_html_urls_bounded(budget, &prepared.items, batch).await {
+            return answered(Reply::failure(failure));
+        }
     }
     // The overrides are read once, here, never inside the screening fan-out (#1384); every policy
     // of this request is resolved from this one snapshot.
@@ -3014,6 +3426,7 @@ async fn live(
         request_id,
         workspace: &workspace,
         caller: &caller,
+        screen_budget: screen_budget.as_ref(),
     };
     let claim = mails.key().map(|key| Claim {
         path: prepared.kind.path(),
@@ -3309,7 +3722,11 @@ impl Run<'_> {
     }
 
     /// One classifier request, with the IDs its call record carries.
-    async fn ask(&self, task: &Task<'_>) -> Result<ScreenResult, ScreenError> {
+    async fn ask(
+        &self,
+        task: &Task<'_>,
+        precomputed_measure: Option<&MeasuredItem>,
+    ) -> Result<ScreenResult, ScreenError> {
         let hs = self.site.hs;
         let snapshot = task.snapshot();
         let call = ScreenCallContext {
@@ -3331,6 +3748,8 @@ impl Run<'_> {
             required: task.required,
             call: Some(call),
             options: ScreenOptions::default(),
+            precomputed_measure,
+            screen_budget: self.screen_budget,
         };
         self.shared.jevf.screen_snapshot(request).await
     }
@@ -3344,10 +3763,11 @@ impl Run<'_> {
             let Some(task) = bench.tasks.get(position) else {
                 return;
             };
+            let precomputed = bench.measures.get(position).and_then(Option::as_ref);
             let verdict = if bench.failing.load(Ordering::Relaxed) >= BATCH_SCREEN_CONCURRENCY {
                 Verdict::Unavailable("Content screening is temporarily unavailable.".to_owned())
             } else {
-                match self.ask(task).await {
+                match self.ask(task, precomputed).await {
                     Ok(result) => {
                         bench.failing.store(0, Ordering::Relaxed);
                         let rejected =
@@ -3360,6 +3780,7 @@ impl Run<'_> {
                     }
                     Err(ScreenError::Refused(refusal)) => Verdict::Refused(refusal),
                     Err(ScreenError::TimedOut) => Verdict::TimedOut,
+                    Err(ScreenError::Busy) => Verdict::Busy,
                 }
             };
             let mut verdicts = bench
@@ -3375,15 +3796,36 @@ impl Run<'_> {
     /// front-door.ts screenOutgoingAtAccept: the classifier is asked outside every lock and before
     /// anything enters `sending_emails`. A rejection refuses the whole request; an outage holds the
     /// mail it could not judge.
-    async fn screen(&self, plan: &ScreenPlan<'_>) -> Result<Vec<Mark>, Reply> {
+    async fn screen(
+        &self,
+        plan: &ScreenPlan<'_>,
+        pre_measures: Option<&[MeasuredItem]>,
+    ) -> Result<(Vec<Mark>, Vec<Option<MeasuredItem>>), Reply> {
         let batch = self.prepared.kind.is_batch();
         let cfg = self.site.policy_config();
-        let (mut marks, tasks) = lay_out(&cfg, plan, &self.prepared.items, batch)?;
+        let measure_needed = self.site.hs.hosted_screen && !is_screen_bypassed(plan.ovr);
+        let LaidOut {
+            mut marks,
+            tasks,
+            cleaned_measures,
+            task_measures,
+        } = lay_out_bounded(
+            self.screen_budget,
+            self.workspace,
+            &cfg,
+            plan,
+            &self.prepared.items,
+            batch,
+            measure_needed,
+            pre_measures,
+        )
+        .await?;
         if tasks.is_empty() {
-            return Ok(marks);
+            return Ok((marks, cleaned_measures));
         }
         let bench = Bench {
             tasks: &tasks,
+            measures: &task_measures,
             flag_only: plan.ovr.classifier_mode == Some(ClassifierMode::Flag),
             next: AtomicUsize::new(0),
             failing: AtomicUsize::new(0),
@@ -3420,6 +3862,7 @@ impl Run<'_> {
                     Some(Reply::failure(jevf::screen_refusal_to_failure(&refusal)))
                 }
                 Some(Verdict::TimedOut) => Some(Reply::failure(html_screen::timeout_failure())),
+                Some(Verdict::Busy) => Some(Reply::failure(screen_pool::pool_busy_failure())),
                 None => Some(Reply::internal()),
                 Some(_) => None,
             });
@@ -3492,7 +3935,7 @@ impl Run<'_> {
             }
         }
         self.shared.jevf.flush_calls(self.db).await;
-        Ok(marks)
+        Ok((marks, cleaned_measures))
     }
 
     /// The rejection, when the classifier refused any mail: every judged verdict of mail on the
@@ -3690,8 +4133,16 @@ impl Run<'_> {
             .map(|_| send::email_id(millis, uuid::Uuid::new_v4().into_bytes()))
             .collect();
         let bulk = bulk_flags(items);
-        let pre_oversize = oversize(self.site.hs, ovr, items, None, batch)
-            .map_err(|failure| Stop::release(Reply::failure(failure)))?;
+        let (pre_oversize, pre_measures) = oversize_bounded(
+            self.screen_budget,
+            self.workspace,
+            self.site.hs,
+            ovr,
+            items,
+            batch,
+        )
+        .await
+        .map_err(|failure| Stop::release(Reply::failure(failure)))?;
         let pre_local = Local {
             batch,
             count: items.len(),
@@ -3717,12 +4168,23 @@ impl Run<'_> {
             probation: pre.probation,
             ids: &ids,
         };
-        let marks = self.screen(&plan).await.map_err(Stop::release)?;
-        // Re-measure and re-size any mail rewritten to its probation copy before the admission tx.
+        let (marks, cleaned_measures) = self
+            .screen(&plan, pre_measures.as_deref())
+            .await
+            .map_err(Stop::release)?;
+        // Re-measure and re-size any mail rewritten to its probation copy before the admission tx,
+        // reusing the HTML measurements already computed on the blocking pool during `lay_out_bounded`.
         let any_cleaned = marks.iter().any(|mark| mark.cleaned.is_some());
         let (post_oversize, take) = if any_cleaned {
-            let post = oversize(self.site.hs, ovr, items, Some(&marks), batch)
-                .map_err(|failure| Stop::release(Reply::failure(failure)))?;
+            let post = post_oversize_from_measures(
+                self.site.hs,
+                ovr,
+                &marks,
+                &pre_oversize,
+                &cleaned_measures,
+                batch,
+            )
+            .map_err(|failure| Stop::release(Reply::failure(failure)))?;
             let listed = policy_mails(mails, &post, Some(&marks)).ok_or_else(unreadable)?;
             let take = policy(&inputs, "take", &listed, &charge).ok_or_else(unreadable)?;
             (post, take)
@@ -3797,6 +4259,9 @@ fn oversize(
             out.push(None);
             continue;
         }
+        if !crate::html::check_budget_now() {
+            return Err(html_screen::timeout_failure());
+        }
         let (html, text) = match marks
             .and_then(|list| list.get(index))
             .and_then(|m| m.cleaned.as_ref())
@@ -3823,6 +4288,80 @@ fn oversize(
             )
             .err(),
         );
+    }
+    Ok(out)
+}
+
+/// Runs [`oversize`] on the blocking pool in a single batch call when any item has non-empty HTML,
+/// also returning the per-item measurements so subsequent JevF calls avoid re-parsing HTML.
+async fn oversize_bounded(
+    budget: Option<&SendScreenBudget>,
+    workspace: &str,
+    hs: &HostedSendConfig,
+    ovr: &ScreenPolicyOverrides,
+    items: &[Mail],
+    batch: bool,
+) -> Result<(Vec<Option<ScreenRefusal>>, Option<Vec<MeasuredItem>>), Failure> {
+    if !hs.hosted_screen || is_screen_bypassed(ovr) {
+        return Ok((vec![None; items.len()], None));
+    }
+    let html_count = items
+        .iter()
+        .filter(|mail| mail.html.as_deref().is_some_and(|h| !h.is_empty()))
+        .count();
+    if html_count == 0 {
+        let refusals = oversize(hs, ovr, items, None, batch)?;
+        return Ok((refusals, None));
+    }
+    let inputs: Vec<(Option<String>, Option<String>)> = items
+        .iter()
+        .map(|mail| (mail.html.clone(), mail.text.clone()))
+        .collect();
+    let limit = hs.screen_limits.message_bytes;
+    let (refusals, measures) = run_with_budget(budget, workspace, batch, html_count, move || {
+        let mut refusals = Vec::with_capacity(inputs.len());
+        let mut measures = Vec::with_capacity(inputs.len());
+        for (index, (html, text)) in inputs.iter().enumerate() {
+            if !crate::html::check_budget_now() {
+                return Err(html_screen::timeout_failure());
+            }
+            let measured = jevf::measure_screen(html.as_deref(), text.as_deref(), None);
+            let item = batch.then_some(index);
+            refusals.push(refusal_from_measure(&measured, limit, item)?);
+            measures.push(measured);
+        }
+        Ok((refusals, measures))
+    })
+    .await?;
+    Ok((refusals, Some(measures)))
+}
+
+fn post_oversize_from_measures(
+    hs: &HostedSendConfig,
+    ovr: &ScreenPolicyOverrides,
+    marks: &[Mark],
+    pre_oversize: &[Option<ScreenRefusal>],
+    cleaned_measures: &[Option<MeasuredItem>],
+    batch: bool,
+) -> Result<Vec<Option<ScreenRefusal>>, Failure> {
+    if !hs.hosted_screen || is_screen_bypassed(ovr) {
+        return Ok(vec![None; marks.len()]);
+    }
+    let limit = hs.screen_limits.message_bytes;
+    let mut out = Vec::with_capacity(marks.len());
+    for (index, mark) in marks.iter().enumerate() {
+        let item = batch.then_some(index);
+        let refusal = if let Some(copy) = mark.cleaned.as_ref() {
+            if let Some(measured) = cleaned_measures.get(index).and_then(Option::as_ref) {
+                refusal_from_measure(measured, limit, item)?
+            } else {
+                let measured = Ok(jevf::measure_plain_screen(copy.text.as_deref(), None));
+                refusal_from_measure(&measured, limit, item)?
+            }
+        } else {
+            pre_oversize.get(index).cloned().flatten()
+        };
+        out.push(refusal);
     }
     Ok(out)
 }
@@ -4021,17 +4560,44 @@ impl Shadow<'_> {
         let mails = self.prepared.mails.submission();
         let items = &self.prepared.items;
         let batch = self.prepared.kind.is_batch();
-        if items.iter().any(|mail| mail.html.is_some()) {
-            match all_html_supported(items) {
+        let html_count = items
+            .iter()
+            .filter(|mail| mail.html.as_deref().is_some_and(|h| !h.is_empty()))
+            .count();
+        let screen_budget = (html_count > 0)
+            .then(|| SendScreenBudget::for_request(&key.workspace, batch, html_count));
+        if let Some(budget) = screen_budget.as_ref() {
+            let entries: Vec<(usize, String)> = items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, mail)| {
+                    mail.html
+                        .as_deref()
+                        .filter(|h| !h.is_empty())
+                        .map(|html| (index, html.to_owned()))
+                })
+                .collect();
+            match budget
+                .run(move || {
+                    if !inspect_all_html(entries.iter().map(|(_, html)| html.as_str()))? {
+                        return Ok(false);
+                    }
+                    validate_indexed_html_urls(
+                        entries.iter().map(|(index, html)| (*index, html.as_str())),
+                        batch,
+                    )?;
+                    Ok(true)
+                })
+                .await
+            {
                 Ok(true) => {}
                 Ok(false) => return None,
-                Err(_) => return Some(seen),
-            }
-            if let Err(failure) = validate_all_html_urls(items, batch) {
-                if failure.status == StatusCode::SERVICE_UNAVAILABLE {
-                    return Some(seen);
+                Err(failure) => {
+                    if failure.status == StatusCode::SERVICE_UNAVAILABLE {
+                        return Some(seen);
+                    }
+                    return refused(seen, failure.status.as_u16(), Some(failure.code));
                 }
-                return refused(seen, failure.status.as_u16(), Some(failure.code));
             }
         }
         let hs = self.site.hs;
@@ -4043,7 +4609,16 @@ impl Shadow<'_> {
         let source = overrides::screen_source_of(Some(&key.key_id), false);
         let ovr =
             overrides::screen_policy_overrides_from(&active, Some(&key.workspace), Some(source));
-        let Ok(oversize) = oversize(hs, &ovr, items, None, batch) else {
+        let Ok((oversize, pre_measures)) = oversize_bounded(
+            screen_budget.as_ref(),
+            &key.workspace,
+            hs,
+            &ovr,
+            items,
+            batch,
+        )
+        .await
+        else {
             return Some(seen);
         };
         let bulk = bulk_flags(items);
@@ -4082,25 +4657,50 @@ impl Shadow<'_> {
             probation: dry.probation,
             ids: &ids,
         };
-        let (marks, tasks) = match lay_out(&self.site.policy_config(), &plan, items, batch) {
+        let LaidOut {
+            marks,
+            tasks,
+            task_measures,
+            ..
+        } = match lay_out_bounded(
+            screen_budget.as_ref(),
+            &key.workspace,
+            &self.site.policy_config(),
+            &plan,
+            items,
+            batch,
+            false,
+            pre_measures.as_deref(),
+        )
+        .await
+        {
             Ok(laid) => laid,
             Err(reply) => {
                 let (status, code) = reply.status_code();
+                if status == StatusCode::SERVICE_UNAVAILABLE.as_u16()
+                    && matches!(code, "SCREENING_BUSY" | "SCREENING_TIMEOUT")
+                {
+                    return Some(seen);
+                }
                 return refused(seen, status, Some(code));
             }
         };
         seen.status = Some(202);
         seen.tasks = tasks.len();
         let mut keys = Vec::with_capacity(tasks.len());
-        for task in &tasks {
+        for (task, cached) in tasks.iter().zip(&task_measures) {
             let snapshot = task.snapshot();
-            let measure = match jevf::measure_screen(snapshot.html, snapshot.text, None) {
-                Ok(measure) => Some(measure),
-                Err(ReadHtmlError::TimedOut) => return Some(seen),
-                Err(ReadHtmlError::OverLimit) => None,
+            let owned_plain;
+            let measure: Option<&ScreenMeasure> = match cached {
+                Some(Ok(measure)) => Some(measure),
+                Some(Err(ReadHtmlError::TimedOut)) => return Some(seen),
+                Some(Err(ReadHtmlError::OverLimit)) => None,
+                None => {
+                    owned_plain = jevf::measure_plain_screen(snapshot.text, None);
+                    Some(&owned_plain)
+                }
             };
             seen.windows += measure
-                .as_ref()
                 .and_then(|measure| {
                     jevf::complete_bodies(
                         &measure.content,
@@ -4154,6 +4754,8 @@ impl Shadow<'_> {
                     shadow_probe: true,
                     ..ScreenOptions::default()
                 },
+                precomputed_measure: task_measures.first().and_then(Option::as_ref),
+                screen_budget: screen_budget.as_ref(),
             };
             if let Ok(result) = self.shared.jevf.screen_snapshot(request).await {
                 let flag_only = ovr.classifier_mode == Some(ClassifierMode::Flag);
