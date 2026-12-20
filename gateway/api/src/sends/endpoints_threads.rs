@@ -42,8 +42,9 @@ use tokio_postgres::types::{Json, ToSql, Type};
 use crate::auth;
 use crate::clock;
 use crate::config::Owned;
-use crate::db::{self, Database, Statement, WriteTx, column};
+use crate::db::{self, Database, Statement, WriteTx, column, key_columns};
 use crate::emails::Outcome;
+use crate::html_screen::{self, HtmlSupport};
 use crate::reads::SharedState;
 use crate::reads::display_text::display_text;
 use crate::reads::webhook_crypto::{WebhookKeys, random_secret};
@@ -60,14 +61,14 @@ use super::mailbox_core::{
     AutoSubmitted, MailAddress, MailHeader, MailboxActor, MailboxKind, MailboxRow,
     MailboxSendError, MailboxSendResult, OutgoingMailboxMessage, Prescreen, RetentionMode,
     SendLimits, StoredMessage, count_screen_rejection, finish_mailbox_archive,
-    is_permanent_mailbox, is_reply_only_inbox, prescreen_mailbox_send, send_from_mailbox,
+    is_permanent_mailbox, is_reply_only_inbox, precompute_html_only, prescreen_mailbox_send,
+    send_from_mailbox,
 };
 use super::overrides::is_builtin_host;
 
-/// Whether the HTML part of a forward's confirmation request can be screened as TypeScript screens
-/// it (`readHtml`, `hostedCopy`). Until it can, `prepare` leaves every endpoint verification to
-/// TypeScript, uncharged.
-const R7_HTML_SCREENING_READY: bool = false;
+/// Whether the HTML part of a forward's confirmation request can be screened natively
+/// (`readHtml`, `hostedCopy`).
+const R7_HTML_SCREENING_READY: bool = true;
 
 /// `api/src/core/idempotency.ts CRASHED_SECONDS`, in milliseconds.
 const CRASHED_MS: i64 = 600_000;
@@ -96,7 +97,8 @@ struct Keyed {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Compose {
     from: Option<String>,
-    text: String,
+    text: Option<String>,
+    html: Option<String>,
     reply_to: Vec<String>,
     headers: Vec<MailHeader>,
     auto_submitted: Option<AutoSubmitted>,
@@ -389,12 +391,9 @@ const COMPOSE_FIELDS: [&str; 7] = [
     "autoSubmitted",
 ];
 
-/// `Compose` for a message this module queues: text and no HTML (`needsBody` then asks for the
-/// text), no attachments, and a From address that is not on the built-in domain.
+/// `Compose` for a message this module queues: text and/or HTML (`needsBody`, raw HTML is never
+/// parsed before authentication), no attachments, and a From address outside the built-in domain.
 fn compose(fields: &Map<String, Value>, settings: &Owned) -> Option<Compose> {
-    if fields.contains_key("html") {
-        return None;
-    }
     match fields.get("attachments") {
         None => {}
         Some(Value::Array(files)) if files.is_empty() => {}
@@ -411,8 +410,27 @@ fn compose(fields: &Map<String, Value>, settings: &Owned) -> Option<Compose> {
             Some(from)
         }
     };
-    let text = fields.get("text")?.as_str()?;
-    if !(1..=TEXT_MAX).contains(&js_len(text)) {
+    let text = match fields.get("text") {
+        None => None,
+        Some(value) => {
+            let s = value.as_str()?;
+            if !(1..=TEXT_MAX).contains(&js_len(s)) {
+                return None;
+            }
+            Some(s.to_owned())
+        }
+    };
+    let html = match fields.get("html") {
+        None => None,
+        Some(value) => {
+            let s = value.as_str()?;
+            if !(1..=TEXT_MAX).contains(&js_len(s)) {
+                return None;
+            }
+            Some(s.to_owned())
+        }
+    };
+    if text.is_none() && html.is_none() {
         return None;
     }
     let reply_to = match fields.get("replyTo") {
@@ -433,7 +451,8 @@ fn compose(fields: &Map<String, Value>, settings: &Owned) -> Option<Compose> {
     };
     Some(Compose {
         from,
-        text: text.to_owned(),
+        text,
+        html,
         reply_to,
         headers,
         auto_submitted,
@@ -761,6 +780,15 @@ macro_rules! create_shape {
 /// Whether a reply is answered here. `$4` the thread, `$5` the address ID or NULL, `$6` the message
 /// to answer or NULL, `$7` the built-in domain or NULL, `$8` whether the reply quotes its parent.
 /// A thread with no visible target, or one linked to several addresses, is answered (404, 409).
+/// C0/C1 control and Unicode noncharacter code points rejected by
+/// `html_screen::inspect_html_supported` (excluding tab, LF, FF, CR), matching `html_screen.rs`
+/// so `GATE_REPLY` leaves quoted parents carrying them to TypeScript uncharged.
+macro_rules! unsupported_html_char_sql {
+    () => {
+        r"'[\u0001-\u0008\u000b\u000e-\u001f\u007f-\u009f\ufdd0-\ufdef\ufffe\uffff\U0001fffe-\U0001ffff\U0002fffe-\U0002ffff\U0003fffe-\U0003ffff\U0004fffe-\U0004ffff\U0005fffe-\U0005ffff\U0006fffe-\U0006ffff\U0007fffe-\U0007ffff\U0008fffe-\U0008ffff\U0009fffe-\U0009ffff\U000afffe-\U000affff\U000bfffe-\U000bffff\U000cfffe-\U000cffff\U000dfffe-\U000dffff\U000efffe-\U000effff\U000ffffe-\U000fffff\U0010fffe-\U0010ffff]'"
+    };
+}
+
 macro_rules! reply_shape {
     () => {
         concat!(
@@ -779,7 +807,13 @@ macro_rules! reply_shape {
             builtin_mailbox!("v.address_ids[1]", "$7"),
             " OR ",
             encoded_mailbox_name!("v.address_ids[1]"),
-            " OR ($8::bool AND (m.text IS NULL OR m.html IS NOT NULL)))))"
+            " OR ($8::bool AND (m.text IS NULL OR m.html IS NOT NULL OR ($9::bool AND CASE WHEN octet_length(m.text) > 32768 THEN true ELSE m.text ~ ",
+            unsupported_html_char_sql!(),
+            " OR coalesce(m.from_name, '') ~ ",
+            unsupported_html_char_sql!(),
+            " OR m.from_address ~ ",
+            unsupported_html_char_sql!(),
+            " END))))))"
         )
     };
 }
@@ -801,8 +835,37 @@ static GATE_CREATE: Statement = thread_gate!(
 
 static GATE_REPLY: Statement = thread_gate!(
     "send_r8b_et_gate_reply",
-    crate::reads::auth_params!(Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::BOOL),
+    crate::reads::auth_params!(
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::BOOL,
+        Type::BOOL
+    ),
     reply_shape!()
+);
+
+/// Non-charging authentication and eligibility probe used before parsing an inbound thread's `html`.
+static GATE_THREAD_HTML_PROBE: Statement = crate::reads::read_statement_gated!(
+    "send_r8b_et_gate_html_probe",
+    crate::reads::auth_params!(),
+    "false",
+    concat!(
+        "SELECT coalesce((NOT credential.ended AND credential.grant_id IS NULL AND credential.sender_id IS NULL AND ",
+        workspace_key!(),
+        " AND ",
+        hosted_workspace!(),
+        " AND coalesce((SELECT b.used FROM api_request_budgets b WHERE b.workspace_id = credential.workspace_id AND b.key_id = credential.id AND b.window_start = date_trunc('minute', now())), 0) < credential.max_requests), false) AS allow_parse"
+    )
+);
+
+/// Read-only endpoint prefetch used outside the verification transaction so notice HTML screening
+/// never runs under transaction locks.
+static ENDPOINT_PREFETCH: Statement = Statement::read(
+    "send_r8b_et_endpoint_prefetch",
+    TEXT_2,
+    "SELECT h.id, h.type, h.verified, h.encrypted_target FROM mailbox_webhooks h WHERE h.workspace_id = $1 AND h.key = $2 LIMIT 1",
 );
 
 /// `api/src/mailbox/store.ts workspaceSender` for mailbox `$b`: a permanent address, or a persistent
@@ -1124,7 +1187,9 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
     vec![
         &GATE_CREATE,
         &GATE_REPLY,
+        &GATE_THREAD_HTML_PROBE,
         &GATE_VERIFY,
+        &ENDPOINT_PREFETCH,
         LazyLock::force(&CLAIM),
         LazyLock::force(&CLAIM_COMPLETE),
         &CLAIM_COMPLETE_FENCED,
@@ -1640,8 +1705,8 @@ async fn resolve_create(
         reply_to: body.compose.reply_to.clone(),
         region: None,
         subject: body.subject.clone(),
-        text: Some(body.compose.text.clone()),
-        html: None,
+        text: body.compose.text.clone(),
+        html: body.compose.html.clone(),
         attachments: Vec::new(),
         tracking: None,
         screen: None,
@@ -2147,6 +2212,55 @@ fn quoted_text(original: &Original, text: &str) -> Result<String, Failure> {
     Ok(format!("\n\nOn {when}, {who} wrote:\n{}", lines.join("\n")))
 }
 
+/// Representative `quoted_html` wrapper used to inspect `html + quote` for parse errors before
+/// charging the API key. `quoted_html` escapes `&`, `<`, and `>` in both slots, so markup parse
+/// errors depend on this wrapper structure, while `GATE_REPLY` rejects disallowed control and
+/// noncharacter code points in the parent text/sender.
+const QUOTED_HTML_SENTINEL: &str = "<br><br><div>x</div><blockquote style=\"margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex\"><pre>x</pre></blockquote>";
+
+fn thread_html_supported(raw_html: &str, quote: bool) -> bool {
+    if html_screen::inspect_html_supported(raw_html) == HtmlSupport::PassThrough {
+        return false;
+    }
+    if quote {
+        let mut combined = String::with_capacity(raw_html.len() + QUOTED_HTML_SENTINEL.len());
+        combined.push_str(raw_html);
+        combined.push_str(QUOTED_HTML_SENTINEL);
+        if html_screen::inspect_html_supported(&combined) == HtmlSupport::PassThrough {
+            return false;
+        }
+    }
+    true
+}
+
+/// `quoted(original).html` (`api/src/mailbox/routes.ts:758`) for a plain-text parent (`original.html`
+/// is always absent when this module accepts a quoted reply).
+fn quoted_html(original: &Original, text: &str) -> Result<String, Failure> {
+    let who = match original
+        .from_name
+        .as_deref()
+        .filter(|name| !name.is_empty())
+    {
+        Some(name) => format!("{name} <{}>", original.from_address),
+        None => original.from_address.clone(),
+    };
+    let when = original
+        .sent_ms
+        .and_then(format_http_date)
+        .ok_or_else(Failure::internal)?;
+    let intro = format!("On {when}, {who} wrote:");
+    let esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    Ok(format!(
+        "<br><br><div>{}</div><blockquote style=\"margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex\"><pre>{}</pre></blockquote>",
+        esc(&intro),
+        esc(text)
+    ))
+}
+
 /// `inboundReplyTarget`, `mailboxFor`, then `prepareReply` (`api/src/mailbox/routes.ts:770-790`).
 async fn resolve_reply(
     exec: &mut Exec<'_, '_>,
@@ -2183,16 +2297,47 @@ async fn resolve_reply(
     }
     assert_replyable(&original, &to, body.allow_automated)?;
     let parent_id = reply_parent_id(exec, site.workspace, &original).await?;
-    let mut text = body.compose.text.clone();
-    if body.quote {
-        // The key's statement left a parent stored with HTML or without text to TypeScript; a newer
-        // one that arrived since is the retry's.
+    let (quote_t, quote_h) = if body.quote {
+        // The key's statement left a parent stored with HTML or without text (or > 32 KiB text when
+        // quoting into HTML) to TypeScript; a newer one that arrived since is the retry's.
         let parent = match (original.text.as_deref(), original.has_html) {
-            (Some(parent), false) => parent,
+            (Some(parent), false) if body.compose.html.is_none() || parent.len() <= 32_768 => {
+                parent
+            }
             _ => return Err(raced()),
         };
-        text.push_str(&quoted_text(&original, parent)?);
-    }
+        let qt = body
+            .compose
+            .text
+            .is_some()
+            .then(|| quoted_text(&original, parent))
+            .transpose()?;
+        let qh = body
+            .compose
+            .html
+            .is_some()
+            .then(|| quoted_html(&original, parent))
+            .transpose()?;
+        (qt, qh)
+    } else {
+        (None, None)
+    };
+    let text = body
+        .compose
+        .text
+        .as_ref()
+        .map(|t| match quote_t.as_deref() {
+            Some(q) => format!("{t}{q}"),
+            None => t.clone(),
+        });
+    let html = body
+        .compose
+        .html
+        .as_ref()
+        .map(|h| match quote_h.as_deref() {
+            Some(q) => format!("{h}{q}"),
+            None => h.clone(),
+        });
     let references = reply_references(&original, parent_id.as_deref());
     Ok(OutgoingMailboxMessage {
         mailbox,
@@ -2208,8 +2353,8 @@ async fn resolve_reply(
             .subject
             .clone()
             .unwrap_or_else(|| reply_subject(&original.subject)),
-        text: Some(text),
-        html: None,
+        text,
+        html,
         attachments: Vec::new(),
         tracking: None,
         screen: None,
@@ -2500,6 +2645,9 @@ impl From<Failure> for Refused {
 struct SendFailure {
     refused: Box<Refused>,
     rejected: Option<Box<OutgoingMailboxMessage>>,
+    /// The locked HTML body that missed `Prescreen::html_cache`, carried past rollback so the
+    /// caller can re-inspect and precompute it strictly outside any transaction.
+    retry_html: Option<String>,
 }
 
 impl From<Failure> for SendFailure {
@@ -2507,6 +2655,7 @@ impl From<Failure> for SendFailure {
         Self {
             refused: Box::new(Refused::Failure(failure)),
             rejected: None,
+            retry_html: None,
         }
     }
 }
@@ -2565,6 +2714,7 @@ fn answered(
 struct Stop {
     refused: Refused,
     release: bool,
+    retry_html: Option<String>,
 }
 
 impl Stop {
@@ -2572,6 +2722,7 @@ impl Stop {
         Self {
             refused: Refused::Failure(failure),
             release: true,
+            retry_html: None,
         }
     }
 
@@ -2579,6 +2730,7 @@ impl Stop {
         Self {
             refused: Refused::Failure(failure),
             release: false,
+            retry_html: None,
         }
     }
 }
@@ -2619,11 +2771,15 @@ async fn queue_in(
     {
         Ok(result) => result,
         Err(error) => {
+            let retry_html = matches!(error, MailboxSendError::HtmlCacheMiss)
+                .then(|| outgoing.html.clone())
+                .flatten();
             let refused = Refused::Send(error);
             let rejected = is_spam_rejection(&refused).then(|| Box::new(outgoing));
             return Err(SendFailure {
                 refused: Box::new(refused),
                 rejected,
+                retry_html,
             });
         }
     };
@@ -2655,7 +2811,11 @@ async fn queue(
     .await;
     let queued = match ran {
         Ok(queued) => queued,
-        Err(SendFailure { refused, rejected }) => {
+        Err(SendFailure {
+            refused,
+            rejected,
+            retry_html,
+        }) => {
             // A connection whose rollback did not finish is closed, not reused.
             if tx.rollback().await {
                 conn.recycle();
@@ -2666,6 +2826,7 @@ async fn queue(
             return Err(Box::new(Stop {
                 refused: *refused,
                 release: true,
+                retry_html,
             }));
         }
     };
@@ -2694,8 +2855,92 @@ async fn queue(
         Err(failure) => Err(Box::new(Stop {
             release: failure.code != "SEND_RESULT_UNKNOWN",
             refused: Refused::Failure(failure),
+            retry_html: None,
         })),
     }
+}
+
+enum HtmlProbe {
+    Allow,
+    Unowned,
+    Refused(Failure),
+}
+
+async fn probe_thread_html_auth(db: &Database, settings: &Owned, key_hash: &str) -> HtmlProbe {
+    let clock_iso = clock::now_iso();
+    let values: [&(dyn ToSql + Sync); 3] = [&settings.rate_limit, &key_hash, &clock_iso];
+    let rows = match db.query(&GATE_THREAD_HTML_PROBE, &values).await {
+        Ok(rows) => rows,
+        Err(failure) => return HtmlProbe::Refused(failure),
+    };
+    if rows.len() > 1 {
+        return HtmlProbe::Refused(Failure::internal());
+    }
+    let Some(row) = rows.first() else {
+        return HtmlProbe::Refused(Failure::unauthorized(
+            "The API key is invalid or has been revoked.",
+        ));
+    };
+    let key = match key_columns(row, Ok(None)).and_then(|k| auth::working_key(Some(k))) {
+        Ok(key) => key,
+        Err(failure) => return HtmlProbe::Refused(failure),
+    };
+    let gated_ok = match column::<bool>(row, "_r5c_owned") {
+        Ok(ok) => ok,
+        Err(failure) => return HtmlProbe::Refused(failure),
+    };
+    if gated_ok || key.used.is_some() {
+        return HtmlProbe::Refused(Failure::internal());
+    }
+    if key.sender_id.is_some() || key.grant_id.is_some() {
+        return HtmlProbe::Unowned;
+    }
+    match column::<bool>(row, "allow_parse") {
+        Ok(true) => HtmlProbe::Allow,
+        Ok(false) => HtmlProbe::Unowned,
+        Err(failure) => HtmlProbe::Refused(failure),
+    }
+}
+
+/// Resolves and prescreens a thread message strictly outside any transaction. Re-checks
+/// `inspect_html_supported` on the resolved combined HTML (and any `extra_html` captured from a
+/// rolled-back cache miss) so a concurrently arriving parent with unsupported characters returns
+/// `raced()` instead of being parsed unsupported.
+async fn prepare_thread_prescreen(
+    db: &Database,
+    settings: &Owned,
+    shared: &SharedState,
+    site: &Site<'_>,
+    request: &Request,
+    extra_html: Option<&str>,
+) -> Result<Option<Prescreen>, Failure> {
+    let (mut prescreen, resolved_html) =
+        match resolve(&mut Exec::Pool(db), site, request).await {
+            Ok(outgoing) => {
+                if outgoing.html.as_deref().is_some_and(|h| {
+                    html_screen::inspect_html_supported(h) == HtmlSupport::PassThrough
+                }) {
+                    return Err(raced());
+                }
+                let pre = prescreen_mailbox_send(db, settings, shared, &outgoing).await;
+                (pre, outgoing.html)
+            }
+            Err(_) => (None, None),
+        };
+    if let Some(html) = extra_html
+        && !html.is_empty()
+        && resolved_html.as_deref() != Some(html)
+    {
+        if html_screen::inspect_html_supported(html) == HtmlSupport::PassThrough {
+            return Err(raced());
+        }
+        let extra = precompute_html_only(html);
+        match &mut prescreen {
+            Some(existing) => existing.html_cache.extend(extra.html_cache),
+            None => prescreen = Some(extra),
+        }
+    }
+    Ok(prescreen)
 }
 
 /// `createInboundThread` and `replyToInboundThread`.
@@ -2711,6 +2956,23 @@ async fn execute_thread(
     request_id: RequestId,
 ) -> ExtendedSent {
     let started = Instant::now();
+    let (incoming_html, quote_html) = match request {
+        Request::Create(body) => (body.compose.html.as_deref(), false),
+        Request::Reply { body, .. } => (body.compose.html.as_deref(), body.quote),
+        Request::Verification { .. } => return ExtendedSent::Unowned,
+    };
+    if let Some(raw_html) = incoming_html {
+        match probe_thread_html_auth(db, settings, key_hash).await {
+            HtmlProbe::Allow => {}
+            HtmlProbe::Unowned => return ExtendedSent::Unowned,
+            HtmlProbe::Refused(failure) => return answered(None, started, Err(failure)),
+        }
+        // Only inspect HTML after the non-charging probe authenticates an active eligible key.
+        // For quoted replies, inspect the combined `html + quote` wrapper before charging.
+        if !thread_html_supported(raw_html, quote_html) {
+            return ExtendedSent::Unowned;
+        }
+    }
     let builtin = settings.builtin_domain.as_deref();
     let key = match request {
         Request::Create(body) => {
@@ -2718,12 +2980,14 @@ async fn execute_thread(
             authenticate_gated(db, settings, key_hash, &GATE_CREATE, &gate).await
         }
         Request::Reply { thread_id, body } => {
-            let gate: [&(dyn ToSql + Sync); 5] = [
+            let has_html = body.compose.html.is_some();
+            let gate: [&(dyn ToSql + Sync); 6] = [
                 thread_id,
                 &body.address_id,
                 &body.reply_to_message_id,
                 &builtin,
                 &body.quote,
+                &has_html,
             ];
             authenticate_gated(db, settings, key_hash, &GATE_REPLY, &gate).await
         }
@@ -2776,14 +3040,21 @@ async fn execute_thread(
             Err(failure) => return answered(Some(workspace.clone()), started, Err(failure)),
         }
     }
-    // The classifier is asked once the key is claimed, before the transaction and never under its
-    // locks, about the message as it reads now. A message that cannot be prepared here is refused
-    // in the transaction, as it was.
-    let prescreen = match resolve(&mut Exec::Pool(db), &site, request).await {
-        Ok(outgoing) => prescreen_mailbox_send(db, settings, shared, &outgoing).await,
-        Err(_) => None,
+    // The classifier and HTML validation/screening run strictly outside the transaction once the
+    // key is claimed. If the locked read sees HTML that missed the cache (e.g. a prefetch miss or
+    // a newer reply target arrived), `queue` rolls back without parsing HTML and we precompute and
+    // retry once outside the transaction.
+    let prescreen = match prepare_thread_prescreen(db, settings, shared, &site, request, None).await
+    {
+        Ok(pre) => pre,
+        Err(failure) => {
+            if let Some(claim) = &claim {
+                claim.release().await;
+            }
+            return answered(Some(workspace), started, Err(failure));
+        }
     };
-    let ran = queue(
+    let ran = match queue(
         db,
         settings,
         shared,
@@ -2793,7 +3064,47 @@ async fn execute_thread(
         claim.as_ref(),
         &request_id,
     )
-    .await;
+    .await
+    {
+        Err(stop) if matches!(stop.refused, Refused::Send(MailboxSendError::HtmlCacheMiss)) => {
+            let Some(retry_html) = stop.retry_html else {
+                if let Some(claim) = &claim {
+                    claim.release().await;
+                }
+                return answered(Some(workspace), started, Err(raced()));
+            };
+            let retry_pre = match prepare_thread_prescreen(
+                db,
+                settings,
+                shared,
+                &site,
+                request,
+                Some(&retry_html),
+            )
+            .await
+            {
+                Ok(pre) => pre,
+                Err(failure) => {
+                    if let Some(claim) = &claim {
+                        claim.release().await;
+                    }
+                    return answered(Some(workspace), started, Err(failure));
+                }
+            };
+            queue(
+                db,
+                settings,
+                shared,
+                &site,
+                request,
+                retry_pre,
+                claim.as_ref(),
+                &request_id,
+            )
+            .await
+        }
+        other => other,
+    };
     match ran {
         Ok(Queued { result, body }) => {
             // The mailbox keeps its sent mail whole: the Sent copy is written now. The job that
@@ -2915,7 +3226,7 @@ fn sends_for_workspace(mailbox: &MailboxRow) -> bool {
 /// permanent senders, none of which the built-in domain's limits refuse (`cannotAsk`). A workspace
 /// that has lost that sender since is the retry's, which TypeScript answers.
 async fn sender_box(
-    tx: &mut WriteTx<'_>,
+    exec: &mut Exec<'_, '_>,
     settings: &Owned,
     workspace: &str,
     from: Option<&str>,
@@ -2923,12 +3234,11 @@ async fn sender_box(
     let rows = match from {
         Some(from) => {
             let lowered = from.to_lowercase();
-            tx.query(&SENDER_BOX_FROM, &[&workspace, &from, &lowered])
+            exec.query(&SENDER_BOX_FROM, &[&workspace, &from, &lowered])
                 .await
         }
-        None => tx.query(&PERMANENT_SENDERS, &[&workspace]).await,
-    }
-    .map_err(map_db_error)?;
+        None => exec.query(&PERMANENT_SENDERS, &[&workspace]).await,
+    }?;
     let Some(row) = rows.first() else {
         return Err(raced());
     };
@@ -3210,12 +3520,104 @@ struct Asking<'a> {
 /// forward's recipient from one of the workspace's permanent addresses. The message is sealed (the
 /// link alone confirms) and never screened under the endpoint's lock: it is held for the screen
 /// that runs after it is stored.
+/// Confirmation token and pre-screened notice HTML computed strictly outside the transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VerificationTarget {
+    endpoint_id: String,
+    from: String,
+    to: String,
+    origin: String,
+}
+
+struct PreparedVerification {
+    target: VerificationTarget,
+    token: String,
+    prescreen: Prescreen,
+}
+
+enum ConfirmStop {
+    Failed(SendFailure),
+    NeedsPrecompute(VerificationTarget),
+}
+
+impl From<Failure> for ConfirmStop {
+    fn from(failure: Failure) -> Self {
+        Self::Failed(SendFailure::from(failure))
+    }
+}
+
+fn prepare_verification_html(
+    public_url: &str,
+    target: VerificationTarget,
+) -> Result<PreparedVerification, Failure> {
+    let token = random_secret("fwd_")?;
+    let url = format!(
+        "{}/v1/forwarding/confirm/{token}",
+        target.origin.trim_end_matches('/')
+    );
+    let words = confirmation(&target.from, &target.to, &url, public_url);
+    let prescreen = precompute_html_only(&words.html);
+    Ok(PreparedVerification {
+        target,
+        token,
+        prescreen,
+    })
+}
+
+fn take_matching_verification(
+    precomputed: Option<PreparedVerification>,
+    locked: &VerificationTarget,
+) -> Result<(String, Prescreen), VerificationTarget> {
+    match precomputed {
+        Some(pre) if pre.target == *locked => Ok((pre.token, pre.prescreen)),
+        _ => Err(locked.clone()),
+    }
+}
+
+async fn prefetch_verification_html(
+    db: &Database,
+    asking: &Asking<'_>,
+    name: &str,
+    from: Option<&str>,
+) -> Option<PreparedVerification> {
+    let workspace = asking.workspace;
+    let rows = db
+        .query(&ENDPOINT_PREFETCH, &[&workspace, &name])
+        .await
+        .ok()?;
+    let row = rows.first()?;
+    let endpoint_id: String = column(row, "id").ok()?;
+    let kind: String = column(row, "type").ok()?;
+    let verified: bool = column(row, "verified").ok()?;
+    let sealed: Option<String> = column(row, "encrypted_target").ok()?;
+    if kind != "forward" || verified {
+        return None;
+    }
+    let binding = format!("{workspace}:endpoint:{endpoint_id}");
+    let to = asking.keys.decrypt(sealed.as_deref()?, &binding).ok()?;
+    let mailbox = sender_box(&mut Exec::Pool(db), asking.settings, workspace, from)
+        .await
+        .ok()?;
+    let origin = format!("https://{}", asking.link_host);
+    prepare_verification_html(
+        asking.public_url,
+        VerificationTarget {
+            endpoint_id,
+            from: mailbox.address,
+            to,
+            origin,
+        },
+    )
+    .ok()
+}
+
 async fn request_confirmation(
     tx: &mut WriteTx<'_>,
     asking: &Asking<'_>,
     name: &str,
     from: Option<&str>,
-) -> Result<MailboxSendResult, SendFailure> {
+    precomputed: Option<PreparedVerification>,
+) -> Result<MailboxSendResult, ConfirmStop> {
     let workspace = asking.workspace;
     let Some(endpoint) = lock_endpoint(tx, workspace, name).await? else {
         return Err(missing_endpoint(name).into());
@@ -3249,7 +3651,7 @@ async fn request_confirmation(
     let binding = format!("{workspace}:endpoint:{}", endpoint.id);
     let address = asking.keys.decrypt(sealed, &binding)?;
 
-    let mailbox = sender_box(tx, asking.settings, workspace, from).await?;
+    let mailbox = sender_box(&mut Exec::Tx(tx), asking.settings, workspace, from).await?;
     let origin = forward_origin(tx, workspace, asking.link_host, &mailbox.address).await?;
     let address_hash = auth::digest(&address);
     let declined = tx
@@ -3295,7 +3697,16 @@ async fn request_confirmation(
         "This address has received too many confirmation requests today.",
     )
     .await?;
-    let token = random_secret("fwd_")?;
+    let target = VerificationTarget {
+        endpoint_id: endpoint.id.clone(),
+        from: mailbox.address.clone(),
+        to: address.clone(),
+        origin: origin.clone(),
+    };
+    let (token, prescreen) = match take_matching_verification(precomputed, &target) {
+        Ok((token, prescreen)) => (token, Some(prescreen)),
+        Err(needed) => return Err(ConfirmStop::NeedsPrecompute(needed)),
+    };
     let proof = auth::digest(&token);
     tx.query(
         &PROOF,
@@ -3346,7 +3757,7 @@ async fn request_confirmation(
         sealed: true,
         answering: None,
         resolve_sender: true,
-        prescreen: None,
+        prescreen,
     };
     let mut overrides_failed = false;
     send_from_mailbox(
@@ -3361,10 +3772,11 @@ async fn request_confirmation(
     .map_err(|error| {
         let refused = Refused::Send(error);
         let rejected = is_spam_rejection(&refused).then(|| Box::new(outgoing));
-        SendFailure {
+        ConfirmStop::Failed(SendFailure {
             refused: Box::new(refused),
             rejected,
-        }
+            retry_html: None,
+        })
     })
 }
 
@@ -3375,23 +3787,48 @@ async fn verify(
     name: &str,
     from: Option<&str>,
 ) -> Result<(MailboxSendResult, String), Refused> {
-    let (mut conn, deadline) = begin_tx_with_timeout(db, db::STATEMENT_DEADLINE).await?;
-    let mut tx = conn.transaction(deadline).await?;
-    let result = match request_confirmation(&mut tx, asking, name, from).await {
-        Ok(result) => result,
-        Err(SendFailure { refused, rejected }) => {
-            // A connection whose rollback did not finish is closed, not reused.
-            if tx.rollback().await {
-                conn.recycle();
-            }
-            if let Some(message) = rejected {
-                count_screen_rejection(db, asking.settings, &message).await;
-            }
-            return Err(*refused);
-        }
+    // Precompute HTML validation and screening strictly outside the transaction (zero JevF call,
+    // matching TS). On prefetch miss or target mismatch under locks, roll back, rebuild and
+    // precompute outside the transaction, and retry once.
+    let mut precomputed = prefetch_verification_html(db, asking, name, from).await;
+    let mut confirmed = None;
+    for attempt in 0..2 {
+        let (mut conn, deadline) = begin_tx_with_timeout(db, db::STATEMENT_DEADLINE).await?;
+        let mut tx = conn.transaction(deadline).await?;
+        let result =
+            match request_confirmation(&mut tx, asking, name, from, precomputed.take()).await {
+                Ok(result) => result,
+                Err(ConfirmStop::NeedsPrecompute(target)) => {
+                    if tx.rollback().await {
+                        conn.recycle();
+                    }
+                    if attempt == 0 {
+                        precomputed = Some(prepare_verification_html(asking.public_url, target)?);
+                        continue;
+                    }
+                    return Err(Refused::Failure(raced()));
+                }
+                Err(ConfirmStop::Failed(SendFailure {
+                    refused, rejected, ..
+                })) => {
+                    // A connection whose rollback did not finish is closed, not reused.
+                    if tx.rollback().await {
+                        conn.recycle();
+                    }
+                    if let Some(message) = rejected {
+                        count_screen_rejection(db, asking.settings, &message).await;
+                    }
+                    return Err(*refused);
+                }
+            };
+        tx.commit_send().await?;
+        conn.recycle();
+        confirmed = Some(result);
+        break;
+    }
+    let Some(result) = confirmed else {
+        return Err(Refused::Failure(raced()));
     };
-    tx.commit_send().await?;
-    conn.recycle();
     if result.archive_needed || result.message.attachment_count > 0 {
         finish_mailbox_archive(db, asking.settings, asking.workspace, &result.message.id).await;
     }
@@ -3649,7 +4086,8 @@ mod tests {
         assert!(parsed.bcc.is_empty());
         assert_eq!(parsed.subject, "Hello");
         assert_eq!(parsed.compose.from, None);
-        assert_eq!(parsed.compose.text, "Hi");
+        assert_eq!(parsed.compose.text.as_deref(), Some("Hi"));
+        assert!(parsed.compose.html.is_none());
         assert_eq!(parsed.compose.reply_to, list(&["r@example.com"]));
         assert_eq!(
             parsed.compose.auto_submitted,
@@ -3694,9 +4132,9 @@ mod tests {
             "",
             r#","text":"""#,
             r#","text":5"#,
-            r#","text":"Hi","html":"<p>Hi</p>""#,
             r#","text":"Hi","html":null"#,
-            r#","html":"<p>Hi</p>""#,
+            r#","text":"Hi","html":"""#,
+            r#","html":"""#,
             r#","text":"Hi","attachments":[{"id":"attachment_1"}]"#,
             r#","text":"Hi","attachments":null"#,
             r#","text":"Hi","from":"me@box.nightmail.app""#,
@@ -3744,7 +4182,7 @@ mod tests {
     #[test]
     fn prepare_reads_a_reply() {
         let plain = replied(r#"{"text":"Thanks"}"#).unwrap();
-        assert_eq!(plain.compose.text, "Thanks");
+        assert_eq!(plain.compose.text.as_deref(), Some("Thanks"));
         assert_eq!(plain.address_id, None);
         assert_eq!(plain.reply_to_message_id, None);
         assert_eq!(plain.expected, None);
@@ -3785,7 +4223,9 @@ mod tests {
             r#"{"text":"Thanks","subject":"a\nb"}"#,
             r#"{"text":"Thanks","subject":""}"#,
             r#"{"text":"Thanks","replyToMessageId":""}"#,
-            r#"{"text":"Thanks","html":"<p>Thanks</p>"}"#,
+            r#"{"text":"Thanks","html":""}"#,
+            r#"{"html":""}"#,
+            r#"{"html":123}"#,
             r#"{"text":"Thanks","threadId":"thr_1"}"#,
         ] {
             assert!(replied(body).is_none(), "{body}");
@@ -3856,10 +4296,11 @@ mod tests {
         assert!(!forward_links_owned(&settings));
         settings.r4_config_ambiguous = false;
 
-        // Even where its link could be placed here, the notice's HTML cannot be screened yet.
+        // Once link placement is owned and no Idempotency-Key is present, verification is prepared.
         let kind = Kind::SendEndpointVerification("ops-alert".to_owned());
-        assert!(prepare(kind.clone(), b"{}", None, &settings).is_none());
-        assert!(prepare(kind, br#"{"from":"box@ours.example"}"#, None, &settings).is_none());
+        assert!(prepare(kind.clone(), b"{}", None, &settings).is_some());
+        assert!(prepare(kind.clone(), b"{}", Some("k1"), &settings).is_none());
+        assert!(prepare(kind, br#"{"from":"box@ours.example"}"#, None, &settings).is_some());
 
         settings.builtin_domain = Some("nightmail.app".to_owned());
         let from = |body: &str| verification_from(&serde_json::from_str(body).unwrap(), &settings);
@@ -4574,16 +5015,18 @@ mod tests {
     #[test]
     fn statements_carry_the_modules_prefix_once_each() {
         let all = statements();
-        assert_eq!(all.len(), 26);
+        assert_eq!(all.len(), 28);
         let mut names: Vec<&str> = all.iter().map(|statement| statement.name).collect();
         assert!(names.iter().all(|name| name.starts_with("send_r8b_et_")));
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 26);
+        assert_eq!(names.len(), 28);
 
         // Each key's statement takes the three key parameters and its own.
         assert_eq!(GATE_CREATE.params.len(), 5);
-        assert_eq!(GATE_REPLY.params.len(), 8);
+        assert_eq!(GATE_REPLY.params.len(), 9);
+        assert_eq!(GATE_THREAD_HTML_PROBE.params.len(), 3);
+        assert_eq!(ENDPOINT_PREFETCH.params.len(), 2);
         assert_eq!(GATE_VERIFY.params.len(), 6);
         for gate in [&GATE_CREATE, &GATE_REPLY] {
             assert!(!gate.sql.contains("idempotency_admits"));
@@ -4607,5 +5050,122 @@ mod tests {
                 .starts_with("SELECT idempotency_claim($1, $2, $3, $4, $5")
         );
         assert!(CLAIM_RELEASE.sql.trim_end().ends_with("AND result IS NULL"));
+    }
+
+    #[test]
+    fn html_threads_and_verification_notice_parity_and_probe_pinning() {
+        // Html bodies (with or without text) are accepted in prepare without parsing before auth.
+        let start_html = created(&start(r#","html":"<div><div><unclosed""#)).unwrap();
+        assert!(start_html.compose.text.is_none());
+        assert_eq!(
+            start_html.compose.html.as_deref(),
+            Some("<div><div><unclosed")
+        );
+
+        let reply_html = replied(r#"{"html":"<p>Thanks</p>","quote":true}"#).unwrap();
+        assert_eq!(reply_html.compose.html.as_deref(), Some("<p>Thanks</p>"));
+        assert!(reply_html.quote);
+
+        // Non-charging probe uses gate `false` and checks manage scope, hosted workspace, and budget.
+        assert!(
+            GATE_THREAD_HTML_PROBE
+                .sql
+                .contains("THEN coalesce(( false ), false)")
+        );
+        assert!(GATE_THREAD_HTML_PROBE.sql.contains("AS allow_parse"));
+        assert!(
+            GATE_THREAD_HTML_PROBE
+                .sql
+                .contains("credential.permissions ? 'manage'")
+        );
+        assert!(GATE_THREAD_HTML_PROBE.sql.contains("pc.kind <> 'shared'"));
+        assert!(
+            GATE_THREAD_HTML_PROBE
+                .sql
+                .contains("< credential.max_requests")
+        );
+        assert!(GATE_REPLY.sql.contains("octet_length(m.text) > 32768"));
+        assert!(ENDPOINT_PREFETCH.sql.contains("encrypted_target"));
+
+        // `quoted_html` escapes `<`, `>`, and `&` in both intro and plain-text body.
+        let qh = quoted_html(&original(), "a < b & c > d").unwrap();
+        assert!(qh.contains("&lt;Ada@Example.com&gt;"));
+        assert!(qh.contains("<pre>a &lt; b &amp; c &gt; d</pre>"));
+
+        // `confirmation` HTML matches TypeScript's `renderNotice` output byte-for-byte and passes screening.
+        let url = format!(
+            "https://links.example/v1/forwarding/confirm/fwd_{}",
+            "a".repeat(64)
+        );
+        let words = confirmation(
+            "box@ours.example",
+            "bob@example.net",
+            &url,
+            "https://nightmail.dev",
+        );
+        let expected_html = concat!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
+            "<meta name=\"x-apple-disable-message-reformatting\">",
+            "<meta name=\"format-detection\" content=\"telephone=no,date=no,address=no,email=no,url=no\">",
+            "<meta name=\"color-scheme\" content=\"light dark\">",
+            "<meta name=\"supported-color-schemes\" content=\"light dark\">",
+            "<title>Confirm email forwarding from box@ours.example</title>",
+            "<style>@media screen{@font-face{font-family:'Inter';font-style:normal;font-weight:100 900;font-display:swap;src:url('https://nightmail.dev/fonts/inter-basic.woff2') format('woff2');unicode-range:U+0020-007E,U+00A0,U+00A9,U+00AB,U+00AE,U+00B7,U+00BB,U+00D7,U+2010-2027,U+2030,U+2039-203A,U+20AC,U+2122,U+2190-2193,U+2212,U+2713,U+FEFF,U+FFFD}}</style>",
+            "<style>:root{color-scheme:light dark;supported-color-schemes:light dark}a[x-apple-data-detectors]{color:inherit!important;text-decoration:none!important;font-size:inherit!important;font-family:inherit!important;font-weight:inherit!important;line-height:inherit!important}@media (prefers-color-scheme:dark){.nm-page{background-color:#181818!important;color:#ededed!important}.nm-text{color:#ededed!important}.nm-quote{color:#ededed!important;border-left-color:#4a4a4a!important}.nm-why{color:#a3a3a3!important}.nm-action-cell{background-color:#f2f2f2!important;border-color:#f2f2f2!important}.nm-action{background-color:#f2f2f2!important;color:#111111!important}}</style></head>",
+            "<body class=\"nm-page\" bgcolor=\"#ffffff\" style=\"margin:0;padding:0;background-color:#ffffff;color:#171717;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%\">",
+            "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" class=\"nm-page\" bgcolor=\"#ffffff\" style=\"background-color:#ffffff\"><tr><td class=\"nm-page\" bgcolor=\"#ffffff\" style=\"padding:28px 20px 40px;background-color:#ffffff;color:#171717\">",
+            "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"max-width:520px\"><tr><td class=\"nm-text\" style=\"font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:16px;line-height:26px;color:#171717\">",
+            "<p class=\"nm-text\" style=\"margin:0 0 16px;color:#171717\">box@ours.example would like to forward the email it receives to bob@example.net.</p>",
+            "<p class=\"nm-text\" style=\"margin:0 0 16px;color:#171717\">Nothing is forwarded until you allow it. Forwarded emails arrive with their attachments, and each one has a link to stop.</p>",
+            "<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"margin:8px 0 0\"><tr><td class=\"nm-action-cell\" bgcolor=\"#111111\" style=\"border:1px solid #3a3a3a;border-radius:8px;background-color:#111111\"><a class=\"nm-action\" href=\"https://links.example/v1/forwarding/confirm/fwd_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" style=\"display:inline-block;padding:12px 20px;border-radius:8px;background-color:#111111;color:#ffffff;font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:20px;font-weight:600;text-decoration:none\">Review the request</a></td></tr></table>",
+            "<p class=\"nm-why\" style=\"margin:32px 0 0;font-size:13px;line-height:20px;color:#5d5d5d\">The link works for 24 hours. If you don\u{2019}t recognize this request, ignore this email or choose Decline. Declining stops box@ours.example from asking again for 30 days.</p>",
+            "</td></tr></table></td></tr></table></body></html>"
+        );
+        assert_eq!(words.html, expected_html);
+        const { assert!(R7_HTML_SCREENING_READY) };
+        assert_eq!(
+            html_screen::inspect_html_supported(&words.html),
+            HtmlSupport::Ok
+        );
+        let pre = precompute_html_only(&words.html);
+        assert_eq!(pre.html_cache.len(), 1);
+        let entry = pre.html_cache.values().next().unwrap();
+        assert_eq!(entry.validation, Some(Ok(())));
+        assert_eq!(entry.standard, Some(Ok(())));
+        assert!(entry.probation.as_ref().is_some_and(Result::is_ok));
+        let (_, signals) = entry.read.as_ref().unwrap().as_ref().unwrap();
+        assert!(signals.contains(&"nightmail.dev".to_owned()));
+        assert!(signals.contains(&"links.example".to_owned()));
+
+        // Quoted HTML replies inspect the combined `html + quote` before charging.
+        assert!(thread_html_supported("<html><body>hi</body></html>", false));
+        assert!(!thread_html_supported("<html><body>hi</body></html>", true));
+        assert!(!thread_html_supported("<!doctype html><table>", true));
+        assert!(thread_html_supported("<!doctype html><p>hi</p>", true));
+        assert!(!thread_html_supported("<div/>", true));
+        assert!(GATE_REPLY.sql.contains(r"\u000b"));
+
+        // Verification prefetch miss/mismatch requests outside-tx precompute instead of `None`.
+        let target = VerificationTarget {
+            endpoint_id: "ep_1".to_owned(),
+            from: "box@ours.example".to_owned(),
+            to: "bob@example.net".to_owned(),
+            origin: "https://links.example".to_owned(),
+        };
+        assert!(matches!(
+            take_matching_verification(None, &target),
+            Err(ref needed) if needed == &target
+        ));
+        let prepared = prepare_verification_html("https://nightmail.dev", target.clone()).unwrap();
+        let mut changed = target.clone();
+        changed.to = "carol@example.net".to_owned();
+        assert!(matches!(
+            take_matching_verification(Some(prepared), &changed),
+            Err(ref needed) if needed == &changed
+        ));
+        let prepared_ok =
+            prepare_verification_html("https://nightmail.dev", changed.clone()).unwrap();
+        assert!(take_matching_verification(Some(prepared_ok), &changed).is_ok());
     }
 }

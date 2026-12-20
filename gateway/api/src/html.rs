@@ -28,6 +28,11 @@ pub(crate) const MAX_ATTR_BYTES: usize = 512 * 1024;
 pub(crate) const MAX_DEPTH: usize = 256;
 /// Hard arena cap (including text/fragment nodes) to guard against pathological fragmentation.
 const MAX_ARENA: usize = 200_000;
+/// Cumulative UTF-8 byte cap across all recursive client-mode sub-parses (comments, fallbacks,
+/// and `srcdoc`), preventing quadratic re-parsing of nested raw-text fallback elements.
+const MAX_EXPAND_BYTES: usize = 1024 * 1024;
+/// Maximum number of client-mode fragment sub-parses across one expansion.
+const MAX_EXPAND_PARSES: usize = 2_048;
 /// Cap on recorded parse error strings per document.
 const MAX_PARSE_ERRORS: usize = 64;
 
@@ -127,11 +132,28 @@ pub(crate) fn parse_fragment(html: &str, track_errors: bool) -> Option<Doc> {
 /// and non-conditional comments / `<iframe>` / `<noembed>` / `<noframes>` fallback + `srcdoc`
 /// (into `node.content`) under the shared `bounded-html.ts` budgets (`clients: true`).
 pub(crate) fn parse_fragment_clients(html: &str) -> Option<Doc> {
-    let mut doc = parse_inner(html, true, false, Budget::default())?;
+    let doc = parse_inner(html, true, false, Budget::default())?;
+    expand_clients(doc)
+}
+
+/// Parses an HTML document and recursively expands Outlook conditional comments (into `node.children`)
+/// and non-conditional comments / `<iframe>` / `<noembed>` / `<noframes>` fallback + `srcdoc`
+/// (into `node.content`) under the shared `bounded-html.ts` budgets (`clients: true`).
+pub(crate) fn parse_document_clients(html: &str) -> Option<Doc> {
+    let doc = parse_inner(html, false, false, Budget::default())?;
+    expand_clients(doc)
+}
+
+fn expand_clients(mut doc: Doc) -> Option<Doc> {
     let mut budget = count_budget(&doc);
+    let mut expanded_bytes = 0usize;
+    let mut expanded_parses = 0usize;
     // (node_id, depth)
     let mut pending: Vec<(usize, usize)> = vec![(doc.root, 0)];
     while let Some((node_id, depth)) = pending.pop() {
+        if depth > MAX_DEPTH {
+            return None;
+        }
         let Some(node) = doc.nodes.get(node_id) else {
             continue;
         };
@@ -142,10 +164,17 @@ pub(crate) fn parse_fragment_clients(html: &str) -> Option<Doc> {
                 if let Some(inner) = conditional_comment_inner(data.trim()) {
                     shown = true;
                     if !inner.trim().is_empty() {
+                        if expanded_bytes.saturating_add(inner.len()) > MAX_EXPAND_BYTES {
+                            return None;
+                        }
                         sources.push(inner.to_owned());
                     }
                 } else if data.contains('<') {
-                    let mut closed = String::with_capacity(data.len() + 1);
+                    let closed_len = data.len().checked_add(1)?;
+                    if expanded_bytes.saturating_add(closed_len) > MAX_EXPAND_BYTES {
+                        return None;
+                    }
+                    let mut closed = String::with_capacity(closed_len);
                     closed.push_str(data);
                     closed.push('>');
                     sources.push(closed);
@@ -154,22 +183,40 @@ pub(crate) fn parse_fragment_clients(html: &str) -> Option<Doc> {
             NodeKind::Element {
                 name, ns, attrs, ..
             } if *ns == Ns::Html && matches!(name.as_str(), "iframe" | "noembed" | "noframes") => {
-                let mut fallback = String::new();
+                let mut fallback_len = 0usize;
+                let mut fallback_has_lt = false;
                 for &child_id in &node.children {
                     if let Some(Node {
                         kind: NodeKind::Text(t),
                         ..
                     }) = doc.nodes.get(child_id)
                     {
-                        fallback.push_str(t);
+                        fallback_len = fallback_len.saturating_add(t.len());
+                        fallback_has_lt |= t.contains('<');
                     }
                 }
-                if fallback.contains('<') {
+                if fallback_has_lt {
+                    if expanded_bytes.saturating_add(fallback_len) > MAX_EXPAND_BYTES {
+                        return None;
+                    }
+                    let mut fallback = String::with_capacity(fallback_len);
+                    for &child_id in &node.children {
+                        if let Some(Node {
+                            kind: NodeKind::Text(t),
+                            ..
+                        }) = doc.nodes.get(child_id)
+                        {
+                            fallback.push_str(t);
+                        }
+                    }
                     sources.push(fallback);
                 }
                 if let Some(srcdoc) = attrs.iter().find(|a| a.name == "srcdoc")
                     && srcdoc.value.contains('<')
                 {
+                    if expanded_bytes.saturating_add(srcdoc.value.len()) > MAX_EXPAND_BYTES {
+                        return None;
+                    }
                     sources.push(srcdoc.value.clone());
                 }
             }
@@ -179,6 +226,11 @@ pub(crate) fn parse_fragment_clients(html: &str) -> Option<Doc> {
         if !sources.is_empty() {
             let mut merged_children: Vec<usize> = Vec::new();
             for src in sources {
+                expanded_bytes = expanded_bytes.checked_add(src.len())?;
+                expanded_parses += 1;
+                if expanded_bytes > MAX_EXPAND_BYTES || expanded_parses > MAX_EXPAND_PARSES {
+                    return None;
+                }
                 let (sub, next_budget) = parse_inner_budget(&src, true, false, budget, depth)?;
                 budget = next_budget;
                 let offset = doc.nodes.len();
@@ -241,10 +293,26 @@ pub(crate) fn parse_fragment_clients(html: &str) -> Option<Doc> {
         if let Some(node) = doc.nodes.get(node_id) {
             let next_depth = depth + 1;
             let content = node.content;
+            let template_contents = match &node.kind {
+                NodeKind::Element {
+                    template_contents, ..
+                } => *template_contents,
+                _ => None,
+            };
             let children = node.children.clone();
-            if next_depth <= MAX_DEPTH {
-                if let Some(cid) = content {
-                    pending.push((cid, depth));
+            // `template_contents` and `content` are synthetic document wrappers for this node, so
+            // they stay at `depth` (counting each `<template>` once without double-counting its
+            // wrapper, while keeping depth strictly enforced through nested templates and never
+            // silently skipping descendants past `MAX_DEPTH`).
+            if let Some(tc) = template_contents {
+                pending.push((tc, depth));
+            }
+            if let Some(cid) = content {
+                pending.push((cid, depth));
+            }
+            if !children.is_empty() {
+                if next_depth > MAX_DEPTH {
+                    return None;
                 }
                 for cid in children.into_iter().rev() {
                     pending.push((cid, next_depth));
@@ -423,6 +491,20 @@ impl SinkState {
         }
         if let Some(d) = self.depths.get_mut(child) {
             *d = level;
+        }
+        if let Some(Node {
+            kind:
+                NodeKind::Element {
+                    template_contents: Some(tc),
+                    ..
+                },
+            ..
+        }) = self.nodes.get(child)
+        {
+            let tc = *tc;
+            if let Some(d) = self.depths.get_mut(tc) {
+                *d = level;
+            }
         }
         true
     }
@@ -806,6 +888,9 @@ fn parse_inner_budget(
     budget: Budget,
     base_depth: usize,
 ) -> Option<(Doc, Budget)> {
+    if base_depth > MAX_DEPTH {
+        return None;
+    }
     let opts = ParseOpts {
         tokenizer: TokenizerOpts {
             exact_errors: track_errors,
@@ -865,6 +950,15 @@ fn parse_inner_budget(
             return None;
         }
         if let Some(node) = doc.nodes.get(id) {
+            if let NodeKind::Element {
+                template_contents: Some(tc),
+                ..
+            } = &node.kind
+            {
+                // Keep `tc` at the `<template>` element's depth so each nested `<template>` counts
+                // once (matching `parse5`'s open-element cap without double-counting the wrapper).
+                stack.push((*tc, depth));
+            }
             for &cid in &node.children {
                 stack.push((cid, depth + 1));
             }
@@ -949,5 +1043,62 @@ mod tests {
         assert_eq!(doc.get(kids[0]).unwrap().children.len(), 1);
         let iframe_content = doc.get(kids[1]).unwrap().content.unwrap();
         assert_eq!(doc.get(iframe_content).unwrap().children.len(), 1);
+    }
+
+    #[test]
+    fn enforces_depth_through_template_contents_and_expand_budget() {
+        // 254 nested empty templates under <body> reach depth 256 (matching parse5's open-element
+        // cap); 255 nested templates and 257 wrapping a comment are refused.
+        let at_limit = format!(
+            "<!doctype html><html><head></head><body>{}{}</body></html>",
+            "<template>".repeat(254),
+            "</template>".repeat(254)
+        );
+        assert!(parse_document(&at_limit, true).is_some());
+        assert!(parse_document_clients(&at_limit).is_some());
+
+        let over_by_one = format!(
+            "<!doctype html><html><head></head><body>{}{}</body></html>",
+            "<template>".repeat(255),
+            "</template>".repeat(255)
+        );
+        assert!(parse_document(&over_by_one, true).is_none());
+        assert!(parse_document_clients(&over_by_one).is_none());
+
+        let deep_comment = format!(
+            "<!doctype html><html><head></head><body>{}<!--<a href=\"javascript:alert(1)\">x</a>-->{}",
+            "<template>".repeat(257),
+            "</template>".repeat(257)
+        );
+        assert!(parse_document(&deep_comment, true).is_none());
+        assert!(parse_document_clients(&deep_comment).is_none());
+
+        // Valid nested template containing a safe comment still passes.
+        let nested_ok = format!(
+            "<!doctype html><html><head></head><body>{}<!--<a href=\"https://ok.example\">x</a>-->{}",
+            "<template>".repeat(16),
+            "</template>".repeat(16)
+        );
+        assert!(parse_document_clients(&nested_ok).is_some());
+
+        // Nested raw-text fallbacks (~256 KiB) stop at MAX_EXPAND_BYTES instead of quadratic expansion.
+        for tag in ["noembed", "iframe", "noframes"] {
+            let open = format!("<{tag}>");
+            let pad = "a".repeat(256 * 1024 - open.len() * 253);
+            let nested = format!("{}{pad}</{tag}>", open.repeat(253));
+            let started = std::time::Instant::now();
+            assert!(parse_document_clients(&nested).is_none(), "{tag}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "{tag} took {:?}",
+                started.elapsed()
+            );
+        }
+        // Large fallback with no `<` is not re-parsed and still succeeds.
+        let plain_fallback = format!("<noembed>{}</noembed>", "a".repeat(300 * 1024));
+        assert!(parse_document_clients(&plain_fallback).is_some());
+        // Sub-parse count cap rejects thousands of tiny comment re-parses.
+        let many_comments = "<!--<-->".repeat(MAX_EXPAND_PARSES + 10);
+        assert!(parse_document_clients(&many_comments).is_none());
     }
 }

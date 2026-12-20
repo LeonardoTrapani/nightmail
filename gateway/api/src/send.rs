@@ -28,7 +28,8 @@ pub(crate) struct Send {
     reply_to: Vec<String>,
     region: Option<String>,
     subject: String,
-    text: String,
+    text: Option<String>,
+    html: Option<String>,
     tracking: Option<bool>,
     /// screen: false was sent (it is hashed, never stored).
     screen_false: bool,
@@ -53,13 +54,33 @@ struct Header {
 /// idempotency_key is the request's one Idempotency-Key header, if it has one.
 pub(crate) fn owned(body: &[u8], idempotency_key: Option<&str>) -> Option<Send> {
     let (members, key) = object(body, idempotency_key, &json::SEND)?;
-    Send::read(members, key)?.checked()
+    Send::read(members, key, false)?.checked()
+}
+
+/// Hosted-send variant of [`owned`] that also accepts an optional `html` string without parsing it.
+pub(crate) fn owned_hosted(body: &[u8], idempotency_key: Option<&str>) -> Option<Send> {
+    let (members, key) = object(body, idempotency_key, &json::SEND_HOSTED)?;
+    Send::read(members, key, true)?.checked()
 }
 
 /// A POST /v1/emails/batch body Rust owns (BatchInput): exactly {"emails": [1 to 100 items]}, each item a send this
 /// module owns. None for anything else: the whole request passes through.
 pub(crate) fn owned_batch(body: &[u8], idempotency_key: Option<&str>) -> Option<Batch> {
-    let (members, key) = object(body, idempotency_key, &json::BATCH)?;
+    owned_batch_inner(body, idempotency_key, &json::BATCH, false)
+}
+
+/// Hosted-send variant of [`owned_batch`] where each item may also carry an optional `html` string.
+pub(crate) fn owned_batch_hosted(body: &[u8], idempotency_key: Option<&str>) -> Option<Batch> {
+    owned_batch_inner(body, idempotency_key, &json::BATCH_HOSTED, true)
+}
+
+fn owned_batch_inner(
+    body: &[u8],
+    idempotency_key: Option<&str>,
+    limits: &json::Limits,
+    allow_html: bool,
+) -> Option<Batch> {
+    let (members, key) = object(body, idempotency_key, limits)?;
     let mut members = members.into_iter();
     let (Some((name, Json::Arr(emails))), None) = (members.next(), members.next()) else {
         return None;
@@ -70,7 +91,7 @@ pub(crate) fn owned_batch(body: &[u8], idempotency_key: Option<&str>) -> Option<
     let items = emails
         .into_iter()
         .map(|item| match item {
-            Json::Obj(members) => Send::read(members, None)?.checked(),
+            Json::Obj(members) => Send::read(members, None, allow_html)?.checked(),
             _ => None,
         })
         .collect::<Option<Vec<_>>>()?;
@@ -111,8 +132,8 @@ fn valid_key(key: &str) -> bool {
 
 impl Send {
     /// The body's members into their fields: only owned keys, each of the one JSON kind TypeScript accepts for it.
-    fn read(members: Vec<(String, Json)>, key: Option<String>) -> Option<Self> {
-        let (mut from, mut subject, mut text, mut to) = (None, None, None, None);
+    fn read(members: Vec<(String, Json)>, key: Option<String>, allow_html: bool) -> Option<Self> {
+        let (mut from, mut subject, mut text, mut html, mut to) = (None, None, None, None, None);
         let mut send = Send {
             key,
             from: String::new(),
@@ -123,7 +144,8 @@ impl Send {
             reply_to: Vec::new(),
             region: None,
             subject: String::new(),
-            text: String::new(),
+            text: None,
+            html: None,
             tracking: None,
             screen_false: false,
             headers: None,
@@ -142,6 +164,7 @@ impl Send {
                 ("kind", Json::Str(value)) if value == "transactional" => {}
                 ("subject", Json::Str(value)) => subject = Some(value),
                 ("text", Json::Str(value)) => text = Some(value),
+                ("html", Json::Str(value)) if allow_html => html = Some(value),
                 ("attachments", Json::Arr(items)) if items.is_empty() => {}
                 ("tracking", Json::Bool(value)) => send.tracking = Some(value),
                 ("screen", Json::Bool(false)) => send.screen_false = true,
@@ -156,7 +179,14 @@ impl Send {
                 _ => return None,
             }
         }
-        (send.from, send.subject, send.text, send.to) = (from?, subject?, text?, to?);
+        if !allow_html && text.is_none() {
+            return None;
+        }
+        if text.is_none() && html.is_none() {
+            return None;
+        }
+        (send.from, send.subject, send.text, send.html, send.to) =
+            (from?, subject?, text, html, to?);
         Some(send)
     }
 
@@ -181,7 +211,14 @@ impl Send {
                 .all(|a| address(a))
             && self.region.as_deref().is_none_or(region)
             && subject(&self.subject)
-            && (1..=512 * 1024).contains(&self.text.chars().count())
+            && self
+                .text
+                .as_deref()
+                .is_none_or(|t| (1..=512 * 1024).contains(&t.encode_utf16().count()))
+            && self
+                .html
+                .as_deref()
+                .is_none_or(|h| (1..=512 * 1024).contains(&h.encode_utf16().count()))
             && self.headers.as_deref().is_none_or(headers)
             // api/src/sending/mime.ts sesHeaders: at most 15, the two unsubscribe headers counted.
             && self.headers.as_ref().map_or(0, Vec::len) + 2 * usize::from(self.unsubscribe.is_some()) <= 15;
@@ -223,6 +260,9 @@ impl Send {
             }
             out.push(']');
         }
+        if let Some(html) = &self.html {
+            member(&mut out, "html", html);
+        }
         member(&mut out, "kind", "transactional");
         if let Some(region) = &self.region {
             member(&mut out, "region", region);
@@ -233,7 +273,9 @@ impl Send {
             out.push_str(",\"screen\":false");
         }
         member(&mut out, "subject", &self.subject);
-        member(&mut out, "text", &self.text);
+        if let Some(text) = &self.text {
+            member(&mut out, "text", text);
+        }
         out.push_str(",\"to\":");
         match &self.to {
             To::One(address) => string_json(&mut out, address),
@@ -309,7 +351,12 @@ impl Send {
         member(out, "region", self.region.as_deref().unwrap_or(""));
         member(out, "kind", "transactional");
         member(out, "subject", &self.subject);
-        member(out, "text", &self.text);
+        if let Some(html) = &self.html {
+            member(out, "html", html);
+        }
+        if let Some(text) = &self.text {
+            member(out, "text", text);
+        }
         out.push_str(",\"attachments\":[],\"tracking\":");
         out.push_str(if self.tracking == Some(true) {
             "true"
@@ -397,8 +444,10 @@ impl Send {
         if let Some(region) = &self.region {
             member(out, "region", region);
         }
-        // api/src/sending/limits.ts contentBytes: the UTF-8 bytes of the text and the subject (no html, raw or mime).
-        let body_bytes = self.text.len() + self.subject.len();
+        // api/src/sending/limits.ts contentBytes: the UTF-8 bytes of html, text and subject.
+        let body_bytes = self.html.as_deref().map_or(0, str::len)
+            + self.text.as_deref().map_or(0, str::len)
+            + self.subject.len();
         out.push_str(",\"kind\":\"transactional\",\"attachments\":[],\"bodyBytes\":");
         out.push_str(&body_bytes.to_string());
         out.push_str(",\"duplicate\":false,\"invalid\":false,\"oversize\":false}");
@@ -480,8 +529,8 @@ impl Batch {
     /// Whether each mail is bulk by the batch's rule: 10 or more mails of the request with the same content
     /// (hosted-sending.ts bulkFlags: the same subject, html, text and template; here subject and text).
     fn copies(&self) -> Vec<bool> {
-        fn content(mail: &Send) -> (&str, &str) {
-            (&mail.subject, &mail.text)
+        fn content(mail: &Send) -> (&str, Option<&str>, Option<&str>) {
+            (&mail.subject, mail.html.as_deref(), mail.text.as_deref())
         }
         let mut counts = std::collections::HashMap::new();
         for mail in &self.items {

@@ -132,16 +132,16 @@ pub(crate) enum ScreenRefusal {
         link_host_limit: usize,
         index: Option<usize>,
     },
+    /// HTML or CSS exceeded `readHtml`'s bounded size, tree, or evaluation limits.
+    Unreadable { index: Option<usize> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScreenError {
-    /// Body or link host count exceeded configured screening bounds (`422 CONTENT_TOO_LARGE_TO_SCREEN`).
+    /// Body, HTML/CSS reader, or link host count exceeded screening bounds (`422 CONTENT_TOO_LARGE_TO_SCREEN`).
     Refused(ScreenRefusal),
     /// Classifier unreachable, timed out, returned non-2xx, or returned an invalid score.
     Unavailable { message: String },
-    /// HTML content supplied before R7 `readHtml` is wired; caller must return `Unowned` uncharged.
-    HtmlUnsupported,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -428,14 +428,12 @@ impl JevfState {
     }
 
     /// Evaluates `req.snapshot` against JevF (using cache, single-flight, windowing, and
-    /// secondary failover breaker). Returns `Err(ScreenError::HtmlUnsupported)` if `html.is_some()`.
+    /// secondary failover breaker). Callers must authenticate and verify HTML parser support before
+    /// invoking this with HTML content.
     pub(crate) async fn screen_snapshot(
         &self,
         req: ScreenRequest<'_>,
     ) -> Result<ScreenResult, ScreenError> {
-        if req.snapshot.html.is_some() {
-            return Err(ScreenError::HtmlUnsupported);
-        }
         let key = screen_key(req.workspace_id, Some(req.cfg), req.snapshot, req.required);
         let now_ms = clock::unix_ms();
         if req.options.shadow_probe {
@@ -513,7 +511,8 @@ impl JevfState {
         } else {
             (req.limits.message_bytes, ScreenScope::Message)
         };
-        let measure = measure_plain_screen(snapshot.text, snapshot.raw);
+        let measure = measure_screen(snapshot.html, snapshot.text, snapshot.raw, None)
+            .map_err(ScreenError::Refused)?;
         assert_screenable(&measure, limit_bytes, scope, None).map_err(ScreenError::Refused)?;
         let links = measure.signals.join("\n");
         let bodies = complete_bodies(&measure.content, &links, limit_bytes, scope, None)
@@ -1911,6 +1910,25 @@ pub(crate) fn measure_plain_screen(text: Option<&str>, raw: Option<&str>) -> Scr
     measure_screen_parts("", Vec::new(), text, raw)
 }
 
+/// `classifier.ts measureScreen`: reads HTML via the bounded shared reader when present, then
+/// combines rendered text, plain text, raw MIME, and link/mismatch signals.
+pub(crate) fn measure_screen(
+    html: Option<&str>,
+    text: Option<&str>,
+    raw: Option<&str>,
+    index: Option<usize>,
+) -> Result<ScreenMeasure, ScreenRefusal> {
+    if let Some(html) = html.filter(|h| !h.is_empty()) {
+        let read = crate::html_screen::read_html_signals(html)
+            .map_err(|()| ScreenRefusal::Unreadable { index })?;
+        let mut signals = read.mismatches;
+        signals.extend(read.hosts);
+        Ok(measure_screen_parts(&read.text, signals, text, raw))
+    } else {
+        Ok(measure_plain_screen(text, raw))
+    }
+}
+
 /// `screened-html.ts VISIBLE_WORDS` over the lower-cased text: runs of letters and digits.
 fn visible_words(text: &str) -> HashSet<String> {
     let mut words = HashSet::new();
@@ -2158,11 +2176,11 @@ pub(crate) fn screen_refusal_to_failure(refusal: &ScreenRefusal) -> Failure {
                 scope.as_str(),
                 grouped(wide(screened_bytes) - wide(limit_bytes)),
             ),
-            ScreenLimit::Bytes {
+            Some(ScreenLimit::Bytes {
                 screened_bytes,
                 limit_bytes,
                 index,
-            },
+            }),
             index,
         ),
         ScreenRefusal::TooManyHosts {
@@ -2174,11 +2192,16 @@ pub(crate) fn screen_refusal_to_failure(refusal: &ScreenRefusal) -> Failure {
                 "The message links to or loads {link_hosts} distinct hosts (counting link labels that name another host); Hosted sending screens at most {link_host_limit}, with {} bytes of host names in all. Link to fewer domains.",
                 grouped(wide(MAX_SIGNAL_BYTES)),
             ),
-            ScreenLimit::Hosts {
+            Some(ScreenLimit::Hosts {
                 link_hosts,
                 link_host_limit,
                 index,
-            },
+            }),
+            index,
+        ),
+        ScreenRefusal::Unreadable { index } => (
+            "Shorten the message so Hosted sending can screen it.".to_owned(),
+            None,
             index,
         ),
     };
@@ -2188,7 +2211,7 @@ pub(crate) fn screen_refusal_to_failure(refusal: &ScreenRefusal) -> Failure {
         message,
     );
     failure.item = index.and_then(|index| u16::try_from(index).ok());
-    failure.details = Some(Box::new(Details::ScreenLimit(vec![detail])));
+    failure.details = detail.map(|d| Box::new(Details::ScreenLimit(vec![d])));
     failure
 }
 
@@ -3317,17 +3340,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn html_is_left_alone_and_oversize_text_is_refused_before_any_request() {
+    async fn html_is_measured_and_oversize_is_refused_before_any_request() {
         let (cfg, limits) = (config(0.5, true), ScreenLimits::default());
         let (overrides, state) = (OverridesCache::new(), JevfState::new());
 
         let mut html = plain("Hello", "Hi there");
-        html.html = Some("<p>Hi there</p>");
+        html.html = Some("<p>Hi <a href=\"https://evil.example\">bank.example</a></p>");
+        let measured = measure_screen(html.html, html.text, None, None).unwrap();
+        assert_eq!(
+            measured.signals,
+            vec!["bank.example → evil.example", "evil.example"]
+        );
+        assert_eq!(measured.content, "Hi bank.example\nHi there");
+        let deep = "<div>".repeat(400);
+        html.html = Some(&deep);
         assert_eq!(
             state
                 .screen_snapshot(request(&cfg, &limits, &overrides, &html))
                 .await,
-            Err(ScreenError::HtmlUnsupported)
+            Err(ScreenError::Refused(ScreenRefusal::Unreadable {
+                index: None
+            }))
         );
 
         let text = "x".repeat(65_537);

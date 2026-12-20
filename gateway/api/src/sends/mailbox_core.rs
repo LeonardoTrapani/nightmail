@@ -11,9 +11,11 @@
 //! content policy. The pass before the locks then asks the classifier and keeps its verdicts by
 //! verdict key; the pass under the locks only looks a verdict up by that key.
 //!
-//! Plain-text mail only: HTML bodies, attachments, built-in domain senders and RFC 2047 encoded
-//! display names are refused here fail-closed, because callers hand those requests to the
-//! TypeScript origin before anything is charged.
+//! HTML bodies must be validated and screened strictly outside transactions (via
+//! [`prescreen_mailbox_send`] or [`precompute_html_only`]): [`Pass::Locked`] never parses HTML and
+//! returns [`MailboxSendError::HtmlCacheMiss`] on any miss so the caller can roll back, precompute
+//! outside the transaction, and retry. Attachments, built-in domain senders and RFC 2047 encoded
+//! display names are refused here fail-closed.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -24,10 +26,12 @@ use serde_json::{Map, Value, json};
 use tokio_postgres::Row;
 use tokio_postgres::types::{ToSql, Type};
 
+use crate::auth;
 use crate::clock;
 use crate::config::{HostedSendConfig, Owned, ScreenMode};
 use crate::db::{self, Database, DbError, Statement, WriteTx, column};
 use crate::emails::Outcome;
+use crate::html_screen::{self, HtmlScreenError, ValidateHtmlError};
 use crate::log;
 use crate::reads::SharedState;
 use crate::respond::{Failure, RequestId};
@@ -161,11 +165,66 @@ pub(crate) struct ResolvedAttachment {
 
 /// Classifier verdicts collected prior to acquiring mailbox and send locks
 /// (`api/src/sending/front-door.ts:303`).
+/// Pre-computed HTML validation, reading, and `hostedCopy` results cached outside a transaction,
+/// keyed by `(sha256_hex(html), html.len())`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PreparedHtml {
+    pub(crate) validation: Option<Result<(), ValidateHtmlError>>,
+    pub(crate) read: Option<Result<(String, Vec<String>), ()>>,
+    pub(crate) standard: Option<Result<(), HtmlScreenError>>,
+    pub(crate) probation: Option<Result<String, HtmlScreenError>>,
+}
+
+pub(crate) type HtmlCache = HashMap<(String, usize), PreparedHtml>;
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Prescreen {
     pub(crate) verdicts: HashMap<String, ScreenResult>,
+    pub(crate) html_cache: HtmlCache,
     #[allow(dead_code)] // Always false on a finished pass; the pass under the locks never asks.
     pub(crate) collect: bool,
+}
+
+fn html_cache_key(html: &str) -> (String, usize) {
+    (auth::digest(html), html.len())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HtmlCacheMiss;
+
+fn cached_html<'a>(
+    cache: Option<&'a HtmlCache>,
+    html: &str,
+) -> Result<&'a PreparedHtml, HtmlCacheMiss> {
+    cache
+        .and_then(|c| c.get(&html_cache_key(html)))
+        .ok_or(HtmlCacheMiss)
+}
+
+/// Evaluates HTML URL validation, `readHtml`, and both `hostedCopy` modes strictly outside any
+/// Postgres transaction and returns a `Prescreen` with empty classifier verdicts (so the locked
+/// pass reuses the cached HTML checks without invoking JevF).
+pub(crate) fn precompute_html_only(html: &str) -> Prescreen {
+    let mut entry = PreparedHtml {
+        validation: Some(html_screen::validate_html_urls(html)),
+        ..PreparedHtml::default()
+    };
+    if entry.validation == Some(Ok(())) {
+        entry.read = Some(html_screen::read_html_signals(html).map(|r| {
+            let mut signals = r.mismatches;
+            signals.extend(r.hosts);
+            (r.text, signals)
+        }));
+        entry.standard = Some(html_screen::assert_kept_images(html));
+        entry.probation = Some(html_screen::screened_html(html, None));
+    }
+    let mut html_cache = HashMap::new();
+    html_cache.insert(html_cache_key(html), entry);
+    Prescreen {
+        verdicts: HashMap::new(),
+        html_cache,
+        collect: false,
+    }
 }
 
 /// Input to [`prescreen_mailbox_send`] and [`send_from_mailbox`]
@@ -257,6 +316,9 @@ pub(crate) struct MailboxSendResult {
 pub(crate) enum MailboxSendError {
     Failure(Failure),
     Refusal(Box<RenderedRefusal>),
+    /// `Pass::Locked` encountered HTML not precomputed in `Prescreen::html_cache`. The caller
+    /// must roll back, precompute outside the transaction, and retry (or return 503 conflict).
+    HtmlCacheMiss,
 }
 
 impl MailboxSendError {
@@ -272,6 +334,15 @@ impl MailboxSendError {
                 lease: None,
                 result: Err(failure),
             }),
+            Self::HtmlCacheMiss => Self::Failure(
+                Failure::known(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "DATABASE_CONFLICT",
+                    "The request conflicted with a concurrent change and was rolled back. Retry it.",
+                )
+                .retry("1"),
+            )
+            .into_outcome(workspace, timing),
             Self::Refusal(rendered) => {
                 let mut outcome = rendered.outcome;
                 outcome.timing = timing;
@@ -548,7 +619,7 @@ static THREAD_BUMP: Statement = Statement::write(
 /// `$4` workspace, `$5` thread, `$6` region, `$7` mailbox domain, `$8` email, `$9` mailbox,
 /// `$10` In-Reply-To, `$11` references, `$12` subject, `$13` from, `$14` sender name, `$15` to,
 /// `$16` cc, `$17` bcc, `$18` reply-to, `$19` envelope recipients, `$20` now, `$21` text,
-/// `$22` snippet, `$23` headers, `$24` automated.
+/// `$22` html, `$23` snippet, `$24` headers, `$25` automated.
 static MESSAGE_INSERT: Statement = Statement::write(
     "send_r8b_mbx_message_insert",
     &[
@@ -574,6 +645,7 @@ static MESSAGE_INSERT: Statement = Statement::write(
         Type::TEXT,
         Type::TEXT,
         Type::TEXT,
+        Type::TEXT,
         Type::JSONB,
         Type::BOOL,
     ],
@@ -581,7 +653,7 @@ static MESSAGE_INSERT: Statement = Statement::write(
     in_reply_to,"references",subject,from_address,from_name,"to",cc,bcc,reply_to,envelope_from,envelope_to,sent_at,received_at,
     text,html,snippet,headers,attachment_count,status,automated)
   VALUES($1,$2,$3,$4,'outbound',$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15::jsonb,$16::jsonb,$17::jsonb,$18::jsonb,$13,$19::jsonb,$20::timestamptz,$20::timestamptz,
-    $21,NULL,$22,$23::jsonb,0,'queued',$24)"#,
+    $21,$22,$23,$24::jsonb,0,'queued',$25)"#,
 );
 
 /// `attachToMailboxes` for a sent message (`api/src/mailbox/store.ts:133`): filed in the sender
@@ -717,9 +789,6 @@ fn hosted_sent_bucket(mail_bucket: Option<&str>, store_r2: bool, archived: bool)
 fn unsupported(settings: &Owned, message: &OutgoingMailboxMessage) -> Option<&'static str> {
     if message.mailbox.workspace_id != message.actor.workspace_id {
         return Some("workspace");
-    }
-    if message.html.is_some() {
-        return Some("html");
     }
     if !message.attachments.is_empty() {
         return Some("attachments");
@@ -920,10 +989,115 @@ fn reply_text(text: &str) -> String {
     writes::js_trim(&out).to_owned()
 }
 
-/// `api/src/mailbox/store.ts:73 snippetOf` of a plain-text message: the first 200 UTF-16 code
-/// units of its own text, on one line.
-fn snippet_of(text: Option<&str>) -> String {
-    let source = reply_text(js_prefix(text.unwrap_or_default(), 16_384));
+/// `api/src/mailbox/store.ts:59 htmlToPlain`: linear single-pass text projection (not a sanitizer).
+pub(crate) fn html_to_plain(html: &str) -> String {
+    let slice = js_prefix(html, 512 * 1024);
+    let bytes = slice.as_bytes();
+    let mut hidden: Option<&'static str> = None;
+    let mut parts = String::with_capacity(slice.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'<' {
+                i += 1;
+            }
+            if hidden.is_none() {
+                parts.push_str(&slice[start..i]);
+            }
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && bytes[i] != b'<' && bytes[i] != b'>' {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'>' {
+            i += 1;
+        }
+        let token = &slice[start..i];
+        let inner = &token[1..];
+        let (closing, rest) = match inner.strip_prefix('/') {
+            Some(r) => (true, r),
+            None => (false, inner),
+        };
+        let name_len = if rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+            rest.bytes().take_while(u8::is_ascii_alphanumeric).count()
+        } else {
+            0
+        };
+        let boundary = name_len > 0
+            && !rest
+                .as_bytes()
+                .get(name_len)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        let name = boundary.then(|| rest[..name_len].to_ascii_lowercase());
+        if let Some(h) = hidden {
+            if closing && name.as_deref() == Some(h) {
+                hidden = None;
+            }
+            continue;
+        }
+        if !closing && let Some(n) = name.as_deref() {
+            match n {
+                "script" => hidden = Some("script"),
+                "style" => hidden = Some("style"),
+                "head" => hidden = Some("head"),
+                _ => {}
+            }
+        }
+        let is_break = name.as_deref() == Some("br")
+            || (closing
+                && name.as_deref().is_some_and(|n| {
+                    matches!(n, "p" | "div" | "li" | "tr")
+                        || (n.len() == 2
+                            && n.as_bytes()[0] == b'h'
+                            && n.as_bytes()[1].is_ascii_digit())
+                }));
+        parts.push(if is_break { '\n' } else { ' ' });
+    }
+    let decoded = parts
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'");
+    let mut out = String::with_capacity(decoded.len());
+    let mut in_ws = false;
+    let mut has_nl = false;
+    for c in decoded.chars() {
+        if js_space(c) {
+            in_ws = true;
+            if c == '\n' {
+                has_nl = true;
+            }
+        } else {
+            if in_ws {
+                out.push(if has_nl { '\n' } else { ' ' });
+                in_ws = false;
+                has_nl = false;
+            }
+            out.push(c);
+        }
+    }
+    if in_ws {
+        out.push(if has_nl { '\n' } else { ' ' });
+    }
+    writes::js_trim(&out).to_owned()
+}
+
+/// `api/src/mailbox/store.ts:73 snippetOf`: the first 200 UTF-16 code units of the message's own
+/// text (or `htmlToPlain(html)` when text is empty/absent), on one line.
+fn snippet_of(text: Option<&str>, html: Option<&str>) -> String {
+    let raw = match text.map(|t| js_prefix(t, 16_384)).filter(|t| !t.is_empty()) {
+        Some(t) => std::borrow::Cow::Borrowed(t),
+        None => match html.filter(|h| !h.is_empty()) {
+            Some(h) => std::borrow::Cow::Owned(html_to_plain(js_prefix(h, 16_384))),
+            None => std::borrow::Cow::Borrowed(""),
+        },
+    };
+    let source = reply_text(&raw);
     let mut line = String::with_capacity(source.len().min(256));
     for word in source.split(js_space).filter(|word| !word.is_empty()) {
         if !line.is_empty() {
@@ -1389,16 +1563,25 @@ fn check_fields(request: &Request<'_>) -> Result<(), Failure> {
             Some("subject"),
         ));
     }
-    match message.text.as_deref() {
-        None | Some("") => Err(invalid(
+    let html = message.html.as_deref().filter(|h| !h.is_empty());
+    let text = message.text.as_deref().filter(|t| !t.is_empty());
+    if let Some(h) = html
+        && writes::js_len(h) > MAX_BODY_CHARS
+    {
+        return Err(invalid(too_big(MAX_BODY_CHARS), Some("html")));
+    }
+    if let Some(t) = text
+        && writes::js_len(t) > MAX_BODY_CHARS
+    {
+        return Err(invalid(too_big(MAX_BODY_CHARS), Some("text")));
+    }
+    if html.is_none() && text.is_none() {
+        return Err(invalid(
             "Provide subject and html/text, or template, but not both.",
             None,
-        )),
-        Some(text) if writes::js_len(text) > MAX_BODY_CHARS => {
-            Err(invalid(too_big(MAX_BODY_CHARS), Some("text")))
-        }
-        Some(_) => Ok(()),
+        ));
     }
+    Ok(())
 }
 
 /// `mayScreenAtAccept` (`api/src/sending/front-door.ts:232`) for live mail: `explicit` is the
@@ -1439,11 +1622,19 @@ enum Stop {
     Refused(Box<(Map<String, Value>, Option<ScreenRefusal>)>),
     /// `checkRecipientsEligible`'s rows.
     Ineligible(Vec<Value>),
+    /// `Pass::Locked` refused to parse/screen HTML missing from `Prescreen::html_cache`.
+    HtmlCacheMiss,
 }
 
 impl From<Failure> for Stop {
     fn from(failure: Failure) -> Self {
         Self::Failure(failure)
+    }
+}
+
+impl From<HtmlCacheMiss> for Stop {
+    fn from(_: HtmlCacheMiss) -> Self {
+        Self::HtmlCacheMiss
     }
 }
 
@@ -1454,12 +1645,14 @@ enum Pass<'a, 'b> {
     Collect {
         db: &'a Database,
         verdicts: &'a mut HashMap<String, ScreenResult>,
+        html_cache: &'a mut HtmlCache,
     },
     /// Under the locks: takes a verdict asked before them, never the classifier's, and queues.
     Locked {
         tx: &'a mut WriteTx<'b>,
         overrides_failed: &'a mut bool,
         verdicts: Option<&'a HashMap<String, ScreenResult>>,
+        html_cache: Option<&'a HtmlCache>,
     },
 }
 
@@ -1556,12 +1749,114 @@ impl Pass<'_, '_> {
             }
         }
     }
+
+    fn validate_html(
+        &mut self,
+        html: &str,
+    ) -> Result<Result<(), ValidateHtmlError>, HtmlCacheMiss> {
+        match self {
+            Self::Collect { html_cache, .. } => {
+                let entry = html_cache.entry(html_cache_key(html)).or_default();
+                if let Some(res) = entry.validation {
+                    return Ok(res);
+                }
+                let res = html_screen::validate_html_urls(html);
+                entry.validation = Some(res);
+                Ok(res)
+            }
+            Self::Locked { html_cache, .. } => cached_html(*html_cache, html)?
+                .validation
+                .ok_or(HtmlCacheMiss),
+        }
+    }
+
+    fn measure_screen(
+        &mut self,
+        html: Option<&str>,
+        text: Option<&str>,
+    ) -> Result<Result<jevf::ScreenMeasure, ScreenRefusal>, HtmlCacheMiss> {
+        let Some(html) = html else {
+            return Ok(Ok(jevf::measure_plain_screen(text, None)));
+        };
+        let read = match self {
+            Self::Collect { html_cache, .. } => {
+                let entry = html_cache.entry(html_cache_key(html)).or_default();
+                if let Some(res) = &entry.read {
+                    res.clone()
+                } else {
+                    let res = html_screen::read_html_signals(html).map(|r| {
+                        let mut signals = r.mismatches;
+                        signals.extend(r.hosts);
+                        (r.text, signals)
+                    });
+                    entry.read = Some(res.clone());
+                    res
+                }
+            }
+            Self::Locked { html_cache, .. } => cached_html(*html_cache, html)?
+                .read
+                .as_ref()
+                .cloned()
+                .ok_or(HtmlCacheMiss)?,
+        };
+        let Ok((rendered, signals)) = read else {
+            return Ok(Err(ScreenRefusal::Unreadable { index: None }));
+        };
+        Ok(Ok(jevf::measure_screen_parts(
+            &rendered, signals, text, None,
+        )))
+    }
+
+    fn screened_html(
+        &mut self,
+        html: &str,
+    ) -> Result<Result<String, HtmlScreenError>, HtmlCacheMiss> {
+        match self {
+            Self::Collect { html_cache, .. } => {
+                let entry = html_cache.entry(html_cache_key(html)).or_default();
+                if let Some(res) = &entry.probation {
+                    return Ok(res.clone());
+                }
+                let res = html_screen::screened_html(html, None);
+                entry.probation = Some(res.clone());
+                Ok(res)
+            }
+            Self::Locked { html_cache, .. } => cached_html(*html_cache, html)?
+                .probation
+                .as_ref()
+                .cloned()
+                .ok_or(HtmlCacheMiss),
+        }
+    }
+
+    fn assert_kept_images(
+        &mut self,
+        html: &str,
+    ) -> Result<Result<(), HtmlScreenError>, HtmlCacheMiss> {
+        match self {
+            Self::Collect { html_cache, .. } => {
+                let entry = html_cache.entry(html_cache_key(html)).or_default();
+                if let Some(res) = &entry.standard {
+                    return Ok(res.clone());
+                }
+                let res = html_screen::assert_kept_images(html);
+                entry.standard = Some(res.clone());
+                Ok(res)
+            }
+            Self::Locked { html_cache, .. } => cached_html(*html_cache, html)?
+                .standard
+                .as_ref()
+                .cloned()
+                .ok_or(HtmlCacheMiss),
+        }
+    }
 }
 
-/// The probation copy's plain-text fields (`screened-html.ts probationCopy` without html).
+/// The probation copy (`screened-html.ts probationCopy`).
 struct Cleaned {
     subject: String,
-    text: String,
+    text: Option<String>,
+    html: Option<String>,
     from_name: Option<String>,
 }
 
@@ -1605,7 +1900,13 @@ async fn queue_mailbox_email(
         )
         .into());
     }
-    let text = message.text.as_deref().unwrap_or_default();
+    let text = message.text.as_deref().filter(|t| !t.is_empty());
+    let html = message.html.as_deref().filter(|h| !h.is_empty());
+    if let Some(raw_html) = html
+        && let Err(err) = pass.validate_html(raw_html)?
+    {
+        return Err(err.into_failure(None).into());
+    }
     let recipients: Vec<&str> = request.part.recipients().collect();
     // The same bulk evidence as a direct send, over the whole envelope and every header.
     let pairs: Vec<(&str, &str)> = request
@@ -1624,9 +1925,12 @@ async fn queue_mailbox_email(
         Some(ClassifierMode::BypassHosted | ClassifierMode::BypassAll)
     );
     let oversize = if hs.hosted_screen && !bypassed {
-        let measure = jevf::measure_plain_screen(Some(text), None);
         let limit = hs.screen_limits.message_bytes;
-        jevf::assert_screenable(&measure, limit, ScreenScope::Message, None).err()
+        pass.measure_screen(html, text)?
+            .and_then(|measure| {
+                jevf::assert_screenable(&measure, limit, ScreenScope::Message, None)
+            })
+            .err()
     } else {
         None
     };
@@ -1640,10 +1944,10 @@ async fn queue_mailbox_email(
     }
     mail.insert("kind".into(), "transactional".into());
     mail.insert("attachments".into(), Value::Array(Vec::new()));
-    // contentBytes: the UTF-8 bytes of the text and the subject.
+    // contentBytes: the UTF-8 bytes of html, text and subject.
     mail.insert(
         "bodyBytes".into(),
-        (text.len() + message.subject.len()).into(),
+        (html.map_or(0, str::len) + text.map_or(0, str::len) + message.subject.len()).into(),
     );
     mail.insert("duplicate".into(), false.into());
     mail.insert("invalid".into(), false.into());
@@ -1736,7 +2040,12 @@ async fn queue_mailbox_email(
     snapshot.insert("region".into(), region.as_str().into());
     snapshot.insert("kind".into(), "transactional".into());
     snapshot.insert("subject".into(), message.subject.as_str().into());
-    snapshot.insert("text".into(), text.into());
+    if let Some(raw_html) = html {
+        snapshot.insert("html".into(), raw_html.into());
+    }
+    if let Some(raw_text) = text {
+        snapshot.insert("text".into(), raw_text.into());
+    }
     snapshot.insert("attachments".into(), Value::Array(Vec::new()));
     snapshot.insert("tracking".into(), message.tracking.unwrap_or(false).into());
     snapshot.insert("headers".into(), Value::Array(headers));
@@ -1813,29 +2122,50 @@ async fn queue_mailbox_email(
         if let Some(failure) = overrides::shared_format_refusal(false, false, &policy) {
             return Err(failure.into());
         }
-        // A probation sender's mail is screened, keyed and delivered as its probation copy.
-        let cleaned = (policy.rules == Some(ContentRules::Probation)).then(|| Cleaned {
-            subject: jevf::probation_text(&message.subject),
-            text: jevf::probation_text(text),
-            from_name: request.from_name.map(jevf::probation_text),
-        });
+        // Hosted content rules: probation rewrites HTML and strips bidi; standard checks images and SVG CSS.
+        let cleaned = match policy.rules {
+            Some(ContentRules::Probation) => {
+                let screened_html = match html {
+                    Some(raw_html) => Some(
+                        pass.screened_html(raw_html)?
+                            .map_err(|err| err.into_failure(None))?,
+                    ),
+                    None => None,
+                };
+                Some(Cleaned {
+                    subject: jevf::probation_text(&message.subject),
+                    text: text.map(jevf::probation_text),
+                    html: screened_html,
+                    from_name: request.from_name.map(jevf::probation_text),
+                })
+            }
+            Some(ContentRules::Standard) => {
+                if let Some(raw_html) = html {
+                    pass.assert_kept_images(raw_html)?
+                        .map_err(|err| err.into_failure(None))?;
+                }
+                None
+            }
+            None => None,
+        };
         let rules = policy.rules.map(ContentRules::as_str);
         if policy.screened {
-            let (subject, body, from_name) = match &cleaned {
+            let (subject, body_text, body_html, from_name) = match &cleaned {
                 Some(copy) => (
                     copy.subject.as_str(),
-                    copy.text.as_str(),
+                    copy.text.as_deref(),
+                    copy.html.as_deref(),
                     copy.from_name.as_deref(),
                 ),
-                None => (message.subject.as_str(), text, request.from_name),
+                None => (message.subject.as_str(), text, html, request.from_name),
             };
             let asked = ScreenSnapshot {
                 from: &message.from,
                 from_name,
                 kind: "transactional",
                 subject,
-                text: Some(body),
-                html: None,
+                text: body_text,
+                html: body_html,
                 raw: None,
                 recipients: recipients.len(),
             };
@@ -1946,7 +2276,12 @@ async fn queue_mailbox_email(
     let mut subject = message.subject.clone();
     if let Some(copy) = copy {
         snapshot.insert("subject".into(), copy.subject.as_str().into());
-        snapshot.insert("text".into(), copy.text.into());
+        if let Some(copy_text) = copy.text {
+            snapshot.insert("text".into(), copy_text.into());
+        }
+        if let Some(copy_html) = copy.html {
+            snapshot.insert("html".into(), copy_html.into());
+        }
         if let Some(name) = copy.from_name {
             snapshot.insert("fromName".into(), name.into());
         }
@@ -2116,8 +2451,13 @@ pub(crate) async fn prescreen_mailbox_send(
         .load(OverrideExec::Pool(db), settings.multi_tenant)
         .await;
     let mode = overrides::screen_policy_overrides_from(&active, None, None).classifier_mode;
+    let raw_html = message.html.as_deref().filter(|h| !h.is_empty());
     if !may_screen_at_accept(site.hs.hosted_screen, mode, message.screen == Some(true)) {
-        return None;
+        return raw_html.map(precompute_html_only);
+    }
+    let mut html_cache = HashMap::new();
+    if let Some(raw_html) = raw_html {
+        html_cache = precompute_html_only(raw_html).html_cache;
     }
     let (thread, recipients) = (thread_of(message), lowered(message));
     let values: [&(dyn ToSql + Sync); 4] = [
@@ -2126,20 +2466,48 @@ pub(crate) async fn prescreen_mailbox_send(
         &thread,
         &recipients,
     ];
-    let rows = db.query(&MAILBOX_READ, &values).await.ok()?;
-    let current = read_mailbox(rows.first()?).ok()?;
+    let rows = match db.query(&MAILBOX_READ, &values).await {
+        Ok(rows) => rows,
+        Err(_) => {
+            return (!html_cache.is_empty()).then_some(Prescreen {
+                verdicts: HashMap::new(),
+                html_cache,
+                collect: false,
+            });
+        }
+    };
+    let Some(first) = rows.first() else {
+        return (!html_cache.is_empty()).then_some(Prescreen {
+            verdicts: HashMap::new(),
+            html_cache,
+            collect: false,
+        });
+    };
+    let Ok(current) = read_mailbox(first) else {
+        return (!html_cache.is_empty()).then_some(Prescreen {
+            verdicts: HashMap::new(),
+            html_cache,
+            collect: false,
+        });
+    };
     drop(rows);
     let mut verdicts = HashMap::new();
     let mut pass = Pass::Collect {
         db,
         verdicts: &mut verdicts,
+        html_cache: &mut html_cache,
     };
     let lifecycle = Lifecycle::of(&current.row);
     let asked = queue_requests(&mut pass, &site, message, &current, lifecycle).await;
     shared.jevf.flush_calls(db).await;
-    asked.ok()?;
+    // Keep any already-computed `html_cache` (and whatever verdicts were collected before an
+    // error) so `Pass::Locked` does not miss on HTML; missing verdict keys hold unscreened.
+    if asked.is_err() && html_cache.is_empty() {
+        return None;
+    }
     Some(Prescreen {
         verdicts,
+        html_cache,
         collect: false,
     })
 }
@@ -2167,6 +2535,7 @@ fn stopped(
                 request_id,
             )))
         }
+        Stop::HtmlCacheMiss => MailboxSendError::HtmlCacheMiss,
         Stop::Ineligible(rows) => MailboxSendError::Refusal(Box::new(RenderedRefusal {
             outcome: hosted_direct::render_ineligible_refusal(
                 &rows,
@@ -2232,6 +2601,7 @@ pub(crate) async fn send_from_mailbox(
         tx,
         overrides_failed,
         verdicts: message.prescreen.as_ref().map(|asked| &asked.verdicts),
+        html_cache: message.prescreen.as_ref().map(|asked| &asked.html_cache),
     };
 
     // The mailbox row, locked: every rule below is decided on it, never on the caller's read.
@@ -2348,8 +2718,19 @@ pub(crate) async fn send_from_mailbox(
             value.to_owned()
         }
     };
-    let text = message.text.as_deref().map(seal);
-    let snippet = seal(&snippet_of(message.text.as_deref()));
+    let text = match (
+        message.text.as_deref(),
+        message.html.as_deref().filter(|h| !h.is_empty()),
+    ) {
+        (Some(t), _) => Some(seal(t)),
+        (None, Some(h)) => Some(seal(&html_to_plain(h))),
+        (None, None) => None,
+    };
+    let html_stored = message.html.as_deref().filter(|h| !h.is_empty()).map(seal);
+    let snippet = seal(&snippet_of(
+        message.text.as_deref(),
+        message.html.as_deref(),
+    ));
     let addresses = |list: &[String]| -> Value {
         list.iter()
             .map(|address| json!({ "name": null, "address": address }))
@@ -2371,7 +2752,7 @@ pub(crate) async fn send_from_mailbox(
     let raw_bucket = archived.then_some(bucket);
     let automated = message.auto_submitted.is_some();
     let lifecycle = lifecycle.as_str();
-    let values: [&(dyn ToSql + Sync); 24] = [
+    let values: [&(dyn ToSql + Sync); 25] = [
         &lifecycle,
         &raw_bucket,
         &message_id,
@@ -2393,6 +2774,7 @@ pub(crate) async fn send_from_mailbox(
         &envelope_to,
         &now,
         &text,
+        &html_stored,
         &snippet,
         &headers,
         &automated,
@@ -2869,12 +3251,20 @@ mod tests {
 
     #[test]
     fn a_snippet_is_one_line_of_the_messages_own_text() {
-        assert_eq!(snippet_of(None), "");
-        assert_eq!(snippet_of(Some("a  b\n\tc\u{a0}d")), "a b c d");
-        assert_eq!(snippet_of(Some("Hi\n> quoted")), "Hi");
-        assert_eq!(snippet_of(Some(&"ab ".repeat(200))).len(), 200);
+        assert_eq!(snippet_of(None, None), "");
+        assert_eq!(snippet_of(Some("a  b\n\tc\u{a0}d"), None), "a b c d");
+        assert_eq!(snippet_of(Some("Hi\n> quoted"), None), "Hi");
+        assert_eq!(snippet_of(Some(&"ab ".repeat(200)), None).len(), 200);
+        assert_eq!(
+            snippet_of(
+                None,
+                Some("<style>p{color:red}</style><p>Hello <b>world</b>&nbsp;!</p>")
+            ),
+            "Hello world !"
+        );
+        assert_eq!(snippet_of(Some(""), Some("<p>Fallback</p>")), "Fallback");
         // Cut by UTF-16 code units, never through a character.
-        assert_eq!(snippet_of(Some(&"😀".repeat(150))), "😀".repeat(100));
+        assert_eq!(snippet_of(Some(&"😀".repeat(150)), None), "😀".repeat(100));
         assert_eq!(js_prefix("a😀b", 2), "a");
         assert_eq!(js_prefix("a😀b", 3), "a😀");
         assert_eq!(js_prefix("ab", 5), "ab");
@@ -3183,5 +3573,120 @@ mod tests {
         assert_eq!(PRECHECK.sql, ADMISSION.sql);
         assert!(QUEUE_COUNTED.sql.contains("hosted_screen_hourly"));
         assert!(!QUEUE.sql.contains("hosted_screen_hourly"));
+    }
+
+    #[test]
+    fn html_precompute_and_plain_projection_match_contract() {
+        assert_eq!(MESSAGE_INSERT.params.len(), 25);
+        assert!(
+            MESSAGE_INSERT
+                .sql
+                .contains("$21,$22,$23,$24::jsonb,0,'queued',$25")
+        );
+
+        // `precompute_html_only` populates all fields for valid HTML and short-circuits on unsafe URLs.
+        let ok = precompute_html_only(
+            "<!doctype html><p>Hello <a href=\"https://a.example\">world</a></p>",
+        );
+        let entry = ok.html_cache.values().next().unwrap();
+        assert_eq!(entry.validation, Some(Ok(())));
+        assert_eq!(entry.standard, Some(Ok(())));
+        assert!(entry.probation.as_ref().is_some_and(Result::is_ok));
+        assert!(entry.read.as_ref().is_some_and(Result::is_ok));
+
+        let bad = precompute_html_only("<!doctype html><a href=\"javascript:alert(1)\">x</a>");
+        let bad_entry = bad.html_cache.values().next().unwrap();
+        assert_eq!(
+            bad_entry.validation,
+            Some(Err(ValidateHtmlError::UnsafeProtocol))
+        );
+        assert!(
+            bad_entry.read.is_none()
+                && bad_entry.standard.is_none()
+                && bad_entry.probation.is_none()
+        );
+
+        // `Pass::Locked` lookup misses fail closed with `HtmlCacheMiss` (never parsing HTML).
+        assert!(cached_html(None, "<p>Hi</p>").is_err());
+        assert!(cached_html(Some(&ok.html_cache), "<p>Different</p>").is_err());
+        assert!(
+            cached_html(
+                Some(&ok.html_cache),
+                "<!doctype html><p>Hello <a href=\"https://a.example\">world</a></p>"
+            )
+            .is_ok()
+        );
+        let vars = [
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:9"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+        ];
+        let owned = crate::config::Config::load(|name| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| std::ffi::OsString::from(v))
+        })
+        .unwrap()
+        .owned
+        .unwrap();
+        let miss = stopped(
+            Stop::HtmlCacheMiss,
+            &owned,
+            "ws_1",
+            &RequestId::from_u128(1),
+        );
+        assert!(matches!(miss, MailboxSendError::HtmlCacheMiss));
+        let outcome = miss.into_outcome(Some("ws_1".to_owned()), Duration::ZERO);
+        let failure = outcome.result.unwrap_err();
+        assert_eq!(failure.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(failure.code, "DATABASE_CONFLICT");
+        assert!(failure.retryable);
+        assert_eq!(failure.retry_after, Some("1"));
+
+        // `html_to_plain` hides script/style/head and decodes HTML entities in TypeScript's order.
+        assert_eq!(
+            html_to_plain(
+                "<head><title>T</title></head><style>p{color:red}</style><script>var x=1;</script><div>Body&nbsp;&amp;&lt;&gt;&quot;&#39;&amp;lt;</div>"
+            ),
+            "Body &<>\"'<"
+        );
+        assert_eq!(
+            html_to_plain("<p>Hello <b>world</b></p><p>Next<br>line</p>"),
+            "Hello world\nNext\nline"
+        );
+        assert_eq!(html_to_plain("<script>unclosed script"), "");
+        assert_eq!(
+            snippet_of(None, Some("<p>Top</p><p>On Mon, Ada wrote:</p><p>old</p>")),
+            "Top"
+        );
+
+        // `check_fields` accepts HTML-only, text-only, and both; rejects missing both.
+        let mut msg = message();
+        msg.text = None;
+        msg.html = Some("<p>Hi</p>".to_owned());
+        let part = envelope_parts(&msg.to, &msg.cc, &msg.bcc).remove(0);
+        let req = Request {
+            message: &msg,
+            part: &part,
+            from_name: None,
+            region: None,
+            headers: &[],
+            reply_authors: None,
+            sender: None,
+        };
+        assert!(check_fields(&req).is_ok());
+        msg.html = None;
+        let req_empty = Request {
+            message: &msg,
+            part: &part,
+            from_name: None,
+            region: None,
+            headers: &[],
+            reply_authors: None,
+            sender: None,
+        };
+        assert_eq!(
+            check_fields(&req_empty).unwrap_err().message,
+            "Provide subject and html/text, or template, but not both."
+        );
     }
 }

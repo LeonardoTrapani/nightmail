@@ -56,49 +56,49 @@ const SEND_EMAIL: Route = Route {
     operation_id: "sendEmail",
     method: "POST",
     path: "/v1/emails/send",
-    shape: "only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated mail) or NIGHTMAIL_RS_HOSTED_SENDS=shadow or on (default off; live hosted screened plain-text mode, where shadow compares authenticated edge copies read-only and returns 204): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a text-only transactional single send (no html, attachments, template, marketing, schedule, reply IDs, topicId, screen: true, In-Reply-To or \"Name <address>\" sender; at most 15 headers counting 2 for unsubscribe; strict JSON; in hosted mode HTML, BYO connections, built-in domains, and sender-bound or approval-backed keys pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    shape: "only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated plain-text mail) or NIGHTMAIL_RS_HOSTED_SENDS=shadow or on (default off; live hosted screened transactional mode, where shadow compares authenticated edge copies read-only and returns 204): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a transactional single send with text (or, in hosted mode, text and/or html, validated and screened strictly after authentication; HTML with non-doctype parser errors passes through uncharged after a non-charging auth probe; no attachments, template, marketing, schedule, reply IDs, topicId, screen: true, In-Reply-To or \"Name <address>\" sender; at most 15 headers counting 2 for unsubscribe; strict JSON; in hosted mode BYO connections, built-in domains, and sender-bound or approval-backed keys pass through uncharged; in simulated mode html still passes through), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
 };
 const SEND_EMAIL_BATCH: Route = Route {
     operation_id: "sendEmailBatch",
     method: "POST",
     path: "/v1/emails/batch",
-    shape: "only with NIGHTMAIL_RS_SENDS=self-hosted-simulated or NIGHTMAIL_RS_HOSTED_SENDS=shadow or on (default off; live hosted screened plain-text mode): the head sendEmail owns, and a body of exactly {\"emails\": [1 to 100 items]} whose every item is the single send sendEmail owns; admitted all or nothing by one statement (a body over 65,536 bytes, and in hosted mode HTML, BYO connections, built-in domains, and sender-bound or approval-backed keys, pass through uncharged)",
+    shape: "only with NIGHTMAIL_RS_SENDS=self-hosted-simulated or NIGHTMAIL_RS_HOSTED_SENDS=shadow or on (default off; live hosted screened transactional mode): the head sendEmail owns, and a body of exactly {\"emails\": [1 to 100 items]} whose every item is the single send sendEmail owns; admitted all or nothing by one statement (a body over 65,536 bytes, and in hosted mode HTML with non-doctype parser errors, BYO connections, built-in domains, and sender-bound or approval-backed keys, pass through uncharged)",
 };
 const SEND_CAMPAIGN: Route = Route {
     operation_id: "sendCampaign",
     method: "POST",
     path: "/v1/campaigns/{id}/send",
-    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; reverse-proxy and owned modes, not NIGHTMAIL_ORIGIN_MODE=reads or shadow; requires MULTI_TENANT, ENABLE_LIVE_SES, PUBLIC_URL, AWS credentials, canonical link/built-in settings, and NIGHTMAIL_RAMP unset): ordinary bearer API key (not sender-bound or approval-backed; ready BYO connections pass through uncharged), ID 1..=120, no query, at most one valid Idempotency-Key (replays and in-flight duplicates pass through uncharged), Content-Type application/json (or charset=utf-8), Content-Length 1..=65,536, valid CampaignSend JSON without senderId; currently answers refusals natively (401/429, 403, 404, 409, 422 CAMPAIGN_INCOMPLETE) for drafts without HTML, attachments, or segmented/prioritized audiences, while every draft with non-blank HTML or a built-in domain sender passes through uncharged (no launch queues in Rust until HTML screening lands), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; reverse-proxy and owned modes, not NIGHTMAIL_ORIGIN_MODE=reads or shadow; requires MULTI_TENANT, ENABLE_LIVE_SES, PUBLIC_URL, AWS credentials, canonical link/built-in settings, and NIGHTMAIL_RAMP unset): ordinary bearer API key (not sender-bound or approval-backed; ready BYO connections pass through uncharged), ID 1..=120, no query, at most one valid Idempotency-Key (replays and in-flight duplicates pass through uncharged), Content-Type application/json (or charset=utf-8), Content-Length 1..=65,536, valid CampaignSend JSON without senderId; refusal-only (answers 401/429, 403, 404, 409, 422 CAMPAIGN_INCOMPLETE) for drafts without HTML, attachments, or segmented/prioritized audiences, while every draft with non-blank HTML or a built-in domain sender passes through uncharged (the campaign launch and audience-capture success path remains on TypeScript), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
 };
 const SCHEDULE_CAMPAIGN: Route = Route {
     operation_id: "scheduleCampaign",
     method: "POST",
     path: "/v1/campaigns/{id}/schedule",
-    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; same installation, header, key, and uncharged pass-through rules as sendCampaign): valid CampaignSchedule JSON without senderId and UTC Z scheduledAt (second or millisecond precision); currently answers refusals natively (401/429, 403, 404, 409, 422 INVALID_SCHEDULE, 422 CAMPAIGN_INCOMPLETE) for drafts without HTML, while every draft with non-blank HTML passes through uncharged (no launch queues in Rust until HTML screening lands)",
+    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; same installation, header, key, and uncharged pass-through rules as sendCampaign): valid CampaignSchedule JSON without senderId and UTC Z scheduledAt (second or millisecond precision); refusal-only (answers 401/429, 403, 404, 409, 422 INVALID_SCHEDULE, 422 CAMPAIGN_INCOMPLETE) for drafts without HTML, while every draft with non-blank HTML passes through uncharged (the campaign schedule launch success path remains on TypeScript)",
 };
 const TEST_CAMPAIGN: Route = Route {
     operation_id: "testCampaign",
     method: "POST",
     path: "/v1/campaigns/{id}/test",
-    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; reverse-proxy and owned modes, not NIGHTMAIL_ORIGIN_MODE=reads or shadow; requires MULTI_TENANT, ENABLE_LIVE_SES, PUBLIC_URL, AWS credentials, and canonical link/built-in settings with a link host when PUBLIC_URL is a served domain): ordinary unrestricted bearer API key (domain-restricted, sender-bound, or approval-backed keys and ready BYO connections pass through uncharged), ID 1..=120, no query, at most one valid Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=131,072, valid TestCampaign JSON without senderId; currently answers refusals natively (401/429, 403, 404, 409 CAMPAIGN_ARCHIVED, 413/422 template and CAMPAIGN_RECIPIENT_INVALID) for drafts without HTML, while every draft with non-blank HTML, attachments, or a built-in domain sender passes through uncharged until HTML rendering and screening land, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; reverse-proxy and owned modes, not NIGHTMAIL_ORIGIN_MODE=reads or shadow; requires MULTI_TENANT, ENABLE_LIVE_SES, PUBLIC_URL, AWS credentials, and canonical link/built-in settings with a link host when PUBLIC_URL is a served domain): ordinary unrestricted bearer API key (domain-restricted, sender-bound, or approval-backed keys and ready BYO connections pass through uncharged), ID 1..=120, no query, at most one valid Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=131,072, valid TestCampaign JSON without senderId; runs natively (202 queued and 4xx refusals) for canonical block HTML drafts where `draft.html` is a string or null, up to 65,536 bytes and 256 `<` delimiters, subject is at most 8,192 bytes when HTML is present, and without `{{` in HTML or subject (plus blank-HTML refusals), including complete block validation, preheader, footer, URL validation, and hosted HTML screening; drafts with non-string/non-null, non-canonical, or larger HTML, subjects over 8,192 bytes alongside HTML, `{{` in HTML or subject alongside HTML, attachments, or a built-in domain sender pass through uncharged, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
 };
 const SEND_ENDPOINT_VERIFICATION: Route = Route {
     operation_id: "sendEndpointVerification",
     method: "POST",
     path: "/v1/endpoints/{name}/verification",
-    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; reverse-proxy and owned modes, not NIGHTMAIL_ORIGIN_MODE=reads or shadow; requires MULTI_TENANT, ENABLE_LIVE_SES, PUBLIC_URL, AWS credentials, and NIGHTMAIL_ROOT_SECRET): route and SQL statements are wired and statement-checked, but currently every request passes through uncharged to TypeScript (R7_HTML_SCREENING_READY = false) because confirmation notices always carry an HTML part requiring HTML screening",
+    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; reverse-proxy and owned modes, not NIGHTMAIL_ORIGIN_MODE=reads or shadow; requires MULTI_TENANT, ENABLE_LIVE_SES, PUBLIC_URL, AWS credentials, NIGHTMAIL_ROOT_SECRET, and a single shared link host): ordinary unrestricted manage bearer API key (no Idempotency-Key; ready BYO connections, built-in domains, and non-plain workspace/sender display names pass through uncharged), Content-Type application/json (or charset=utf-8), Content-Length 1..=65,536, valid { from?: string }; renders the confirmation notice HTML, precomputes HTML validation and screening outside the transaction, and queues via the mailbox send path (holding unscreened for background screening, matching TypeScript)",
 };
 const CREATE_INBOUND_THREAD: Route = Route {
     operation_id: "createInboundThread",
     method: "POST",
     path: "/v1/inbound/threads",
-    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; reverse-proxy and owned modes, not NIGHTMAIL_ORIGIN_MODE=reads or shadow; requires MULTI_TENANT, ENABLE_LIVE_SES, PUBLIC_URL, AWS credentials, and unambiguous R6/MX config): ordinary unrestricted manage bearer API key (non-manage, domain-restricted, inbox, sender-bound, or approval-backed keys and ready BYO connections pass through uncharged), no query, at most one valid Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65,536, strict CreateInbound plain-text JSON (native live queued send and screening; html, non-empty attachments, built-in domain senders/mailboxes, and mailboxes whose stored display name contains =? pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; reverse-proxy and owned modes, not NIGHTMAIL_ORIGIN_MODE=reads or shadow; requires MULTI_TENANT, ENABLE_LIVE_SES, PUBLIC_URL, AWS credentials, and unambiguous R6/MX config): ordinary unrestricted manage bearer API key (non-manage, domain-restricted, inbox, sender-bound, or approval-backed keys and ready BYO connections pass through uncharged), no query, at most one valid Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65,536, strict CreateInbound JSON with text and/or html (native live queued send and screening outside transactions; HTML is parsed strictly after a non-charging auth probe and HTML with non-doctype parser errors, non-empty attachments, built-in domain senders/mailboxes, and mailboxes whose stored display name contains =? pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
 };
 const REPLY_TO_INBOUND_THREAD: Route = Route {
     operation_id: "replyToInboundThread",
     method: "POST",
     path: "/v1/inbound/threads/{threadId}/reply",
-    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; same installation, header, and key rules as createInboundThread): threadId 1..=120, no query, at most one valid Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65,536, strict ReplyInbound plain-text JSON (native live queued reply and screening; html, non-empty attachments, built-in domain senders/mailboxes, mailboxes whose stored display name contains =?, and quote=true against a parent without text or with HTML pass through uncharged)",
+    shape: "only with NIGHTMAIL_RS_HOSTED_SENDS=on and NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on (default off; same installation, header, and key rules as createInboundThread): threadId 1..=120, no query, at most one valid Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65,536, strict ReplyInbound JSON with text and/or html (native live queued reply and screening outside transactions; HTML (including the combined `html + quote` markup for `quote=true`) with non-doctype parser errors, non-empty attachments, built-in domain senders/mailboxes, mailboxes whose stored display name contains =?, and quote=true against a parent without text, with HTML, or (when replying with HTML) with text over 32,768 bytes or disallowed control/noncharacter code points in the quoted parent text/sender pass through uncharged)",
 };
 pub const OWNED: [Route; 9] = [
     GET_EMAIL,
@@ -1710,7 +1710,7 @@ pub fn ledger(openapi: &Value) -> String {
         })
         .count();
     format!(
-        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations registered in Rust on their stated request shapes ({read_count}/110 GET reads: 1 existing `getEmail` + {} R1–R7 reads [18 R1 + 21 R2 + 27 R3 + 19 R4 + 8 R5c + 4 R5d + 6 R6a + 4 R6b + 2 R7], of which {} — `getEmail` and {} R1–R4 reads whose columns `api/scripts/grant-origin-reads.ts` grants — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a–R7b writes behind `!proxy.reads_only()` [35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b + 5 R7/R7b: 3 rules_r7 + 1 email_preview_r7 + 1 email_check_r7b]; {send_count} POST sends [2 R8a direct/batch behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated` or `NIGHTMAIL_RS_HOSTED_SENDS=shadow`/`on` + 6 R8b extended hosted sends (2 plain-text native, 3 refusal-only, 1 pass-through until HTML screening) behind `NIGHTMAIL_RS_HOSTED_SENDS=on` and `NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on`, all default off]). {ts_count}/{total} remain solely on TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
+        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations registered in Rust on their stated request shapes ({read_count}/110 GET reads: 1 existing `getEmail` + {} R1–R7 reads [18 R1 + 21 R2 + 27 R3 + 19 R4 + 8 R5c + 4 R5d + 6 R6a + 4 R6b + 2 R7], of which {} — `getEmail` and {} R1–R4 reads whose columns `api/scripts/grant-origin-reads.ts` grants — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a–R7b writes behind `!proxy.reads_only()` [35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b + 5 R7/R7b: 3 rules_r7 + 1 email_preview_r7 + 1 email_check_r7b]; {send_count} POST sends [2 R8a direct/batch behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated` or `NIGHTMAIL_RS_HOSTED_SENDS=shadow`/`on` + 6 R8b extended hosted sends (4 native with HTML screening, 2 refusal-only) behind `NIGHTMAIL_RS_HOSTED_SENDS=on` and `NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on`, all default off]). {ts_count}/{total} remain solely on TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
         reads::ROUTES.len(),
         reads_slot + 1,
         reads_slot,
@@ -1785,23 +1785,31 @@ self-hosted simulated mode only:
 - The statement's lock waits end after 5 seconds with 503 DATABASE_UNAVAILABLE, where TypeScript waits for as long as
   the lock is held.
 
-Behind `NIGHTMAIL_RS_HOSTED_SENDS=shadow` or `on` (default off, Milestone R8a; mutually exclusive with
-`NIGHTMAIL_RS_SENDS`), `sendEmail` and `sendEmailBatch` run the live hosted screened plain-text accept path
-(`sends/`) without calling AWS SESv2 synchronously on accept. HTML, ready BYO connections, built-in domains, and
-sender-bound or approval-backed keys pass through uncharged; `shadow` handles only authenticated edge shadow copies
-read-only (always returning 204, never forwarding upstream).
+Behind `NIGHTMAIL_RS_HOSTED_SENDS=shadow` or `on` (default off; mutually exclusive with
+`NIGHTMAIL_RS_SENDS`), `sendEmail` and `sendEmailBatch` run the live hosted screened accept path
+(`sends/`) for plain-text and HTML transactional messages without calling AWS SESv2 synchronously on accept.
+HTML is validated and screened strictly after API-key authentication (HTML with non-doctype parser errors passes
+through uncharged after a non-charging auth probe). Ready BYO connections, built-in domains, and sender-bound or
+approval-backed keys pass through uncharged; `shadow` handles only authenticated edge shadow copies read-only
+(always returning 204, never forwarding upstream).
 
-Behind `NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on` (default off, Milestone R8b; requires `NIGHTMAIL_RS_HOSTED_SENDS=on`,
-never active in `reads` or `shadow` origin modes), the remaining 6 public POST send operations are registered with
-their current pre-HTML-screening subset:
-- `createInboundThread` and `replyToInboundThread` run the live hosted plain-text send and screening path natively
-  (HTML, attachments, built-in domains, and mailboxes whose stored display name contains `=?` pass through uncharged).
-- `sendCampaign`, `scheduleCampaign`, and `testCampaign` answer refusals natively for drafts without HTML; every
-  draft with non-blank HTML passes through uncharged until HTML rendering and screening land.
-- `sendEndpointVerification` is wired and statement-checked, and currently passes every request through uncharged
-  (`R7_HTML_SCREENING_READY = false`) because confirmation notices always carry an HTML part.
+Behind `NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on` (default off; requires `NIGHTMAIL_RS_HOSTED_SENDS=on`,
+never active in `reads` or `shadow` origin modes), the remaining 6 public POST send operations are registered:
+- `createInboundThread` and `replyToInboundThread` run the live hosted send and screening path natively for text and
+  HTML bodies, with HTML validation/screening and classifier calls executed outside Postgres transactions (HTML with
+  non-doctype parser errors, attachments, built-in domains, and mailboxes whose stored display name contains `=?`
+  pass through uncharged).
+- `sendEndpointVerification` runs natively for eligible forward endpoints on the shared link host, rendering the
+  confirmation notice HTML and precomputing HTML validation and screening outside the transaction before queueing.
+- `testCampaign` runs natively for canonical block HTML drafts (`draft.html` string or null, up to 65,536 bytes and
+  256 `<` delimiters, subject at most 8,192 bytes when HTML is present, without `{{` in HTML or subject alongside
+  HTML) as well as blank-HTML refusals; non-string/non-null or non-canonical/larger HTML, subjects over 8,192 bytes
+  alongside HTML, drafts with `{{` in HTML or subject alongside HTML, attachments, and built-in domains pass through
+  uncharged.
+- `sendCampaign` and `scheduleCampaign` remain refusal-only for drafts without HTML; the campaign launch and
+  audience-capture success path remains on TypeScript.
 
-Remaining public operations solely on TypeScript after Milestone R7b + R8b: 0 of 110 public GETs and 0 of 259 public OpenAPI operations (100% registered in Rust on their stated request shapes).
+Remaining public operations solely on TypeScript: 0 of 110 public GETs and 0 of 259 public OpenAPI operations (100% registered in Rust on their stated request shapes).
 
 ";
 

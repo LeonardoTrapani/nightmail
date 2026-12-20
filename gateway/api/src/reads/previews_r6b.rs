@@ -331,7 +331,7 @@ pub(crate) fn is_blank_html(html: &str) -> bool {
     blocks::js_trim(html).is_empty()
 }
 
-/// Validates and renders block HTML into `(html, text)` (reused by R7 `preview_images_r7` and `email_preview_r7`).
+/// Validates and renders block HTML into `(html, text)` (reused by preview and email checks).
 pub(crate) fn render_block_html(
     html: &str,
     title: &str,
@@ -339,6 +339,60 @@ pub(crate) fn render_block_html(
 ) -> Result<(String, String), Failure> {
     let rendered = rendering(html, title, code)?;
     Ok((rendered.html, rendered.text))
+}
+
+/// Validates (including rejecting `href="#"` link placeholders, `complete: true`) and renders block
+/// HTML into `(html, text)`.
+pub(crate) fn render_block_html_complete(
+    html: &str,
+    title: &str,
+    code: &'static str,
+) -> Result<(String, String), Failure> {
+    let rendered = match blocks::render_checked(html, title, true) {
+        Ok(rendered) => rendered,
+        Err(blocks::Refusal::Content(message)) => {
+            let mut failure = Failure::known(StatusCode::UNPROCESSABLE_ENTITY, code, message);
+            failure.field = Some("html");
+            return Err(failure);
+        }
+        Err(blocks::Refusal::Unsupported) => return Err(Failure::internal()),
+    };
+    Ok((rendered.html, rendered.text))
+}
+
+/// `mime.ts withPreheader` (renderer version 2) on HTML returned by [`render_block_html_complete`].
+pub(crate) fn insert_campaign_preheader(html: &str, preview_text: &str) -> String {
+    if html.is_empty() || preview_text.is_empty() {
+        return html.to_owned();
+    }
+    blocks::insert_preheader(html, preview_text)
+}
+
+/// `front-door.ts footerParts` applied to rendered HTML and optional plain text.
+pub(crate) fn add_campaign_footer(
+    html: &mut String,
+    text: &mut Option<String>,
+    url: &str,
+    page: Option<&str>,
+    postal_address: Option<&str>,
+    required_notice: bool,
+) -> Result<(), Failure> {
+    let mut rendered = blocks::Rendered {
+        html: std::mem::take(html),
+        text: text.clone().unwrap_or_default(),
+    };
+    let before = rendered.text.len();
+    let footer = blocks::Footer {
+        unsubscribe_page_url: page,
+        postal_address,
+        required_notice,
+    };
+    blocks::add_footer(&mut rendered, url, &footer).map_err(|_| Failure::internal())?;
+    *html = rendered.html;
+    if text.is_some() || rendered.text.len() != before {
+        *text = Some(rendered.text);
+    }
+    Ok(())
 }
 
 /// Validates and renders a campaign's block HTML with its placeholder unsubscribe footer (reused by R7 `preview_images_r7`).
@@ -2906,6 +2960,14 @@ mod blocks {
 
     /// validateBlockHtml(html), then renderBlockHtml(html, { title }) and renderBlockText(html), on one parse.
     pub(super) fn render(html: &str, title: &str) -> Result<Rendered, Refusal> {
+        render_checked(html, title, false)
+    }
+
+    pub(super) fn render_checked(
+        html: &str,
+        title: &str,
+        complete: bool,
+    ) -> Result<Rendered, Refusal> {
         if has_wrapper(html) {
             return Err(Refusal::Content(format!("{WRAPPERS}{NOTE}")));
         }
@@ -2920,6 +2982,19 @@ mod blocks {
         }
         for &node in doc.children(0) {
             check_block(&doc, node, false).map_err(Refusal::Content)?;
+        }
+        if complete {
+            let mut pending: Vec<usize> = doc.children(0).to_vec();
+            while let Some(node) = pending.pop() {
+                if let Some(Kind::Element(tag, _)) = doc.kind(node) {
+                    if *tag == Tag::A && doc.attr(node, "href").is_some_and(|v| js_trim(v) == "#") {
+                        return Err(Refusal::Content(format!(
+                            "A link or button still has the # placeholder; set its URL.{NOTE}"
+                        )));
+                    }
+                    pending.extend_from_slice(doc.children(node));
+                }
+            }
         }
         let mut html = String::with_capacity(source.len() * 4 + 2048);
         html.push_str(DOCUMENT_HEAD);
@@ -2938,6 +3013,28 @@ mod blocks {
             html,
             text: js_trim(&collapse_breaks(&text)).to_owned(),
         })
+    }
+
+    /// `mime.ts withPreheader` (renderer version 2) right after the rendered `<body ...>` start tag.
+    pub(super) fn insert_preheader(html: &str, preview_text: &str) -> String {
+        let preheader = format!(
+            "<div data-bane-preview=\"true\" data-skip-in-text=\"true\" style=\"display:none;max-height:0;overflow:hidden;opacity:0;mso-hide:all\">{}</div>",
+            escaped(preview_text)
+        );
+        let offset = html
+            .find("</head><body")
+            .and_then(|at| {
+                let body_start = at + "</head>".len();
+                html.get(body_start..)
+                    .and_then(|rest| rest.find('>'))
+                    .map(|end| body_start + end + 1)
+            })
+            .unwrap_or(0);
+        let mut out = String::with_capacity(html.len() + preheader.len());
+        out.push_str(&html[..offset]);
+        out.push_str(&preheader);
+        out.push_str(&html[offset..]);
+        out
     }
 
     // ----- front-door.ts footerParts -----

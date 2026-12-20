@@ -32,9 +32,11 @@ use crate::clock;
 use crate::config::{HostedSendConfig, Owned, ScreenMode};
 use crate::db::{self, Database, Statement, WriteTx, column, key_columns};
 use crate::emails::Outcome;
+use crate::html_screen;
 use crate::log;
 use crate::reads::SharedState;
 use crate::reads::audience_campaigns::js_number;
+use crate::reads::previews_r6b::{self, content_refused};
 use crate::respond::{Details, Failure, RequestId};
 use crate::send;
 use crate::writes;
@@ -290,7 +292,14 @@ macro_rules! not_read {
     ($senders:literal, $builtin:literal, $links:literal) => {
         concat!(
             "coalesce(jsonb_typeof(c.draft) <> 'object'\n",
-            "      OR btrim(coalesce(c.draft->>'html', ''), ' \t\n\u{b}\u{c}\r\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}') <> ''\n",
+            "      OR coalesce(jsonb_typeof(c.draft->'html'), 'null') NOT IN ('string', 'null')\n",
+            "      OR (btrim(coalesce(c.draft->>'html', ''), ' \t\n\u{b}\u{c}\r\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}') <> '' AND (\n        ",
+            content_refused!("c.draft->>'html'"),
+            "\n        OR octet_length(c.draft->>'html') > 65536\n",
+            "        OR length(c.draft->>'html') - length(replace(c.draft->>'html', '<', '')) > 256\n",
+            "        OR coalesce(octet_length(c.draft->>'subject'), 0) > 8192\n",
+            "        OR position('{{' in c.draft->>'html') > 0\n",
+            "        OR position('{{' in coalesce(c.draft->>'subject', '')) > 0\n      ))\n",
             "      OR coalesce(c.draft->'attachments', '[]'::jsonb) NOT IN ('[]'::jsonb, 'null'::jsonb)\n",
             "      OR jsonb_typeof(c.draft->'from') IS DISTINCT FROM 'string'\n",
             "      OR jsonb_typeof(c.draft->'subject') IS DISTINCT FROM 'string'\n",
@@ -887,6 +896,7 @@ struct Draft {
     region: Option<String>,
     region_pinned: Option<bool>,
     subject: String,
+    html: Option<String>,
     preview_text: Option<String>,
     defaults: Map<String, Value>,
 }
@@ -925,19 +935,41 @@ impl Draft {
             region: text("region")?,
             region_pinned,
             subject: text("subject")??,
+            html: match draft.get("html") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => Some(raw.clone()),
+                Some(_) => return None,
+            },
             preview_text: text("previewText")?,
             defaults,
         })
     }
 }
 
-/// `views.ts renderCampaignContent`'s text. A draft's content is its block HTML, and a draft that
-/// has any is answered by TypeScript before its key is charged (`not_read!`): a draft read here
-/// renders nothing, so no test has a body until the block renderer and the HTML screen are read
-/// here too.
-#[allow(dead_code)] // Placeholder seam until HTML rendering and screening are wired.
-fn rendered_text() -> Option<String> {
-    None
+/// `views.ts renderCampaignContent`: rendered HTML and optional plain-text alternative (empty
+/// string becomes `None`, matching `renderBlockText(draft.html) || undefined`).
+struct RenderedContent {
+    html: Option<String>,
+    text: Option<String>,
+}
+
+fn rendered_text(draft: &Draft) -> Result<RenderedContent, Failure> {
+    let Some(raw) = draft
+        .html
+        .as_deref()
+        .filter(|html| !previews_r6b::is_blank_html(html))
+    else {
+        return Ok(RenderedContent {
+            html: None,
+            text: None,
+        });
+    };
+    let (html, text) =
+        previews_r6b::render_block_html_complete(raw, &draft.subject, "CAMPAIGN_CONTENT_INVALID")?;
+    Ok(RenderedContent {
+        html: Some(html),
+        text: (!text.is_empty()).then_some(text),
+    })
 }
 
 /// Why `mime.ts interpolate` refuses a template.
@@ -1067,19 +1099,21 @@ struct Message {
     /// `campaignSendRegion`: the draft's, unless regional sending follows the sender's domain.
     region: Option<String>,
     subject: String,
-    text: String,
+    html: Option<String>,
+    text: Option<String>,
     preview_text: Option<String>,
     /// Where the footer's link points (`snapshot.linkOrigin`): none for a required notice.
     link_origin: Option<String>,
 }
 
-/// `views.ts campaignMessage` for a test: the preview text, the subject and the text personalized
-/// with `{...defaults, ...data without nulls, email}`, in that order, then `SendInput`'s reading
-/// of the result. `body` is the draft's rendered text.
+/// `views.ts campaignMessage` for a test: the preview text, the subject and the rendered HTML/text
+/// personalized with `{...defaults, ...data without nulls, email}`, in that order, then `SendInput`'s
+/// reading of the result.
 fn compose(
     draft: &Draft,
     to: &str,
     data: &Map<String, Value>,
+    rendered_html: Option<&str>,
     body: Option<&str>,
     regional: bool,
 ) -> Result<Message, ContentRefusal> {
@@ -1096,6 +1130,12 @@ fn compose(
         .map(|text| interpolate(text, &values))
         .transpose()?;
     let subject = interpolate(&draft.subject, &values)?;
+    // `not_read!` defers non-blank drafts with `{{` in HTML or subject, so rendered HTML has no
+    // placeholders; still wrap with the version-2 preheader when `previewText` is non-empty.
+    let html = rendered_html.map(|raw| match preview_text.as_deref() {
+        Some(pt) if !pt.is_empty() => previews_r6b::insert_campaign_preheader(raw, pt),
+        _ => raw.to_owned(),
+    });
     let text = body.map(|text| interpolate(text, &values)).transpose()?;
     let region = if regional && draft.region_pinned == Some(false) {
         None
@@ -1116,25 +1156,35 @@ fn compose(
     if !(1..=MAX_SUBJECT).contains(&writes::js_len(&subject)) || subject.contains(['\r', '\n']) {
         fields.push("subject");
     }
-    if text.as_deref() == Some("") {
+    if let Some(ref h) = html
+        && !(1..=MAX_PART).contains(&writes::js_len(h))
+    {
+        fields.push("html");
+    }
+    if let Some(ref t) = text
+        && !(1..=MAX_PART).contains(&writes::js_len(t))
+    {
         fields.push("text");
     }
-    let text = text.filter(|text| !text.is_empty());
-    if subject.is_empty() || text.is_none() {
+    let html = html.filter(|h| !h.is_empty());
+    let text = text.filter(|t| !t.is_empty());
+    if subject.is_empty() || (html.is_none() && text.is_none()) {
         fields.push("content");
     }
-    match text {
-        Some(text) if fields.is_empty() => Ok(Message {
+    if fields.is_empty() {
+        Ok(Message {
             from: draft.from.clone(),
             from_name: draft.from_name.clone(),
             reply_to: draft.reply_to.clone(),
             region,
             subject,
+            html,
             text,
             preview_text,
             link_origin: None,
-        }),
-        _ => Err(ContentRefusal::Invalid(fields)),
+        })
+    } else {
+        Err(ContentRefusal::Invalid(fields))
     }
 }
 
@@ -1168,18 +1218,33 @@ fn add_footer(text: &mut String, link: Option<&str>, postal_address: Option<&str
 }
 
 impl Message {
-    /// `screened-html.ts probationCopy` of a message without HTML.
-    fn probation_copy(&self) -> Self {
-        Self {
-            subject: hosted_direct::screened_text(&self.subject),
-            text: hosted_direct::screened_text(&self.text),
-            from_name: self.from_name.as_deref().map(hosted_direct::screened_text),
-            preview_text: self
-                .preview_text
-                .as_deref()
-                .map(hosted_direct::screened_text),
-            ..self.clone()
+    /// `screened-html.ts hostedCopy`: returns the rewritten probation copy, or `None` after
+    /// checking kept-image and SVG-in-CSS rules for standard sending.
+    fn hosted_copy(&self, probation: bool) -> Result<Option<Self>, html_screen::HtmlScreenError> {
+        if !probation {
+            if let Some(html) = self.html.as_deref() {
+                html_screen::assert_kept_images(html)?;
+            }
+            return Ok(None);
         }
+        let preview_text = self
+            .preview_text
+            .as_deref()
+            .map(hosted_direct::screened_text);
+        let html = self
+            .html
+            .as_deref()
+            .map(|raw| html_screen::hosted_copy_html(raw, preview_text.as_deref(), true))
+            .transpose()?
+            .flatten();
+        Ok(Some(Self {
+            subject: hosted_direct::screened_text(&self.subject),
+            text: self.text.as_deref().map(hosted_direct::screened_text),
+            html,
+            from_name: self.from_name.as_deref().map(hosted_direct::screened_text),
+            preview_text,
+            ..self.clone()
+        }))
     }
 
     /// What the classifier reads and the verdict's key covers.
@@ -1189,8 +1254,8 @@ impl Message {
             from_name: self.from_name.as_deref(),
             kind: "transactional",
             subject: &self.subject,
-            text: Some(&self.text),
-            html: None,
+            text: self.text.as_deref(),
+            html: self.html.as_deref(),
             raw: None,
             recipients: 1,
         }
@@ -1210,7 +1275,11 @@ impl Message {
         if !hs.hosted_screen || bypassed {
             return None;
         }
-        let measure = jevf::measure_plain_screen(Some(&self.text), None);
+        let measure =
+            match jevf::measure_screen(self.html.as_deref(), self.text.as_deref(), None, None) {
+                Ok(measure) => measure,
+                Err(refusal) => return Some(refusal),
+            };
         jevf::assert_screenable(
             &measure,
             hs.screen_limits.campaign_bytes,
@@ -1223,11 +1292,14 @@ impl Message {
     /// `admissionMails`' entry: the sender's host, the region asked for, and `contentBytes`.
     fn policy_mail(&self, oversize: bool) -> Value {
         let host = self.from.split('@').nth(1).unwrap_or_default();
+        let body_bytes = self.html.as_deref().map_or(0, str::len)
+            + self.text.as_deref().map_or(0, str::len)
+            + self.subject.len();
         let mut mail = json!({
             "host": host.to_ascii_lowercase(),
             "kind": "transactional",
             "attachments": [],
-            "bodyBytes": self.text.len() + self.subject.len(),
+            "bodyBytes": body_bytes,
             "duplicate": false,
             "invalid": false,
             "oversize": oversize,
@@ -1262,7 +1334,12 @@ impl Message {
         put("region", self.region.as_deref().unwrap_or_default().into());
         put("kind", "transactional".into());
         put("subject", self.subject.as_str().into());
-        put("text", self.text.as_str().into());
+        if let Some(html) = &self.html {
+            put("html", html.as_str().into());
+        }
+        if let Some(text) = &self.text {
+            put("text", text.as_str().into());
+        }
         put("attachments", json!([]));
         put("tracking", false.into());
         put("headers", json!([]));
@@ -2051,8 +2128,18 @@ impl Run<'_> {
         )
         .screened;
         let rules = policy.rules.map(ContentRules::as_str);
-        let copy =
-            (policy.rules == Some(ContentRules::Probation)).then(|| message.probation_copy());
+        let copy = match policy.rules {
+            Some(ContentRules::Probation) => message
+                .hosted_copy(true)
+                .map_err(|err| self.refuse(err.into_failure(None)))?,
+            Some(ContentRules::Standard) => {
+                message
+                    .hosted_copy(false)
+                    .map_err(|err| self.refuse(err.into_failure(None)))?;
+                None
+            }
+            None => None,
+        };
         let mut mark = Mark::default();
         if !policy.screened {
             if let Some(by) = &ovr.classifier_override_id
@@ -2155,11 +2242,6 @@ impl Run<'_> {
             Err(ScreenError::Refused(refusal)) => {
                 self.shared.jevf.flush_calls(self.db).await;
                 return Err(self.refuse(jevf::screen_refusal_to_failure(&refusal)));
-            }
-            // An answer this path cannot have: no copy read here has HTML.
-            Err(ScreenError::HtmlUnsupported) => {
-                self.shared.jevf.flush_calls(self.db).await;
-                return Err(self.refuse(Failure::internal()));
             }
         }
         self.shared.jevf.flush_calls(self.db).await;
@@ -2341,12 +2423,13 @@ impl Run<'_> {
             )));
         }
         let regional = site.settings.regional_sending == Some(true);
-        let body = rendered_text();
+        let rendered = rendered_text(&found.draft).map_err(|failure| self.refuse(failure))?;
         let composed = compose(
             &found.draft,
             &prepared.to,
             &prepared.data,
-            body.as_deref(),
+            rendered.html.as_deref(),
+            rendered.text.as_deref(),
             regional,
         );
         let mut message = match composed.map_err(content_refusal) {
@@ -2354,6 +2437,11 @@ impl Run<'_> {
             Err(Refusal::Failure(failure)) => return Err(self.refuse(failure)),
             Err(Refusal::Exact(refusal)) => return Err(Stop::release(self.exact(&refusal))),
         };
+        if let Some(html) = message.html.as_deref()
+            && let Err(err) = html_screen::validate_html_urls(html)
+        {
+            return Err(self.refuse(err.into_failure(None)));
+        }
         self.own_address().await?;
         // The footer as recipients get it, its link the placeholder on the link origin found with
         // the campaign, else PUBLIC_URL (an installation without link hosts): a required notice
@@ -2365,12 +2453,26 @@ impl Run<'_> {
                 .filter(|origin| !origin.is_empty())
                 .unwrap_or(site.public_url)
         });
-        let link = origin.map(unsubscribe_placeholder);
-        add_footer(
-            &mut message.text,
-            link.as_deref(),
-            found.postal_address.as_deref(),
-        );
+        if let Some(html) = message.html.as_mut() {
+            let url = unsubscribe_placeholder(origin.unwrap_or(site.public_url));
+            previews_r6b::add_campaign_footer(
+                html,
+                &mut message.text,
+                &url,
+                None,
+                found.postal_address.as_deref(),
+                found.notice,
+            )
+            .map_err(|failure| self.refuse(failure))?;
+        } else {
+            let link = origin.map(unsubscribe_placeholder);
+            let mut text = message.text.clone().unwrap_or_default();
+            let before = text.len();
+            add_footer(&mut text, link.as_deref(), found.postal_address.as_deref());
+            if message.text.is_some() || text.len() != before {
+                message.text = Some(text);
+            }
+        }
         message.link_origin = origin.map(str::to_owned);
 
         let millis = u64::try_from(clock::unix_ms()).unwrap_or_default();
@@ -2474,7 +2576,8 @@ mod tests {
             reply_to: vec!["r@hosted.example".to_owned()],
             region: Some("us-east-1".to_owned()),
             subject: "Hi".to_owned(),
-            text: "Body \u{202e}é".to_owned(),
+            html: None,
+            text: Some("Body \u{202e}é".to_owned()),
             preview_text: Some("Soon".to_owned()),
             link_origin: Some("https://links.hosted.example".to_owned()),
         }
@@ -2723,10 +2826,11 @@ mod tests {
     #[test]
     fn a_copy_is_read_as_send_input_reads_it() {
         let data = values(json!({ "first": "Ada", "blank": "" }));
-        let refused = |draft: &Draft| match compose(draft, "me@example.com", &data, None, false) {
-            Err(ContentRefusal::Invalid(fields)) => fields.join(", "),
-            other => format!("{other:?}"),
-        };
+        let refused =
+            |draft: &Draft| match compose(draft, "me@example.com", &data, None, None, false) {
+                Err(ContentRefusal::Invalid(fields)) => fields.join(", "),
+                other => format!("{other:?}"),
+            };
         // A draft without a body: every draft this module answers today.
         assert_eq!(refused(&draft(json!({}))), "content");
         assert_eq!(refused(&draft(json!({ "from": "" }))), "from, content");
@@ -2743,8 +2847,9 @@ mod tests {
             "subject, content"
         );
 
-        let sent =
-            |draft: &Draft, body: &str| compose(draft, "me@example.com", &data, Some(body), false);
+        let sent = |draft: &Draft, body: &str| {
+            compose(draft, "me@example.com", &data, None, Some(body), false)
+        };
         let full = draft(json!({
             "previewText": "For {{email}}",
             "fromName": "News",
@@ -2752,7 +2857,7 @@ mod tests {
         }));
         let message = sent(&full, "Hi {{ first }}.").unwrap();
         assert_eq!(message.subject, "Hello Ada");
-        assert_eq!(message.text, "Hi Ada.");
+        assert_eq!(message.text.as_deref(), Some("Hi Ada."));
         assert_eq!(message.preview_text.as_deref(), Some("For me@example.com"));
         assert_eq!(message.from, "news@hosted.example");
         assert_eq!(message.from_name.as_deref(), Some("News"));
@@ -2794,20 +2899,46 @@ mod tests {
         }));
         // A null in the data leaves the default; the address is always the test's own.
         let data = values(json!({ "first": null, "last": "Lovelace", "email": "x@y.example" }));
-        let message = compose(&defaults, "Me@Example.com", &data, Some("Body"), false).unwrap();
+        let message = compose(
+            &defaults,
+            "Me@Example.com",
+            &data,
+            None,
+            Some("Body"),
+            false,
+        )
+        .unwrap();
         assert_eq!(message.subject, "Friend Lovelace Me@Example.com");
         // Regional sending follows the sender's domain unless the draft pins its region.
         let unpinned = draft(json!({ "subject": "Hi", "regionPinned": false }));
         let none = Map::new();
-        let follows = compose(&unpinned, "me@example.com", &none, Some("Body"), true).unwrap();
+        let follows =
+            compose(&unpinned, "me@example.com", &none, None, Some("Body"), true).unwrap();
         assert!(follows.region.is_none());
-        let asked = compose(&unpinned, "me@example.com", &none, Some("Body"), false).unwrap();
+        let asked = compose(
+            &unpinned,
+            "me@example.com",
+            &none,
+            None,
+            Some("Body"),
+            false,
+        )
+        .unwrap();
         assert_eq!(asked.region.as_deref(), Some("us-east-1"));
         let pinned = draft(json!({ "subject": "Hi", "regionPinned": true }));
-        let kept = compose(&pinned, "me@example.com", &none, Some("Body"), true).unwrap();
+        let kept = compose(&pinned, "me@example.com", &none, None, Some("Body"), true).unwrap();
         assert_eq!(kept.region.as_deref(), Some("us-east-1"));
-        // No draft read here has a body yet.
-        assert!(rendered_text().is_none());
+        let blank_rendered = rendered_text(&draft(json!({}))).unwrap();
+        assert!(blank_rendered.html.is_none() && blank_rendered.text.is_none());
+        let html_draft = draft(json!({ "subject": "Launch", "html": "<p>Hello world</p>" }));
+        let html_rendered = rendered_text(&html_draft).unwrap();
+        assert!(
+            html_rendered
+                .html
+                .as_deref()
+                .is_some_and(|h| h.contains("Hello world"))
+        );
+        assert_eq!(html_rendered.text.as_deref(), Some("Hello world"));
     }
 
     #[test]
@@ -3005,7 +3136,7 @@ mod tests {
                 "region": "us-east-1",
                 "kind": "transactional",
                 "attachments": [],
-                "bodyBytes": message.text.len() + message.subject.len(),
+                "bodyBytes": message.text.as_deref().map_or(0, str::len) + message.subject.len(),
                 "duplicate": false,
                 "invalid": false,
                 "oversize": true,
@@ -3013,8 +3144,8 @@ mod tests {
         );
         assert!(bare.policy_mail(false).get("region").is_none());
         // A probation sender's test goes out without bidi controls, and is otherwise the same.
-        let copy = message.probation_copy();
-        assert_eq!(copy.text, "Body é");
+        let copy = message.hosted_copy(true).unwrap().unwrap();
+        assert_eq!(copy.text.as_deref(), Some("Body é"));
         assert_eq!(copy.from, message.from);
         assert_eq!(copy.link_origin, message.link_origin);
         let read = copy.screen_snapshot();
@@ -3163,5 +3294,87 @@ mod tests {
         assert!(pending(&young, "h") && !crashed(&young, "h", now));
         let busy = values(json!({ "previous": null, "hash": "h", "busy": true }));
         assert!(!pending(&busy, "h"));
+    }
+
+    #[test]
+    fn html_campaign_test_renders_preheader_footer_and_screens_hosted_copy() {
+        for stmt in [&CREDENTIAL, &CREDENTIAL_KEY, &CAMPAIGN] {
+            assert!(stmt.sql.contains("octet_length(c.draft->>'html') > 65536"));
+            assert!(stmt.sql.contains("position('{{' in c.draft->>'html') > 0"));
+            assert!(
+                stmt.sql
+                    .contains("position('{{' in coalesce(c.draft->>'subject', '')) > 0")
+            );
+        }
+        // Complete validation rejects `#` link placeholder.
+        let bad = draft(json!({ "subject": "Launch", "html": "<p><a href=\" # \">Go</a></p>" }));
+        let err = rendered_text(&bad).err().expect("placeholder refused");
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.code, "CAMPAIGN_CONTENT_INVALID");
+        assert_eq!(err.field, Some("html"));
+
+        // HTML-only block content (`<p></p>`) renders with `text: None` and still passes SendInput.
+        let hr = draft(json!({ "subject": "Rule", "html": "<p></p>" }));
+        let r_hr = rendered_text(&hr).unwrap();
+        assert!(r_hr.html.is_some());
+        assert!(r_hr.text.is_none());
+        let none = Map::new();
+        let m_hr = compose(
+            &hr,
+            "me@example.com",
+            &none,
+            r_hr.html.as_deref(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(m_hr.html.is_some() && m_hr.text.is_none());
+
+        // Full HTML + preheader + footer + probation hosted_copy + policy_mail bodyBytes.
+        let d = draft(json!({
+            "subject": "Launch",
+            "previewText": "Peek \u{202e}{{first}}",
+            "html": "<p>Hello world</p>"
+        }));
+        let rendered = rendered_text(&d).unwrap();
+        let data = values(json!({ "first": "Ada" }));
+        let mut msg = compose(
+            &d,
+            "me@example.com",
+            &data,
+            rendered.html.as_deref(),
+            rendered.text.as_deref(),
+            false,
+        )
+        .unwrap();
+        let url = unsubscribe_placeholder("https://links.example");
+        previews_r6b::add_campaign_footer(
+            msg.html.as_mut().unwrap(),
+            &mut msg.text,
+            &url,
+            None,
+            Some("1 Main St"),
+            false,
+        )
+        .unwrap();
+        assert!(
+            msg.html
+                .as_deref()
+                .unwrap()
+                .contains("data-bane-preview=\"true\"")
+        );
+        assert!(msg.html.as_deref().unwrap().contains("1 Main St"));
+        assert_eq!(
+            msg.policy_mail(false)["bodyBytes"].as_u64().unwrap() as usize,
+            msg.html.as_deref().unwrap().len()
+                + msg.text.as_deref().unwrap().len()
+                + msg.subject.len()
+        );
+        assert!(msg.hosted_copy(false).unwrap().is_none());
+        let prob = msg.hosted_copy(true).unwrap().unwrap();
+        assert_eq!(prob.preview_text.as_deref(), Some("Peek Ada"));
+        assert!(prob.html.as_deref().unwrap().contains("Peek Ada"));
+        assert!(!prob.html.as_deref().unwrap().contains('\u{202e}'));
+        assert!(prob.screen_snapshot().html.is_some());
     }
 }

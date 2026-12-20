@@ -12,6 +12,7 @@ mod emails;
 mod guard;
 mod health;
 mod html;
+mod html_screen;
 mod log;
 mod origin;
 mod outbound;

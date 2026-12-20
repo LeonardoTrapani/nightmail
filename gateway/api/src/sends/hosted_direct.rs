@@ -35,6 +35,7 @@ use crate::clock;
 use crate::config::{HostedSendConfig, HostedSendMode, Owned, ScreenMode};
 use crate::db::{self, Database, Statement, WriteTx, column, key_columns, list};
 use crate::emails::Outcome;
+use crate::html_screen::{self, HtmlSupport};
 use crate::log;
 use crate::origin::ShadowDigest;
 use crate::reads::SharedState;
@@ -64,14 +65,15 @@ const PRODUCT: &str = "Nightmail";
 /// `api/src/domains/claims.ts platformLabel` and `fixtureLabel`, as `platformPolicy` sends their sources.
 const PLATFORM_RESERVED: &str = "^(?:dev|e2e(?:-[a-z0-9-]+)?|in|domainconnect|imap|smtp|tracker)$";
 const PLATFORM_FIXTURES: &str = "^e2e(?:-[a-z0-9-]+)?$";
-/// The members of a send body this module reads (`crate::send` owns nothing else).
-const OWNED_FIELDS: [&str; 15] = [
+/// The members of a send body this module reads (`crate::send::owned_hosted` owns nothing else).
+const OWNED_FIELDS: [&str; 16] = [
     "attachments",
     "bcc",
     "cc",
     "from",
     "fromName",
     "headers",
+    "html",
     "kind",
     "region",
     "replyTo",
@@ -134,7 +136,8 @@ struct Mail {
     cc: Vec<String>,
     bcc: Vec<String>,
     subject: String,
-    text: String,
+    text: Option<String>,
+    html: Option<String>,
     /// The request's own headers (not the unsubscribe pair the snapshot adds).
     headers: Vec<(String, String)>,
 }
@@ -179,6 +182,11 @@ impl Mail {
                 .collect::<Option<_>>()?,
             Some(_) => return None,
         };
+        let body_text = text("text");
+        let body_html = text("html");
+        if body_text.is_none() && body_html.is_none() {
+            return None;
+        }
         Some(Self {
             from: text("from")?,
             from_name: text("fromName"),
@@ -186,7 +194,8 @@ impl Mail {
             cc: addresses("cc")?,
             bcc: addresses("bcc")?,
             subject: text("subject")?,
-            text: text("text")?,
+            text: body_text,
+            html: body_html,
             headers,
         })
     }
@@ -401,16 +410,16 @@ pub(crate) fn format_http_date(ms: i64) -> Option<String> {
 }
 
 /// Parses and validates a canonical hosted send body before any DB access or admission-guard check.
-/// Returns `None` (`Unowned`, zero charge/side effects) for any unsupported shape, including any
-/// email carrying `html` (which requires unported R7 `readHtml` / `screened-html.ts`).
+/// Never parses HTML: any `html` field is kept as a raw string and inspected only after API-key
+/// authentication. Returns `None` (`Unowned`, zero charge/side effects) for unsupported shapes.
 pub(crate) fn prepare(
     kind: SendKind,
     body: &[u8],
     idempotency_key: Option<&str>,
 ) -> Option<PreparedSend> {
     let mails = match kind {
-        SendKind::Single => Mails::One(Box::new(send::owned(body, idempotency_key)?)),
-        SendKind::Batch => Mails::Many(send::owned_batch(body, idempotency_key)?),
+        SendKind::Single => Mails::One(Box::new(send::owned_hosted(body, idempotency_key)?)),
+        SendKind::Batch => Mails::Many(send::owned_batch_hosted(body, idempotency_key)?),
     };
     let canonical: Value = serde_json::from_str(&mails.canonical()).ok()?;
     let items = match kind {
@@ -584,6 +593,17 @@ static CREDENTIAL_KEY: Statement = crate::reads::read_statement_gated!(
   WHEN NOT (credential.permissions ?| ARRAY['manage','send']) THEN true
   ELSE idempotency_admits(credential.workspace_id, credential.id, $4, $5) END",
     "SELECT EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id = credential.workspace_id AND pc.state = 'ready' AND pc.kind <> 'shared') AS byo"
+);
+
+/// Non-charging authentication and eligibility probe used before parsing an incoming `html` body.
+/// `gate` is always `false` so `api_request_budgets` and `last_used_at` stay untouched; invalid,
+/// revoked, or expired keys return 401 before any HTML parse, while sender-bound, approval-backed,
+/// unauthorized, BYO, or rate-limited keys yield `allow_parse = false` and pass through uncharged.
+static CREDENTIAL_HTML_PROBE: Statement = crate::reads::read_statement_gated!(
+    "send_r8a_dir_credential_html_probe",
+    crate::reads::auth_params!(),
+    "false",
+    "SELECT coalesce((NOT credential.ended AND credential.grant_id IS NULL AND credential.sender_id IS NULL      AND credential.permissions ?| ARRAY['manage','send']      AND NOT EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id = credential.workspace_id AND pc.state = 'ready' AND pc.kind <> 'shared')      AND coalesce((SELECT b.used FROM api_request_budgets b WHERE b.workspace_id = credential.workspace_id AND b.key_id = credential.id AND b.window_start = date_trunc('minute', now())), 0) < credential.max_requests), false) AS allow_parse"
 );
 
 /// Shadow mode's key lookup: a plain read. No budget, no `last_used_at`.
@@ -765,6 +785,7 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
     vec![
         &CREDENTIAL,
         &CREDENTIAL_KEY,
+        &CREDENTIAL_HTML_PROBE,
         &CREDENTIAL_SHADOW,
         LazyLock::force(&CLAIM),
         LazyLock::force(&CLAIM_COMPLETE),
@@ -947,16 +968,30 @@ fn policy(inputs: &PolicyInputs<'_>, locks: &str, mails: &Value, charge: &Charge
     }))
 }
 
-/// `admissionMails`: `crate::send`'s, with TypeScript's own finding (the screen's size refusal) marked.
-fn policy_mails(mails: &dyn Submission, oversize: &[Option<ScreenRefusal>]) -> Option<Value> {
+/// `admissionMails`: `crate::send`'s, with TypeScript's own finding (the screen's size refusal) marked
+/// and `bodyBytes` updated when a probation copy replaced the submitted body.
+fn policy_mails(
+    mails: &dyn Submission,
+    oversize: &[Option<ScreenRefusal>],
+    marks: Option<&[Mark]>,
+) -> Option<Value> {
     let mut list: Value = serde_json::from_str(&mails.mails()).ok()?;
     let items = list.as_array_mut()?;
     if items.len() != oversize.len() {
         return None;
     }
-    for (item, oversize) in items.iter_mut().zip(oversize) {
-        item.as_object_mut()?
-            .insert("oversize".into(), oversize.is_some().into());
+    for (index, (item, oversize)) in items.iter_mut().zip(oversize).enumerate() {
+        let obj = item.as_object_mut()?;
+        obj.insert("oversize".into(), oversize.is_some().into());
+        if let Some(copy) = marks
+            .and_then(|list| list.get(index))
+            .and_then(|mark| mark.cleaned.as_ref())
+        {
+            let body_bytes = copy.html.as_deref().map_or(0, str::len)
+                + copy.text.as_deref().map_or(0, str::len)
+                + copy.subject.len();
+            obj.insert("bodyBytes".into(), body_bytes.into());
+        }
     }
     Some(list)
 }
@@ -965,10 +1000,14 @@ fn policy_mails(mails: &dyn Submission, oversize: &[Option<ScreenRefusal>]) -> O
 /// the SES mailbox simulator, a list or bulk-precedence header, or one of at least 10 mails of the
 /// request with the same subject and text.
 fn bulk_flags(mails: &[Mail]) -> Vec<bool> {
-    let mut copies: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut copies: HashMap<(&str, Option<&str>, Option<&str>), usize> = HashMap::new();
     for mail in mails {
         *copies
-            .entry((mail.subject.as_str(), mail.text.as_str()))
+            .entry((
+                mail.subject.as_str(),
+                mail.html.as_deref(),
+                mail.text.as_deref(),
+            ))
             .or_insert(0) += 1;
     }
     mails
@@ -984,7 +1023,11 @@ fn bulk_flags(mails: &[Mail]) -> Vec<bool> {
                     .iter()
                     .any(|(name, value)| list_header(name) || bulk_precedence(name, value))
                 || copies
-                    .get(&(mail.subject.as_str(), mail.text.as_str()))
+                    .get(&(
+                        mail.subject.as_str(),
+                        mail.html.as_deref(),
+                        mail.text.as_deref(),
+                    ))
                     .is_some_and(|count| *count >= BULK_COPIES)
         })
         .collect()
@@ -2471,18 +2514,20 @@ fn routes(decision: &Map<String, Value>, count: usize) -> Option<Vec<Route>> {
     Some(routes.collect())
 }
 
-/// The probation copy's plain-text fields (`screened-html.ts probationCopy` without html).
+/// The probation copy (`screened-html.ts probationCopy`).
 struct Cleaned {
     subject: String,
-    text: String,
+    text: Option<String>,
+    html: Option<String>,
     from_name: Option<String>,
 }
 
 impl Cleaned {
-    fn of(mail: &Mail) -> Self {
+    fn of(mail: &Mail, html: Option<String>) -> Self {
         Self {
             subject: screened_text(&mail.subject),
-            text: screened_text(&mail.text),
+            text: mail.text.as_deref().map(screened_text),
+            html,
             from_name: mail.from_name.as_deref().map(screened_text),
         }
     }
@@ -2517,15 +2562,17 @@ struct Task<'a> {
 impl Task<'_> {
     /// What the classifier reads and the verdict's key covers: the copy, when there is one.
     fn snapshot(&self) -> ScreenSnapshot<'_> {
-        let (subject, text, from_name) = match &self.cleaned {
+        let (subject, text, html, from_name) = match &self.cleaned {
             Some(copy) => (
                 copy.subject.as_str(),
-                copy.text.as_str(),
+                copy.text.as_deref(),
+                copy.html.as_deref(),
                 copy.from_name.as_deref(),
             ),
             None => (
                 self.mail.subject.as_str(),
-                self.mail.text.as_str(),
+                self.mail.text.as_deref(),
+                self.mail.html.as_deref(),
                 self.mail.from_name.as_deref(),
             ),
         };
@@ -2534,8 +2581,8 @@ impl Task<'_> {
             from_name,
             kind: "transactional",
             subject,
-            text: Some(text),
-            html: None,
+            text,
+            html,
             raw: None,
             recipients: self.mail.recipients().count(),
         }
@@ -2579,7 +2626,21 @@ fn lay_out<'a>(
             }
             return Err(Reply::failure(failure));
         }
-        let cleaned = (policy.rules == Some(ContentRules::Probation)).then(|| Cleaned::of(mail));
+        let item = batch.then(|| u16::try_from(index).ok()).flatten();
+        let cleaned = match policy.rules {
+            Some(rules) => {
+                let probation = rules == ContentRules::Probation;
+                let html = mail
+                    .html
+                    .as_deref()
+                    .map(|raw| html_screen::hosted_copy_html(raw, None, probation))
+                    .transpose()
+                    .map_err(|err| Reply::failure(err.into_failure(item)))?
+                    .flatten();
+                probation.then(|| Cleaned::of(mail, html))
+            }
+            None => None,
+        };
         let mut mark = Mark::default();
         if policy.screened {
             tasks.push(Task {
@@ -2630,8 +2691,6 @@ enum Verdict {
     Unavailable(String),
     /// The screen's own refusal of the content.
     Refused(ScreenRefusal),
-    /// An answer this path cannot have (html is never owned).
-    Broken,
 }
 
 /// What the batch's workers share: the next task, the unavailable answers since the last verdict,
@@ -2740,7 +2799,12 @@ fn admission_rows(
         }
         if let Some(copy) = &mark.cleaned {
             snapshot.insert("subject".into(), copy.subject.as_str().into());
-            snapshot.insert("text".into(), copy.text.as_str().into());
+            if let Some(text) = &copy.text {
+                snapshot.insert("text".into(), text.as_str().into());
+            }
+            if let Some(html) = &copy.html {
+                snapshot.insert("html".into(), html.as_str().into());
+            }
             if let Some(name) = &copy.from_name {
                 snapshot.insert("fromName".into(), name.as_str().into());
             }
@@ -2814,6 +2878,66 @@ struct Run<'a> {
     caller: &'a Caller,
 }
 
+enum HtmlProbe {
+    Allow,
+    Unowned,
+    Refused(Failure),
+}
+
+async fn probe_html_auth(db: &Database, settings: &Owned, key_hash: &str) -> HtmlProbe {
+    let clock_iso = clock::now_iso();
+    let values: [&(dyn ToSql + Sync); 3] = [&settings.rate_limit, &key_hash, &clock_iso];
+    let rows = match db.query(&CREDENTIAL_HTML_PROBE, &values).await {
+        Ok(rows) => rows,
+        Err(failure) => return HtmlProbe::Refused(failure),
+    };
+    if rows.len() > 1 {
+        return HtmlProbe::Refused(Failure::internal());
+    }
+    let Some(row) = rows.first() else {
+        return HtmlProbe::Refused(Failure::unauthorized(
+            "The API key is invalid or has been revoked.",
+        ));
+    };
+    let key = match key_columns(row, Ok(None)).and_then(|k| auth::working_key(Some(k))) {
+        Ok(key) => key,
+        Err(failure) => return HtmlProbe::Refused(failure),
+    };
+    let gated_ok = match column::<bool>(row, "_r5c_owned") {
+        Ok(ok) => ok,
+        Err(failure) => return HtmlProbe::Refused(failure),
+    };
+    if gated_ok || key.used.is_some() {
+        return HtmlProbe::Refused(Failure::internal());
+    }
+    if key.sender_id.is_some() || key.grant_id.is_some() {
+        return HtmlProbe::Unowned;
+    }
+    match column::<bool>(row, "allow_parse") {
+        Ok(true) => HtmlProbe::Allow,
+        Ok(false) => HtmlProbe::Unowned,
+        Err(failure) => HtmlProbe::Refused(failure),
+    }
+}
+
+fn all_html_supported(items: &[Mail]) -> bool {
+    items.iter().all(|mail| {
+        mail.html.as_deref().is_none_or(|html| {
+            html_screen::inspect_html_supported(html) != HtmlSupport::PassThrough
+        })
+    })
+}
+
+fn validate_all_html_urls(items: &[Mail], batch: bool) -> Result<(), Failure> {
+    for (index, mail) in items.iter().enumerate() {
+        if let Some(html) = mail.html.as_deref() {
+            let item = batch.then(|| u16::try_from(index).ok()).flatten();
+            html_screen::validate_html_urls(html).map_err(|err| err.into_failure(item))?;
+        }
+    }
+    Ok(())
+}
+
 async fn live(
     db: &Database,
     site: &Site<'_>,
@@ -2824,6 +2948,24 @@ async fn live(
 ) -> HostedSent {
     let mails = prepared.mails.submission();
     let started = Instant::now();
+    let has_html = prepared.items.iter().any(|mail| mail.html.is_some());
+    if has_html {
+        match probe_html_auth(db, site.settings, key_hash).await {
+            HtmlProbe::Allow => {}
+            HtmlProbe::Unowned => return HostedSent::Unowned,
+            HtmlProbe::Refused(failure) => {
+                return answer(
+                    None,
+                    started.elapsed(),
+                    Reply::failure(failure).render(&request_id),
+                );
+            }
+        }
+        // Only inspected after the non-charging probe authenticated an active eligible key.
+        if !all_html_supported(&prepared.items) {
+            return HostedSent::Unowned;
+        }
+    }
     let key = authenticate(db, site.settings, key_hash, mails).await;
     let timing = started.elapsed();
     let caller = match key {
@@ -2837,6 +2979,11 @@ async fn live(
     let answered =
         |reply: Reply| answer(Some(workspace.clone()), timing, reply.render(&request_id));
     if let Err(failure) = auth::may_send(&caller.row) {
+        return answered(Reply::failure(failure));
+    }
+    if has_html
+        && let Err(failure) = validate_all_html_urls(&prepared.items, prepared.kind.is_batch())
+    {
         return answered(Reply::failure(failure));
     }
     // The overrides are read once, here, never inside the screening fan-out (#1384); every policy
@@ -3197,7 +3344,6 @@ impl Run<'_> {
                         Verdict::Unavailable(message)
                     }
                     Err(ScreenError::Refused(refusal)) => Verdict::Refused(refusal),
-                    Err(ScreenError::HtmlUnsupported) => Verdict::Broken,
                 }
             };
             let mut verdicts = bench
@@ -3257,7 +3403,7 @@ impl Run<'_> {
                     }
                     Some(Reply::failure(jevf::screen_refusal_to_failure(&refusal)))
                 }
-                Some(Verdict::Broken) | None => Some(Reply::internal()),
+                None => Some(Reply::internal()),
                 Some(_) => None,
             });
         if let Some(reply) = broken {
@@ -3527,19 +3673,21 @@ impl Run<'_> {
             .map(|_| send::email_id(millis, uuid::Uuid::new_v4().into_bytes()))
             .collect();
         let bulk = bulk_flags(items);
-        let oversize = oversize(self.site.hs, ovr, items, batch);
-        let local = Local {
+        let pre_oversize = oversize(self.site.hs, ovr, items, None, batch);
+        let pre_local = Local {
             batch,
             count: items.len(),
-            oversize: &oversize,
+            oversize: &pre_oversize,
         };
         let charge = Charge::of(items, &bulk);
         let inputs = self.site.policy_inputs();
-        let listed = policy_mails(mails, &oversize).ok_or_else(unreadable)?;
-        let check = policy(&inputs, "none", &listed, &charge).ok_or_else(unreadable)?;
-        let take = policy(&inputs, "take", &listed, &charge).ok_or_else(unreadable)?;
+        let pre_listed = policy_mails(mails, &pre_oversize, None).ok_or_else(unreadable)?;
+        let check = policy(&inputs, "none", &pre_listed, &charge).ok_or_else(unreadable)?;
 
-        let pre = self.precheck(&check, &local).await.map_err(Stop::release)?;
+        let pre = self
+            .precheck(&check, &pre_local)
+            .await
+            .map_err(Stop::release)?;
         self.eligible().await.map_err(Stop::release)?;
         // A workspace whose connection became its own between the key statement and here is still
         // answered: the policy below is TypeScript's for any connection (`shared` false screens
@@ -3552,6 +3700,22 @@ impl Run<'_> {
             ids: &ids,
         };
         let marks = self.screen(&plan).await.map_err(Stop::release)?;
+        // Re-measure and re-size any mail rewritten to its probation copy before the admission tx.
+        let any_cleaned = marks.iter().any(|mark| mark.cleaned.is_some());
+        let (post_oversize, take) = if any_cleaned {
+            let post = oversize(self.site.hs, ovr, items, Some(&marks), batch);
+            let listed = policy_mails(mails, &post, Some(&marks)).ok_or_else(unreadable)?;
+            let take = policy(&inputs, "take", &listed, &charge).ok_or_else(unreadable)?;
+            (post, take)
+        } else {
+            let take = policy(&inputs, "take", &pre_listed, &charge).ok_or_else(unreadable)?;
+            (pre_oversize, take)
+        };
+        let local = Local {
+            batch,
+            count: items.len(),
+            oversize: &post_oversize,
+        };
 
         let rows = admission_rows(mails, &ids, &bulk, &marks).ok_or_else(unreadable)?;
         let receipts: Vec<Receipt> = ids
@@ -3601,6 +3765,7 @@ fn oversize(
     hs: &HostedSendConfig,
     ovr: &ScreenPolicyOverrides,
     items: &[Mail],
+    marks: Option<&[Mark]>,
     batch: bool,
 ) -> Vec<Option<ScreenRefusal>> {
     let bypassed = matches!(
@@ -3614,12 +3779,24 @@ fn oversize(
             if !hs.hosted_screen || bypassed {
                 return None;
             }
-            let measure = jevf::measure_plain_screen(Some(&mail.text), None);
+            let (html, text) = match marks
+                .and_then(|list| list.get(index))
+                .and_then(|m| m.cleaned.as_ref())
+            {
+                Some(copy) => (copy.html.as_deref(), copy.text.as_deref()),
+                None => (mail.html.as_deref(), mail.text.as_deref()),
+            };
+            let item = batch.then_some(index);
+            // TS `unreadable()` carries no `emails.N` field (`classifier.ts:69`).
+            let measure = match jevf::measure_screen(html, text, None, None) {
+                Ok(measure) => measure,
+                Err(refusal) => return Some(refusal),
+            };
             jevf::assert_screenable(
                 &measure,
                 hs.screen_limits.message_bytes,
                 ScreenScope::Message,
-                batch.then_some(index),
+                item,
             )
             .err()
         })
@@ -3820,6 +3997,14 @@ impl Shadow<'_> {
         let mails = self.prepared.mails.submission();
         let items = &self.prepared.items;
         let batch = self.prepared.kind.is_batch();
+        if items.iter().any(|mail| mail.html.is_some()) {
+            if !all_html_supported(items) {
+                return None;
+            }
+            if let Err(failure) = validate_all_html_urls(items, batch) {
+                return refused(seen, failure.status.as_u16(), Some(failure.code));
+            }
+        }
         let hs = self.site.hs;
         let active = self
             .shared
@@ -3829,9 +4014,9 @@ impl Shadow<'_> {
         let source = overrides::screen_source_of(Some(&key.key_id), false);
         let ovr =
             overrides::screen_policy_overrides_from(&active, Some(&key.workspace), Some(source));
-        let oversize = oversize(hs, &ovr, items, batch);
+        let oversize = oversize(hs, &ovr, items, None, batch);
         let bulk = bulk_flags(items);
-        let check = policy_mails(mails, &oversize).and_then(|listed| {
+        let check = policy_mails(mails, &oversize, None).and_then(|listed| {
             let charge = Charge::of(items, &bulk);
             policy(&self.site.policy_inputs(), "none", &listed, &charge)
         });
@@ -3878,15 +4063,20 @@ impl Shadow<'_> {
         let mut keys = Vec::with_capacity(tasks.len());
         for task in &tasks {
             let snapshot = task.snapshot();
-            let measure = jevf::measure_plain_screen(snapshot.text, None);
-            seen.windows += jevf::complete_bodies(
-                &measure.content,
-                &measure.signals.join("\n"),
-                hs.screen_limits.message_bytes,
-                ScreenScope::Message,
-                None,
-            )
-            .map_or(0, |bodies| bodies.len());
+            let measure = jevf::measure_screen(snapshot.html, snapshot.text, None, None).ok();
+            seen.windows += measure
+                .as_ref()
+                .and_then(|measure| {
+                    jevf::complete_bodies(
+                        &measure.content,
+                        &measure.signals.join("\n"),
+                        hs.screen_limits.message_bytes,
+                        ScreenScope::Message,
+                        None,
+                    )
+                    .ok()
+                })
+                .map_or(0, |bodies| bodies.len());
             keys.push(jevf::screen_key(
                 &key.workspace,
                 Some(&hs.screen),
@@ -3963,7 +4153,8 @@ mod tests {
             cc: Vec::new(),
             bcc: Vec::new(),
             subject: subject.to_owned(),
-            text: "Hi".to_owned(),
+            text: Some("Hi".to_owned()),
+            html: None,
             headers: headers
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
@@ -4180,7 +4371,7 @@ mod tests {
         );
         let mut probation = mail(&["reader@example.net"], &[], "Re\u{202e}fund");
         probation.from_name = Some("Su\u{2067}pport".to_owned());
-        let copy = Cleaned::of(&probation);
+        let copy = Cleaned::of(&probation, None);
         assert_eq!(
             (copy.subject.as_str(), copy.from_name.as_deref()),
             ("Refund", Some("Support"))
@@ -4193,8 +4384,24 @@ mod tests {
         assert_eq!(owned.items.len(), 1);
         assert_eq!(owned.items[0].host(), "hosted.example");
         let with = |extra: &str| SEND.replacen('{', &format!("{{{extra},"), 1);
+        // Plain HTML (with or without text) is prepared without parsing HTML before auth.
+        let html_only = r#"{"from":"sender@hosted.example","to":"reader@example.net","subject":"Hi","html":"<div><div><unclosed"}"#;
+        let prep_html = single(html_only).unwrap();
+        assert_eq!(
+            prep_html.items[0].html.as_deref(),
+            Some("<div><div><unclosed")
+        );
+        assert!(prep_html.items[0].text.is_none());
+        let prep_both = single(&with(r#""html":"<p>Hi</p>""#)).unwrap();
+        assert_eq!(prep_both.items[0].html.as_deref(), Some("<p>Hi</p>"));
+        assert_eq!(
+            prep_both.items[0].text.as_deref(),
+            Some("Thanks for your order.")
+        );
+        // Legacy simulated send::owned remains plain-text only.
+        assert!(send::owned(html_only.as_bytes(), None).is_none());
+
         for extra in [
-            r#""html":"<p>Hi</p>""#,
             r#""attachments":["att_1"]"#,
             r#""template":{"name":"t","data":{}}"#,
             r#""screen":true"#,
@@ -4227,9 +4434,11 @@ mod tests {
         assert_eq!(owned.items.len(), 2);
         assert!(owned.kind.is_batch());
         let html = batch.replacen(r#""subject""#, r#""html":"<p>x</p>","subject""#, 1);
-        assert!(prepare(SendKind::Batch, html.as_bytes(), None).is_none());
+        let prep_batch_html = prepare(SendKind::Batch, html.as_bytes(), None).unwrap();
+        assert_eq!(prep_batch_html.items[0].html.as_deref(), Some("<p>x</p>"));
+        assert!(send::owned_batch(html.as_bytes(), None).is_none());
         // A member this module does not read is never guessed at.
-        let unknown = json!({"from": "a@b.example", "to": "c@d.example", "subject": "s", "text": "t", "html": "<p>x</p>"});
+        let unknown = json!({"from": "a@b.example", "to": "c@d.example", "subject": "s", "text": "t", "extra": "<p>x</p>"});
         assert!(Mail::read(&unknown).is_none());
     }
 
@@ -4555,7 +4764,7 @@ mod tests {
     #[test]
     fn every_statement_is_the_generated_text_under_its_own_name() {
         let all = statements();
-        assert_eq!(all.len(), 16);
+        assert_eq!(all.len(), 17);
         for statement in &all {
             assert!(
                 statement.name.starts_with("send_r8a_dir_"),
@@ -4599,7 +4808,8 @@ mod tests {
                 held: false,
                 cleaned: Some(Cleaned {
                     subject: "Clean".to_owned(),
-                    text: "Copy".to_owned(),
+                    text: Some("Copy".to_owned()),
+                    html: None,
                     from_name: None,
                 }),
             },
@@ -4624,8 +4834,147 @@ mod tests {
         assert!(rows[1]["snapshot"].get("bulk").is_none());
         assert_eq!(rows[1]["destinations"], json!(["reader@example.net"]));
         assert!(admission_rows(mails, &ids, &[true], &marks).is_none());
-        let listed = policy_mails(mails, &[None, None]).unwrap();
+        let listed = policy_mails(mails, &[None, None], None).unwrap();
         assert_eq!(listed[1]["oversize"], false);
         assert_eq!(eligibility_input(&two.items)[1]["ord"], 1);
+    }
+
+    #[test]
+    fn html_probe_is_non_charging_and_hosted_copy_screens_probation_and_standard() {
+        assert!(
+            CREDENTIAL_HTML_PROBE
+                .sql
+                .contains("THEN coalesce(( false ), false)")
+        );
+        assert!(CREDENTIAL_HTML_PROBE.sql.contains("AS allow_parse"));
+        assert!(CREDENTIAL_HTML_PROBE.sql.contains("pc.kind <> 'shared'"));
+        assert!(
+            CREDENTIAL_HTML_PROBE
+                .sql
+                .contains("< credential.max_requests")
+        );
+
+        // Prepare defers HTML parsing strictly until after auth (even deeply nested/invalid markup).
+        let deep = format!(
+            r#"{{"from":"sender@hosted.example","to":"reader@example.net","subject":"Hi","html":"{}"}}"#,
+            "<div>".repeat(1000)
+        );
+        let prepared = single(&deep).unwrap();
+        assert!(prepared.items[0].html.as_deref().unwrap().len() == 5000);
+
+        let mut broken = mail(&["reader@example.net"], &[], "Hi");
+        broken.html = Some("<div/>".to_owned());
+        assert!(!all_html_supported(&[broken]));
+
+        let mut unsafe_mail = mail(&["reader@example.net"], &[], "Hi");
+        unsafe_mail.html = Some("<a href=\"javascript:alert(1)\">x</a>".to_owned());
+        let ok_mail = mail(&["reader@example.net"], &[], "Hi");
+        let err = validate_all_html_urls(&[ok_mail, unsafe_mail], true).unwrap_err();
+        assert_eq!(err.code, "UNSAFE_HTML_URL");
+        assert_eq!(err.field_path().as_deref(), Some("emails.1"));
+
+        // Unreadable HTML in a batch omits `emails.N` to match TS `classifier.ts:69 unreadable()`.
+        let mut unreadable_mail = mail(&["reader@example.net"], &[], "Hi");
+        unreadable_mail.html = Some("<div>".repeat(400));
+        let vars = [
+            ("NIGHTMAIL_TS_UPSTREAM", "http://127.0.0.1:9"),
+            ("DATABASE_URL", "postgres://localhost/db"),
+            ("MULTI_TENANT", "true"),
+            ("ENABLE_LIVE_SES", "true"),
+            ("NIGHTMAIL_HOSTED_SCREEN", "true"),
+            ("PUBLIC_URL", "https://nightmail.dev"),
+            ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+            (
+                "AWS_SECRET_ACCESS_KEY",
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            ),
+            ("NIGHTMAIL_RS_HOSTED_SENDS", "on"),
+            ("JEVF_API_KEY", "test-key-placeholder"),
+        ];
+        let mut hs = crate::config::Config::load(|name| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| std::ffi::OsString::from(v))
+        })
+        .unwrap()
+        .owned
+        .unwrap()
+        .hosted_send
+        .unwrap();
+        hs.hosted_screen = true;
+        let ovr_empty = ScreenPolicyOverrides::default();
+        let ref_list = oversize(
+            &hs,
+            &ovr_empty,
+            &[mail(&["reader@example.net"], &[], "Hi"), unreadable_mail],
+            None,
+            true,
+        );
+        assert_eq!(ref_list[1], Some(ScreenRefusal::Unreadable { index: None }));
+
+        // `lay_out` applies `hosted_copy_html` for both probation and standard rules.
+        let cfg = PolicyConfig {
+            hosted_screen: true,
+            trusted_pool: false,
+            builtin_domain: None,
+        };
+        let ovr = ScreenPolicyOverrides::default();
+        let routes = vec![Route {
+            region: Some("us-east-1".to_owned()),
+            shared: true,
+            pool_tier: None,
+            legacy_names: None,
+        }];
+        let ids = vec!["email_1".to_owned()];
+
+        let mut html_mail = mail(&["reader@example.net"], &[], "Hi\u{202e}");
+        html_mail.text = None;
+        html_mail.html = Some("<!doctype html><script>x()</script><p>Hello world</p>".to_owned());
+        let prob_plan = ScreenPlan {
+            ovr: &ovr,
+            routes: &routes,
+            probation: true,
+            ids: &ids,
+        };
+        let (_, tasks) =
+            lay_out(&cfg, &prob_plan, std::slice::from_ref(&html_mail), false).unwrap();
+        assert_eq!(tasks.len(), 1);
+        let snap = tasks[0].snapshot();
+        assert_eq!(snap.subject, "Hi");
+        assert!(snap.text.is_none());
+        let cleaned_html = snap.html.unwrap();
+        assert!(!cleaned_html.contains("<script"));
+        assert!(cleaned_html.contains("<p>Hello world</p>"));
+
+        let mut svg_mail = mail(&["reader@example.net"], &[], "Hi");
+        svg_mail.html = Some(
+            "<!doctype html><style>body{background:url(data:image/svg+xml,x)}</style><p>hi</p>"
+                .to_owned(),
+        );
+        let std_plan = ScreenPlan {
+            ovr: &ovr,
+            routes: &routes,
+            probation: false,
+            ids: &ids,
+        };
+        let std_err = match lay_out(&cfg, &std_plan, &[svg_mail], true) {
+            Err(reply) => reply.status_code(),
+            Ok(_) => panic!("expected svg refusal"),
+        };
+        assert_eq!(std_err, (422, "ATTACHMENT_TYPE_UNSCREENABLE"));
+
+        // `bulk_flags` distinguishes different HTML bodies.
+        let mut batch = Vec::new();
+        for i in 0..10 {
+            let mut m = mail(&["reader@example.net"], &[], "Same");
+            m.text = None;
+            m.html = Some(format!("<p>Body {i}</p>"));
+            batch.push(m);
+        }
+        assert!(bulk_flags(&batch).into_iter().all(|b| !b));
+        for m in &mut batch {
+            m.html = Some("<p>Identical</p>".to_owned());
+        }
+        assert!(bulk_flags(&batch).into_iter().all(|b| b));
     }
 }
