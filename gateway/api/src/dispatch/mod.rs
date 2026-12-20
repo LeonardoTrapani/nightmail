@@ -371,6 +371,9 @@ impl DispatchRuntime {
             let parsed = PartitionKey::parse(raw).ok_or(DispatchStartError::InvalidPartition)?;
             explicit_partitions.push(parsed);
         }
+        for raw in &config.rust_partitions {
+            PartitionKey::parse(raw).ok_or(DispatchStartError::InvalidPartition)?;
+        }
         let node_id = config
             .node_id
             .clone()

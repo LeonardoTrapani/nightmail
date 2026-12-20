@@ -1,6 +1,7 @@
 import {mxCredentials,mxRingSetting} from './protocol/mx-keys.js';
 import { parseListRiskLines } from './audience/hygiene/risk-lines.js';
 import { parseRampLines } from './standing/ramp-lines.js';
+import { parseDispatchPartitionKey } from './operator/overrides.js';
 import { createPrivateKey, hkdfSync } from 'node:crypto';
 import { z } from 'zod';
 import { ApiError } from './core/errors.js';
@@ -13,6 +14,29 @@ import { SEND_LIMITS } from './sending/limits.js';
 import { EVALUATION } from './standing-model.js';
 
 const optional = <T extends z.ZodType>(schema: T) => z.preprocess(v => v === '' ? undefined : v, schema.optional());
+const MAX_DISPATCH_PARTITIONS = 64;
+// Matches gateway/api/src/config.rs parse_dispatch_partitions (allow_empty = true): comma-separated canonical
+// partition keys (up to 64, deduplicated, no mixed shard layouts per base key). Empty/unset -> []; invalid -> null.
+function parseDispatchRustPartitions(raw: string | undefined): string[] | null {
+  if (raw === undefined || raw.trim() === '') return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const baseShards = new Map<string, string | null>();
+  for (const item of raw.split(',')) {
+    const parsed = parseDispatchPartitionKey(item.trim());
+    if (!parsed) return null;
+    const shardCount = parsed.raw.length === parsed.baseKey.length ? null : parsed.raw.slice(parsed.raw.lastIndexOf('/') + 1);
+    const prev = baseShards.get(parsed.baseKey);
+    if (prev !== undefined && prev !== shardCount) return null;
+    baseShards.set(parsed.baseKey, shardCount);
+    if (!seen.has(parsed.raw)) {
+      if (out.length >= MAX_DISPATCH_PARTITIONS) return null;
+      seen.add(parsed.raw);
+      out.push(parsed.raw);
+    }
+  }
+  return out;
+}
 const accountId = z.string().regex(/^\d{12}$/);
 const jevfApiKey = z.string().regex(/^[!-~]+$/);
 const jevfModel = z.string().trim().min(1).max(100);
@@ -246,6 +270,9 @@ const values = z.object({
   // on: campaign copies of one review share SES SendBulkEmail calls, up to 50 each (src/sending/bulk.ts). Needs
   // ses:SendBulkEmail beside ses:SendEmail in the sending policy; a refused call falls back to SendEmail for an hour.
   DISPATCH_BULK_SEND: z.enum(['on', 'off']).default('off'),
+  // Comma-separated canonical dispatch partition keys (up to 64) whose default `dispatch.owner` is `rust` when no
+  // active `runtime_overrides` row matches; unset/empty defaults every partition to `worker`.
+  NIGHTMAIL_DISPATCH_RUST_PARTITIONS: optional(z.string().refine(raw => parseDispatchRustPartitions(raw) !== null, 'Comma-separated canonical dispatch partition keys (up to 64).')),
   AWS_ACCESS_KEY_ID: optional(z.string()), AWS_SECRET_ACCESS_KEY: optional(z.string()), AWS_SESSION_TOKEN: optional(z.string()),
   AWS_RUNTIME_CREDENTIALS: z.string().optional(),
   // Requests per minute allowed for each API key, agent token, MCP grant and mailbox key.
@@ -575,7 +602,7 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
     previousEncryptionKey: v.PREVIOUS_NIGHTMAIL_ROOT_SECRET ? deriveEncryptionKey(v.PREVIOUS_NIGHTMAIL_ROOT_SECRET) : v.ENCRYPTION_KEY,
     publicUrl: url.origin, linkHost, linkHosts, linkWarmup: v.NIGHTMAIL_LINK_WARMUP, linkedImages: (v.CAMPAIGN_IMAGES ?? (url.protocol === 'https:' ? 'linked' : 'embedded')) === 'linked', sesFeedbackUrl: v.SES_FEEDBACK_URL, regions, liveEnabled: v.ENABLE_LIVE_SES === 'true',
     simulatedSes: { latencyMs: v.SIMULATED_SES_LATENCY_MS, maxSendRate: v.SIMULATED_SES_RATE, deliveryDelayMs: v.SIMULATED_SES_DELIVERY_DELAY_MS },
-    dispatch: { rateFactor: v.DISPATCH_RATE_FACTOR, txReservePercent: 15, targetRate: v.DISPATCH_TARGET_RATE, dailyHeadroomPercent: v.DISPATCH_DAILY_HEADROOM_PERCENT, customerSharePercent: v.HOSTED_CUSTOMER_SHARE_PERCENT, bulk: v.DISPATCH_BULK_SEND === 'on' },
+    dispatch: { rateFactor: v.DISPATCH_RATE_FACTOR, txReservePercent: 15, targetRate: v.DISPATCH_TARGET_RATE, dailyHeadroomPercent: v.DISPATCH_DAILY_HEADROOM_PERCENT, customerSharePercent: v.HOSTED_CUSTOMER_SHARE_PERCENT, bulk: v.DISPATCH_BULK_SEND === 'on', rustPartitions: parseDispatchRustPartitions(v.NIGHTMAIL_DISPATCH_RUST_PARTITIONS) ?? [] },
     aws,
     // Resource names and trusted feedback bindings are hydrated from persisted setup state.
     snsTopicArns: [], inboundTopicArns: [],

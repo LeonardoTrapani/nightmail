@@ -323,20 +323,41 @@ impl OwnerCache {
         self.retry_after.is_some_and(|until| now < until)
     }
 
-    /// A cold cache owns nothing: the worker's.
-    fn owner_of(&self, partition: &PartitionKey, now_ms: i64) -> DispatchOwner {
+    fn effective_default<'a>(&self, default_rust: &'a [PartitionKey]) -> &'a [PartitionKey] {
+        if self.retry_after.is_none() {
+            default_rust
+        } else {
+            &[]
+        }
+    }
+
+    /// A cold cache owns nothing: the worker's. After a failed override read, configured defaults
+    /// are suppressed (failing closed to `Worker`) until a later read succeeds so a break-glass
+    /// `dispatch.owner=worker` row can never be bypassed while overrides are unreadable.
+    fn owner_of(
+        &self,
+        default_rust: &[PartitionKey],
+        partition: &PartitionKey,
+        now_ms: i64,
+    ) -> DispatchOwner {
+        let defaults = self.effective_default(default_rust);
         self.rows
             .as_ref()
             .map_or(DispatchOwner::Worker, |(rows, _)| {
-                owner_from_rows(rows, partition, now_ms)
+                owner_from_rows(rows, defaults, partition, now_ms)
             })
     }
 
-    /// Whether any row in force names this dispatcher: without one there is nothing to look for.
-    fn grants_rust(&self, now_ms: i64) -> bool {
+    /// Whether any row in force (or configured default when the last override read succeeded and is
+    /// not overridden to `Worker`) names this dispatcher: without one there is nothing to look for.
+    fn grants_rust(&self, default_rust: &[PartitionKey], now_ms: i64) -> bool {
+        let defaults = self.effective_default(default_rust);
         self.rows.as_ref().is_some_and(|(rows, _)| {
             rows.iter()
                 .any(|row| row.owner == DispatchOwner::Rust && row.expires_at_ms > now_ms)
+                || defaults.iter().any(|partition| {
+                    owner_from_rows(rows, defaults, partition, now_ms) == DispatchOwner::Rust
+                })
         })
     }
 }
@@ -435,6 +456,7 @@ pub(crate) struct LeaseManager {
     lease_ttl_ms: u64,
     safety_margin: Duration,
     explicit: Vec<PartitionKey>,
+    default_rust: Vec<PartitionKey>,
     state: Mutex<LeaseState>,
     owners: Mutex<OwnerCache>,
 }
@@ -448,6 +470,13 @@ impl LeaseManager {
         let mut explicit = explicit_partitions;
         explicit.sort_unstable();
         explicit.dedup();
+        let mut default_rust: Vec<PartitionKey> = config
+            .rust_partitions
+            .iter()
+            .filter_map(|raw| PartitionKey::parse(raw))
+            .collect();
+        default_rust.sort_unstable();
+        default_rust.dedup();
         Self {
             mode: config.mode,
             owner_host: node_id,
@@ -455,6 +484,7 @@ impl LeaseManager {
             lease_ttl_ms: config.lease_ttl_ms,
             safety_margin: Duration::from_millis(DEFAULT_LEASE_SAFETY_MARGIN_MS),
             explicit,
+            default_rust,
             state: Mutex::default(),
             owners: Mutex::default(),
         }
@@ -494,7 +524,8 @@ impl LeaseManager {
     /// Reads the cached `dispatch.owner` without hitting Postgres (fails closed to `Worker`).
     #[must_use]
     pub(crate) fn cached_owner(&self, partition: &PartitionKey) -> DispatchOwner {
-        self.lock_owners().owner_of(partition, clock::unix_ms())
+        self.lock_owners()
+            .owner_of(&self.default_rust, partition, clock::unix_ms())
     }
 
     /// Returns the currently held lease for `partition` only if still fresh against `Instant::now()`
@@ -527,7 +558,9 @@ impl LeaseManager {
         }
         let now_ms = clock::unix_ms();
         let owners = self.lock_owners();
-        fresh.retain(|lease| owners.owner_of(&lease.partition, now_ms) == DispatchOwner::Rust);
+        fresh.retain(|lease| {
+            owners.owner_of(&self.default_rust, &lease.partition, now_ms) == DispatchOwner::Rust
+        });
         fresh
     }
 
@@ -1117,7 +1150,9 @@ impl LeaseManager {
         if !self.explicit.is_empty() {
             return;
         }
-        let wanted = self.lock_owners().grants_rust(clock::unix_ms());
+        let wanted = self
+            .lock_owners()
+            .grants_rust(&self.default_rust, clock::unix_ms());
         if !wanted {
             round.discovered.clear();
             round.next_discovery = None;
@@ -1330,9 +1365,15 @@ fn log_event(event: &LeaseEvent) {
 }
 
 /// The owner the rows give `partition`: the most specific row in force (the whole key, then the
-/// unsharded base key, then no scope), and the first of equals, which is the newest. No row in
-/// force is the worker's.
-fn owner_from_rows(rows: &[OwnerRow], partition: &PartitionKey, now_ms: i64) -> DispatchOwner {
+/// unsharded base key, then no scope), and the first of equals, which is the newest. When no row in
+/// force matches, a canonical exact or base-key match in `default_rust` resolves to `Rust`;
+/// otherwise `Worker`.
+fn owner_from_rows(
+    rows: &[OwnerRow],
+    default_rust: &[PartitionKey],
+    partition: &PartitionKey,
+    now_ms: i64,
+) -> DispatchOwner {
     let mut best: Option<(u8, DispatchOwner)> = None;
     for row in rows {
         if row.expires_at_ms <= now_ms {
@@ -1348,7 +1389,19 @@ fn owner_from_rows(rows: &[OwnerRow], partition: &PartitionKey, now_ms: i64) -> 
             best = Some((score, row.owner));
         }
     }
-    best.map_or(DispatchOwner::Worker, |(_, owner)| owner)
+    if let Some((_, owner)) = best {
+        return owner;
+    }
+    let key = partition.as_str();
+    let base = partition.base_key();
+    if default_rust
+        .iter()
+        .any(|entry| entry.as_str() == key || entry.as_str() == base)
+    {
+        DispatchOwner::Rust
+    } else {
+        DispatchOwner::Worker
+    }
 }
 
 /// One row of [`LEASE_OWNER_OVERRIDES`]. A column that does not decode drops the row, as a value
@@ -1505,9 +1558,18 @@ mod tests {
     }
 
     fn leases(mode: DispatchMode, explicit: &[&str]) -> LeaseManager {
+        leases_with_defaults(mode, explicit, &[])
+    }
+
+    fn leases_with_defaults(
+        mode: DispatchMode,
+        explicit: &[&str],
+        defaults: &[&str],
+    ) -> LeaseManager {
         let mut config =
             DispatchConfig::default_for_test(PathBuf::from("/nonexistent/dispatch.db"));
         config.mode = mode;
+        config.rust_partitions = defaults.iter().map(|raw| (*raw).to_owned()).collect();
         LeaseManager::new(
             &config,
             "host-a".to_owned(),
@@ -1720,7 +1782,7 @@ mod tests {
         let (base, shard, other, elsewhere) =
             (key(BASE), key(SHARD), key(OTHER_SHARD), key(ELSEWHERE));
         fn owner(rows: &[OwnerRow], partition: &PartitionKey) -> DispatchOwner {
-            owner_from_rows(rows, partition, NOW_MS)
+            owner_from_rows(rows, &[], partition, NOW_MS)
         }
 
         // Nothing in force: the worker's.
@@ -1783,7 +1845,7 @@ mod tests {
         let manager = leases(DispatchMode::On, &[]);
         let base = key(BASE);
         assert_eq!(manager.cached_owner(&base), DispatchOwner::Worker);
-        assert!(!manager.lock_owners().grants_rust(clock::unix_ms()));
+        assert!(!manager.lock_owners().grants_rust(&[], clock::unix_ms()));
 
         // A row already expired when it was read is not cached at all.
         let now = Instant::now();
@@ -1801,10 +1863,16 @@ mod tests {
         manager.store_owner_rows(vec![expiring_at(rust_for(None), NOW_MS + 500)], now, NOW_MS);
         manager.owner_read_failed(now + Duration::from_secs(20), Some("57P01"), "UNAVAILABLE");
         let cache = manager.lock_owners();
-        assert_eq!(cache.owner_of(&base, NOW_MS + 499), DispatchOwner::Rust);
-        assert!(cache.grants_rust(NOW_MS + 499));
-        assert_eq!(cache.owner_of(&base, NOW_MS + 500), DispatchOwner::Worker);
-        assert!(!cache.grants_rust(NOW_MS + 500));
+        assert_eq!(
+            cache.owner_of(&[], &base, NOW_MS + 499),
+            DispatchOwner::Rust
+        );
+        assert!(cache.grants_rust(&[], NOW_MS + 499));
+        assert_eq!(
+            cache.owner_of(&[], &base, NOW_MS + 500),
+            DispatchOwner::Worker
+        );
+        assert!(!cache.grants_rust(&[], NOW_MS + 500));
         drop(cache);
         // By this clock that expiry is long past.
         assert_eq!(manager.cached_owner(&base), DispatchOwner::Worker);
@@ -1814,6 +1882,205 @@ mod tests {
         cold.owner_read_failed(now, None, "UNAVAILABLE");
         assert_eq!(cold.cached_owner(&base), DispatchOwner::Worker);
         assert!(cold.lock_owners().rows.is_none());
+    }
+
+    #[test]
+    fn default_rust_partitions_precedence_and_fail_closed_on_override_error() {
+        let (base, shard, other, elsewhere) =
+            (key(BASE), key(SHARD), key(OTHER_SHARD), key(ELSEWHERE));
+        let base_default = [base.clone()];
+        let shard_default = [shard.clone()];
+
+        // Base default covers itself and every shard of it; unconfigured stays Worker.
+        assert_eq!(
+            owner_from_rows(&[], &base_default, &base, NOW_MS),
+            DispatchOwner::Rust
+        );
+        assert_eq!(
+            owner_from_rows(&[], &base_default, &shard, NOW_MS),
+            DispatchOwner::Rust
+        );
+        assert_eq!(
+            owner_from_rows(&[], &base_default, &other, NOW_MS),
+            DispatchOwner::Rust
+        );
+        assert_eq!(
+            owner_from_rows(&[], &base_default, &elsewhere, NOW_MS),
+            DispatchOwner::Worker
+        );
+
+        // Sharded default covers that shard alone.
+        assert_eq!(
+            owner_from_rows(&[], &shard_default, &shard, NOW_MS),
+            DispatchOwner::Rust
+        );
+        assert_eq!(
+            owner_from_rows(&[], &shard_default, &other, NOW_MS),
+            DispatchOwner::Worker
+        );
+        assert_eq!(
+            owner_from_rows(&[], &shard_default, &base, NOW_MS),
+            DispatchOwner::Worker
+        );
+
+        // Active worker override (exact, base, or global) wins over configured default Rust.
+        let exact_kill = [worker_for(Some(SHARD))];
+        assert_eq!(
+            owner_from_rows(&exact_kill, &base_default, &shard, NOW_MS),
+            DispatchOwner::Worker
+        );
+        assert_eq!(
+            owner_from_rows(&exact_kill, &base_default, &other, NOW_MS),
+            DispatchOwner::Rust
+        );
+        assert_eq!(
+            owner_from_rows(&exact_kill, &base_default, &base, NOW_MS),
+            DispatchOwner::Rust
+        );
+        assert_eq!(
+            owner_from_rows(&exact_kill, &shard_default, &shard, NOW_MS),
+            DispatchOwner::Worker
+        );
+
+        let base_kill = [worker_for(Some(BASE))];
+        assert_eq!(
+            owner_from_rows(&base_kill, &base_default, &base, NOW_MS),
+            DispatchOwner::Worker
+        );
+        assert_eq!(
+            owner_from_rows(&base_kill, &base_default, &shard, NOW_MS),
+            DispatchOwner::Worker
+        );
+        assert_eq!(
+            owner_from_rows(&base_kill, &shard_default, &shard, NOW_MS),
+            DispatchOwner::Worker
+        );
+
+        let global_kill = [worker_for(None)];
+        assert_eq!(
+            owner_from_rows(&global_kill, &base_default, &base, NOW_MS),
+            DispatchOwner::Worker
+        );
+        assert_eq!(
+            owner_from_rows(&global_kill, &base_default, &shard, NOW_MS),
+            DispatchOwner::Worker
+        );
+        assert_eq!(
+            owner_from_rows(&global_kill, &shard_default, &shard, NOW_MS),
+            DispatchOwner::Worker
+        );
+
+        // More-specific active Rust row still beats a global Worker kill switch.
+        let global_kill_shard_rust = [worker_for(None), rust_for(Some(SHARD))];
+        assert_eq!(
+            owner_from_rows(&global_kill_shard_rust, &base_default, &shard, NOW_MS),
+            DispatchOwner::Rust
+        );
+        assert_eq!(
+            owner_from_rows(&global_kill_shard_rust, &base_default, &other, NOW_MS),
+            DispatchOwner::Worker
+        );
+
+        // Expired worker overrides fall back to configured default Rust.
+        for scope in [Some(SHARD), Some(BASE), None] {
+            let expired = [expiring_at(worker_for(scope), NOW_MS)];
+            assert_eq!(
+                owner_from_rows(&expired, &base_default, &shard, NOW_MS),
+                DispatchOwner::Rust
+            );
+        }
+
+        // Cache fails closed when cold and after an override-read error (so an unreadable
+        // break-glass worker override can never be bypassed by a configured default).
+        let manager = leases_with_defaults(DispatchMode::On, &[], &[BASE, "not-a-partition"]);
+        let now = Instant::now();
+        assert_eq!(manager.cached_owner(&base), DispatchOwner::Worker);
+        assert!(
+            !manager
+                .lock_owners()
+                .grants_rust(&manager.default_rust, NOW_MS)
+        );
+        manager.owner_read_failed(now, None, "UNAVAILABLE");
+        assert_eq!(manager.cached_owner(&base), DispatchOwner::Worker);
+
+        // Once a read succeeds with 0 overrides, the configured default applies and discovery runs.
+        manager.store_owner_rows(Vec::new(), now, NOW_MS);
+        assert_eq!(manager.cached_owner(&base), DispatchOwner::Rust);
+        assert_eq!(manager.cached_owner(&shard), DispatchOwner::Rust);
+        assert_eq!(manager.cached_owner(&elsewhere), DispatchOwner::Worker);
+        assert!(
+            manager
+                .lock_owners()
+                .grants_rust(&manager.default_rust, NOW_MS)
+        );
+        hold(&manager, BASE, 1, now);
+        assert!(manager.current_lease(&base).is_some());
+        assert_eq!(manager.snapshot_leases().len(), 1);
+
+        // Base or global worker override flips ownership and stops discovery; shard-only keeps discovery for siblings.
+        manager.store_owner_rows(vec![worker_for(Some(BASE))], now, NOW_MS);
+        assert_eq!(manager.cached_owner(&base), DispatchOwner::Worker);
+        assert!(
+            !manager
+                .lock_owners()
+                .grants_rust(&manager.default_rust, NOW_MS)
+        );
+        manager.store_owner_rows(vec![worker_for(None)], now, NOW_MS);
+        assert_eq!(manager.cached_owner(&base), DispatchOwner::Worker);
+        assert!(
+            !manager
+                .lock_owners()
+                .grants_rust(&manager.default_rust, NOW_MS)
+        );
+        manager.store_owner_rows(vec![worker_for(Some(SHARD))], now, NOW_MS);
+        assert_eq!(manager.cached_owner(&shard), DispatchOwner::Worker);
+        assert_eq!(manager.cached_owner(&base), DispatchOwner::Rust);
+        assert!(
+            manager
+                .lock_owners()
+                .grants_rust(&manager.default_rust, NOW_MS)
+        );
+
+        // A failed refresh on a warm cache fails closed to Worker (even after the worker row
+        // expires and even after the backoff period) until a later read succeeds.
+        manager.store_owner_rows(Vec::new(), now, NOW_MS);
+        assert_eq!(manager.cached_owner(&base), DispatchOwner::Rust);
+        let fail_at = now + OWNER_CACHE_TTL;
+        manager.owner_read_failed(fail_at, Some("57P01"), "UNAVAILABLE");
+        assert_eq!(manager.cached_owner(&base), DispatchOwner::Worker);
+        assert!(manager.current_lease(&base).is_none());
+        assert!(manager.snapshot_leases().is_empty());
+        assert!(
+            !manager
+                .lock_owners()
+                .grants_rust(&manager.default_rust, NOW_MS + 60_000)
+        );
+
+        manager.store_owner_rows(
+            vec![expiring_at(worker_for(Some(BASE)), NOW_MS + 500)],
+            fail_at,
+            NOW_MS,
+        );
+        manager.owner_read_failed(fail_at + OWNER_CACHE_TTL, Some("57P01"), "UNAVAILABLE");
+        assert_eq!(
+            manager
+                .lock_owners()
+                .owner_of(&manager.default_rust, &base, NOW_MS + 1_000),
+            DispatchOwner::Worker
+        );
+
+        // Recovery restores default Rust ownership.
+        manager.store_owner_rows(
+            Vec::new(),
+            fail_at + OWNER_CACHE_TTL + OWNER_FAIL_BACKOFF,
+            NOW_MS + 60_000,
+        );
+        assert_eq!(manager.cached_owner(&base), DispatchOwner::Rust);
+        assert!(
+            manager
+                .lock_owners()
+                .grants_rust(&manager.default_rust, NOW_MS + 60_000)
+        );
     }
 
     #[test]

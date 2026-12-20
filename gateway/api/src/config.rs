@@ -361,6 +361,9 @@ pub struct DispatchConfig {
     pub listen_postgres: Option<tokio_postgres::Config>,
     /// Optional explicit canonical partition keys; empty enables Postgres discovery.
     pub partitions: Vec<String>,
+    /// Optional canonical partition keys whose default `dispatch.owner` is `rust` when no active
+    /// `runtime_overrides` row matches; empty defaults every partition to `worker`.
+    pub rust_partitions: Vec<String>,
     pub pull_batch: usize,
     pub claim_batch: usize,
     pub concurrency: usize,
@@ -386,6 +389,7 @@ impl DispatchConfig {
             slot: DispatchSlot::Blue,
             listen_postgres: None,
             partitions: Vec::new(),
+            rust_partitions: Vec::new(),
             pull_batch: 500,
             claim_batch: 32,
             concurrency: 64,
@@ -415,6 +419,7 @@ impl fmt::Debug for DispatchConfig {
                 &self.listen_postgres.as_ref().map(|_| "[configured]"),
             )
             .field("partitions", &self.partitions)
+            .field("rust_partitions", &self.rust_partitions)
             .field("pull_batch", &self.pull_batch)
             .field("claim_batch", &self.claim_batch)
             .field("concurrency", &self.concurrency)
@@ -440,6 +445,7 @@ impl PartialEq for DispatchConfig {
             && self.slot == other.slot
             && self.listen_postgres == other.listen_postgres
             && self.partitions == other.partitions
+            && self.rust_partitions == other.rust_partitions
             && self.pull_batch == other.pull_batch
             && self.claim_batch == other.claim_batch
             && self.concurrency == other.concurrency
@@ -2718,6 +2724,46 @@ fn parse_dispatch_f64(
     }
 }
 
+fn parse_dispatch_partitions(
+    env: &impl Fn(&str) -> Option<OsString>,
+    name: &'static str,
+    allow_empty: bool,
+) -> Result<Vec<String>, Invalid> {
+    let mut partitions = Vec::new();
+    let Some(raw) = env(name) else {
+        return Ok(partitions);
+    };
+    let text = raw.into_string().map_err(|_| Invalid(name))?;
+    if text.trim().is_empty() {
+        return if allow_empty {
+            Ok(partitions)
+        } else {
+            Err(Invalid(name))
+        };
+    }
+    let mut base_shards: HashMap<String, Option<u16>> = HashMap::new();
+    for item in text.split(',') {
+        let trimmed = item.trim();
+        let parsed = crate::dispatch::PartitionKey::parse(trimmed).ok_or(Invalid(name))?;
+        let shard_count = parsed.shard().map(|s| s.count);
+        if let Some(prev) = base_shards.insert(parsed.base_key().to_owned(), shard_count)
+            && prev != shard_count
+        {
+            return Err(Invalid(name));
+        }
+        if !partitions
+            .iter()
+            .any(|existing: &String| existing == parsed.as_str())
+        {
+            if partitions.len() >= 64 {
+                return Err(Invalid(name));
+            }
+            partitions.push(parsed.as_str().to_owned());
+        }
+    }
+    Ok(partitions)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_dispatch_config(
     env: &impl Fn(&str) -> Option<OsString>,
@@ -2817,36 +2863,9 @@ fn load_dispatch_config(
             Some(cfg)
         }
     };
-    let mut partitions = Vec::new();
-    if let Some(raw) = env("NIGHTMAIL_DISPATCH_PARTITIONS") {
-        let text = raw
-            .into_string()
-            .map_err(|_| Invalid("NIGHTMAIL_DISPATCH_PARTITIONS"))?;
-        if text.trim().is_empty() {
-            return Err(Invalid("NIGHTMAIL_DISPATCH_PARTITIONS"));
-        }
-        let mut base_shards: HashMap<String, Option<u16>> = HashMap::new();
-        for item in text.split(',') {
-            let trimmed = item.trim();
-            let parsed = crate::dispatch::PartitionKey::parse(trimmed)
-                .ok_or(Invalid("NIGHTMAIL_DISPATCH_PARTITIONS"))?;
-            let shard_count = parsed.shard().map(|s| s.count);
-            if let Some(prev) = base_shards.insert(parsed.base_key().to_owned(), shard_count)
-                && prev != shard_count
-            {
-                return Err(Invalid("NIGHTMAIL_DISPATCH_PARTITIONS"));
-            }
-            if !partitions
-                .iter()
-                .any(|existing| existing == parsed.as_str())
-            {
-                if partitions.len() >= 64 {
-                    return Err(Invalid("NIGHTMAIL_DISPATCH_PARTITIONS"));
-                }
-                partitions.push(parsed.as_str().to_owned());
-            }
-        }
-    }
+    let partitions = parse_dispatch_partitions(env, "NIGHTMAIL_DISPATCH_PARTITIONS", false)?;
+    let rust_partitions =
+        parse_dispatch_partitions(env, "NIGHTMAIL_DISPATCH_RUST_PARTITIONS", true)?;
     if mode.is_on() && !has_platform_aws_account && partitions.is_empty() {
         return Err(Invalid("NIGHTMAIL_PLATFORM_AWS_ACCOUNT"));
     }
@@ -2908,6 +2927,7 @@ fn load_dispatch_config(
         slot,
         listen_postgres,
         partitions,
+        rust_partitions,
         pull_batch,
         claim_batch,
         concurrency,
@@ -4580,6 +4600,7 @@ mod tests {
             d.partitions,
             vec!["123456789012:us-east-1:0/2", "123456789012:us-east-2"]
         );
+        assert!(d.rust_partitions.is_empty());
         assert!(d.bulk_send);
         let debug = format!("{d:?}");
         assert!(!debug.contains("super-secret"));
@@ -4712,5 +4733,121 @@ mod tests {
         assert!(base(&[("NIGHTMAIL_RS_DISPATCH", "shadow")]).is_ok());
         assert!(base(&[("NIGHTMAIL_RS_DISPATCH", "off")]).is_ok());
         assert!(load(&[UPSTREAM, LOCAL]).is_ok());
+    }
+
+    #[test]
+    fn dispatch_rust_partitions_validated_and_allow_empty() {
+        let base = |extra: &[(&str, &str)]| {
+            let mut vars = vec![
+                UPSTREAM,
+                LOCAL,
+                ("MULTI_TENANT", "true"),
+                ("ENABLE_LIVE_SES", "true"),
+                ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+                ("AWS_SECRET_ACCESS_KEY", "secret"),
+                ("NIGHTMAIL_RS_DISPATCH", "on"),
+                (
+                    "NIGHTMAIL_DISPATCH_DB_PATH",
+                    "/var/lib/nightmail-dispatch/queue.db",
+                ),
+                ("NIGHTMAIL_DISPATCH_TAG_PREFIX", "nightmail"),
+                ("NIGHTMAIL_PLATFORM_AWS_ACCOUNT", "123456789012"),
+            ];
+            vars.extend_from_slice(extra);
+            load(&vars)
+        };
+
+        // Unset, empty, and whitespace-only default to empty (unlike NIGHTMAIL_DISPATCH_PARTITIONS).
+        assert!(
+            base(&[])
+                .unwrap()
+                .owned
+                .unwrap()
+                .dispatch
+                .unwrap()
+                .rust_partitions
+                .is_empty()
+        );
+        for empty in ["", "   "] {
+            assert!(
+                base(&[("NIGHTMAIL_DISPATCH_RUST_PARTITIONS", empty)])
+                    .unwrap()
+                    .owned
+                    .unwrap()
+                    .dispatch
+                    .unwrap()
+                    .rust_partitions
+                    .is_empty(),
+                "{empty:?}"
+            );
+            assert_eq!(
+                base(&[("NIGHTMAIL_DISPATCH_PARTITIONS", empty)]),
+                Err(Invalid("NIGHTMAIL_DISPATCH_PARTITIONS")),
+                "{empty:?}"
+            );
+        }
+
+        // Valid entries are trimmed, deduplicated in order, and preserve base/sharded layouts.
+        let parsed = base(&[(
+            "NIGHTMAIL_DISPATCH_RUST_PARTITIONS",
+            " 123456789012:us-east-1:0/2 , 123456789012:us-east-2 , 123456789012:us-east-1:0/2, 123456789012:us-east-1:1/2 ",
+        )])
+        .unwrap()
+        .owned
+        .unwrap()
+        .dispatch
+        .unwrap();
+        assert_eq!(
+            parsed.rust_partitions,
+            vec![
+                "123456789012:us-east-1:0/2",
+                "123456789012:us-east-2",
+                "123456789012:us-east-1:1/2",
+            ]
+        );
+
+        // Invalid syntax, trailing commas, and mixed shard layouts are rejected.
+        for bad in [
+            "not-a-partition",
+            ",",
+            "123456789012:us-east-1,",
+            ",123456789012:us-east-1",
+            "123456789012:us-east-1,not-a-partition",
+            "123456789012:us-east-1:00/2",
+            "123456789012:us-east-1,123456789012:us-east-1:0/2",
+            "123456789012:us-east-1:0/2,123456789012:us-east-1:1/4",
+        ] {
+            assert_eq!(
+                base(&[("NIGHTMAIL_DISPATCH_RUST_PARTITIONS", bad)]),
+                Err(Invalid("NIGHTMAIL_DISPATCH_RUST_PARTITIONS")),
+                "{bad}"
+            );
+        }
+
+        // Cap at 64 unique entries (duplicates do not count toward the limit).
+        let mut sixty_four: Vec<String> = (0..64)
+            .map(|i| format!("123456789012:us-east-1:{i}/64"))
+            .collect();
+        sixty_four.push("123456789012:us-east-1:0/64".to_owned());
+        let sixty_four_str = sixty_four.join(",");
+        assert_eq!(
+            base(&[("NIGHTMAIL_DISPATCH_RUST_PARTITIONS", &sixty_four_str)])
+                .unwrap()
+                .owned
+                .unwrap()
+                .dispatch
+                .unwrap()
+                .rust_partitions
+                .len(),
+            64
+        );
+        let sixty_five_str = (0..65)
+            .map(|i| format!("123456789012:us-east-1:{i}/128"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            base(&[("NIGHTMAIL_DISPATCH_RUST_PARTITIONS", &sixty_five_str)]),
+            Err(Invalid("NIGHTMAIL_DISPATCH_RUST_PARTITIONS"))
+        );
     }
 }

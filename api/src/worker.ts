@@ -104,18 +104,26 @@ async function lookupDispatchRate(db: Runtime['db'], sql: Awaited<ReturnType<typ
     : sql`SELECT max(max_send_rate) AS rate FROM sending_region_limits WHERE region=${region} AND max_send_rate>0`);
   return typeof lim?.rate === 'number' && lim.rate > 0 ? lim.rate : undefined;
 }
-async function wakeDispatchers(env: Env, region: string, accountId?: string, emails?: number, kind?: 'shared' | 'byo', priority = false, maxSendRate?: number, lookupRate?: (region: string, accountId?: string) => Promise<number | undefined>, checkOwner = false) {
+async function wakeDispatchers(env: Env, region: string, accountId?: string, emails?: number, kind?: 'shared' | 'byo', priority = false, maxSendRate?: number, lookupRate?: (region: string, accountId?: string) => Promise<number | undefined>, checkOwner = false, defaultRustPartitions: readonly string[] = []) {
   let ownerRows: readonly import('./operator/overrides.js').CachedOverride[] = [];
+  let defaultRust: readonly string[] = [];
   let ownerMod: Pick<typeof import('./operator/overrides.js'), 'dispatchPartitionKey' | 'resolveDispatchOwner' | 'peekLiveDispatchLease'> | undefined;
   if (checkOwner && kind === 'shared' && accountId && env.HYPERDRIVE) {
     const ov = await import('./operator/overrides.js').catch(() => undefined);
     if (ov) {
-      ownerRows = ov.peekDispatchOwnerOverrides(env.HYPERDRIVE);
-      if (ownerRows.length) {
+      const now = Date.now();
+      ownerRows = ov.peekDispatchOwnerOverrides(env.HYPERDRIVE, now);
+      if (defaultRustPartitions.length && ov.hasFreshRuntimeOverrides(env.HYPERDRIVE, now)) {
+        defaultRust = defaultRustPartitions;
+      }
+      if (ownerRows.length || defaultRust.length) {
         ownerMod = ov;
         const base = ov.dispatchPartitionKey(region, accountId);
-        const hasShardRule = Boolean(base) && ownerRows.some(r => r.scope && 'partition' in r.scope && r.scope.partition.startsWith(`${base}:`));
-        if (base && !hasShardRule && ov.resolveDispatchOwner(ownerRows, base) === 'rust' && ov.peekLiveDispatchLease(env.HYPERDRIVE, base)) return;
+        const hasShardRule = Boolean(base) && (
+          ownerRows.some(r => r.scope && 'partition' in r.scope && r.scope.partition.startsWith(`${base}:`))
+          || defaultRust.some(p => p.startsWith(`${base}:`))
+        );
+        if (base && !hasShardRule && ov.resolveDispatchOwner(ownerRows, base, now, defaultRust) === 'rust' && ov.peekLiveDispatchLease(env.HYPERDRIVE, base, now)) return;
       }
     }
   }
@@ -139,10 +147,11 @@ async function wakeDispatchers(env: Env, region: string, accountId?: string, ema
   const fallback = kind === 'byo' ? 1 : shardCount('DISPATCH_SHARDS' in env ? env.DISPATCH_SHARDS : undefined);
   const count = shardsForRate(rate, fallback);
   let candidates = Array.from({ length: count }, (_, i) => i);
-  if (ownerRows.length && ownerMod && accountId && env.HYPERDRIVE) {
+  if ((ownerRows.length || defaultRust.length) && ownerMod && accountId && env.HYPERDRIVE) {
+    const now = Date.now();
     candidates = candidates.filter(index => {
       const key = ownerMod.dispatchPartitionKey(region, accountId, { index, count });
-      return !key || ownerMod.resolveDispatchOwner(ownerRows, key) !== 'rust' || !ownerMod.peekLiveDispatchLease(env.HYPERDRIVE, key);
+      return !key || ownerMod.resolveDispatchOwner(ownerRows, key, now, defaultRust) !== 'rust' || !ownerMod.peekLiveDispatchLease(env.HYPERDRIVE, key, now);
     });
     if (!candidates.length) return;
   }
@@ -652,24 +661,39 @@ export default {
             // Origin 202 wakes only come from Rust-native sends, so skip shards owned by Rust with a live cached lease.
             // Warm the 15s override and 10s lease isolate caches here (0 DB queries while warm).
             const checkOwner = runtime.config.multiTenant && runtime.config.liveEnabled && Boolean(runtime.config.aws);
+            let defaultRust: readonly string[] = [];
             if (checkOwner && wake.dispatch.length) {
               const ov = await import('./operator/overrides.js').catch(() => undefined);
               if (ov) {
-                const rows = await ov.loadRuntimeOverrides(runtime).catch(() => []);
-                if (rows.some(r => r.key === 'dispatch.owner' && r.value === 'rust')) {
-                  const bases = new Set<string>();
-                  for (const target of wake.dispatch) {
-                    if (!target.accountId) continue;
-                    const base = ov.dispatchPartitionKey(target.region, target.accountId);
-                    if (base) bases.add(base);
+                const rows = await ov.loadRuntimeOverrides(runtime).catch(() => undefined);
+                if (rows) {
+                  const now = Date.now();
+                  const configured = runtime.config.dispatch.rustPartitions ?? [];
+                  if (configured.length && ov.hasLoadedRuntimeOverrides(runtime)) defaultRust = configured;
+                  const hasRustRow = rows.some(r => r.key === 'dispatch.owner' && r.value === 'rust');
+                  if (hasRustRow || defaultRust.length) {
+                    const leaseKeys = new Set<string>();
+                    for (const target of wake.dispatch) {
+                      if (!target.accountId) continue;
+                      const base = ov.dispatchPartitionKey(target.region, target.accountId);
+                      if (!base) continue;
+                      if (hasRustRow || (defaultRust.includes(base) && ov.resolveDispatchOwner(rows, base, now, defaultRust) === 'rust')) {
+                        leaseKeys.add(base);
+                      }
+                      for (const key of defaultRust) {
+                        if (key.startsWith(`${base}:`) && ov.resolveDispatchOwner(rows, key, now, defaultRust) === 'rust') {
+                          leaseKeys.add(key);
+                        }
+                      }
+                    }
+                    if (leaseKeys.size) await Promise.allSettled([...leaseKeys].map(key => ov.hasLiveDispatchLease(runtime, key)));
                   }
-                  if (bases.size) await Promise.allSettled([...bases].map(base => ov.hasLiveDispatchLease(runtime, base)));
                 }
               }
             }
             const lookupRate = async (r: string, a?: string) => lookupDispatchRate(runtime.db, (await loadRuntimeDeps()).sql, r, a);
             for (const target of wake.dispatch) {
-              try { await wakeDispatchers(env, target.region, target.accountId, target.count, 'shared', target.priority, undefined, lookupRate, checkOwner); }
+              try { await wakeDispatchers(env, target.region, target.accountId, target.count, 'shared', target.priority, undefined, lookupRate, checkOwner, defaultRust); }
               catch { logging.log('warn', { requestId: wake.requestId, code: 'DISPATCH_WAKE_FAILED', message: 'Queued mail is durable; the dispatcher polls and the scheduler pings it.' }); }
             }
             if (wake.jobs > 0) {

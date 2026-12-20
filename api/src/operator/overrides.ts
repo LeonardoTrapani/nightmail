@@ -321,6 +321,23 @@ export function peekRuntimeOverrides(runtime: Pick<OverrideRuntime, 'db' | 'conf
   return hit ? activeOnly(hit.rows) : [];
 }
 
+/** Returns true when `runtime`'s isolate override cache holds a successful load (neither cold nor after a
+ *  failed refresh), so configured default `rust` partitions may apply without masking an unreadable
+ *  break-glass `dispatch.owner=worker` row. */
+export function hasLoadedRuntimeOverrides(runtime: Pick<OverrideRuntime, 'db' | 'config' | 'jwksCacheScope' | 'deprecatedCallScope'>): boolean {
+  if (!runtime.config.multiTenant || !runtime.db) return false;
+  const scope = scopeOf(runtime);
+  return cache.has(scope) && !retryAfter.has(scope);
+}
+
+/** Synchronous check that `scope` holds an override snapshot from a successful load within `CACHE_TTL_MS`
+ *  (neither cold, stale, nor after a failed refresh). Never touches `runtime.db`. */
+export function hasFreshRuntimeOverrides(scope: object | undefined, now = Date.now()): boolean {
+  if (!scope || retryAfter.has(scope)) return false;
+  const hit = cache.get(scope);
+  return Boolean(hit && now - hit.fetchedAt < CACHE_TTL_MS);
+}
+
 /** Synchronous view of unexpired `dispatch.owner` overrides cached for `scope` within `CACHE_TTL_MS` (empty on cold or stale cache). Never touches `runtime.db`. */
 export function peekDispatchOwnerOverrides(scope: object | undefined, now = Date.now()): CachedOverride[] {
   if (!scope) return [];
@@ -375,7 +392,9 @@ export async function hasLiveDispatchLease(runtime: OverrideRuntime, partitionKe
 /** Seeds the isolate cache (used by offline fixture generators and tests). */
 export function seedRuntimeOverrides(runtime: OverrideRuntime, rows: CachedOverride[] = []) {
   if (!runtime.db) return;
-  cache.set(scopeOf(runtime), { rows, fetchedAt: Date.now() });
+  const scope = scopeOf(runtime);
+  retryAfter.delete(scope);
+  cache.set(scope, { rows, fetchedAt: Date.now() });
   syncOriginOverride(runtime.config.publicUrl, activeOnly(rows));
 }
 
@@ -441,10 +460,16 @@ export function getStandingAutoPauseMode(runtime: OverrideRuntime, workspaceId?:
 /**
  * Resolves the active `dispatch.owner` for `partitionKey`, matching gateway/api/src/dispatch/leases.rs:
  * whole partition key > base `<account>:<region>` key > global (`null`/`undefined`) scope, newest row first on ties.
- * Empty object `{}`, unknown scope keys, non-canonical partition keys, invalid values/expiries, and expired/missing
- * rows are dropped and fail closed to `'worker'`.
+ * Empty object `{}`, unknown scope keys, non-canonical partition keys, invalid values/expiries, and expired rows are
+ * dropped. When no active row matches, an exact or base-key match in `defaultRustPartitions` resolves to `'rust'`;
+ * otherwise (and for non-canonical `partitionKey` or malformed entries) it fails closed to `'worker'`.
  */
-export function resolveDispatchOwner(overrides: readonly CachedOverride[], partitionKey: string, now = Date.now()): DispatchOwner {
+export function resolveDispatchOwner(
+  overrides: readonly CachedOverride[],
+  partitionKey: string,
+  now = Date.now(),
+  defaultRustPartitions: readonly string[] = [],
+): DispatchOwner {
   const parsedKey = parseDispatchPartitionKey(partitionKey);
   if (!parsedKey) return 'worker';
   let best: DispatchOwner = 'worker', bestScore = -1;
@@ -462,7 +487,8 @@ export function resolveDispatchOwner(overrides: readonly CachedOverride[], parti
     else continue;
     if (score > bestScore) { bestScore = score; best = row.value; }
   }
-  return best;
+  if (bestScore >= 0) return best;
+  return defaultRustPartitions.some(entry => entry === parsedKey.raw || entry === parsedKey.baseKey) ? 'rust' : 'worker';
 }
 
 export const overrideSeverity = (key: string, value: unknown): 'warning' | 'critical' =>

@@ -2,7 +2,7 @@ import { sql } from 'drizzle-orm';
 import type { SESv2Client, SendEmailCommandInput, BulkEmailEntryResult } from '@aws-sdk/client-sesv2';
 import { ModuleLoadError, ApiError, logError, databaseCodeOf } from '../core/errors.js';
 import { isSimulatedSes } from '../core/ses.js';
-import { dispatchPartitionKey, hasLiveDispatchLease, loadRuntimeOverrides, resolveDispatchOwner, type DispatchOwner } from '../operator/overrides.js';
+import { dispatchPartitionKey, hasLiveDispatchLease, hasLoadedRuntimeOverrides, loadRuntimeOverrides, resolveDispatchOwner, type DispatchOwner } from '../operator/overrides.js';
 import type { ReadyConnection } from '../ses/byo/credentials.js';
 import { log } from '../log.js';
 import type { Runtime, DbExecutor } from '../core/types.js';
@@ -638,9 +638,11 @@ export function logDispatchOwnerSkipped(partition: string) {
 /** Returns true only for `'shared'` partitions whose `dispatch.owner` resolves to `'rust'` and that currently hold a
  *  live row in `dispatch_partition_leases`. Fails closed to `false` so BYO, shadow/off, and down-host mail never stalls. */
 export async function isDispatchOwnedByRust(runtime: Runtime, partition: string | undefined, kind: ReadyConnection['kind'] | undefined): Promise<boolean> {
-  if (kind !== 'shared' || !partition) return false;
-  const rows = await loadRuntimeOverrides(runtime).catch(() => []);
-  if (resolveDispatchOwner(rows, partition) !== 'rust') return false;
+  if (kind !== 'shared' || !partition || !runtime.config.multiTenant || isSimulatedSes(runtime)) return false;
+  const rows = await loadRuntimeOverrides(runtime).catch(() => undefined);
+  if (!rows) return false;
+  const defaultRust = hasLoadedRuntimeOverrides(runtime) ? (runtime.config.dispatch.rustPartitions ?? []) : [];
+  if (resolveDispatchOwner(rows, partition, Date.now(), defaultRust) !== 'rust') return false;
   return hasLiveDispatchLease(runtime, partition);
 }
 
