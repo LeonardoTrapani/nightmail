@@ -17,13 +17,19 @@ const FAILED_PEERS: usize = 4096;
 pub struct Admission(Mutex<Counts>);
 
 impl Admission {
-    /// Counts the request; false when its address is over the limit.
+    /// Counts the request; false when its tracked address is over the limit.
+    /// When the map already holds `PEERS` addresses, unseen addresses pass uncounted
+    /// (matching `Failures::check`) rather than sharing a single overflow bucket.
     pub fn admit(&self, minute: u64, peer: &str) -> bool {
         let mut counts = lock(&self.0);
         counts.roll_over(minute);
-        let known = counts.map.contains_key(peer) || counts.map.len() < PEERS;
-        let bucket = if known { peer } else { "overflow" };
-        let count = counts.map.entry(bucket.to_owned()).or_default();
+        let Some(count) = counts.map.get_mut(peer) else {
+            if counts.map.len() >= PEERS {
+                return true;
+            }
+            counts.map.insert(peer.to_owned(), 1);
+            return true;
+        };
         *count = count.saturating_add(1);
         *count <= REQUESTS_A_MINUTE
     }
@@ -215,17 +221,22 @@ mod tests {
     }
 
     #[test]
-    fn peers_past_1024_share_one_bucket() {
+    fn peers_past_1024_pass_uncounted_without_blocking_unseen_peers() {
         let admission = Admission::default();
         for peer in 0..1024 {
             assert!(admission.admit(7, &peer.to_string()));
         }
-        for n in 0..6000 {
+        for n in 0..6500 {
             assert!(admission.admit(7, &format!("new {n}")));
         }
-        assert!(!admission.admit(7, "another"));
-        assert!(admission.admit(7, "1023"));
-        assert!(admission.admit(8, "another"));
+        assert!(admission.admit(7, "another"));
+        assert_eq!(lock(&admission.0).map.len(), PEERS);
+        for _ in 1..6000 {
+            assert!(admission.admit(7, "1023"));
+        }
+        assert!(!admission.admit(7, "1023"));
+        assert!(admission.admit(7, "another"));
+        assert!(admission.admit(8, "1023"));
     }
 
     #[test]

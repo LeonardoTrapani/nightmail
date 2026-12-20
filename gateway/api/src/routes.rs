@@ -310,6 +310,7 @@ async fn guarded(
     let peer_hash = digest(&address);
     let guard = Guard {
         admitted,
+        hand_back: !proxy.has_upstream(),
         peer_hash,
     };
     if crate::origin::shadow_send(&request).is_some() && !owned.settings.hosted_sends.is_shadow() {
@@ -488,13 +489,18 @@ where
 #[derive(Clone)]
 struct Guard {
     admitted: bool,
+    hand_back: bool,
     peer_hash: String,
 }
 
 impl Guard {
-    /// For a request this server answers: its 429 when a guard refuses it, else how its failures count.
+    /// For a request this server answers: hands back 204 unowned on a no-upstream origin hop when
+    /// admission refuses (so the edge's own limiter decides), or returns 429 otherwise.
     fn verdict(&self, owned: &Owned, lane: Option<Lane>) -> Result<Verdict, Box<Response>> {
         if !self.admitted {
+            if self.hand_back {
+                return Err(Box::new(crate::proxy::unowned()));
+            }
             return Err(Box::new(refuse(
                 "admission",
                 "ADMISSION_RATE_LIMITED",
@@ -2720,6 +2726,35 @@ pub(crate) mod tests {
                 .ends_with("upstream")
         );
         assert!(server.owned.health.counted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn admission_refusal_hands_back_204_unowned_without_upstream() {
+        let server = server(vec![]).await;
+        let refused = Guard {
+            admitted: false,
+            hand_back: true,
+            peer_hash: String::from("h"),
+        }
+        .verdict(&server.owned, Some(Lane::Auth))
+        .expect_err("hand-back refusal returns response");
+        assert_eq!(refused.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            refused
+                .headers()
+                .get("x-nightmail-origin-unowned")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert!(refused.headers().get("x-request-id").is_none());
+        let direct = Guard {
+            admitted: false,
+            hand_back: false,
+            peer_hash: String::from("h"),
+        }
+        .verdict(&server.owned, Some(Lane::Auth))
+        .expect_err("upstream mode returns 429");
+        assert_eq!(direct.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]

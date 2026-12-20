@@ -108,18 +108,23 @@ impl Proxy {
     }
 }
 
+/// Empty 204 hand-back telling the edge to handle an untouched request itself.
+pub fn unowned() -> Response {
+    (
+        StatusCode::NO_CONTENT,
+        [
+            ("x-nightmail-origin-unowned", "1"),
+            ("cache-control", "no-store"),
+        ],
+    )
+        .into_response()
+}
+
 pub async fn forward(proxy: &Proxy, peer: SocketAddr, request: Request) -> Response {
     // Unowned requests, including sender and approval keys in a no-upstream slot, are uncharged.
     // Ask the edge to handle them once.
     if !proxy.has_upstream() {
-        return (
-            StatusCode::NO_CONTENT,
-            [
-                ("x-nightmail-origin-unowned", "1"),
-                ("cache-control", "no-store"),
-            ],
-        )
-            .into_response();
+        return unowned();
     }
     let started = Instant::now();
     let method = request.method().clone();
