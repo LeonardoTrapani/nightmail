@@ -309,7 +309,7 @@ const directSendPaths = new Set(['/v1/emails/send', '/v1/emails/batch']);
 // Matches the 6 R8b extended hosted-send POST routes in gateway/api/src/sends/mod.rs.
 const extendedSendPattern = /^\/v1\/(?:campaigns\/[^/]+\/(?:send|schedule|test)|endpoints\/[^/]+\/verification|inbound\/threads(?:\/[^/]+\/reply)?)$/;
 const previewImagePattern = /^\/v1\/(?:templates|campaigns)\/[^/]+\/preview-image$/;
-const excludedPostPaths = new Set(['/v1/emails', '/v1/emails/check', '/v1/attachments', '/v1/attachments/upload']);
+const excludedPostPaths = new Set(['/v1/emails', '/v1/emails/check', '/v1/emails/preview', '/v1/rules/test', '/v1/attachments', '/v1/attachments/upload']);
 // WebSocket, attachment download, redirect (303/307), and binary endpoints. With redirect:'manual' and the
 // JSON-or-204 check in fetchOrigin, forwarding a 3xx or non-JSON 2xx would return 503 and trip the circuit.
 // GET /v1/{campaigns,templates}/{id}/preview-image is allowed in owned mode and validated in fetchOrigin.
