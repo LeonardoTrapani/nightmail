@@ -188,21 +188,22 @@ fn prepare_preview(input: &serde_json::Map<String, Value>) -> Option<Command> {
 }
 
 /// Maximum concurrent `previewEmail` renders on Tokio's blocking pool.
-const PREVIEW_CONCURRENCY: usize = 4;
-/// Maximum concurrent `previewEmail` renders allowed per workspace.
-const PER_WORKSPACE: u8 = 2;
+const PREVIEW_CONCURRENCY: usize = 8;
+/// Maximum concurrent `previewEmail` renders allowed per workspace (one dashboard page fires
+/// desktop and mobile together, so 4 covers two concurrent tabs/teammates without a retry loop).
+const PER_WORKSPACE: u8 = 4;
 /// Maximum distinct workspaces tracked concurrently in `WorkspaceSlots`.
 const MAX_WORKSPACE_SLOTS: usize = 4_096;
 /// Maximum time a `previewEmail` request waits for a global render slot.
-const PREVIEW_SLOT_WAIT: Duration = Duration::from_millis(100);
+const PREVIEW_SLOT_WAIT: Duration = Duration::from_millis(200);
 /// Cooperative inner wall-clock deadline enforced inside preview loops.
 #[cfg(not(test))]
-const PREVIEW_INNER_DEADLINE: Duration = Duration::from_millis(250);
+const PREVIEW_INNER_DEADLINE: Duration = Duration::from_millis(500);
 #[cfg(test)]
 const PREVIEW_INNER_DEADLINE: Duration = Duration::from_millis(2_000);
 /// Outer await timeout wrapping the `previewEmail` blocking task.
 #[cfg(not(test))]
-const PREVIEW_OUTER_TIMEOUT: Duration = Duration::from_millis(500);
+const PREVIEW_OUTER_TIMEOUT: Duration = Duration::from_millis(750);
 #[cfg(test)]
 const PREVIEW_OUTER_TIMEOUT: Duration = Duration::from_millis(2_500);
 static PREVIEW_SLOTS: LazyLock<Arc<Semaphore>> =
@@ -6404,7 +6405,7 @@ mod tests {
 
     #[test]
     fn workspace_slots_reject_same_workspace_allow_others_and_clean_up_on_panic() {
-        let slots = WorkspaceSlots::new();
+        let slots = WorkspaceSlots::with_limits(2, MAX_WORKSPACE_SLOTS);
         assert_eq!(slots.len(), 0);
         let ws1_a = slots.try_acquire("ws_1").unwrap();
         let ws1_b = slots.try_acquire("ws_1").unwrap();
@@ -6433,7 +6434,7 @@ mod tests {
         assert!(slots.try_acquire("ws_1").is_some());
 
         // Map cap rejects new workspaces once full while keeping existing workspaces usable.
-        let capped = WorkspaceSlots::with_limits(PER_WORKSPACE, 2);
+        let capped = WorkspaceSlots::with_limits(2, 2);
         let a1 = capped.try_acquire("ws_a").unwrap();
         let b1 = capped.try_acquire("ws_b").unwrap();
         assert!(capped.try_acquire("ws_c").is_none());
@@ -6448,10 +6449,12 @@ mod tests {
 
     #[tokio::test]
     async fn run_preview_bounded_enforces_slots_deadline_and_cancel_on_drop() {
-        let slots = WorkspaceSlots::new();
+        let slots = WorkspaceSlots::with_limits(2, MAX_WORKSPACE_SLOTS);
         let global = Arc::new(Semaphore::new(1));
+        assert_eq!(PER_WORKSPACE, 4);
+        assert_eq!(PREVIEW_CONCURRENCY, 8);
 
-        // Up to two per workspace succeed; the third fails immediately with 503 PREVIEW_BUSY.
+        // Up to two per workspace succeed on this configured pool; the third fails with 503 PREVIEW_BUSY.
         let held_ws_1 = slots.try_acquire("ws_1").unwrap();
         assert_eq!(
             run_preview_bounded(
