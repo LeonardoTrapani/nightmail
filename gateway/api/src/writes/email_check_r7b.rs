@@ -10,12 +10,15 @@
 //! `prepare` (no DB call) or `Read::Unowned` via `read_statement_gated!` (uncharged and untouched).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tokio_postgres::Row;
 use tokio_postgres::types::{Json, ToSql, Type};
@@ -29,6 +32,7 @@ use crate::db::{Database, Statement, column, key_columns};
 use crate::emails::{Outcome, Read};
 #[cfg(test)]
 use crate::html::parse_document;
+use crate::html::{check_budget_now, with_budget};
 use crate::html_screen::{
     HTML_MAX_BYTES, HtmlStats, HtmlSupport, ReadHtml, inspect_html_supported, js_round, js_trim,
     jsws, read_html, screen_text_signals, screened_html_stats, u16len,
@@ -36,9 +40,9 @@ use crate::html_screen::{
 #[cfg(test)]
 use crate::html_screen::{MAX_RULES, MAX_SHEET_BYTES, nth_matches, parse_stylesheet_rules};
 use crate::reads::audience_campaigns::js_number;
+use crate::reads::not_found;
 use crate::reads::previews_r6b::{self, campaign_footer, content_refused, draft_refused};
 use crate::reads::storage_r6a::blocked_extension;
-use crate::reads::{not_found, run_gated};
 use crate::respond::{Details, Failure, SEND_EMAIL_ON, SENT_MAIL_READ};
 use crate::writes::email_preview_r7::{self, Issue, PreviewErr, client_name};
 use crate::writes::rules_domain_r6b::placement_root;
@@ -1102,6 +1106,266 @@ fn valid_calendar_day(year: i64, month: i64, day: i64) -> bool {
 // Execution (`execute`)
 // ===================================================================================================================
 
+/// Maximum concurrent offline email checks on Tokio's blocking pool.
+const CHECK_CONCURRENCY: usize = 4;
+/// Maximum concurrent offline email checks allowed per workspace.
+const CHECK_PER_WORKSPACE: usize = 2;
+/// Hard cap on tracked workspace entries in [`WORKSPACE_SLOTS`].
+const MAX_WORKSPACE_SLOTS: usize = 4_096;
+/// Maximum wait for a global blocking-pool permit before shedding with 503.
+const CHECK_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(100);
+/// Cooperative wall-clock deadline installed inside the blocking thread (matches `bounded-html.ts`).
+#[cfg(not(test))]
+const CHECK_BUDGET: Duration = Duration::from_millis(250);
+#[cfg(test)]
+const CHECK_BUDGET: Duration = Duration::from_millis(2_000);
+/// Outer timeout wrapping the `spawn_blocking` join handle; triggers cooperative cancellation.
+#[cfg(not(test))]
+const CHECK_OUTER_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(test)]
+const CHECK_OUTER_TIMEOUT: Duration = Duration::from_millis(4_000);
+
+static CHECK_SLOTS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(CHECK_CONCURRENCY)));
+static WORKSPACE_SLOTS: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct WorkspaceSlot {
+    workspace: String,
+}
+
+impl WorkspaceSlot {
+    fn try_acquire(workspace: &str) -> Option<Self> {
+        let mut guard = WORKSPACE_SLOTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = guard.get(workspace).copied().unwrap_or(0);
+        if count >= CHECK_PER_WORKSPACE || (count == 0 && guard.len() >= MAX_WORKSPACE_SLOTS) {
+            return None;
+        }
+        guard.insert(workspace.to_owned(), count + 1);
+        Some(Self {
+            workspace: workspace.to_owned(),
+        })
+    }
+}
+
+impl Drop for WorkspaceSlot {
+    fn drop(&mut self) {
+        let mut guard = WORKSPACE_SLOTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = guard.get_mut(&self.workspace) {
+            if *count <= 1 {
+                guard.remove(&self.workspace);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundErr {
+    Busy,
+    Timeout,
+    Failed,
+}
+
+fn busy_failure() -> Failure {
+    Failure::known(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "EMAIL_CHECK_BUSY",
+        "Another email check is already running. Retry shortly.",
+    )
+    .retry("1")
+}
+
+fn make_outcome(
+    workspace: Option<String>,
+    timing: Duration,
+    result: Result<String, Failure>,
+) -> Box<Outcome> {
+    Box::new(Outcome {
+        workspace,
+        timing,
+        etag: None,
+        status: None,
+        content_type: None,
+        headers: Vec::new(),
+        lease: None,
+        result,
+    })
+}
+
+fn map_bound_result(res: Result<Result<String, Failure>, BoundErr>) -> Result<String, Failure> {
+    match res {
+        Ok(inner) => inner,
+        Err(BoundErr::Busy) => Err(busy_failure()),
+        Err(BoundErr::Timeout) => Err(limit_failure()),
+        Err(BoundErr::Failed) => Err(Failure::internal()),
+    }
+}
+
+/// Runs CPU-bound check work on Tokio's blocking pool under the caller's already-acquired
+/// [`WorkspaceSlot`], the global [`CHECK_SLOTS`] semaphore, an inner cooperative deadline, and an
+/// outer join timeout with `CancelOnDrop`. Both the workspace slot and global permit are owned by
+/// the blocking closure so a slow or timed-out task cannot spawn unbounded replacements before it
+/// finishes unwinding.
+async fn run_blocking_with_slot<T, F>(
+    slot: WorkspaceSlot,
+    acquire_timeout: Duration,
+    budget: Duration,
+    outer: Duration,
+    work: F,
+) -> Result<(WorkspaceSlot, T), BoundErr>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit =
+        match tokio::time::timeout(acquire_timeout, Arc::clone(&CHECK_SLOTS).acquire_owned()).await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) | Err(_) => return Err(BoundErr::Busy),
+        };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+    let cancel_worker = Arc::clone(&cancel);
+    let handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let deadline = std::time::Instant::now().checked_add(budget);
+        let value = with_budget(deadline, Some(cancel_worker), work);
+        (slot, value)
+    });
+    match tokio::time::timeout(outer, handle).await {
+        Ok(Ok(pair)) => Ok(pair),
+        Ok(Err(_)) => Err(BoundErr::Failed),
+        Err(_) => Err(BoundErr::Timeout),
+    }
+}
+
+async fn run_blocking_bounded<T, F>(
+    workspace: &str,
+    existing_slot: Option<WorkspaceSlot>,
+    work: F,
+) -> Result<T, BoundErr>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    // Acquire the per-workspace slot before the global permit so one workspace cannot starve others.
+    let slot = match existing_slot {
+        Some(slot) => slot,
+        None => WorkspaceSlot::try_acquire(workspace).ok_or(BoundErr::Busy)?,
+    };
+    run_blocking_with_slot(
+        slot,
+        CHECK_ACQUIRE_TIMEOUT,
+        CHECK_BUDGET,
+        CHECK_OUTER_TIMEOUT,
+        work,
+    )
+    .await
+    .map(|(_slot, value)| value)
+}
+
+enum Gated<T> {
+    Done(Read),
+    Ready {
+        workspace: String,
+        timing: Duration,
+        value: T,
+    },
+}
+
+/// Runs a gated auth/read statement (matching `reads::run_gated`) and extracts owned inputs so the
+/// DB connection is released before any blocking CPU work runs.
+async fn query_gated<T, F>(
+    db: &Database,
+    settings: &Owned,
+    key_hash: &str,
+    statement: &Statement,
+    extra: &[&(dyn ToSql + Sync)],
+    extract: F,
+) -> Gated<T>
+where
+    F: FnOnce(&KeyRow, &Row) -> Result<T, Failure>,
+{
+    let clock_iso = clock::now_iso();
+    let mut values: Vec<&(dyn ToSql + Sync)> = Vec::with_capacity(3 + extra.len());
+    values.push(&settings.rate_limit);
+    values.push(&key_hash);
+    values.push(&clock_iso);
+    values.extend_from_slice(extra);
+    let started = Instant::now();
+    let rows = db.query(statement, &values).await;
+    let timing = started.elapsed();
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(failure) => {
+            return Gated::Done(Read::Answered(make_outcome(None, timing, Err(failure))));
+        }
+    };
+    if rows.len() > 1 {
+        return Gated::Done(Read::Answered(make_outcome(
+            None,
+            timing,
+            Err(Failure::internal()),
+        )));
+    }
+    let Some(row) = rows.first() else {
+        return Gated::Done(match auth::working_key(None) {
+            Ok(_) => Read::Answered(make_outcome(None, timing, Err(Failure::internal()))),
+            Err(failure) => Read::Answered(make_outcome(None, timing, Err(failure))),
+        });
+    };
+    let key = match key_columns(row, Ok(None)).and_then(|k| auth::working_key(Some(k))) {
+        Ok(key) => key,
+        Err(failure) => {
+            return Gated::Done(Read::Answered(make_outcome(None, timing, Err(failure))));
+        }
+    };
+    let gated_ok = match column::<bool>(row, "_r5c_owned") {
+        Ok(ok) => ok,
+        Err(failure) => {
+            return Gated::Done(Read::Answered(make_outcome(None, timing, Err(failure))));
+        }
+    };
+    let unowned = key.sender_id.is_some() || key.grant_id.is_some() || !gated_ok;
+    match (unowned, key.used) {
+        (true, None) => return Gated::Done(Read::Unowned),
+        (false, Some(_)) => {}
+        _ => {
+            return Gated::Done(Read::Answered(make_outcome(
+                None,
+                timing,
+                Err(Failure::internal()),
+            )));
+        }
+    }
+    match extract(&key, row) {
+        Ok(value) => Gated::Ready {
+            workspace: key.workspace_id,
+            timing,
+            value,
+        },
+        Err(failure) => Gated::Done(Read::Answered(make_outcome(
+            Some(key.workspace_id),
+            timing,
+            Err(failure),
+        ))),
+    }
+}
+
 /// Executes a prepared `checkEmail` command.
 pub(crate) async fn execute(
     db: &Database,
@@ -1116,10 +1380,10 @@ pub(crate) async fn execute(
         .then_some(settings.daily_headroom_percent.as_deref())
         .flatten();
     match cmd {
-        Command::Draft(draft) => execute_draft(db, settings, key_hash, &draft, headroom).await,
+        Command::Draft(draft) => execute_draft(db, settings, key_hash, *draft, headroom).await,
         Command::Email { id } => execute_email(db, settings, key_hash, &id, headroom).await,
         Command::Campaign { id } => {
-            run_gated(
+            let prepared = match query_gated(
                 db,
                 settings,
                 key_hash,
@@ -1127,24 +1391,52 @@ pub(crate) async fn execute(
                 &[&id, &settings.multi_tenant, &headroom],
                 |key, row| {
                     auth::require_read(key, &SENT_MAIL_READ)?;
-                    render_campaign_row(key, row, settings.screen_campaign_limit_bytes)
+                    extract_campaign_row(key, row, settings.screen_campaign_limit_bytes)
                 },
             )
             .await
+            {
+                Gated::Done(read) => return read,
+                Gated::Ready {
+                    workspace,
+                    timing,
+                    value,
+                } => (workspace, timing, value),
+            };
+            let (workspace, timing, campaign) = prepared;
+            let now_ms = clock::unix_ms();
+            let result = map_bound_result(
+                run_blocking_bounded(&workspace, None, move || {
+                    finish_campaign_check(campaign, now_ms)
+                })
+                .await,
+            );
+            Read::Answered(make_outcome(Some(workspace), timing, result))
         }
     }
+}
+
+enum DraftHtml {
+    Empty,
+    Ok(WorkspaceSlot),
+    OverLimit,
 }
 
 async fn run_check_draft(
     db: &Database,
     settings: &Owned,
     key_hash: &str,
-    draft: &Draft,
+    draft: Draft,
     headroom: Option<&str>,
-    has_html: bool,
-    html_over_limit: bool,
+    html_state: DraftHtml,
 ) -> Read {
-    run_gated(
+    let has_html = !matches!(html_state, DraftHtml::Empty);
+    let html_over_limit = matches!(html_state, DraftHtml::OverLimit);
+    let slot = match html_state {
+        DraftHtml::Ok(slot) => Some(slot),
+        DraftHtml::Empty | DraftHtml::OverLimit => None,
+    };
+    let (workspace, timing, ctx) = match query_gated(
         db,
         settings,
         key_hash,
@@ -1160,13 +1452,30 @@ async fn run_check_draft(
             if !auth::sender_domain_allowed(&key.domains, &draft.from_domain) {
                 return Err(domain_not_allowed(&draft.from_domain, Source::Draft));
             }
-            let ctx = build_context(key, row, settings.screen_message_limit_bytes)?;
+            build_context(key, row, settings.screen_message_limit_bytes)
+        },
+    )
+    .await
+    {
+        Gated::Done(read) => return read,
+        Gated::Ready {
+            workspace,
+            timing,
+            value,
+        } => (workspace, timing, value),
+    };
+    if html_over_limit {
+        return Read::Answered(make_outcome(Some(workspace), timing, Err(limit_failure())));
+    }
+    let now_ms = clock::unix_ms();
+    let result = map_bound_result(
+        run_blocking_bounded(&workspace, slot, move || {
             let mail = CheckMail {
                 from: &draft.from,
                 from_name: draft.from_name.as_deref(),
                 subject: &draft.subject,
                 html: draft.html.as_deref().unwrap_or(""),
-                html_over_limit,
+                html_over_limit: false,
                 text: draft.text.as_deref().unwrap_or(""),
                 stream: draft.stream,
                 headers: &draft.headers,
@@ -1177,25 +1486,34 @@ async fn run_check_draft(
                 recipient_count: None,
                 attachments: &draft.attachments,
             };
-            check_mail_json(&mail, &ctx, clock::unix_ms())
-        },
-    )
-    .await
+            check_mail_json(&mail, &ctx, now_ms)
+        })
+        .await,
+    );
+    Read::Answered(make_outcome(Some(workspace), timing, result))
 }
 
 async fn execute_draft(
     db: &Database,
     settings: &Owned,
     key_hash: &str,
-    draft: &Draft,
+    mut draft: Draft,
     headroom: Option<&str>,
 ) -> Read {
-    let html = draft.html.as_deref().unwrap_or("");
-    if html.is_empty() {
-        return run_check_draft(db, settings, key_hash, draft, headroom, false, false).await;
+    let html_len = draft.html.as_deref().map_or(0, str::len);
+    if html_len == 0 {
+        return run_check_draft(db, settings, key_hash, draft, headroom, DraftHtml::Empty).await;
     }
-    if html.len() > HTML_LINT_MAX_BYTES {
-        return run_check_draft(db, settings, key_hash, draft, headroom, true, true).await;
+    if html_len > HTML_LINT_MAX_BYTES {
+        return run_check_draft(
+            db,
+            settings,
+            key_hash,
+            draft,
+            headroom,
+            DraftHtml::OverLimit,
+        )
+        .await;
     }
     let clock_iso = clock::now_iso();
     let params: [&(dyn ToSql + Sync); 5] = [
@@ -1208,67 +1526,84 @@ async fn execute_draft(
     let started = Instant::now();
     let rows = db.query(&CHECK_DRAFT_PROBE, &params).await;
     let timing = started.elapsed();
-    let outcome = |result| {
-        Box::new(Outcome {
-            workspace: None,
-            timing,
-            etag: None,
-            status: None,
-            content_type: None,
-            headers: Vec::new(),
-            lease: None,
-            result,
-        })
-    };
     let rows = match rows {
         Ok(rows) => rows,
-        Err(failure) => return Read::Answered(outcome(Err(failure))),
+        Err(failure) => return Read::Answered(make_outcome(None, timing, Err(failure))),
     };
     if rows.len() > 1 {
-        return Read::Answered(outcome(Err(Failure::internal())));
+        return Read::Answered(make_outcome(None, timing, Err(Failure::internal())));
     }
     let Some(row) = rows.first() else {
         return match auth::working_key(None) {
-            Ok(_) => Read::Answered(outcome(Err(Failure::internal()))),
-            Err(failure) => Read::Answered(outcome(Err(failure))),
+            Ok(_) => Read::Answered(make_outcome(None, timing, Err(Failure::internal()))),
+            Err(failure) => Read::Answered(make_outcome(None, timing, Err(failure))),
         };
     };
     let key = match key_columns(row, Ok(None)).and_then(|k| auth::working_key(Some(k))) {
         Ok(key) => key,
-        Err(failure) => return Read::Answered(outcome(Err(failure))),
+        Err(failure) => return Read::Answered(make_outcome(None, timing, Err(failure))),
     };
     let gated_ok = match column::<bool>(row, "_r5c_owned") {
         Ok(ok) => ok,
-        Err(failure) => return Read::Answered(outcome(Err(failure))),
+        Err(failure) => return Read::Answered(make_outcome(None, timing, Err(failure))),
     };
     if gated_ok || key.used.is_some() {
-        return Read::Answered(outcome(Err(Failure::internal())));
+        return Read::Answered(make_outcome(None, timing, Err(Failure::internal())));
     }
     if key.sender_id.is_some() || key.grant_id.is_some() {
         return Read::Unowned;
     }
     let allow_parse = match column::<bool>(row, "allow_parse") {
         Ok(ok) => ok,
-        Err(failure) => return Read::Answered(outcome(Err(failure))),
+        Err(failure) => return Read::Answered(make_outcome(None, timing, Err(failure))),
     };
     if !allow_parse {
         return Read::Unowned;
     }
-    let html_over_limit = match inspect_html_supported(html) {
-        HtmlSupport::Ok => false,
-        HtmlSupport::OverLimit => true,
-        HtmlSupport::PassThrough => return Read::Unowned,
+    let Some(slot) = WorkspaceSlot::try_acquire(&key.workspace_id) else {
+        return Read::Answered(make_outcome(
+            Some(key.workspace_id),
+            timing,
+            Err(busy_failure()),
+        ));
     };
-    run_check_draft(
-        db,
-        settings,
-        key_hash,
-        draft,
-        headroom,
-        true,
-        html_over_limit,
+    let html_owned = draft.html.take().unwrap_or_default();
+    let html_state = match run_blocking_with_slot(
+        slot,
+        CHECK_ACQUIRE_TIMEOUT,
+        CHECK_BUDGET,
+        CHECK_OUTER_TIMEOUT,
+        move || {
+            let support = inspect_html_supported(&html_owned);
+            (html_owned, support)
+        },
     )
     .await
+    {
+        Ok((slot, (html_owned, HtmlSupport::Ok))) => {
+            draft.html = Some(html_owned);
+            DraftHtml::Ok(slot)
+        }
+        Ok((_, (_, HtmlSupport::OverLimit | HtmlSupport::TimedOut))) | Err(BoundErr::Timeout) => {
+            DraftHtml::OverLimit
+        }
+        Ok((_, (_, HtmlSupport::PassThrough))) => return Read::Unowned,
+        Err(BoundErr::Busy) => {
+            return Read::Answered(make_outcome(
+                Some(key.workspace_id),
+                timing,
+                Err(busy_failure()),
+            ));
+        }
+        Err(BoundErr::Failed) => {
+            return Read::Answered(make_outcome(
+                Some(key.workspace_id),
+                timing,
+                Err(Failure::internal()),
+            ));
+        }
+    };
+    run_check_draft(db, settings, key_hash, draft, headroom, html_state).await
 }
 
 async fn execute_email(
@@ -1290,68 +1625,76 @@ async fn execute_email(
     let started = Instant::now();
     let rows = db.query(&CHECK_EMAIL_PROBE, &params).await;
     let timing = started.elapsed();
-    let outcome = |workspace, result| {
-        Box::new(Outcome {
-            workspace,
-            timing,
-            etag: None,
-            status: None,
-            content_type: None,
-            headers: Vec::new(),
-            lease: None,
-            result,
-        })
-    };
     let rows = match rows {
         Ok(rows) => rows,
-        Err(failure) => return Read::Answered(outcome(None, Err(failure))),
+        Err(failure) => return Read::Answered(make_outcome(None, timing, Err(failure))),
     };
     if rows.len() > 1 {
-        return Read::Answered(outcome(None, Err(Failure::internal())));
+        return Read::Answered(make_outcome(None, timing, Err(Failure::internal())));
     }
     let Some(row) = rows.first() else {
         return match auth::working_key(None) {
-            Ok(_) => Read::Answered(outcome(None, Err(Failure::internal()))),
-            Err(failure) => Read::Answered(outcome(None, Err(failure))),
+            Ok(_) => Read::Answered(make_outcome(None, timing, Err(Failure::internal()))),
+            Err(failure) => Read::Answered(make_outcome(None, timing, Err(failure))),
         };
     };
     let key = match key_columns(row, Ok(None)).and_then(|k| auth::working_key(Some(k))) {
         Ok(key) => key,
-        Err(failure) => return Read::Answered(outcome(None, Err(failure))),
+        Err(failure) => return Read::Answered(make_outcome(None, timing, Err(failure))),
     };
     let gated_ok = match column::<bool>(row, "_r5c_owned") {
         Ok(ok) => ok,
-        Err(failure) => return Read::Answered(outcome(None, Err(failure))),
+        Err(failure) => return Read::Answered(make_outcome(None, timing, Err(failure))),
     };
     if key.sender_id.is_some() || key.grant_id.is_some() {
         return if key.used.is_none() {
             Read::Unowned
         } else {
-            Read::Answered(outcome(None, Err(Failure::internal())))
+            Read::Answered(make_outcome(None, timing, Err(Failure::internal())))
         };
     }
     if gated_ok {
         if key.used.is_none() {
-            return Read::Answered(outcome(None, Err(Failure::internal())));
+            return Read::Answered(make_outcome(None, timing, Err(Failure::internal())));
         }
-        let result = (|| {
+        let prepared = (|| {
             auth::require_read(&key, &SENT_MAIL_READ)?;
-            render_email_row(&key, row, None, false, settings.screen_message_limit_bytes)
+            extract_email_row(
+                &key,
+                row,
+                None,
+                false,
+                false,
+                settings.screen_message_limit_bytes,
+            )
         })();
-        return Read::Answered(outcome(Some(key.workspace_id), result));
+        let prepared = match prepared {
+            Ok(p) => p,
+            Err(failure) => {
+                return Read::Answered(make_outcome(Some(key.workspace_id), timing, Err(failure)));
+            }
+        };
+        let now_ms = clock::unix_ms();
+        let result = map_bound_result(
+            run_blocking_bounded(&key.workspace_id, None, move || {
+                finish_email_check(prepared, now_ms)
+            })
+            .await,
+        );
+        return Read::Answered(make_outcome(Some(key.workspace_id), timing, result));
     }
     if key.used.is_some() {
-        return Read::Answered(outcome(None, Err(Failure::internal())));
+        return Read::Answered(make_outcome(None, timing, Err(Failure::internal())));
     }
     let peek_html = match column::<Option<String>>(row, "peek_html") {
         Ok(Some(h)) => h,
         Ok(None) => return Read::Unowned,
-        Err(failure) => return Read::Answered(outcome(None, Err(failure))),
+        Err(failure) => return Read::Answered(make_outcome(None, timing, Err(failure))),
     };
     let peek_sha = match column::<Option<String>>(row, "peek_sha") {
         Ok(Some(s)) => s,
         Ok(None) => return Read::Unowned,
-        Err(failure) => return Read::Answered(outcome(None, Err(failure))),
+        Err(failure) => return Read::Answered(make_outcome(None, timing, Err(failure))),
     };
     let probe_manages = key.manages();
     let visible_html = if probe_manages {
@@ -1362,12 +1705,47 @@ async fn execute_email(
     if visible_html.contains('\0') {
         return Read::Unowned;
     }
-    let html_over_limit = match inspect_html_supported(&visible_html) {
-        HtmlSupport::Ok => false,
-        HtmlSupport::OverLimit => true,
-        HtmlSupport::PassThrough => return Read::Unowned,
+    let has_html = !visible_html.is_empty();
+    let Some(slot) = WorkspaceSlot::try_acquire(&key.workspace_id) else {
+        return Read::Answered(make_outcome(
+            Some(key.workspace_id),
+            timing,
+            Err(busy_failure()),
+        ));
     };
-    run_gated(
+    let (visible_html, html_over_limit, kept_slot) = match run_blocking_with_slot(
+        slot,
+        CHECK_ACQUIRE_TIMEOUT,
+        CHECK_BUDGET,
+        CHECK_OUTER_TIMEOUT,
+        move || {
+            let support = inspect_html_supported(&visible_html);
+            (visible_html, support)
+        },
+    )
+    .await
+    {
+        Ok((slot, (visible_html, HtmlSupport::Ok))) => (Some(visible_html), false, Some(slot)),
+        Ok((_, (_, HtmlSupport::OverLimit | HtmlSupport::TimedOut))) | Err(BoundErr::Timeout) => {
+            (None, true, None)
+        }
+        Ok((_slot, (_, HtmlSupport::PassThrough))) => return Read::Unowned,
+        Err(BoundErr::Busy) => {
+            return Read::Answered(make_outcome(
+                Some(key.workspace_id),
+                timing,
+                Err(busy_failure()),
+            ));
+        }
+        Err(BoundErr::Failed) => {
+            return Read::Answered(make_outcome(
+                Some(key.workspace_id),
+                timing,
+                Err(Failure::internal()),
+            ));
+        }
+    };
+    let (workspace, timing, prepared) = match query_gated(
         db,
         settings,
         key_hash,
@@ -1381,16 +1759,36 @@ async fn execute_email(
         ],
         |charged_key, charged_row| {
             auth::require_read(charged_key, &SENT_MAIL_READ)?;
-            render_email_row(
+            extract_email_row(
                 charged_key,
                 charged_row,
-                Some(visible_html),
+                visible_html,
+                has_html,
                 html_over_limit,
                 settings.screen_message_limit_bytes,
             )
         },
     )
     .await
+    {
+        Gated::Done(read) => return read,
+        Gated::Ready {
+            workspace,
+            timing,
+            value,
+        } => (workspace, timing, value),
+    };
+    if prepared.has_html && prepared.html_over_limit {
+        return Read::Answered(make_outcome(Some(workspace), timing, Err(limit_failure())));
+    }
+    let now_ms = clock::unix_ms();
+    let result = map_bound_result(
+        run_blocking_bounded(&workspace, kept_slot, move || {
+            finish_email_check(prepared, now_ms)
+        })
+        .await,
+    );
+    Read::Answered(make_outcome(Some(workspace), timing, result))
 }
 
 #[derive(Deserialize)]
@@ -1417,13 +1815,31 @@ fn parse_stored_attachments(raw: Option<Json<Value>>) -> Result<Vec<Attachment>,
         .collect())
 }
 
-fn render_email_row(
+struct PreparedEmail {
+    from: String,
+    from_name: Option<String>,
+    subject: String,
+    html: String,
+    has_html: bool,
+    html_over_limit: bool,
+    text: String,
+    stream: Stream,
+    headers: HashMap<String, String>,
+    tracking: bool,
+    generated_unsubscribe: bool,
+    postal_address: Option<bool>,
+    attachments: Vec<Attachment>,
+    ctx: CheckContext,
+}
+
+fn extract_email_row(
     key: &KeyRow,
     row: &Row,
     visible_html: Option<String>,
+    has_html: bool,
     html_over_limit: bool,
     screen_limit_bytes: usize,
-) -> Result<String, Failure> {
+) -> Result<PreparedEmail, Failure> {
     if column::<Option<String>>(row, "email_id")?.is_none() {
         return Err(not_found("Email"));
     }
@@ -1441,7 +1857,7 @@ fn render_email_row(
         .map(redact_if)
         .unwrap_or_default();
     let html = visible_html.unwrap_or_default();
-    if html.is_empty() && text.is_empty() {
+    if !has_html && html.is_empty() && text.is_empty() {
         let mut failure = Failure::known(
             StatusCode::UNPROCESSABLE_ENTITY,
             "EMAIL_BODY_UNAVAILABLE",
@@ -1507,61 +1923,72 @@ fn render_email_row(
         .collect();
     let attachments = parse_stored_attachments(column(row, "attachments_json")?)?;
     let ctx = build_context(key, row, screen_limit_bytes)?;
-    let mail = CheckMail {
-        from: &from,
-        from_name: from_name.as_deref(),
-        subject: &subject,
-        html: &html,
+    Ok(PreparedEmail {
+        from,
+        from_name,
+        subject,
+        html,
+        has_html,
         html_over_limit,
-        text: &text,
+        text,
         stream,
-        headers: &headers,
-        date_header: None,
+        headers,
         tracking,
         generated_unsubscribe: is_marketing_sent,
         postal_address,
-        recipient_count: None,
-        attachments: &attachments,
-    };
-    check_mail_json(&mail, &ctx, clock::unix_ms())
+        attachments,
+        ctx,
+    })
 }
 
-fn render_campaign_row(
+fn finish_email_check(prepared: PreparedEmail, now_ms: i64) -> Result<String, Failure> {
+    let mail = CheckMail {
+        from: &prepared.from,
+        from_name: prepared.from_name.as_deref(),
+        subject: &prepared.subject,
+        html: &prepared.html,
+        html_over_limit: prepared.html_over_limit,
+        text: &prepared.text,
+        stream: prepared.stream,
+        headers: &prepared.headers,
+        date_header: None,
+        tracking: prepared.tracking,
+        generated_unsubscribe: prepared.generated_unsubscribe,
+        postal_address: prepared.postal_address,
+        recipient_count: None,
+        attachments: &prepared.attachments,
+    };
+    check_mail_json(&mail, &prepared.ctx, now_ms)
+}
+
+struct PreparedCampaign {
+    subject: String,
+    draft_html: Option<String>,
+    from: String,
+    from_name: Option<String>,
+    allowed_domains: Vec<String>,
+    tracking: bool,
+    notice: bool,
+    has_postal: bool,
+    recipient_count: Option<i64>,
+    headers: HashMap<String, String>,
+    attachments: Vec<Attachment>,
+    domain_val: Option<Value>,
+    standing_val: Option<Value>,
+    screen_limit_bytes: usize,
+}
+
+fn extract_campaign_row(
     key: &KeyRow,
     row: &Row,
     screen_limit_bytes: usize,
-) -> Result<String, Failure> {
+) -> Result<PreparedCampaign, Failure> {
     if column::<Option<String>>(row, "campaign_id")?.is_none() {
         return Err(not_found("Campaign"));
     }
     let subject = column::<Option<String>>(row, "subject")?.unwrap_or_default();
     let draft_html = column::<Option<String>>(row, "draft_html")?;
-    let (rendered_html, rendered_text) = match draft_html.as_deref() {
-        Some(h) if !previews_r6b::is_blank_html(h) => {
-            let (h, t) = previews_r6b::render_block_html(h, &subject, "CAMPAIGN_CONTENT_INVALID")?;
-            (Some(h), (!t.is_empty()).then_some(t))
-        }
-        _ => (None, None),
-    };
     let from = column::<Option<String>>(row, "from_address")?.unwrap_or_default();
-    if from.is_empty() || (rendered_html.is_none() && rendered_text.is_none()) {
-        let mut failure = Failure::known(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "CAMPAIGN_INCOMPLETE",
-            "Set a sender and add content before checking this campaign.",
-        );
-        failure.field = Some("campaignId");
-        return Err(failure);
-    }
-    let domain = split_mailbox(&from)
-        .address
-        .rsplit('@')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !auth::sender_domain_allowed(&key.domains, &domain) {
-        return Err(domain_not_allowed(&domain, Source::Campaign));
-    }
     let from_name = column::<Option<String>>(row, "from_name")?;
     let tracking = column::<Option<bool>>(row, "tracking")?.unwrap_or(false);
     let notice = column::<Option<bool>>(row, "required_notice")?.unwrap_or(false);
@@ -1579,30 +2006,83 @@ fn render_campaign_row(
         headers.insert(String::from("reply-to"), reply);
     }
     let attachments = parse_stored_attachments(column(row, "attachments_json")?)?;
-    let ctx = build_context(key, row, screen_limit_bytes)?;
+    let domain_val = column::<Option<Json<Value>>>(row, "domain")?.map(|Json(v)| v);
+    let standing_val = column::<Option<Json<Value>>>(row, "standing")?.map(|Json(v)| v);
+    Ok(PreparedCampaign {
+        subject,
+        draft_html,
+        from,
+        from_name,
+        allowed_domains: key.domains.clone(),
+        tracking,
+        notice,
+        has_postal,
+        recipient_count,
+        headers,
+        attachments,
+        domain_val,
+        standing_val,
+        screen_limit_bytes,
+    })
+}
+
+fn finish_campaign_check(prepared: PreparedCampaign, now_ms: i64) -> Result<String, Failure> {
+    let (rendered_html, rendered_text) = match prepared.draft_html.as_deref() {
+        Some(h) if !previews_r6b::is_blank_html(h) => {
+            let (h, t) =
+                previews_r6b::render_block_html(h, &prepared.subject, "CAMPAIGN_CONTENT_INVALID")?;
+            (Some(h), (!t.is_empty()).then_some(t))
+        }
+        _ => (None, None),
+    };
+    if prepared.from.is_empty() || (rendered_html.is_none() && rendered_text.is_none()) {
+        let mut failure = Failure::known(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "CAMPAIGN_INCOMPLETE",
+            "Set a sender and add content before checking this campaign.",
+        );
+        failure.field = Some("campaignId");
+        return Err(failure);
+    }
+    let domain = split_mailbox(&prepared.from)
+        .address
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !auth::sender_domain_allowed(&prepared.allowed_domains, &domain) {
+        return Err(domain_not_allowed(&domain, Source::Campaign));
+    }
+    let ctx = build_context_values(
+        prepared.domain_val.as_ref(),
+        prepared.standing_val.as_ref(),
+        prepared.allowed_domains.is_empty(),
+        prepared.screen_limit_bytes,
+        now_ms,
+    )?;
     let html_ref = rendered_html.as_deref().unwrap_or("");
     let html_over_limit = html_ref.len() > HTML_LINT_MAX_BYTES;
     let mail = CheckMail {
-        from: &from,
-        from_name: from_name.as_deref(),
-        subject: &subject,
+        from: &prepared.from,
+        from_name: prepared.from_name.as_deref(),
+        subject: &prepared.subject,
         html: html_ref,
         html_over_limit,
         text: rendered_text.as_deref().unwrap_or(""),
-        stream: if notice {
+        stream: if prepared.notice {
             Stream::Transactional
         } else {
             Stream::Marketing
         },
-        headers: &headers,
+        headers: &prepared.headers,
         date_header: None,
-        tracking,
-        generated_unsubscribe: !notice,
-        postal_address: (!notice).then_some(has_postal),
-        recipient_count,
-        attachments: &attachments,
+        tracking: prepared.tracking,
+        generated_unsubscribe: !prepared.notice,
+        postal_address: (!prepared.notice).then_some(prepared.has_postal),
+        recipient_count: prepared.recipient_count,
+        attachments: &prepared.attachments,
     };
-    check_mail_json(&mail, &ctx, clock::unix_ms())
+    check_mail_json(&mail, &ctx, now_ms)
 }
 
 fn domain_not_allowed(domain: &str, source: Source) -> Failure {
@@ -1638,14 +2118,30 @@ fn build_context(
     row: &Row,
     screen_limit_bytes: usize,
 ) -> Result<CheckContext, Failure> {
-    let now_ms = clock::unix_ms();
-    let domain = match column::<Option<Json<Value>>>(row, "domain")? {
-        Some(Json(val)) if val.is_object() => Some(parse_domain_ctx(&val, now_ms)),
-        _ => None,
-    };
-    let standing = match column::<Option<Json<Value>>>(row, "standing")? {
-        Some(Json(val)) if val.is_object() => Some(parse_standing_ctx(&val)?),
-        _ if key.domains.is_empty() => Some(StandingCtx {
+    let domain_val = column::<Option<Json<Value>>>(row, "domain")?.map(|Json(v)| v);
+    let standing_val = column::<Option<Json<Value>>>(row, "standing")?.map(|Json(v)| v);
+    build_context_values(
+        domain_val.as_ref(),
+        standing_val.as_ref(),
+        key.domains.is_empty(),
+        screen_limit_bytes,
+        clock::unix_ms(),
+    )
+}
+
+fn build_context_values(
+    domain_val: Option<&Value>,
+    standing_val: Option<&Value>,
+    unrestricted: bool,
+    screen_limit_bytes: usize,
+    now_ms: i64,
+) -> Result<CheckContext, Failure> {
+    let domain = domain_val
+        .filter(|val| val.is_object())
+        .map(|val| parse_domain_ctx(val, now_ms));
+    let standing = match standing_val {
+        Some(val) if val.is_object() => Some(parse_standing_ctx(val)?),
+        _ if unrestricted => Some(StandingCtx {
             score: None,
             warmup: true,
             accepted: 0,
@@ -1966,9 +2462,12 @@ fn check_mail_json(
             Err(PreviewErr::Limit(_)) => return Err(limit_failure()),
             Err(PreviewErr::Crash) => return Err(Failure::internal()),
         };
+        if !check_budget_now() {
+            return Err(limit_failure());
+        }
         rendering(&issues, &mut out);
-        let read = read_html(mail.html, &mut tags).map_err(|()| limit_failure())?;
-        let stats = screened_html_stats(&doc).map_err(|()| limit_failure())?;
+        let read = read_html(mail.html, &mut tags).map_err(|_| limit_failure())?;
+        let stats = screened_html_stats(&doc).map_err(|_| limit_failure())?;
         (Some(read), Some(stats))
     } else {
         (None, None)
@@ -1976,6 +2475,9 @@ fn check_mail_json(
 
     let visible = read.as_ref().map_or("", |r| r.text.as_str());
     let (measured, overlap) = screen_text_signals(visible, mail.text);
+    if !check_budget_now() {
+        return Err(limit_failure());
+    }
     let (copy, unsub) = content(
         mail,
         &from,
@@ -1985,6 +2487,9 @@ fn check_mail_json(
         &tags,
         &mut out,
     );
+    if !check_budget_now() {
+        return Err(limit_failure());
+    }
     compliance(mail, &copy, unsub, now_ms, &mut out);
 
     let html_bytes = mail.html.len();
@@ -3735,5 +4240,217 @@ mod tests {
             )
         );
         assert!(CHECK_CAMPAIGN.sql.contains("audience_list_counts"));
+    }
+
+    fn slot_present(workspace: &str) -> bool {
+        WORKSPACE_SLOTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(workspace)
+    }
+
+    #[tokio::test]
+    async fn workspace_slot_isolates_and_cleans_up_on_drop_and_panic() {
+        let ws_a = "ws_test_slot_a_isolation";
+        let ws_b = "ws_test_slot_b_isolation";
+        let slot_a1 = WorkspaceSlot::try_acquire(ws_a).expect("first ws_a slot");
+        let slot_a2 = WorkspaceSlot::try_acquire(ws_a).expect("second parallel ws_a slot");
+        assert!(slot_present(ws_a));
+        assert!(WorkspaceSlot::try_acquire(ws_a).is_none());
+        let third = map_bound_result(run_blocking_bounded(ws_a, None, || Ok(String::new())).await)
+            .expect_err("third concurrent ws_a check is shed with 503");
+        assert_eq!(third.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(third.code, "EMAIL_CHECK_BUSY");
+        assert!(third.retryable);
+        assert_eq!(third.retry_after, Some("1"));
+
+        let slot_b = WorkspaceSlot::try_acquire(ws_b).expect("independent ws_b slot");
+        assert!(slot_present(ws_b));
+
+        drop(slot_a1);
+        assert!(slot_present(ws_a));
+        let slot_a3 = WorkspaceSlot::try_acquire(ws_a).expect("released slot is reusable");
+        drop(slot_a2);
+        drop(slot_a3);
+        assert!(!slot_present(ws_a));
+        drop(slot_b);
+        assert!(!slot_present(ws_b));
+
+        // Panic inside the blocking closure still releases the workspace slot and returns Failed.
+        let ws_panic = "ws_test_slot_panic";
+        let res: Result<(), BoundErr> = run_blocking_bounded(ws_panic, None, || {
+            assert_eq!(1, 2);
+        })
+        .await;
+        assert_eq!(res, Err(BoundErr::Failed));
+        assert!(!slot_present(ws_panic));
+    }
+
+    #[tokio::test]
+    async fn run_blocking_bounded_cancels_on_deadline_timeout_and_drop() {
+        let caller_thread = std::thread::current().id();
+        let ws_off = "ws_test_off_thread";
+        let worker_thread = run_blocking_bounded(ws_off, None, || std::thread::current().id())
+            .await
+            .expect("runs on blocking pool");
+        assert_ne!(caller_thread, worker_thread);
+        assert!(!slot_present(ws_off));
+
+        // Inner cooperative deadline fires cleanly before outer timeout.
+        let ws_dl = "ws_test_deadline";
+        let slot_dl = WorkspaceSlot::try_acquire(ws_dl).expect("slot");
+        let (slot_dl, observed_cancel) = run_blocking_with_slot(
+            slot_dl,
+            Duration::from_secs(1),
+            Duration::from_millis(20),
+            Duration::from_millis(500),
+            || {
+                let start = std::time::Instant::now();
+                while start.elapsed() < Duration::from_millis(400) {
+                    if !check_budget_now() {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                false
+            },
+        )
+        .await
+        .expect("finishes cooperatively before outer timeout");
+        assert!(observed_cancel);
+        drop(slot_dl);
+        assert!(!slot_present(ws_dl));
+
+        // Outer timeout flips the cancel flag via CancelOnDrop.
+        let ws_to = "ws_test_outer_timeout";
+        let seen_cancel = Arc::new(AtomicBool::new(false));
+        let seen_cancel_worker = Arc::clone(&seen_cancel);
+        let slot_to = WorkspaceSlot::try_acquire(ws_to).expect("slot");
+        let err = run_blocking_with_slot(
+            slot_to,
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            Duration::from_millis(40),
+            move || {
+                let start = std::time::Instant::now();
+                while start.elapsed() < Duration::from_secs(1) {
+                    if !check_budget_now() {
+                        seen_cancel_worker.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            },
+        )
+        .await;
+        assert!(matches!(err, Err(BoundErr::Timeout)));
+        // Wait briefly for the exiting worker thread to observe cancellation and release the slot.
+        for _ in 0..100 {
+            if seen_cancel.load(Ordering::Relaxed) && !slot_present(ws_to) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(seen_cancel.load(Ordering::Relaxed));
+        assert!(!slot_present(ws_to));
+
+        // Dropping the outer future flips the cancel flag immediately.
+        let ws_drop = "ws_test_drop_cancel";
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let drop_seen = Arc::new(AtomicBool::new(false));
+        let drop_seen_worker = Arc::clone(&drop_seen);
+        let slot_drop = WorkspaceSlot::try_acquire(ws_drop).expect("slot");
+        let fut = Box::pin(run_blocking_with_slot(
+            slot_drop,
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            move || {
+                let _unused = started_tx.send(());
+                let start = std::time::Instant::now();
+                while start.elapsed() < Duration::from_secs(1) {
+                    if !check_budget_now() {
+                        drop_seen_worker.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            },
+        ));
+        tokio::select! {
+            _ = fut => panic!("should not finish before signal"),
+            _ = started_rx => {}
+        }
+        for _ in 0..100 {
+            if drop_seen.load(Ordering::Relaxed) && !slot_present(ws_drop) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(drop_seen.load(Ordering::Relaxed));
+        assert!(!slot_present(ws_drop));
+    }
+
+    #[tokio::test]
+    async fn global_semaphore_sheds_fifth_workspace_without_leaking_slot() {
+        let held = Arc::clone(&CHECK_SLOTS)
+            .acquire_many_owned(CHECK_CONCURRENCY as u32)
+            .await
+            .expect("acquire all global permits");
+        let ws_fifth = "ws_test_global_busy_fifth";
+        let slot = WorkspaceSlot::try_acquire(ws_fifth).expect("workspace slot acquired");
+        let started = std::time::Instant::now();
+        let res = run_blocking_with_slot(
+            slot,
+            Duration::from_millis(30),
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+            || (),
+        )
+        .await;
+        assert!(matches!(res, Err(BoundErr::Busy)));
+        assert!(started.elapsed() >= Duration::from_millis(25));
+        assert!(!slot_present(ws_fifth));
+        drop(held);
+    }
+
+    #[test]
+    fn root_attribute_table_shapes_and_cancelled_budget_never_500() {
+        let headers = HashMap::new();
+        let attachments = Vec::new();
+        let ctx = CheckContext {
+            screen_limit_bytes: 65_536,
+            ..CheckContext::default()
+        };
+        for shape in [
+            "<table><html a=1>",
+            "<html a=1><table><html b=2>",
+            "<table><body a=1>",
+            "<table><thead><html a=1>",
+            "<table><colgroup><html a=1>",
+            "<table><tr><td><html a=1>",
+            "<template><table><html a=1>",
+            "<table>x<html a=1><html a=2 b=3>",
+        ] {
+            if let Err(err) = email_preview_r7::lint_html(shape, false) {
+                assert!(!matches!(err, PreviewErr::Crash), "{shape}");
+            }
+            let mail = CheckMail {
+                html: shape,
+                text: "ok",
+                ..base_mail(&headers, &attachments)
+            };
+            if let Err(failure) = check_mail_json(&mail, &ctx, NOW) {
+                assert_ne!(failure.status, StatusCode::INTERNAL_SERVER_ERROR, "{shape}");
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        let mail = base_mail(&headers, &attachments);
+        let err = with_budget(None, Some(cancel), || check_mail_json(&mail, &ctx, NOW))
+            .expect_err("cancelled budget maps to limit failure");
+        assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(err.code, "EMAIL_CHECK_LIMIT_EXCEEDED");
+        assert_eq!(err.message, LIMIT_MESSAGE);
     }
 }

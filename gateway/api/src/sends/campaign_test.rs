@@ -32,7 +32,7 @@ use crate::clock;
 use crate::config::{HostedSendConfig, Owned, ScreenMode};
 use crate::db::{self, Database, Statement, WriteTx, column, key_columns};
 use crate::emails::Outcome;
-use crate::html_screen;
+use crate::html_screen::{self, ReadHtmlError};
 use crate::log;
 use crate::reads::SharedState;
 use crate::reads::audience_campaigns::js_number;
@@ -1267,26 +1267,28 @@ impl Message {
         &self,
         hs: &HostedSendConfig,
         ovr: &ScreenPolicyOverrides,
-    ) -> Option<ScreenRefusal> {
+    ) -> Result<Option<ScreenRefusal>, Failure> {
         let bypassed = matches!(
             ovr.classifier_mode,
             Some(ClassifierMode::BypassHosted | ClassifierMode::BypassAll)
         );
         if !hs.hosted_screen || bypassed {
-            return None;
+            return Ok(None);
         }
-        let measure =
-            match jevf::measure_screen(self.html.as_deref(), self.text.as_deref(), None, None) {
-                Ok(measure) => measure,
-                Err(refusal) => return Some(refusal),
-            };
-        jevf::assert_screenable(
+        let measure = match jevf::measure_screen(self.html.as_deref(), self.text.as_deref(), None) {
+            Ok(measure) => measure,
+            Err(ReadHtmlError::OverLimit) => {
+                return Ok(Some(ScreenRefusal::Unreadable { index: None }));
+            }
+            Err(ReadHtmlError::TimedOut) => return Err(html_screen::timeout_failure()),
+        };
+        Ok(jevf::assert_screenable(
             &measure,
             hs.screen_limits.campaign_bytes,
             ScreenScope::Campaign,
             None,
         )
-        .err()
+        .err())
     }
 
     /// `admissionMails`' entry: the sender's host, the region asked for, and `contentBytes`.
@@ -2243,6 +2245,10 @@ impl Run<'_> {
                 self.shared.jevf.flush_calls(self.db).await;
                 return Err(self.refuse(jevf::screen_refusal_to_failure(&refusal)));
             }
+            Err(ScreenError::TimedOut) => {
+                self.shared.jevf.flush_calls(self.db).await;
+                return Err(self.refuse(html_screen::timeout_failure()));
+            }
         }
         self.shared.jevf.flush_calls(self.db).await;
         Ok(mark)
@@ -2479,7 +2485,9 @@ impl Run<'_> {
         let id = send::email_id(millis, uuid::Uuid::new_v4().into_bytes());
         let mut mark = Mark::default();
         if runs_accept_policy(site.hs.hosted_screen, ovr) {
-            let oversize = message.oversize(site.hs, ovr);
+            let oversize = message
+                .oversize(site.hs, ovr)
+                .map_err(|failure| self.refuse(failure))?;
             let mail = message.policy_mail(oversize.is_some());
             let check = self.policy("none", mail, None);
             let pre = self
@@ -2493,7 +2501,9 @@ impl Run<'_> {
         }
 
         // admitSends measures and sizes the copy the mail goes out as.
-        let oversize = message.oversize(site.hs, ovr);
+        let oversize = message
+            .oversize(site.hs, ovr)
+            .map_err(|failure| self.refuse(failure))?;
         let mail = message.policy_mail(oversize.is_some());
         let take = self.policy("take", mail, Some(found.revision));
         let receipt = Receipt {
@@ -3372,6 +3382,16 @@ mod tests {
         );
         assert!(msg.hosted_copy(false).unwrap().is_none());
         let prob = msg.hosted_copy(true).unwrap().unwrap();
+        let past = std::time::Instant::now().checked_sub(Duration::from_millis(1));
+        crate::html::with_budget(past, None, || {
+            let err = msg.hosted_copy(false).unwrap_err();
+            assert_eq!(err, html_screen::HtmlScreenError::TimedOut);
+            let failure = err.into_failure(None);
+            assert_eq!(failure.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(failure.code, "SCREENING_TIMEOUT");
+            assert!(failure.retryable);
+            assert_eq!(failure.retry_after, Some("1"));
+        });
         assert_eq!(prob.preview_text.as_deref(), Some("Peek Ada"));
         assert!(prob.html.as_deref().unwrap().contains("Peek Ada"));
         assert!(!prob.html.as_deref().unwrap().contains('\u{202e}'));

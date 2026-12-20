@@ -12,7 +12,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::proxy::{self, Proxy};
 use crate::routes::Owned;
 
-const DEADLINE: Duration = Duration::from_secs(2);
+pub(crate) const DEADLINE: Duration = Duration::from_secs(2);
 const HEALTH_BYTES: usize = 4096;
 
 pub async fn probe(proxy: &Proxy, owned: Option<&Owned>, peer: SocketAddr) -> Response {

@@ -54,6 +54,13 @@ services:
       PORT: "${RUST_PORT:?Missing Rust port}"
       # Required by the gateway config. Read mode never dispatches to an upstream.
       NIGHTMAIL_TS_UPSTREAM: "http://127.0.0.1:${NODE_PORT:?Missing Node port}"
+    healthcheck:
+      test: ["CMD", "/nightmail-api", "--healthcheck"]
+      interval: 10s
+      timeout: 5s
+      start_period: 15s
+      start_interval: 1s
+      retries: 3
 
   browser:
     <<: *service

@@ -35,7 +35,7 @@ use crate::clock;
 use crate::config::{HostedSendConfig, HostedSendMode, Owned, ScreenMode};
 use crate::db::{self, Database, Statement, WriteTx, column, key_columns, list};
 use crate::emails::Outcome;
-use crate::html_screen::{self, HtmlSupport};
+use crate::html_screen::{self, HtmlSupport, ReadHtmlError};
 use crate::log;
 use crate::origin::ShadowDigest;
 use crate::reads::SharedState;
@@ -2691,6 +2691,8 @@ enum Verdict {
     Unavailable(String),
     /// The screen's own refusal of the content.
     Refused(ScreenRefusal),
+    /// Cooperative HTML/CSS wall-clock screening budget expired (retryable 503).
+    TimedOut,
 }
 
 /// What the batch's workers share: the next task, the unavailable answers since the last verdict,
@@ -2920,12 +2922,17 @@ async fn probe_html_auth(db: &Database, settings: &Owned, key_hash: &str) -> Htm
     }
 }
 
-fn all_html_supported(items: &[Mail]) -> bool {
-    items.iter().all(|mail| {
-        mail.html.as_deref().is_none_or(|html| {
-            html_screen::inspect_html_supported(html) != HtmlSupport::PassThrough
-        })
-    })
+fn all_html_supported(items: &[Mail]) -> Result<bool, Failure> {
+    for mail in items {
+        if let Some(html) = mail.html.as_deref() {
+            match html_screen::inspect_html_supported(html) {
+                HtmlSupport::PassThrough => return Ok(false),
+                HtmlSupport::TimedOut => return Err(html_screen::timeout_failure()),
+                HtmlSupport::Ok | HtmlSupport::OverLimit => {}
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn validate_all_html_urls(items: &[Mail], batch: bool) -> Result<(), Failure> {
@@ -2962,8 +2969,16 @@ async fn live(
             }
         }
         // Only inspected after the non-charging probe authenticated an active eligible key.
-        if !all_html_supported(&prepared.items) {
-            return HostedSent::Unowned;
+        match all_html_supported(&prepared.items) {
+            Ok(true) => {}
+            Ok(false) => return HostedSent::Unowned,
+            Err(failure) => {
+                return answer(
+                    None,
+                    started.elapsed(),
+                    Reply::failure(failure).render(&request_id),
+                );
+            }
         }
     }
     let key = authenticate(db, site.settings, key_hash, mails).await;
@@ -3344,6 +3359,7 @@ impl Run<'_> {
                         Verdict::Unavailable(message)
                     }
                     Err(ScreenError::Refused(refusal)) => Verdict::Refused(refusal),
+                    Err(ScreenError::TimedOut) => Verdict::TimedOut,
                 }
             };
             let mut verdicts = bench
@@ -3403,6 +3419,7 @@ impl Run<'_> {
                     }
                     Some(Reply::failure(jevf::screen_refusal_to_failure(&refusal)))
                 }
+                Some(Verdict::TimedOut) => Some(Reply::failure(html_screen::timeout_failure())),
                 None => Some(Reply::internal()),
                 Some(_) => None,
             });
@@ -3673,7 +3690,8 @@ impl Run<'_> {
             .map(|_| send::email_id(millis, uuid::Uuid::new_v4().into_bytes()))
             .collect();
         let bulk = bulk_flags(items);
-        let pre_oversize = oversize(self.site.hs, ovr, items, None, batch);
+        let pre_oversize = oversize(self.site.hs, ovr, items, None, batch)
+            .map_err(|failure| Stop::release(Reply::failure(failure)))?;
         let pre_local = Local {
             batch,
             count: items.len(),
@@ -3703,7 +3721,8 @@ impl Run<'_> {
         // Re-measure and re-size any mail rewritten to its probation copy before the admission tx.
         let any_cleaned = marks.iter().any(|mark| mark.cleaned.is_some());
         let (post_oversize, take) = if any_cleaned {
-            let post = oversize(self.site.hs, ovr, items, Some(&marks), batch);
+            let post = oversize(self.site.hs, ovr, items, Some(&marks), batch)
+                .map_err(|failure| Stop::release(Reply::failure(failure)))?;
             let listed = policy_mails(mails, &post, Some(&marks)).ok_or_else(unreadable)?;
             let take = policy(&inputs, "take", &listed, &charge).ok_or_else(unreadable)?;
             (post, take)
@@ -3767,40 +3786,45 @@ fn oversize(
     items: &[Mail],
     marks: Option<&[Mark]>,
     batch: bool,
-) -> Vec<Option<ScreenRefusal>> {
+) -> Result<Vec<Option<ScreenRefusal>>, Failure> {
     let bypassed = matches!(
         ovr.classifier_mode,
         Some(ClassifierMode::BypassHosted | ClassifierMode::BypassAll)
     );
-    items
-        .iter()
-        .enumerate()
-        .map(|(index, mail)| {
-            if !hs.hosted_screen || bypassed {
-                return None;
+    let mut out = Vec::with_capacity(items.len());
+    for (index, mail) in items.iter().enumerate() {
+        if !hs.hosted_screen || bypassed {
+            out.push(None);
+            continue;
+        }
+        let (html, text) = match marks
+            .and_then(|list| list.get(index))
+            .and_then(|m| m.cleaned.as_ref())
+        {
+            Some(copy) => (copy.html.as_deref(), copy.text.as_deref()),
+            None => (mail.html.as_deref(), mail.text.as_deref()),
+        };
+        let item = batch.then_some(index);
+        // TS `unreadable()` carries no `emails.N` field (`classifier.ts:69`).
+        let measure = match jevf::measure_screen(html, text, None) {
+            Ok(measure) => measure,
+            Err(ReadHtmlError::OverLimit) => {
+                out.push(Some(ScreenRefusal::Unreadable { index: None }));
+                continue;
             }
-            let (html, text) = match marks
-                .and_then(|list| list.get(index))
-                .and_then(|m| m.cleaned.as_ref())
-            {
-                Some(copy) => (copy.html.as_deref(), copy.text.as_deref()),
-                None => (mail.html.as_deref(), mail.text.as_deref()),
-            };
-            let item = batch.then_some(index);
-            // TS `unreadable()` carries no `emails.N` field (`classifier.ts:69`).
-            let measure = match jevf::measure_screen(html, text, None, None) {
-                Ok(measure) => measure,
-                Err(refusal) => return Some(refusal),
-            };
+            Err(ReadHtmlError::TimedOut) => return Err(html_screen::timeout_failure()),
+        };
+        out.push(
             jevf::assert_screenable(
                 &measure,
                 hs.screen_limits.message_bytes,
                 ScreenScope::Message,
                 item,
             )
-            .err()
-        })
-        .collect()
+            .err(),
+        );
+    }
+    Ok(out)
 }
 
 // ---------- shadow mode ----------
@@ -3998,10 +4022,15 @@ impl Shadow<'_> {
         let items = &self.prepared.items;
         let batch = self.prepared.kind.is_batch();
         if items.iter().any(|mail| mail.html.is_some()) {
-            if !all_html_supported(items) {
-                return None;
+            match all_html_supported(items) {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(_) => return Some(seen),
             }
             if let Err(failure) = validate_all_html_urls(items, batch) {
+                if failure.status == StatusCode::SERVICE_UNAVAILABLE {
+                    return Some(seen);
+                }
                 return refused(seen, failure.status.as_u16(), Some(failure.code));
             }
         }
@@ -4014,7 +4043,9 @@ impl Shadow<'_> {
         let source = overrides::screen_source_of(Some(&key.key_id), false);
         let ovr =
             overrides::screen_policy_overrides_from(&active, Some(&key.workspace), Some(source));
-        let oversize = oversize(hs, &ovr, items, None, batch);
+        let Ok(oversize) = oversize(hs, &ovr, items, None, batch) else {
+            return Some(seen);
+        };
         let bulk = bulk_flags(items);
         let check = policy_mails(mails, &oversize, None).and_then(|listed| {
             let charge = Charge::of(items, &bulk);
@@ -4063,7 +4094,11 @@ impl Shadow<'_> {
         let mut keys = Vec::with_capacity(tasks.len());
         for task in &tasks {
             let snapshot = task.snapshot();
-            let measure = jevf::measure_screen(snapshot.html, snapshot.text, None, None).ok();
+            let measure = match jevf::measure_screen(snapshot.html, snapshot.text, None) {
+                Ok(measure) => Some(measure),
+                Err(ReadHtmlError::TimedOut) => return Some(seen),
+                Err(ReadHtmlError::OverLimit) => None,
+            };
             seen.windows += measure
                 .as_ref()
                 .and_then(|measure| {
@@ -4864,7 +4899,7 @@ mod tests {
 
         let mut broken = mail(&["reader@example.net"], &[], "Hi");
         broken.html = Some("<div/>".to_owned());
-        assert!(!all_html_supported(&[broken]));
+        assert!(!all_html_supported(&[broken]).unwrap());
 
         let mut unsafe_mail = mail(&["reader@example.net"], &[], "Hi");
         unsafe_mail.html = Some("<a href=\"javascript:alert(1)\">x</a>".to_owned());
@@ -4909,8 +4944,33 @@ mod tests {
             &[mail(&["reader@example.net"], &[], "Hi"), unreadable_mail],
             None,
             true,
-        );
+        )
+        .unwrap();
         assert_eq!(ref_list[1], Some(ScreenRefusal::Unreadable { index: None }));
+
+        // Expired wall-clock budget maps to retryable 503 SCREENING_TIMEOUT (never 422 or oversize).
+        let mut valid_html = mail(&["reader@example.net"], &[], "Hi");
+        valid_html.html = Some("<!doctype html><p>Hello</p>".to_owned());
+        let past = std::time::Instant::now().checked_sub(Duration::from_millis(1));
+        crate::html::with_budget(past, None, || {
+            for failure in [
+                all_html_supported(std::slice::from_ref(&valid_html)).unwrap_err(),
+                validate_all_html_urls(std::slice::from_ref(&valid_html), false).unwrap_err(),
+                oversize(
+                    &hs,
+                    &ovr_empty,
+                    std::slice::from_ref(&valid_html),
+                    None,
+                    false,
+                )
+                .unwrap_err(),
+            ] {
+                assert_eq!(failure.status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(failure.code, "SCREENING_TIMEOUT");
+                assert!(failure.retryable);
+                assert_eq!(failure.retry_after, Some("1"));
+            }
+        });
 
         // `lay_out` applies `hosted_copy_html` for both probation and standard rules.
         let cfg = PolicyConfig {

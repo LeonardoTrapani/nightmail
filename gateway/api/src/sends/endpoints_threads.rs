@@ -2218,19 +2218,23 @@ fn quoted_text(original: &Original, text: &str) -> Result<String, Failure> {
 /// noncharacter code points in the parent text/sender.
 const QUOTED_HTML_SENTINEL: &str = "<br><br><div>x</div><blockquote style=\"margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex\"><pre>x</pre></blockquote>";
 
-fn thread_html_supported(raw_html: &str, quote: bool) -> bool {
-    if html_screen::inspect_html_supported(raw_html) == HtmlSupport::PassThrough {
-        return false;
+fn thread_html_supported(raw_html: &str, quote: bool) -> Result<bool, Failure> {
+    match html_screen::inspect_html_supported(raw_html) {
+        HtmlSupport::PassThrough => return Ok(false),
+        HtmlSupport::TimedOut => return Err(html_screen::timeout_failure()),
+        HtmlSupport::Ok | HtmlSupport::OverLimit => {}
     }
     if quote {
         let mut combined = String::with_capacity(raw_html.len() + QUOTED_HTML_SENTINEL.len());
         combined.push_str(raw_html);
         combined.push_str(QUOTED_HTML_SENTINEL);
-        if html_screen::inspect_html_supported(&combined) == HtmlSupport::PassThrough {
-            return false;
+        match html_screen::inspect_html_supported(&combined) {
+            HtmlSupport::PassThrough => return Ok(false),
+            HtmlSupport::TimedOut => return Err(html_screen::timeout_failure()),
+            HtmlSupport::Ok | HtmlSupport::OverLimit => {}
         }
     }
-    true
+    Ok(true)
 }
 
 /// `quoted(original).html` (`api/src/mailbox/routes.ts:758`) for a plain-text parent (`original.html`
@@ -2914,25 +2918,28 @@ async fn prepare_thread_prescreen(
     request: &Request,
     extra_html: Option<&str>,
 ) -> Result<Option<Prescreen>, Failure> {
-    let (mut prescreen, resolved_html) =
-        match resolve(&mut Exec::Pool(db), site, request).await {
-            Ok(outgoing) => {
-                if outgoing.html.as_deref().is_some_and(|h| {
-                    html_screen::inspect_html_supported(h) == HtmlSupport::PassThrough
-                }) {
-                    return Err(raced());
+    let (mut prescreen, resolved_html) = match resolve(&mut Exec::Pool(db), site, request).await {
+        Ok(outgoing) => {
+            if let Some(h) = outgoing.html.as_deref() {
+                match html_screen::inspect_html_supported(h) {
+                    HtmlSupport::PassThrough => return Err(raced()),
+                    HtmlSupport::TimedOut => return Err(html_screen::timeout_failure()),
+                    HtmlSupport::Ok | HtmlSupport::OverLimit => {}
                 }
-                let pre = prescreen_mailbox_send(db, settings, shared, &outgoing).await;
-                (pre, outgoing.html)
             }
-            Err(_) => (None, None),
-        };
+            let pre = prescreen_mailbox_send(db, settings, shared, &outgoing).await;
+            (pre, outgoing.html)
+        }
+        Err(_) => (None, None),
+    };
     if let Some(html) = extra_html
         && !html.is_empty()
         && resolved_html.as_deref() != Some(html)
     {
-        if html_screen::inspect_html_supported(html) == HtmlSupport::PassThrough {
-            return Err(raced());
+        match html_screen::inspect_html_supported(html) {
+            HtmlSupport::PassThrough => return Err(raced()),
+            HtmlSupport::TimedOut => return Err(html_screen::timeout_failure()),
+            HtmlSupport::Ok | HtmlSupport::OverLimit => {}
         }
         let extra = precompute_html_only(html);
         match &mut prescreen {
@@ -2969,8 +2976,10 @@ async fn execute_thread(
         }
         // Only inspect HTML after the non-charging probe authenticates an active eligible key.
         // For quoted replies, inspect the combined `html + quote` wrapper before charging.
-        if !thread_html_supported(raw_html, quote_html) {
-            return ExtendedSent::Unowned;
+        match thread_html_supported(raw_html, quote_html) {
+            Ok(true) => {}
+            Ok(false) => return ExtendedSent::Unowned,
+            Err(failure) => return answered(None, started, Err(failure)),
         }
     }
     let builtin = settings.builtin_domain.as_deref();
@@ -5139,11 +5148,19 @@ mod tests {
         assert!(signals.contains(&"links.example".to_owned()));
 
         // Quoted HTML replies inspect the combined `html + quote` before charging.
-        assert!(thread_html_supported("<html><body>hi</body></html>", false));
-        assert!(!thread_html_supported("<html><body>hi</body></html>", true));
-        assert!(!thread_html_supported("<!doctype html><table>", true));
-        assert!(thread_html_supported("<!doctype html><p>hi</p>", true));
-        assert!(!thread_html_supported("<div/>", true));
+        assert!(thread_html_supported("<html><body>hi</body></html>", false).unwrap());
+        assert!(!thread_html_supported("<html><body>hi</body></html>", true).unwrap());
+        assert!(!thread_html_supported("<!doctype html><table>", true).unwrap());
+        assert!(thread_html_supported("<!doctype html><p>hi</p>", true).unwrap());
+        assert!(!thread_html_supported("<div/>", true).unwrap());
+        let past = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(1));
+        crate::html::with_budget(past, None, || {
+            let failure = thread_html_supported("<p>hi</p>", false).unwrap_err();
+            assert_eq!(failure.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(failure.code, "SCREENING_TIMEOUT");
+            assert!(failure.retryable);
+            assert_eq!(failure.retry_after, Some("1"));
+        });
         assert!(GATE_REPLY.sql.contains(r"\u000b"));
 
         // Verification prefetch miss/mismatch requests outside-tx precompute instead of `None`.

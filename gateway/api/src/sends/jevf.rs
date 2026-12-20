@@ -140,6 +140,8 @@ pub(crate) enum ScreenRefusal {
 pub(crate) enum ScreenError {
     /// Body, HTML/CSS reader, or link host count exceeded screening bounds (`422 CONTENT_TOO_LARGE_TO_SCREEN`).
     Refused(ScreenRefusal),
+    /// Cooperative HTML/CSS screening budget expired (`503 SCREENING_TIMEOUT`).
+    TimedOut,
     /// Classifier unreachable, timed out, returned non-2xx, or returned an invalid score.
     Unavailable { message: String },
 }
@@ -511,8 +513,14 @@ impl JevfState {
         } else {
             (req.limits.message_bytes, ScreenScope::Message)
         };
-        let measure = measure_screen(snapshot.html, snapshot.text, snapshot.raw, None)
-            .map_err(ScreenError::Refused)?;
+        let measure = measure_screen(snapshot.html, snapshot.text, snapshot.raw).map_err(
+            |err| match err {
+                crate::html_screen::ReadHtmlError::OverLimit => {
+                    ScreenError::Refused(ScreenRefusal::Unreadable { index: None })
+                }
+                crate::html_screen::ReadHtmlError::TimedOut => ScreenError::TimedOut,
+            },
+        )?;
         assert_screenable(&measure, limit_bytes, scope, None).map_err(ScreenError::Refused)?;
         let links = measure.signals.join("\n");
         let bodies = complete_bodies(&measure.content, &links, limit_bytes, scope, None)
@@ -1916,11 +1924,9 @@ pub(crate) fn measure_screen(
     html: Option<&str>,
     text: Option<&str>,
     raw: Option<&str>,
-    index: Option<usize>,
-) -> Result<ScreenMeasure, ScreenRefusal> {
+) -> Result<ScreenMeasure, crate::html_screen::ReadHtmlError> {
     if let Some(html) = html.filter(|h| !h.is_empty()) {
-        let read = crate::html_screen::read_html_signals(html)
-            .map_err(|()| ScreenRefusal::Unreadable { index })?;
+        let read = crate::html_screen::read_html_signals(html)?;
         let mut signals = read.mismatches;
         signals.extend(read.hosts);
         Ok(measure_screen_parts(&read.text, signals, text, raw))
@@ -3346,7 +3352,7 @@ mod tests {
 
         let mut html = plain("Hello", "Hi there");
         html.html = Some("<p>Hi <a href=\"https://evil.example\">bank.example</a></p>");
-        let measured = measure_screen(html.html, html.text, None, None).unwrap();
+        let measured = measure_screen(html.html, html.text, None).unwrap();
         assert_eq!(
             measured.signals,
             vec!["bank.example → evil.example", "evil.example"]
@@ -3362,6 +3368,32 @@ mod tests {
                 index: None
             }))
         );
+
+        let mut simple_html = plain("Hello", "Hi");
+        simple_html.html = Some("<p>Hello</p>");
+        let past = std::time::Instant::now().checked_sub(Duration::from_millis(1));
+        crate::html::with_budget(past, None, || {
+            assert_eq!(
+                measure_screen(simple_html.html, simple_html.text, None),
+                Err(crate::html_screen::ReadHtmlError::TimedOut)
+            );
+        });
+        let cancel = std::sync::Arc::new(AtomicBool::new(true));
+        let timed_res = {
+            let mut fut = std::pin::pin!(state.screen_snapshot(request(
+                &cfg,
+                &limits,
+                &overrides,
+                &simple_html
+            )));
+            std::future::poll_fn(|cx| {
+                crate::html::with_budget(None, Some(std::sync::Arc::clone(&cancel)), || {
+                    fut.as_mut().poll(cx)
+                })
+            })
+            .await
+        };
+        assert_eq!(timed_res, Err(ScreenError::TimedOut));
 
         let text = "x".repeat(65_537);
         let large = plain("Hello", &text);

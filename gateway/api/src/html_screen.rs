@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use regex::Regex;
@@ -17,8 +18,9 @@ use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCa
 use url::Url;
 
 use crate::html::{
-    Attr, Doc, Node, NodeKind, Ns, is_missing_doctype_error, parse_document,
-    parse_document_clients, parse_fragment_clients,
+    Attr, Doc, Node, NodeKind, Ns, budget_timed_out, check_budget, check_budget_now,
+    is_missing_doctype_error, parse_document, parse_document_clients, parse_fragment_clients,
+    with_default_budget,
 };
 use crate::respond::{Details, Failure};
 use crate::sends::jevf;
@@ -28,6 +30,11 @@ pub(crate) const HTML_MAX_BYTES: usize = 256 * 1024;
 /// Maximum UTF-16 code units processed by `readHtml` and `screenedHtml` (`512 * 1024` in TypeScript).
 const HTML_MAX_U16: usize = 512 * 1024;
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
+/// Fallback cooperative wall-clock deadline installed when a caller has not set a tighter budget.
+#[cfg(not(test))]
+const DEFAULT_HTML_BUDGET: Duration = Duration::from_millis(500);
+#[cfg(test)]
+const DEFAULT_HTML_BUDGET: Duration = Duration::from_secs(30);
 
 /// Insertion-ordered string set matching JavaScript `Set<string>` iteration order.
 #[derive(Default)]
@@ -53,10 +60,35 @@ impl OrderedSet {
 
 /// Whether raw HTML fits the shared bounded parser without non-doctype diagnostics that could diverge
 /// from `parse5`.
+#[inline]
+fn budget_tripped() -> bool {
+    budget_timed_out() || !check_budget_now()
+}
+
+/// Retryable `503 SCREENING_TIMEOUT` returned when the cooperative HTML/CSS wall-clock budget or
+/// cancellation flag trips before a deterministic structural limit is hit.
+pub(crate) fn timeout_failure() -> Failure {
+    Failure::known(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "SCREENING_TIMEOUT",
+        "HTML screening timed out. Retry the request.",
+    )
+    .retry("1")
+}
+
+/// Failure from bounded HTML reading/stats, separating deterministic size or complexity caps from
+/// cooperative wall-clock deadline or cancellation trips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadHtmlError {
+    OverLimit,
+    TimedOut,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HtmlSupport {
     Ok,
     OverLimit,
+    TimedOut,
     PassThrough,
 }
 
@@ -69,27 +101,40 @@ pub(crate) fn inspect_html_supported(html: &str) -> HtmlSupport {
     if html.len() > HTML_MAX_BYTES {
         return HtmlSupport::OverLimit;
     }
-    let Some(doc) = parse_document(html, true) else {
-        return HtmlSupport::OverLimit;
-    };
-    if doc
-        .parse_errors
-        .iter()
-        .any(|e| !is_missing_doctype_error(e))
-    {
-        return HtmlSupport::PassThrough;
-    }
-    // Guard against minor `html5ever` vs `parse5` diagnostic differences on control chars,
-    // Unicode noncharacters, or self-closing non-void start tags (`<div/>`).
-    if html.chars().any(|c| {
-        let u = u32::from(c);
-        (u <= 0x08 || u == 0x0b || (0x0e..=0x1f).contains(&u) || (0x7f..=0x9f).contains(&u))
-            || (0xfdd0..=0xfdef).contains(&u)
-            || (u & 0xfffe) == 0xfffe
-    }) {
-        return HtmlSupport::PassThrough;
-    }
-    HtmlSupport::Ok
+    with_default_budget(DEFAULT_HTML_BUDGET, || {
+        let Some(doc) = parse_document(html, true) else {
+            return if budget_tripped() {
+                HtmlSupport::TimedOut
+            } else {
+                HtmlSupport::OverLimit
+            };
+        };
+        if !check_budget_now() {
+            return HtmlSupport::TimedOut;
+        }
+        if doc
+            .parse_errors
+            .iter()
+            .any(|e| !is_missing_doctype_error(e))
+        {
+            return HtmlSupport::PassThrough;
+        }
+        // Guard against minor `html5ever` vs `parse5` diagnostic differences on control chars,
+        // Unicode noncharacters, or self-closing non-void start tags (`<div/>`).
+        for c in html.chars() {
+            if !check_budget() {
+                return HtmlSupport::TimedOut;
+            }
+            let u = u32::from(c);
+            if (u <= 0x08 || u == 0x0b || (0x0e..=0x1f).contains(&u) || (0x7f..=0x9f).contains(&u))
+                || (0xfdd0..=0xfdef).contains(&u)
+                || (u & 0xfffe) == 0xfffe
+            {
+                return HtmlSupport::PassThrough;
+            }
+        }
+        HtmlSupport::Ok
+    })
 }
 
 // ===================================================================================================================
@@ -126,10 +171,13 @@ fn is_visible_word_char(c: char) -> bool {
     ) && !default_ignorable(c)
 }
 
-fn visible_words_count(text: &str) -> usize {
+fn visible_words_count(text: &str) -> Result<usize, ()> {
     let mut count = 0usize;
     let mut in_word = false;
     for c in text.chars() {
+        if !check_budget() {
+            return Err(());
+        }
         if is_visible_word_char(c) {
             if !in_word {
                 count += 1;
@@ -139,7 +187,7 @@ fn visible_words_count(text: &str) -> usize {
             in_word = false;
         }
     }
-    count
+    Ok(count)
 }
 
 fn visible_word_set(text: &str) -> HashSet<&str> {
@@ -251,23 +299,38 @@ static INLINE_DISPLAY_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 });
 
 /// `classifier.ts readHtml` without collecting visited tag names (for live hosted screening).
-pub(crate) fn read_html_signals(html: &str) -> Result<ReadHtml, ()> {
+pub(crate) fn read_html_signals(html: &str) -> Result<ReadHtml, ReadHtmlError> {
     read_html_inner(html, None)
 }
 
 /// `classifier.ts readHtml` with visited tag collection (for offline email checks).
-pub(crate) fn read_html(html: &str, tags: &mut HashSet<String>) -> Result<ReadHtml, ()> {
+pub(crate) fn read_html(html: &str, tags: &mut HashSet<String>) -> Result<ReadHtml, ReadHtmlError> {
     read_html_inner(html, Some(tags))
 }
 
-fn read_html_inner(html: &str, tags: Option<&mut HashSet<String>>) -> Result<ReadHtml, ()> {
-    if html.len() > HTML_MAX_U16 * 3 || u16len(html) > HTML_MAX_U16 {
+fn read_html_inner(
+    html: &str,
+    tags: Option<&mut HashSet<String>>,
+) -> Result<ReadHtml, ReadHtmlError> {
+    with_default_budget(DEFAULT_HTML_BUDGET, || {
+        read_html_bounded(html, tags).map_err(|()| {
+            if budget_tripped() {
+                ReadHtmlError::TimedOut
+            } else {
+                ReadHtmlError::OverLimit
+            }
+        })
+    })
+}
+
+fn read_html_bounded(html: &str, tags: Option<&mut HashSet<String>>) -> Result<ReadHtml, ()> {
+    if html.len() > HTML_MAX_U16 * 3 || u16len(html) > HTML_MAX_U16 || !check_budget_now() {
         return Err(());
     }
     let frag = parse_fragment_clients(html).ok_or(())?;
     let mut sheets: Vec<String> = Vec::new();
     let mut styles: Vec<String> = Vec::new();
-    collect_css_sources(&frag, frag.root, &mut sheets, &mut styles);
+    collect_css_sources(&frag, frag.root, &mut sheets, &mut styles)?;
     let mut hosts = OrderedSet::default();
     let mut css = CssReader::build(&sheets, &styles, &mut hosts)?;
 
@@ -303,6 +366,9 @@ fn read_html_inner(html: &str, tags: Option<&mut HashSet<String>>) -> Result<Rea
         }
 
         fn walk(&mut self, id: usize, anchor: &str) -> Result<(), ()> {
+            if !check_budget() {
+                return Err(());
+            }
             let Some(node) = self.frag.get(id) else {
                 return Ok(());
             };
@@ -312,6 +378,9 @@ fn read_html_inner(html: &str, tags: Option<&mut HashSet<String>>) -> Result<Rea
                     if !anchor.is_empty() {
                         let norm = jevf::normalize(val);
                         for word in split_js_ws(&norm) {
+                            if !check_budget() {
+                                return Err(());
+                            }
                             if !word.contains('.') || u16len(word) > 2048 {
                                 continue;
                             }
@@ -341,12 +410,15 @@ fn read_html_inner(html: &str, tags: Option<&mut HashSet<String>>) -> Result<Rea
                     let mut next_anchor = anchor.to_owned();
                     let mut display = String::new();
                     for a in attrs {
+                        if !check_budget() {
+                            return Err(());
+                        }
                         if matches!(
                             a.name.as_str(),
                             "href" | "src" | "srcset" | "background" | "action" | "style"
                         ) {
                             let norm = jevf::normalize(&a.value);
-                            extract_url_hosts(&norm, self.hosts);
+                            extract_url_hosts(&norm, self.hosts)?;
                             if tag == "a" && a.name == "href" {
                                 next_anchor = url_host(&norm);
                                 self.links.push(norm);
@@ -463,11 +535,22 @@ fn read_html_inner(html: &str, tags: Option<&mut HashSet<String>>) -> Result<Rea
     })
 }
 
-fn collect_css_sources(doc: &Doc, id: usize, sheets: &mut Vec<String>, styles: &mut Vec<String>) {
+fn collect_css_sources(
+    doc: &Doc,
+    id: usize,
+    sheets: &mut Vec<String>,
+    styles: &mut Vec<String>,
+) -> Result<(), ()> {
+    if !check_budget() {
+        return Err(());
+    }
     let Some(node) = doc.get(id) else {
-        return;
+        return Ok(());
     };
     for &cid in &node.children {
+        if !check_budget() {
+            return Err(());
+        }
         let Some(child) = doc.get(cid) else {
             continue;
         };
@@ -492,9 +575,10 @@ fn collect_css_sources(doc: &Doc, id: usize, sheets: &mut Vec<String>, styles: &
             }
         }
         if !child.children.is_empty() {
-            collect_css_sources(doc, cid, sheets, styles);
+            collect_css_sources(doc, cid, sheets, styles)?;
         }
     }
+    Ok(())
 }
 
 const CSS_STEPS: usize = 1_000_000;
@@ -503,6 +587,25 @@ const CSS_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 const VARIANTS: usize = 64;
 const VAR_DEPTH: usize = 16;
 pub(crate) const MAX_RULES: usize = 4_000;
+const MAX_CSS_RULES: usize = 8_000;
+const MAX_CSS_DEPTH: usize = 64;
+// Sized to 1 MiB so valid `<style>` sheets and inline `style` attributes within `HTML_MAX_U16` /
+// `MAX_ATTR_BYTES` (512 KiB, including multi-byte UTF-8) are not refused by the single scanner
+// buffer or `Rc`-shared prelude table.
+const MAX_CSS_PRELUDE_BYTES: usize = 1024 * 1024;
+const MAX_CSS_BUFFER_BYTES: usize = 1024 * 1024;
+const MAX_CSS_DECL_BYTES: usize = 4 * MAX_SHEET_BYTES;
+const MAX_PARSED_PRELUDE_BYTES: usize = 2 * 1024 * 1024;
+
+#[inline]
+fn charge_css_steps(steps: &mut usize, add: usize) -> Result<(), ()> {
+    let next = steps.saturating_add(add);
+    if next > CSS_STEPS || !check_budget() {
+        return Err(());
+    }
+    *steps = next;
+    Ok(())
+}
 
 #[derive(Clone, Debug)]
 enum Piece {
@@ -670,7 +773,7 @@ fn string_end(css: &str, start: usize) -> usize {
 }
 
 struct CssRuleRaw {
-    prelude: String,
+    prelude: Rc<str>,
     decls: Vec<(String, String)>,
 }
 
@@ -683,87 +786,154 @@ fn property_name(raw: &str) -> String {
     }
 }
 
-fn css_rules(css: &str) -> Vec<CssRuleRaw> {
+fn css_rules(css: &str) -> Result<Vec<CssRuleRaw>, ()> {
+    let mut rule_count = 0usize;
+    let mut prelude_bytes = 0usize;
+    let mut decl_bytes = 0usize;
+    css_rules_budget(css, &mut rule_count, &mut prelude_bytes, &mut decl_bytes)
+}
+
+fn push_css_buf_str(buffer: &mut String, s: &str) -> Result<(), ()> {
+    if buffer.len().saturating_add(s.len()) > MAX_CSS_BUFFER_BYTES {
+        return Err(());
+    }
+    buffer.push_str(s);
+    Ok(())
+}
+
+fn push_css_buf_char(buffer: &mut String, ch: char) -> Result<(), ()> {
+    if buffer.len().saturating_add(ch.len_utf8()) > MAX_CSS_BUFFER_BYTES {
+        return Err(());
+    }
+    buffer.push(ch);
+    Ok(())
+}
+
+fn css_rules_budget(
+    css: &str,
+    rule_count: &mut usize,
+    prelude_bytes: &mut usize,
+    decl_bytes: &mut usize,
+) -> Result<Vec<CssRuleRaw>, ()> {
+    let empty_prelude: Rc<str> = Rc::from("");
+    let star_prelude: Rc<str> = Rc::from("*");
     let mut rules = vec![CssRuleRaw {
-        prelude: String::new(),
+        prelude: Rc::clone(&empty_prelude),
         decls: Vec::new(),
     }];
     let mut stack = vec![0usize];
     let mut buffer = String::new();
     let mut parens = 0usize;
-    let under = |prelude: &str, parent: &str| -> String {
-        if !prelude.starts_with('@') {
-            prelude.to_owned()
-        } else if !parent.is_empty() && !parent.starts_with('@') {
-            parent.to_owned()
-        } else {
-            let un = unescape_css(prelude);
-            let bytes = un.as_bytes();
-            let is_scope = bytes.len() >= 6
-                && bytes[..6].eq_ignore_ascii_case(b"@scope")
-                && bytes
-                    .get(6)
-                    .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'));
-            if is_scope {
-                String::from("*")
-            } else {
-                prelude.to_owned()
-            }
+    let intern_prelude = |prelude: &str, prelude_bytes: &mut usize| -> Result<Rc<str>, ()> {
+        if prelude.is_empty() {
+            return Ok(Rc::clone(&empty_prelude));
         }
+        let next = prelude_bytes.saturating_add(prelude.len());
+        if next > MAX_CSS_PRELUDE_BYTES {
+            return Err(());
+        }
+        *prelude_bytes = next;
+        Ok(Rc::from(prelude))
     };
-    let flush = |buffer: &mut String, rules: &mut [CssRuleRaw], stack: &[usize]| {
-        let text = js_trim(buffer).to_owned();
-        buffer.clear();
-        if let Some(colon) = text.find(':')
+    let under =
+        |prelude: &str, parent: &Rc<str>, prelude_bytes: &mut usize| -> Result<Rc<str>, ()> {
+            if !prelude.starts_with('@') {
+                intern_prelude(prelude, prelude_bytes)
+            } else if !parent.is_empty() && !parent.starts_with('@') {
+                Ok(Rc::clone(parent))
+            } else {
+                let pbytes = prelude.as_bytes();
+                let maybe_scope = pbytes
+                    .get(1)
+                    .is_some_and(|b| b.eq_ignore_ascii_case(&b's') || *b == b'\\');
+                let is_scope = maybe_scope && {
+                    let un = unescape_css(prelude);
+                    let ubytes = un.as_bytes();
+                    ubytes.len() >= 6
+                        && ubytes[..6].eq_ignore_ascii_case(b"@scope")
+                        && ubytes
+                            .get(6)
+                            .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                };
+                if is_scope {
+                    Ok(Rc::clone(&star_prelude))
+                } else {
+                    intern_prelude(prelude, prelude_bytes)
+                }
+            }
+        };
+    let flush = |buffer: &mut String,
+                 rules: &mut [CssRuleRaw],
+                 stack: &[usize],
+                 decl_bytes: &mut usize|
+     -> Result<(), ()> {
+        let trimmed = js_trim(buffer);
+        if let Some(colon) = trimmed.find(':')
             && colon > 0
-            && !text.starts_with('@')
+            && !trimmed.starts_with('@')
             && let Some(&top) = stack.last()
             && let Some(rule) = rules.get_mut(top)
         {
-            rule.decls.push((
-                property_name(&text[..colon]),
-                js_trim(&text[colon + 1..]).to_owned(),
-            ));
+            let name = property_name(&trimmed[..colon]);
+            let val = js_trim(&trimmed[colon + 1..]);
+            let next = decl_bytes.saturating_add(name.len().saturating_add(val.len()));
+            if next > MAX_CSS_DECL_BYTES {
+                return Err(());
+            }
+            *decl_bytes = next;
+            rule.decls.push((name, val.to_owned()));
         }
+        buffer.clear();
+        Ok(())
     };
     let bytes = css.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
+        if !check_budget() {
+            return Err(());
+        }
         let b = bytes[i];
         if b == b'"' || b == b'\'' {
             let end = string_end(css, i);
-            buffer.push_str(&css[i..end]);
+            push_css_buf_str(&mut buffer, &css[i..end])?;
             i = end;
         } else if b == b'\\' {
             let next = css
                 .get(i + 1..)
                 .and_then(|r| r.chars().next())
                 .map_or(i + 1, |c| i + 1 + c.len_utf8());
-            buffer.push_str(&css[i..next]);
+            push_css_buf_str(&mut buffer, &css[i..next])?;
             i = next;
         } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             let end = css[i + 2..].find("*/").map_or(bytes.len(), |p| i + 4 + p);
-            buffer.push(' ');
+            push_css_buf_char(&mut buffer, ' ')?;
             i = end;
         } else if b == b'(' {
             parens += 1;
-            buffer.push('(');
+            push_css_buf_char(&mut buffer, '(')?;
             i += 1;
         } else if b == b')' && parens > 0 {
             parens -= 1;
-            buffer.push(')');
+            push_css_buf_char(&mut buffer, ')')?;
             i += 1;
         } else if parens > 0 {
             let ch = css[i..].chars().next().unwrap_or(' ');
-            buffer.push(ch);
+            push_css_buf_char(&mut buffer, ch)?;
             i += ch.len_utf8();
         } else if b == b'{' {
+            if stack.len() > MAX_CSS_DEPTH {
+                return Err(());
+            }
+            let next_rules = rule_count.saturating_add(1);
+            if next_rules > MAX_CSS_RULES {
+                return Err(());
+            }
+            *rule_count = next_rules;
             let parent_prelude = stack
                 .last()
                 .and_then(|&idx| rules.get(idx))
-                .map_or("", |r| r.prelude.as_str())
-                .to_owned();
-            let prelude = under(js_trim(&buffer), &parent_prelude);
+                .map_or(&empty_prelude, |r| &r.prelude);
+            let prelude = under(js_trim(&buffer), parent_prelude, prelude_bytes)?;
             buffer.clear();
             let idx = rules.len();
             rules.push(CssRuleRaw {
@@ -773,25 +943,25 @@ fn css_rules(css: &str) -> Vec<CssRuleRaw> {
             stack.push(idx);
             i += 1;
         } else if b == b'}' {
-            flush(&mut buffer, &mut rules, &stack);
+            flush(&mut buffer, &mut rules, &stack, decl_bytes)?;
             if stack.len() > 1 {
                 stack.pop();
             }
             i += 1;
         } else if b == b';' {
-            flush(&mut buffer, &mut rules, &stack);
+            flush(&mut buffer, &mut rules, &stack, decl_bytes)?;
             i += 1;
         } else {
             let ch = css[i..].chars().next().unwrap_or(' ');
-            buffer.push(ch);
+            push_css_buf_char(&mut buffer, ch)?;
             i += ch.len_utf8();
         }
     }
-    flush(&mut buffer, &mut rules, &stack);
-    rules
+    flush(&mut buffer, &mut rules, &stack, decl_bytes)?;
+    Ok(rules)
 }
 
-fn selector_list(prelude: &str) -> Vec<(String, String)> {
+fn selector_list(prelude: &str) -> Result<Vec<(String, String)>, ()> {
     let mut out = Vec::new();
     let bytes = prelude.as_bytes();
     let mut start = 0usize;
@@ -799,6 +969,9 @@ fn selector_list(prelude: &str) -> Vec<(String, String)> {
     let mut bare = String::new();
     let mut i = 0usize;
     while i < bytes.len() {
+        if !check_budget() {
+            return Err(());
+        }
         let b = bytes[i];
         if b == b'\\' {
             let next = prelude
@@ -831,7 +1004,7 @@ fn selector_list(prelude: &str) -> Vec<(String, String)> {
         }
     }
     out.push((prelude[start..].to_owned(), bare));
-    out
+    Ok(out)
 }
 
 #[derive(Default)]
@@ -889,8 +1062,50 @@ fn subject_of(bare: &str) -> Subject {
     Subject { tag, classes, ids }
 }
 
+fn subject_key(subject: &Subject) -> String {
+    if let Some(c) = subject.classes.first() {
+        format!(".{c}")
+    } else if let Some(id) = subject.ids.first() {
+        format!("#{id}")
+    } else if let Some(tag) = &subject.tag {
+        tag.clone()
+    } else {
+        String::from("*")
+    }
+}
+
+type CompiledSubjects = Rc<[(usize, Rc<Subject>)]>;
+
+fn compile_prelude_subjects<T>(
+    subjects: &mut SelectorSubjects<T>,
+    prelude: &str,
+    skip_pseudo: bool,
+    parsed_bytes: &mut usize,
+) -> Result<CompiledSubjects, ()> {
+    let next = parsed_bytes.saturating_add(prelude.len());
+    if next > MAX_PARSED_PRELUDE_BYTES || !check_budget() {
+        return Err(());
+    }
+    *parsed_bytes = next;
+    let mut compiled = Vec::new();
+    for (_, bare) in selector_list(prelude)? {
+        if !check_budget() {
+            return Err(());
+        }
+        if skip_pseudo && PSEUDO_EL_RE.as_ref().is_some_and(|re| re.is_match(&bare)) {
+            continue;
+        }
+        let subject = subject_of(&bare);
+        let key = subject_key(&subject);
+        let bucket = subjects.intern_bucket(key);
+        compiled.push((bucket, Rc::new(subject)));
+    }
+    Ok(Rc::from(compiled))
+}
+
 struct SelectorSubjects<T> {
-    index: HashMap<String, Vec<(Subject, T)>>,
+    index: HashMap<String, usize>,
+    buckets: Vec<Vec<(Rc<Subject>, T)>>,
     size: usize,
 }
 
@@ -898,28 +1113,31 @@ impl<T> Default for SelectorSubjects<T> {
     fn default() -> Self {
         Self {
             index: HashMap::new(),
+            buckets: Vec::new(),
             size: 0,
         }
     }
 }
 
 impl<T> SelectorSubjects<T> {
-    fn add(&mut self, bare: &str, value: T) -> bool {
+    fn intern_bucket(&mut self, key: String) -> usize {
+        if let Some(&bucket) = self.index.get(&key) {
+            return bucket;
+        }
+        let bucket = self.buckets.len();
+        self.buckets.push(Vec::new());
+        self.index.insert(key, bucket);
+        bucket
+    }
+
+    fn add_compiled(&mut self, bucket: usize, subject: &Rc<Subject>, value: T) -> bool {
         self.size += 1;
         if self.size > MAX_RULES {
             return false;
         }
-        let subject = subject_of(bare);
-        let key = if let Some(c) = subject.classes.first() {
-            format!(".{c}")
-        } else if let Some(id) = subject.ids.first() {
-            format!("#{id}")
-        } else if let Some(tag) = &subject.tag {
-            tag.clone()
-        } else {
-            String::from("*")
-        };
-        self.index.entry(key).or_default().push((subject, value));
+        if let Some(list) = self.buckets.get_mut(bucket) {
+            list.push((Rc::clone(subject), value));
+        }
         true
     }
 
@@ -927,37 +1145,75 @@ impl<T> SelectorSubjects<T> {
         &self,
         tag: &str,
         id: Option<&str>,
-        classes: &HashSet<String>,
+        classes: &HashSet<&str>,
         steps: &mut usize,
         max_steps: usize,
         mut on_match: impl FnMut(&T) -> bool,
     ) -> Result<(), ()> {
-        let mut keys = Vec::with_capacity(2 + usize::from(id.is_some()) + classes.len());
-        keys.push(String::from("*"));
-        keys.push(tag.to_owned());
+        if self.index.is_empty() {
+            return Ok(());
+        }
+        let mut scan_key = |key: &str| -> Result<bool, ()> {
+            let Some(list) = self.index.get(key).and_then(|&b| self.buckets.get(b)) else {
+                return Ok(true);
+            };
+            for (subject, value) in list {
+                *steps = steps.saturating_add(1);
+                if *steps > max_steps || !check_budget() {
+                    return Err(());
+                }
+                if !subject.tag.as_deref().is_none_or(|t| t == tag) {
+                    continue;
+                }
+                let mut ok = true;
+                for c in &subject.classes {
+                    *steps = steps.saturating_add(1);
+                    if *steps > max_steps || !check_budget() {
+                        return Err(());
+                    }
+                    if !classes.contains(c.as_str()) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                for sid in &subject.ids {
+                    *steps = steps.saturating_add(1);
+                    if *steps > max_steps || !check_budget() {
+                        return Err(());
+                    }
+                    if id != Some(sid.as_str()) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && !on_match(value) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        if !scan_key("*")? || !scan_key(tag)? {
+            return Ok(());
+        }
+        let mut buf = String::new();
         if let Some(id) = id
             && !id.is_empty()
         {
-            keys.push(format!("#{id}"));
+            buf.push('#');
+            buf.push_str(id);
+            if !scan_key(&buf)? {
+                return Ok(());
+            }
         }
         for c in classes {
-            keys.push(format!(".{c}"));
-        }
-        for key in keys {
-            if let Some(list) = self.index.get(&key) {
-                for (subject, value) in list {
-                    *steps += 1;
-                    if *steps > max_steps {
-                        return Err(());
-                    }
-                    if subject.tag.as_deref().is_none_or(|t| t == tag)
-                        && subject.classes.iter().all(|c| classes.contains(c))
-                        && subject.ids.iter().all(|sid| id == Some(sid.as_str()))
-                        && !on_match(value)
-                    {
-                        return Ok(());
-                    }
-                }
+            buf.clear();
+            buf.push('.');
+            buf.push_str(c);
+            if !scan_key(&buf)? {
+                return Ok(());
             }
         }
         Ok(())
@@ -967,7 +1223,7 @@ impl<T> SelectorSubjects<T> {
         &self,
         tag: &str,
         id: Option<&str>,
-        classes: &HashSet<String>,
+        classes: &HashSet<&str>,
         steps: &mut usize,
     ) -> Result<bool, ()> {
         let mut found = false;
@@ -979,57 +1235,59 @@ impl<T> SelectorSubjects<T> {
     }
 }
 
-fn arguments_end(value: &str, start: usize) -> usize {
+fn arguments_end(value: &str, start: usize, steps: &mut usize) -> Result<usize, ()> {
     let bytes = value.as_bytes();
     let mut depth = 1usize;
     let mut i = start;
     while i < bytes.len() {
+        let prev = i;
         let b = bytes[i];
         if b == b'\\' {
             i = skip_escape(value, i);
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
+        } else if b == b'"' || b == b'\'' {
             i = string_end(value, i);
-            continue;
-        }
-        if b == b'(' {
-            depth += 1;
-        } else if b == b')' {
-            depth -= 1;
-            if depth == 0 {
-                return i;
+        } else {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    charge_css_steps(steps, i + 1 - prev)?;
+                    return Ok(i);
+                }
             }
+            i += 1;
         }
-        i += 1;
+        charge_css_steps(steps, i - prev)?;
     }
-    bytes.len()
+    Ok(bytes.len())
 }
 
-fn top_comma(value: &str) -> Option<usize> {
+fn top_comma(value: &str, steps: &mut usize) -> Result<Option<usize>, ()> {
     let bytes = value.as_bytes();
     let mut depth = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
+        let prev = i;
         let b = bytes[i];
         if b == b'\\' {
             i = skip_escape(value, i);
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
+        } else if b == b'"' || b == b'\'' {
             i = string_end(value, i);
-            continue;
+        } else {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth = depth.saturating_sub(1);
+            } else if b == b',' && depth == 0 {
+                charge_css_steps(steps, i + 1 - prev)?;
+                return Ok(Some(i));
+            }
+            i += 1;
         }
-        if b == b'(' {
-            depth += 1;
-        } else if b == b')' {
-            depth = depth.saturating_sub(1);
-        } else if b == b',' && depth == 0 {
-            return Some(i);
-        }
-        i += 1;
+        charge_css_steps(steps, i - prev)?;
     }
-    None
+    Ok(None)
 }
 
 fn leading_ident(value: &str) -> String {
@@ -1041,9 +1299,9 @@ fn leading_ident(value: &str) -> String {
         .unwrap_or_default()
 }
 
-fn parse_pieces(value: &str, depth: usize) -> Vec<Piece> {
-    if depth > 64 {
-        return Vec::new();
+fn parse_pieces(value: &str, depth: usize, steps: &mut usize) -> Result<Vec<Piece>, ()> {
+    if depth > 64 || !check_budget() {
+        return Err(());
     }
     let mut out = Vec::new();
     let bytes = value.as_bytes();
@@ -1052,6 +1310,7 @@ fn parse_pieces(value: &str, depth: usize) -> Vec<Piece> {
         let b = bytes[i];
         if b == b'"' || b == b'\'' {
             let end = string_end(value, i);
+            charge_css_steps(steps, end - i)?;
             let inner_end = if end > i + 1 && bytes[end - 1] == b {
                 end - 1
             } else {
@@ -1063,37 +1322,45 @@ fn parse_pieces(value: &str, depth: usize) -> Vec<Piece> {
         }
         let Some(m) = CSS_IDENT_RE.as_ref().and_then(|re| re.find(&value[i..])) else {
             let ch = value[i..].chars().next().unwrap_or(' ');
-            i += ch.len_utf8();
+            let step = ch.len_utf8();
+            charge_css_steps(steps, step)?;
+            i += step;
             continue;
         };
         let name = unescape_css(m.as_str());
         let after = i + m.end();
+        charge_css_steps(steps, m.end())?;
         if bytes.get(after) != Some(&b'(') {
             out.push(Piece::Ident(name));
             i = after;
             continue;
         }
-        let close = arguments_end(value, after + 1);
+        charge_css_steps(steps, 1)?;
+        let close = arguments_end(value, after + 1, steps)?;
         let argument = &value[after + 1..close];
-        let comma = top_comma(argument);
         let fn_name = name.to_lowercase();
-        let fallback = comma.map(|c| parse_pieces(&argument[c + 1..], depth + 1));
-        if fn_name == "attr" {
-            out.push(Piece::Attr {
-                name: leading_ident(argument).to_lowercase(),
-                fallback,
-            });
-        } else if fn_name == "var" {
-            out.push(Piece::Var {
-                name: leading_ident(argument),
-                fallback,
-            });
+        if fn_name == "attr" || fn_name == "var" {
+            let fallback = match top_comma(argument, steps)? {
+                Some(c) => Some(parse_pieces(&argument[c + 1..], depth + 1, steps)?),
+                None => None,
+            };
+            if fn_name == "attr" {
+                out.push(Piece::Attr {
+                    name: leading_ident(argument).to_lowercase(),
+                    fallback,
+                });
+            } else {
+                out.push(Piece::Var {
+                    name: leading_ident(argument),
+                    fallback,
+                });
+            }
         } else if fn_name != "url" {
-            out.extend(parse_pieces(argument, depth + 1));
+            out.extend(parse_pieces(argument, depth + 1, steps)?);
         }
         i = (close + 1).min(bytes.len());
     }
-    out
+    Ok(out)
 }
 
 fn collect_attr_names(list: &[Piece], names: &mut HashSet<String>) {
@@ -1180,23 +1447,55 @@ fn append_variants<S: AsRef<str>>(
 impl CssReader {
     fn build(sheets: &[String], styles: &[String], hosts: &mut OrderedSet) -> Result<Self, ()> {
         for sheet in sheets.iter().chain(styles.iter()) {
+            if !check_budget() {
+                return Err(());
+            }
             let css = strip_block_comments(sheet);
-            extract_url_hosts(&jevf::normalize(&css), hosts);
+            extract_url_hosts(&jevf::normalize(&css), hosts)?;
             let unescaped = unescape_css(&css);
-            extract_url_hosts(&jevf::normalize(&unescaped), hosts);
+            extract_url_hosts(&jevf::normalize(&unescaped), hosts)?;
         }
         let mut all_rules = Vec::new();
+        let mut sheet_rule_count = 0usize;
+        let mut sheet_prelude_bytes = 0usize;
+        let mut sheet_decl_bytes = 0usize;
         for sheet in sheets {
-            all_rules.extend(css_rules(sheet));
+            if !check_budget() {
+                return Err(());
+            }
+            let parsed = css_rules_budget(
+                sheet,
+                &mut sheet_rule_count,
+                &mut sheet_prelude_bytes,
+                &mut sheet_decl_bytes,
+            )?;
+            all_rules.extend(parsed);
         }
         let mut inline_decls = Vec::new();
+        let mut inline_decl_bytes = 0usize;
         for style in styles {
-            if let Some(first) = css_rules(style).into_iter().next() {
+            if !check_budget() {
+                return Err(());
+            }
+            let mut style_rules = 0usize;
+            let mut style_prelude_bytes = 0usize;
+            if let Some(first) = css_rules_budget(
+                style,
+                &mut style_rules,
+                &mut style_prelude_bytes,
+                &mut inline_decl_bytes,
+            )?
+            .into_iter()
+            .next()
+            {
                 inline_decls.extend(first.decls);
             }
         }
         let mut decls: Vec<(String, String)> = Vec::new();
         for rule in &all_rules {
+            if !check_budget() {
+                return Err(());
+            }
             decls.extend(rule.decls.iter().cloned());
         }
         decls.extend(inline_decls);
@@ -1239,6 +1538,9 @@ impl CssReader {
 
         let mut drawn_all: Vec<(Rc<[Piece]>, bool)> = Vec::new();
         for ((name, _), &val_id) in decls.iter().zip(&decl_ids) {
+            if !check_budget() {
+                return Err(());
+            }
             if is_undrawn_prop(name) {
                 continue;
             }
@@ -1257,11 +1559,17 @@ impl CssReader {
             }
         }
         for val_id in 0..reader.parsed_raw.len() {
+            if !check_budget() {
+                return Err(());
+            }
             let list = reader.tokens_by_id(val_id)?;
             collect_attr_names(&list, &mut reader.attr_names);
         }
         let mut text_set: HashSet<String> = HashSet::new();
         for (list, idents) in drawn_all {
+            if !check_budget() {
+                return Err(());
+            }
             let mut seen = Vec::new();
             for t in reader.evaluate(&list, None, idents, &mut seen)? {
                 let trimmed = js_trim(&t);
@@ -1270,14 +1578,36 @@ impl CssReader {
                 }
             }
         }
+        // Keyed by `Rc<str>` pointer address; `all_rules` stays borrowed and alive for this loop.
+        let mut compiled_preludes: HashMap<usize, CompiledSubjects> = HashMap::new();
+        let mut parsed_prelude_bytes = 0usize;
         for rule in &all_rules {
-            if !rule.prelude.is_empty() && !rule.prelude.starts_with('@') && displays(&rule.decls) {
-                for (_, bare) in selector_list(&rule.prelude) {
-                    if !PSEUDO_EL_RE.as_ref().is_some_and(|re| re.is_match(&bare))
-                        && !reader.subjects.add(&bare, ())
-                    {
-                        return Err(());
-                    }
+            if !check_budget() {
+                return Err(());
+            }
+            if rule.decls.is_empty()
+                || rule.prelude.is_empty()
+                || rule.prelude.starts_with('@')
+                || !displays(&rule.decls)
+            {
+                continue;
+            }
+            let ptr = Rc::as_ptr(&rule.prelude).cast::<u8>().addr();
+            let entries = if let Some(cached) = compiled_preludes.get(&ptr) {
+                Rc::clone(cached)
+            } else {
+                let built = compile_prelude_subjects(
+                    &mut reader.subjects,
+                    &rule.prelude,
+                    true,
+                    &mut parsed_prelude_bytes,
+                )?;
+                compiled_preludes.insert(ptr, Rc::clone(&built));
+                built
+            };
+            for &(bucket, ref subject) in entries.iter() {
+                if !reader.subjects.add_compiled(bucket, subject, ()) {
+                    return Err(());
                 }
             }
         }
@@ -1285,16 +1615,21 @@ impl CssReader {
     }
 
     fn tokens_by_id(&mut self, id: usize) -> Result<Rc<[Piece]>, ()> {
-        if let Some(Some(p)) = self.parsed_cache.get(id) {
+        let Self {
+            parsed_raw,
+            parsed_cache,
+            steps,
+            ..
+        } = self;
+        if let Some(Some(p)) = parsed_cache.get(id) {
             return Ok(Rc::clone(p));
         }
-        let value = self.parsed_raw.get(id).ok_or(())?;
-        self.steps = self.steps.saturating_add(u16len(value));
-        if self.steps > CSS_STEPS {
+        let value = parsed_raw.get(id).ok_or(())?;
+        if steps.saturating_add(u16len(value)) > CSS_STEPS || !check_budget() {
             return Err(());
         }
-        let p: Rc<[Piece]> = Rc::from(parse_pieces(value, 0));
-        if let Some(slot) = self.parsed_cache.get_mut(id) {
+        let p: Rc<[Piece]> = Rc::from(parse_pieces(value, 0, steps)?);
+        if let Some(slot) = parsed_cache.get_mut(id) {
             *slot = Some(Rc::clone(&p));
         }
         Ok(p)
@@ -1309,10 +1644,7 @@ impl CssReader {
         let mut draws = false;
         let mut attrs = false;
         for piece in list {
-            self.steps += 1;
-            if self.steps > CSS_STEPS {
-                return Err(());
-            }
+            charge_css_steps(&mut self.steps, 1)?;
             match piece {
                 Piece::Text(_) => draws = true,
                 Piece::Ident(_) => draws |= idents,
@@ -1361,10 +1693,7 @@ impl CssReader {
     ) -> Result<Vec<String>, ()> {
         let mut variants = vec![String::new()];
         for piece in list {
-            self.steps += 1;
-            if self.steps > CSS_STEPS {
-                return Err(());
-            }
+            charge_css_steps(&mut self.steps, 1)?;
             match piece {
                 Piece::Text(t) => append_variants(&mut self.bytes, &mut variants, &[t.as_str()])?,
                 Piece::Ident(id) => {
@@ -1427,6 +1756,9 @@ impl CssReader {
         }
         let mut out = Vec::new();
         for i in 0..self.per_element.len() {
+            if !check_budget() {
+                return Err(());
+            }
             let list = Rc::clone(&self.per_element[i].list);
             let idents = self.per_element[i].idents;
             let mut seen = Vec::new();
@@ -1441,8 +1773,11 @@ impl CssReader {
     }
 
     fn shown(&mut self, tag: &str, attrs: &[Attr]) -> Result<bool, ()> {
+        if !check_budget() {
+            return Err(());
+        }
         if let Some(style) = attrs.iter().find(|a| a.name == "style")
-            && let Some(first) = css_rules(&style.value).first()
+            && let Some(first) = css_rules(&style.value)?.first()
             && displays(&first.decls)
         {
             return Ok(true);
@@ -1452,10 +1787,7 @@ impl CssReader {
             .find(|a| a.name == "class")
             .map_or("", |a| a.value.as_str())
             .to_lowercase();
-        let classes: HashSet<String> = split_js_ws_all(&class_str)
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        let classes: HashSet<&str> = split_js_ws(&class_str).collect();
         let id = attrs
             .iter()
             .find(|a| a.name == "id")
@@ -1475,9 +1807,30 @@ const READABLE: f64 = 1.6;
 const MIN_FONT_PX: f64 = 8.0;
 pub(crate) const MAX_SHEET_BYTES: usize = 256 * 1024;
 const MAX_STEPS: usize = 2_000_000;
+const MAX_MATCH_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NEED_CHECKS: usize = 16_000_000;
 const MAX_STYLE_DECLS: usize = 2_000_000;
 const MAX_STYLE_BYTES: usize = 16 * 1024 * 1024;
+
+#[inline]
+fn charge_inliner_step(steps: &mut usize, add: usize) -> Result<(), ()> {
+    let next = steps.saturating_add(add);
+    if next > MAX_STEPS || !check_budget() {
+        return Err(());
+    }
+    *steps = next;
+    Ok(())
+}
+
+#[inline]
+fn charge_match_bytes(steps: &mut usize, match_bytes: &mut usize, bytes: usize) -> Result<(), ()> {
+    let next = match_bytes.saturating_add(bytes);
+    if next > MAX_MATCH_BYTES {
+        return Err(());
+    }
+    *match_bytes = next;
+    charge_inliner_step(steps, 1 + bytes / 64)
+}
 const MAX_SAFE_INT_F64: f64 = 9_007_199_254_740_991.0;
 
 #[derive(Debug, Default)]
@@ -1743,60 +2096,48 @@ fn has_non_rgb_paren(value: &str) -> bool {
 fn normalize_style_value(raw: &str) -> String {
     let lower = raw.to_lowercase();
     let mut out = String::with_capacity(lower.len());
-    let chars: Vec<(usize, char)> = lower.char_indices().collect();
+    let len = lower.len();
     let mut idx = 0usize;
-    while idx < chars.len() {
-        // Match `\s*\(\s*([^)]*?)\s*\)`
-        let mut scan = idx;
-        while scan < chars.len() && jsws(chars[scan].1) {
-            scan += 1;
+    while idx < len {
+        // Match `\s*\(\s*([^)]*?)\s*\)` in strictly linear time.
+        let ws_len = lower[idx..].find(|c: char| !jsws(c)).unwrap_or(len - idx);
+        let scan = idx + ws_len;
+        let Some(ch) = lower[scan..].chars().next() else {
+            out.push_str(&lower[idx..]);
+            break;
+        };
+        if ch != '(' {
+            let next = scan + ch.len_utf8();
+            out.push_str(&lower[idx..next]);
+            idx = next;
+            continue;
         }
-        if scan < chars.len() && chars[scan].1 == '(' {
-            let mut inner_start = scan + 1;
-            while inner_start < chars.len() && jsws(chars[inner_start].1) {
-                inner_start += 1;
+        let after_open = scan + 1;
+        let Some(close_rel) = lower[after_open..].find(')') else {
+            // No closing `)` remains anywhere in the tail, so copy it verbatim once.
+            out.push_str(&lower[idx..]);
+            break;
+        };
+        let close = after_open + close_rel;
+        let inner = js_trim(&lower[after_open..close]);
+        out.push('(');
+        let mut first_part = true;
+        for part in inner.split(',') {
+            if !first_part {
+                out.push(',');
             }
-            let mut close = inner_start;
-            while close < chars.len() && chars[close].1 != ')' {
-                close += 1;
-            }
-            if close < chars.len() {
-                let mut inner_end = close;
-                while inner_end > inner_start && jsws(chars[inner_end - 1].1) {
-                    inner_end -= 1;
+            first_part = false;
+            let mut first_ws = true;
+            for tok in split_js_ws(js_trim(part)) {
+                if !first_ws {
+                    out.push(',');
                 }
-                let inner = if inner_start < inner_end {
-                    let s = chars[inner_start].0;
-                    let e = chars[inner_end].0;
-                    &lower[s..e]
-                } else {
-                    ""
-                };
-                out.push('(');
-                let mut parts = inner.split(',');
-                let mut first_part = true;
-                for part in &mut parts {
-                    if !first_part {
-                        out.push(',');
-                    }
-                    first_part = false;
-                    let trimmed = js_trim(part);
-                    let mut first_ws = true;
-                    for tok in split_js_ws(trimmed) {
-                        if !first_ws {
-                            out.push(',');
-                        }
-                        first_ws = false;
-                        out.push_str(tok);
-                    }
-                }
-                out.push(')');
-                idx = close + 1;
-                continue;
+                first_ws = false;
+                out.push_str(tok);
             }
         }
-        out.push(chars[idx].1);
-        idx += 1;
+        out.push(')');
+        idx = close + 1;
     }
     // `.replace(/\s+/g, ' ')`
     let mut collapsed = String::with_capacity(out.len());
@@ -1944,6 +2285,7 @@ pub(crate) struct StyleRule {
 
 struct Facts {
     tag: String,
+    id_lower: Option<String>,
     attrs: HashMap<String, String>,
     classes: HashSet<String>,
     parent: Option<usize>,
@@ -2202,33 +2544,57 @@ pub(crate) fn nth_matches(argument: Option<&str>, position: usize) -> bool {
         .is_some_and(|diff| diff.checked_rem(step) == Some(0) && diff.checked_div(step) >= Some(0))
 }
 
-fn matches_compound(facts: &Facts, compound: &Compound) -> bool {
+fn matches_compound(
+    facts: &Facts,
+    compound: &Compound,
+    steps: &mut usize,
+    match_bytes: &mut usize,
+) -> Result<bool, ()> {
     if let Some(tag) = &compound.tag
         && tag != &facts.tag
     {
-        return false;
+        return Ok(false);
     }
     for id in &compound.ids {
-        if facts.attrs.get("id").map(|s| s.to_lowercase()).as_deref() != Some(id.as_str()) {
-            return false;
+        let actual_len = facts.id_lower.as_deref().map_or(0, str::len);
+        charge_match_bytes(steps, match_bytes, actual_len.saturating_add(id.len()))?;
+        if facts.id_lower.as_deref() != Some(id.as_str()) {
+            return Ok(false);
         }
     }
     for name in &compound.classes {
+        charge_match_bytes(steps, match_bytes, name.len())?;
         if !facts.classes.contains(name) {
-            return false;
+            return Ok(false);
         }
     }
     for a in &compound.attributes {
         let Some(actual) = facts.attrs.get(&a.name) else {
-            return false;
+            charge_inliner_step(steps, 1)?;
+            return Ok(false);
         };
         let Some(op) = a.op else {
+            charge_match_bytes(steps, match_bytes, a.name.len())?;
             continue;
         };
         let expected = a.value.as_deref().unwrap_or("");
+        let cost = match op {
+            AttrOp::Eq => {
+                if actual.len() != expected.len() {
+                    1
+                } else {
+                    expected.len()
+                }
+            }
+            AttrOp::Prefix | AttrOp::Suffix | AttrOp::Dash => {
+                actual.len().min(expected.len().saturating_add(1))
+            }
+            AttrOp::Substr | AttrOp::Includes => actual.len().saturating_add(expected.len()),
+        };
+        charge_match_bytes(steps, match_bytes, cost)?;
         let ok = match op {
             AttrOp::Eq => actual == expected,
-            AttrOp::Includes => split_js_ws_all(actual).into_iter().any(|w| w == expected),
+            AttrOp::Includes => matches_js_ws_part(actual, expected),
             AttrOp::Dash => {
                 actual == expected
                     || (actual.starts_with(expected)
@@ -2239,15 +2605,18 @@ fn matches_compound(facts: &Facts, compound: &Compound) -> bool {
             AttrOp::Substr => actual.contains(expected),
         };
         if !ok {
-            return false;
+            return Ok(false);
         }
     }
     for inner in &compound.not {
-        if matches_compound(facts, inner) {
-            return false;
+        charge_inliner_step(steps, 1)?;
+        if matches_compound(facts, inner, steps, match_bytes)? {
+            return Ok(false);
         }
     }
     for p in &compound.pseudo {
+        let arg_len = p.argument.as_deref().map_or(0, str::len);
+        charge_match_bytes(steps, match_bytes, arg_len)?;
         let ok = match p.name.as_str() {
             "first-child" => facts.index == 1,
             "last-child" => facts.index == facts.siblings,
@@ -2267,13 +2636,21 @@ fn matches_compound(facts: &Facts, compound: &Compound) -> bool {
             _ => false,
         };
         if !ok {
-            return false;
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_stylesheet_rules(sheet: &str, out: &mut Vec<StyleRule>) {
+    let _unused = parse_stylesheet_rules_checked(sheet, out);
+}
+
+fn parse_stylesheet_rules_checked(sheet: &str, out: &mut Vec<StyleRule>) -> Result<(), ()> {
+    if !check_budget_now() {
+        return Err(());
+    }
     let css = AT_STMT_RE.as_ref().map_or_else(
         || sheet.to_owned(),
         |re| re.replace_all(sheet, " ").into_owned(),
@@ -2281,6 +2658,9 @@ pub(crate) fn parse_stylesheet_rules(sheet: &str, out: &mut Vec<StyleRule>) {
     let bytes = css.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() && out.len() < MAX_RULES {
+        if !check_budget() {
+            return Err(());
+        }
         let Some(open_rel) = css[i..].find('{') else {
             break;
         };
@@ -2310,7 +2690,10 @@ pub(crate) fn parse_stylesheet_rules(sheet: &str, out: &mut Vec<StyleRule>) {
             acc.saturating_add(d.property.len().saturating_add(d.value.len()).max(1))
         });
         let declarations: Rc<[Decl]> = Rc::from(parsed);
-        for (text, _) in selector_list(prelude) {
+        for (text, _) in selector_list(prelude)? {
+            if !check_budget() {
+                return Err(());
+            }
             if out.len() >= MAX_RULES {
                 break;
             }
@@ -2326,6 +2709,7 @@ pub(crate) fn parse_stylesheet_rules(sheet: &str, out: &mut Vec<StyleRule>) {
             }
         }
     }
+    Ok(())
 }
 
 struct Inliner {
@@ -2338,6 +2722,7 @@ struct Inliner {
     active_path: Vec<(usize, usize)>,
     tree: HashMap<usize, Facts>,
     steps: usize,
+    match_bytes: usize,
     need_steps: usize,
     style_decls: usize,
     style_bytes: usize,
@@ -2367,6 +2752,7 @@ fn walk_sel(
     parsed: &[StyleRule],
     tree: &HashMap<usize, Facts>,
     steps: &mut usize,
+    match_bytes: &mut usize,
     rule_idx: usize,
     start_at: usize,
     subject: Option<usize>,
@@ -2382,14 +2768,11 @@ fn walk_sel(
     let mut at = start_at;
     let mut sub_id = initial;
     loop {
-        *steps += 1;
-        if *steps > MAX_STEPS {
-            return Err(());
-        }
+        charge_inliner_step(steps, 1)?;
         if let Some(facts) = tree.get(&sub_id)
             && let Some(rule) = parsed.get(rule_idx)
             && let Some(compound) = rule.selector.compounds.get(at)
-            && matches_compound(facts, compound)
+            && matches_compound(facts, compound, steps, match_bytes)?
         {
             if at == 0 {
                 return Ok(true);
@@ -2430,33 +2813,15 @@ fn walk_sel(
 }
 
 impl Inliner {
-    fn build(sheets: &[String], doc: &Doc, root_id: usize) -> Self {
-        Self::build_checked(sheets, doc, root_id, false).unwrap_or_else(|()| Self::empty())
-    }
-
-    fn empty() -> Self {
-        Self {
-            parsed: Vec::new(),
-            index: HashMap::new(),
-            need_classes: HashMap::new(),
-            need_ids: HashMap::new(),
-            active_needs: Vec::new(),
-            undo_needs: Vec::new(),
-            active_path: Vec::new(),
-            tree: HashMap::new(),
-            steps: 0,
-            need_steps: 0,
-            style_decls: 0,
-            style_bytes: 0,
-        }
-    }
-
     fn build_checked(sheets: &[String], doc: &Doc, root_id: usize, kept: bool) -> Result<Self, ()> {
+        if !check_budget_now() {
+            return Err(());
+        }
         let mut parsed = Vec::new();
         let text = sheets.join("\n");
         let text_u16 = u16len(&text);
         if text_u16 <= MAX_SHEET_BYTES {
-            parse_stylesheet_rules(&strip_comments(&text), &mut parsed);
+            parse_stylesheet_rules_checked(&strip_comments(&text), &mut parsed)?;
         }
         if kept && (text_u16 > MAX_SHEET_BYTES || parsed.len() >= MAX_RULES) {
             return Err(());
@@ -2467,7 +2832,7 @@ impl Inliner {
         let mut need_ids: HashMap<String, usize> = HashMap::new();
         let mut next_need = 0usize;
         if !parsed.is_empty() {
-            survey(doc, root_id, None, &mut tree);
+            survey(doc, root_id, None, &mut tree)?;
             let mut intern = |map: &mut HashMap<String, usize>, name: &str| -> usize {
                 if let Some(&id) = map.get(name) {
                     id
@@ -2479,6 +2844,9 @@ impl Inliner {
                 }
             };
             for (ri, rule) in parsed.iter().enumerate() {
+                if !check_budget() {
+                    return Err(());
+                }
                 if let Some(last) = rule.selector.compounds.last() {
                     let key = if let Some(c) = last.classes.first() {
                         format!(".{c}")
@@ -2519,6 +2887,7 @@ impl Inliner {
             active_path: Vec::new(),
             tree,
             steps: 0,
+            match_bytes: 0,
             need_steps: 0,
             style_decls: 0,
             style_bytes: 0,
@@ -2555,9 +2924,9 @@ impl Inliner {
             }
         }
         if !self.need_ids.is_empty()
-            && let Some(raw_id) = facts.attrs.get("id")
+            && let Some(raw_id) = facts.id_lower.as_deref()
             && !raw_id.is_empty()
-            && let Some(&id) = self.need_ids.get(&raw_id.to_lowercase())
+            && let Some(&id) = self.need_ids.get(raw_id)
             && let Some(slot) = self.active_needs.get_mut(id)
             && !*slot
         {
@@ -2611,8 +2980,11 @@ impl Inliner {
         &mut self,
         node_id: usize,
         attrs: &[Attr],
-        f: impl FnOnce(&[&Decl]) -> T,
+        f: impl FnOnce(&[&Decl]) -> Result<T, ()>,
     ) -> Result<T, ()> {
+        if !check_budget() {
+            return Err(());
+        }
         let inline_raw = attrs
             .iter()
             .find(|a| a.name == "style")
@@ -2628,7 +3000,7 @@ impl Inliner {
         }
         if self.parsed.is_empty() || !self.tree.contains_key(&node_id) {
             let refs: Vec<&Decl> = inline.iter().collect();
-            return Ok(f(&refs));
+            return f(&refs);
         }
         self.sync_chain(node_id);
         let Self {
@@ -2637,6 +3009,7 @@ impl Inliner {
             active_needs,
             tree,
             steps,
+            match_bytes,
             need_steps,
             style_decls,
             style_bytes,
@@ -2653,11 +3026,11 @@ impl Inliner {
             push_if("*");
             push_if(&facts.tag);
             let mut buf = String::new();
-            if let Some(id) = facts.attrs.get("id")
+            if let Some(id) = facts.id_lower.as_deref()
                 && !id.is_empty()
             {
                 buf.push('#');
-                buf.push_str(&id.to_lowercase());
+                buf.push_str(id);
                 push_if(&buf);
             }
             for c in &facts.classes {
@@ -2680,14 +3053,11 @@ impl Inliner {
         let mut next_seq = 0u64;
         for list in lists {
             for (ri, needs) in list {
-                *steps += 1;
-                if *steps > MAX_STEPS {
-                    return Err(());
-                }
+                charge_inliner_step(steps, 1)?;
                 let mut has_needs = true;
                 for &need in needs {
                     *need_steps += 1;
-                    if *need_steps > MAX_NEED_CHECKS {
+                    if *need_steps > MAX_NEED_CHECKS || !check_budget() {
                         return Err(());
                     }
                     if !active_needs.get(need).copied().unwrap_or(false) {
@@ -2697,7 +3067,9 @@ impl Inliner {
                 }
                 let rule = &parsed[*ri];
                 let last = rule.selector.compounds.len() - 1;
-                if has_needs && walk_sel(parsed, tree, steps, *ri, last, Some(node_id))? {
+                if has_needs
+                    && walk_sel(parsed, tree, steps, match_bytes, *ri, last, Some(node_id))?
+                {
                     let spec = rule.selector.specificity;
                     let order = rule.order;
                     *style_decls = style_decls.checked_add(rule.declarations.len()).ok_or(())?;
@@ -2719,7 +3091,7 @@ impl Inliner {
         let mut vals: Vec<(&Decl, u128, u64)> = winners.into_values().collect();
         vals.sort_by_key(|&(_, r, seq)| (r, seq));
         let ordered: Vec<&Decl> = vals.into_iter().map(|(d, _, _)| d).collect();
-        Ok(f(&ordered))
+        f(&ordered)
     }
 }
 
@@ -2728,9 +3100,12 @@ fn survey(
     parent_id: usize,
     parent_fact: Option<usize>,
     tree: &mut HashMap<usize, Facts>,
-) {
+) -> Result<(), ()> {
+    if !check_budget() {
+        return Err(());
+    }
     let Some(parent) = doc.get(parent_id) else {
-        return;
+        return Ok(());
     };
     let elements: Vec<usize> = parent
         .children
@@ -2747,6 +3122,9 @@ fn survey(
     let mut types: HashMap<String, usize> = HashMap::new();
     let mut previous: Option<usize> = None;
     for (i, &el_id) in elements.iter().enumerate() {
+        if !check_budget() {
+            return Err(());
+        }
         let Some(Node {
             kind: NodeKind::Element { name, attrs, .. },
             ..
@@ -2758,6 +3136,7 @@ fn survey(
         for a in attrs {
             attr_map.insert(a.name.clone(), a.value.clone());
         }
+        let id_lower = attr_map.get("id").map(|s| s.to_lowercase());
         let classes: HashSet<String> = attr_map
             .get("class")
             .map_or("", String::as_str)
@@ -2773,6 +3152,7 @@ fn survey(
             el_id,
             Facts {
                 tag: name.clone(),
+                id_lower,
                 attrs: attr_map,
                 classes,
                 parent: parent_fact,
@@ -2784,7 +3164,7 @@ fn survey(
             },
         );
         previous = Some(el_id);
-        survey(doc, el_id, Some(el_id), tree);
+        survey(doc, el_id, Some(el_id), tree)?;
     }
     for &el_id in &elements {
         if let Some(f) = tree.get_mut(&el_id)
@@ -2793,6 +3173,7 @@ fn survey(
             f.type_siblings = count;
         }
     }
+    Ok(())
 }
 
 fn is_dropped_tag(tag: &str) -> bool {
@@ -3020,7 +3401,7 @@ fn compute_styled(
     attrs: &[Attr],
     inherited: PaintState,
     merged: &[&Decl],
-) -> (PaintState, Option<String>, Option<String>) {
+) -> Result<(PaintState, Option<String>, Option<String>), ()> {
     let mut state = inherited;
     let allow_bgcolor = matches!(tag, "body" | "table" | "td" | "th" | "tr");
     if allow_bgcolor
@@ -3056,6 +3437,9 @@ fn compute_styled(
     let mut kept_w: Option<String> = None;
     let mut kept_h: Option<String> = None;
     for d in merged {
+        if !check_budget() {
+            return Err(());
+        }
         if !matches!(
             d.property.as_str(),
             "background-color" | "background" | "color" | "font-size" | "font" | "width" | "height"
@@ -3113,25 +3497,40 @@ fn compute_styled(
     if state.font_px < MIN_FONT_PX {
         state.font_px = MIN_FONT_PX;
     }
-    (state, kept_w, kept_h)
+    Ok((state, kept_w, kept_h))
 }
 
-fn words_in(doc: &Doc, id: usize) -> usize {
+fn words_in(doc: &Doc, id: usize) -> Result<usize, ()> {
+    if !check_budget() {
+        return Err(());
+    }
     let Some(node) = doc.get(id) else {
-        return 0;
+        return Ok(0);
     };
     match &node.kind {
         NodeKind::Text(t) => visible_words_count(t),
-        NodeKind::Element { .. } => node.children.iter().map(|&c| words_in(doc, c)).sum(),
-        _ => 0,
+        NodeKind::Element { .. } => {
+            let mut total = 0usize;
+            for &c in &node.children {
+                total = total.saturating_add(words_in(doc, c)?);
+            }
+            Ok(total)
+        }
+        _ => Ok(0),
     }
 }
 
-fn collect_html_sheets(doc: &Doc, parent_id: usize, sheets: &mut Vec<String>) {
+fn collect_html_sheets(doc: &Doc, parent_id: usize, sheets: &mut Vec<String>) -> Result<(), ()> {
+    if !check_budget() {
+        return Err(());
+    }
     let Some(parent) = doc.get(parent_id) else {
-        return;
+        return Ok(());
     };
     for &cid in &parent.children {
+        if !check_budget() {
+            return Err(());
+        }
         let Some(node) = doc.get(cid) else {
             continue;
         };
@@ -3151,17 +3550,30 @@ fn collect_html_sheets(doc: &Doc, parent_id: usize, sheets: &mut Vec<String>) {
                         }
                         sheets.push(s);
                     } else {
-                        collect_html_sheets(doc, cid, sheets);
+                        collect_html_sheets(doc, cid, sheets)?;
                     }
                 }
             }
-            _ if !node.children.is_empty() => collect_html_sheets(doc, cid, sheets),
+            _ if !node.children.is_empty() => collect_html_sheets(doc, cid, sheets)?,
             _ => {}
         }
     }
+    Ok(())
 }
 
-pub(crate) fn screened_html_stats(doc: &Doc) -> Result<HtmlStats, ()> {
+pub(crate) fn screened_html_stats(doc: &Doc) -> Result<HtmlStats, ReadHtmlError> {
+    with_default_budget(DEFAULT_HTML_BUDGET, || {
+        screened_html_stats_bounded(doc).map_err(|()| {
+            if budget_tripped() {
+                ReadHtmlError::TimedOut
+            } else {
+                ReadHtmlError::OverLimit
+            }
+        })
+    })
+}
+
+fn screened_html_stats_bounded(doc: &Doc) -> Result<HtmlStats, ()> {
     let Some(root_node) = doc.get(doc.root) else {
         return Ok(HtmlStats {
             image_rule_passes: true,
@@ -3182,8 +3594,8 @@ pub(crate) fn screened_html_stats(doc: &Doc) -> Result<HtmlStats, ()> {
         });
     };
     let mut sheets = Vec::new();
-    collect_html_sheets(doc, html_id, &mut sheets);
-    let mut inliner = Inliner::build(&sheets, doc, html_id);
+    collect_html_sheets(doc, html_id, &mut sheets)?;
+    let mut inliner = Inliner::build_checked(&sheets, doc, html_id, false)?;
 
     let body_id = doc.get(html_id).and_then(|h| {
         h.children.iter().copied().find(|&cid| {
@@ -3215,6 +3627,9 @@ pub(crate) fn screened_html_stats(doc: &Doc) -> Result<HtmlStats, ()> {
         let mut stack: Vec<(usize, PaintState)> =
             children.iter().rev().map(|&c| (c, state)).collect();
         while let Some((nid, inherited)) = stack.pop() {
+            if !check_budget() {
+                return Err(());
+            }
             let Some(node) = doc.get(nid) else {
                 continue;
             };
@@ -3223,7 +3638,7 @@ pub(crate) fn screened_html_stats(doc: &Doc) -> Result<HtmlStats, ()> {
                     let cleaned = jevf::probation_text(raw);
                     if !js_trim(&cleaned).is_empty() {
                         seen_text = true;
-                        let wc = visible_words_count(&cleaned);
+                        let wc = visible_words_count(&cleaned)?;
                         stats.words += wc;
                         if contrast(inherited.color, inherited.background) < READABLE {
                             stats.recolored_words += wc;
@@ -3251,9 +3666,12 @@ pub(crate) fn screened_html_stats(doc: &Doc) -> Result<HtmlStats, ()> {
                                 || merged.iter().find(|d| d.property == "display").is_some_and(
                                     |d| js_trim(&d.value).eq_ignore_ascii_case("none"),
                                 );
-                            let styled = (!is_disp_none && is_kept)
-                                .then(|| compute_styled(tag, attrs, inherited, merged));
-                            (is_hidden_style, is_disp_none, styled)
+                            let styled = if !is_disp_none && is_kept {
+                                Some(compute_styled(tag, attrs, inherited, merged)?)
+                            } else {
+                                None
+                            };
+                            Ok((is_hidden_style, is_disp_none, styled))
                         })?;
                     let all_text = node
                         .children
@@ -3284,11 +3702,11 @@ pub(crate) fn screened_html_stats(doc: &Doc) -> Result<HtmlStats, ()> {
                         }
                     }
                     if is_disp_none {
-                        stats.hidden_words += words_in(doc, nid);
+                        stats.hidden_words += words_in(doc, nid)?;
                         continue;
                     }
                     if is_hidden_style {
-                        stats.hidden_words += words_in(doc, nid);
+                        stats.hidden_words += words_in(doc, nid)?;
                     }
                     let Some((state, kept_w, kept_h)) = styled else {
                         for &cid in node.children.iter().rev() {
@@ -3408,30 +3826,13 @@ fn split_js_ws(s: &str) -> impl Iterator<Item = &str> {
     s.split(jsws).filter(|p| !p.is_empty())
 }
 
-/// JS `str.split(/\s+/)` (keeps leading/trailing empty segments, drops consecutive separators).
-fn split_js_ws_all(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    let mut in_ws = false;
-    for (idx, c) in s.char_indices() {
-        if jsws(c) {
-            if !in_ws {
-                out.push(&s[start..idx]);
-                in_ws = true;
-            }
-        } else if in_ws {
-            start = idx;
-            in_ws = false;
-        }
-        i = idx + c.len_utf8();
+/// Zero-allocation equivalence check for JS `s.split(/\s+/).includes(expected)` (keeps
+/// leading/trailing empty segments and collapses consecutive whitespace separators).
+fn matches_js_ws_part(s: &str, expected: &str) -> bool {
+    if !expected.is_empty() {
+        return s.split(jsws).any(|w| w == expected);
     }
-    if in_ws {
-        out.push("");
-    } else {
-        out.push(&s[start..i]);
-    }
-    out
+    s.is_empty() || s.starts_with(jsws) || s.ends_with(jsws)
 }
 
 /// Advances past a `\` and the immediately following Unicode scalar value (if any).
@@ -3511,10 +3912,13 @@ fn strip_block_comments(css: &str) -> String {
 }
 
 /// Extracts URL hosts matching `/(?:https?:)?\/\/[^\s,)'"<>]+/gi` in first-seen order.
-fn extract_url_hosts(text: &str, hosts: &mut OrderedSet) {
+fn extract_url_hosts(text: &str, hosts: &mut OrderedSet) -> Result<(), ()> {
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
+        if !check_budget() {
+            return Err(());
+        }
         let prefix_len = if bytes
             .get(i..i + 8)
             .is_some_and(|s| s.eq_ignore_ascii_case(b"https://"))
@@ -3553,12 +3957,14 @@ fn extract_url_hosts(text: &str, hosts: &mut OrderedSet) {
             .map_or(1, char::len_utf8);
         i += step;
     }
+    Ok(())
 }
 
 /// Refusal from `api/src/sending/mime.ts validateHtmlUrls`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ValidateHtmlError {
     TooComplex,
+    TimedOut,
     InvalidUrl,
     UnsafeProtocol,
 }
@@ -3575,6 +3981,7 @@ impl ValidateHtmlError {
                 f.field = Some("html");
                 f
             }
+            Self::TimedOut => return timeout_failure(),
             Self::InvalidUrl => Failure::known(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "UNSAFE_HTML_URL",
@@ -3638,64 +4045,95 @@ pub(crate) fn validate_html_urls(html: &str) -> Result<(), ValidateHtmlError> {
     if html.is_empty() {
         return Ok(());
     }
-    let doc = parse_document_clients(html).ok_or(ValidateHtmlError::TooComplex)?;
-    let mut stack = vec![doc.root];
-    while let Some(id) = stack.pop() {
-        let Some(node) = doc.get(id) else {
-            continue;
-        };
-        let mut template_contents = None;
-        if let NodeKind::Element {
-            attrs,
-            template_contents: tc,
-            ..
-        } = &node.kind
-        {
-            template_contents = *tc;
-            for attr in attrs {
-                if is_url_attr(attr) {
-                    validate_url(&attr.value)?;
-                }
-                if !attr.has_prefix
-                    && matches!(
-                        attr.name.as_str(),
-                        "srcset" | "imagesrcset" | "ping" | "archive"
-                    )
-                {
-                    if attr.name.ends_with("srcset") {
-                        for part in attr.value.split(',') {
-                            let trimmed = js_trim(part);
-                            if let Some(first) = split_js_ws(trimmed).next() {
-                                validate_url(first)?;
+    with_default_budget(DEFAULT_HTML_BUDGET, || {
+        let doc = parse_document_clients(html).ok_or_else(|| {
+            if budget_tripped() {
+                ValidateHtmlError::TimedOut
+            } else {
+                ValidateHtmlError::TooComplex
+            }
+        })?;
+        let mut stack = vec![doc.root];
+        while let Some(id) = stack.pop() {
+            if !check_budget() {
+                return Err(ValidateHtmlError::TimedOut);
+            }
+            let Some(node) = doc.get(id) else {
+                continue;
+            };
+            let mut template_contents = None;
+            if let NodeKind::Element {
+                attrs,
+                template_contents: tc,
+                ..
+            } = &node.kind
+            {
+                template_contents = *tc;
+                for attr in attrs {
+                    if !check_budget() {
+                        return Err(ValidateHtmlError::TimedOut);
+                    }
+                    if is_url_attr(attr) {
+                        validate_url(&attr.value)?;
+                    }
+                    if !attr.has_prefix
+                        && matches!(
+                            attr.name.as_str(),
+                            "srcset" | "imagesrcset" | "ping" | "archive"
+                        )
+                    {
+                        if attr.name.ends_with("srcset") {
+                            for part in attr.value.split(',') {
+                                if !check_budget() {
+                                    return Err(ValidateHtmlError::TimedOut);
+                                }
+                                let trimmed = js_trim(part);
+                                if let Some(first) = split_js_ws(trimmed).next() {
+                                    validate_url(first)?;
+                                }
                             }
-                        }
-                    } else {
-                        for url in split_js_ws(js_trim(&attr.value)) {
-                            validate_url(url)?;
+                        } else {
+                            for url in split_js_ws(js_trim(&attr.value)) {
+                                if !check_budget() {
+                                    return Err(ValidateHtmlError::TimedOut);
+                                }
+                                validate_url(url)?;
+                            }
                         }
                     }
                 }
             }
+            // Match `mime.ts inspectHtml` LIFO push order (`childNodes`, then `content`).
+            for &cid in &node.children {
+                stack.push(cid);
+            }
+            if let Some(tc) = template_contents {
+                stack.push(tc);
+            }
+            if let Some(cid) = node.content {
+                stack.push(cid);
+            }
         }
-        // Match `mime.ts inspectHtml` LIFO push order (`childNodes`, then `content`).
-        for &cid in &node.children {
-            stack.push(cid);
-        }
-        if let Some(tc) = template_contents {
-            stack.push(tc);
-        }
-        if let Some(cid) = node.content {
-            stack.push(cid);
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Refusal from `screened-html.ts` (`screenedHtml` / `assertKeptImages` / `hostedCopy`).
+#[inline]
+fn screen_limit_err() -> HtmlScreenError {
+    if budget_tripped() {
+        HtmlScreenError::TimedOut
+    } else {
+        HtmlScreenError::TooLarge
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HtmlScreenError {
     /// `422 CONTENT_TOO_LARGE_TO_SCREEN`: body, tree, sheet, rule, or step budget exceeded.
     TooLarge,
+    /// `503 SCREENING_TIMEOUT`: cooperative wall-clock deadline or cancellation tripped.
+    TimedOut,
     /// `422 CONTENT_IMAGE_ONLY`: drawn image area outweighs visible words.
     ImageOnly {
         words: usize,
@@ -3713,6 +4151,7 @@ impl HtmlScreenError {
                 "CONTENT_TOO_LARGE_TO_SCREEN",
                 "Shorten the message so Hosted sending can screen it.",
             ),
+            Self::TimedOut => return timeout_failure(),
             Self::ImageOnly {
                 words,
                 words_needed,
@@ -3758,22 +4197,26 @@ pub(crate) fn screened_html(
     html: &str,
     preview_text: Option<&str>,
 ) -> Result<String, HtmlScreenError> {
-    let mut copy = pass_document(html, preview_text, false)?;
-    for _ in 0..2 {
-        let again = pass_document(&copy, preview_text, false)?;
-        if again == copy {
-            break;
+    with_default_budget(DEFAULT_HTML_BUDGET, || {
+        let mut copy = pass_document(html, preview_text, false)?;
+        for _ in 0..2 {
+            let again = pass_document(&copy, preview_text, false)?;
+            if again == copy {
+                break;
+            }
+            copy = again;
         }
-        copy = again;
-    }
-    Ok(copy)
+        Ok(copy)
+    })
 }
 
 /// `screened-html.ts assertKeptImages`: enforces the SVG-in-CSS ban and the image-to-word ratio for
 /// a message delivered as written (`kept = true`).
 pub(crate) fn assert_kept_images(html: &str) -> Result<(), HtmlScreenError> {
-    let _ = pass_document(html, None, true)?;
-    Ok(())
+    with_default_budget(DEFAULT_HTML_BUDGET, || {
+        let _ = pass_document(html, None, true)?;
+        Ok(())
+    })
 }
 
 /// `screened-html.ts hostedCopy` for the HTML part alone: returns `Ok(Some(rewritten))` on
@@ -4171,7 +4614,7 @@ fn compute_styled_full(
     attrs: &[Attr],
     inherited: PaintState,
     merged: &[&Decl],
-) -> (PaintState, OrderedMap) {
+) -> Result<(PaintState, OrderedMap), ()> {
     let mut state = inherited;
     let mut kept = OrderedMap::default();
     if let Some(raw_bg) = attrs
@@ -4204,6 +4647,9 @@ fn compute_styled_full(
         state.font_px *= scale;
     }
     for d in merged {
+        if !check_budget() {
+            return Err(());
+        }
         let value = normalize_style_value(&d.value);
         if value.is_empty()
             || value.contains('\\')
@@ -4254,7 +4700,7 @@ fn compute_styled_full(
         state.font_px = MIN_FONT_PX;
         kept.set("font-size", format!("{}px", MIN_FONT_PX as u32));
     }
-    (state, kept)
+    Ok((state, kept))
 }
 
 fn is_sizing_prop(p: &str) -> bool {
@@ -4385,13 +4831,23 @@ fn enlarge_pairs<'a>(
 }
 
 fn sizing_rules(sheets: &[String]) -> Result<SelectorSubjects<Sizes>, ()> {
+    if !check_budget_now() {
+        return Err(());
+    }
     let css = strip_comments(&sheets.join("\n"));
     if u16len(&css) > MAX_SHEET_BYTES {
         return Err(());
     }
+    let rules = css_rules(&css)?;
     let mut index = SelectorSubjects::<Sizes>::default();
-    for rule in css_rules(&css) {
-        if rule.prelude.is_empty() || rule.prelude.starts_with('@') {
+    // Keyed by `Rc<str>` pointer address; `rules` stays borrowed and alive for this loop.
+    let mut compiled_preludes: HashMap<usize, CompiledSubjects> = HashMap::new();
+    let mut parsed_prelude_bytes = 0usize;
+    for rule in &rules {
+        if !check_budget() {
+            return Err(());
+        }
+        if rule.decls.is_empty() || rule.prelude.is_empty() || rule.prelude.starts_with('@') {
             continue;
         }
         let mut decls: Vec<(&str, String)> = Vec::new();
@@ -4416,8 +4872,21 @@ fn sizing_rules(sheets: &[String]) -> Result<SelectorSubjects<Sizes>, ()> {
             },
             decls.iter().map(|(p, v)| (*p, v.as_str())),
         );
-        for (_, bare) in selector_list(&rule.prelude) {
-            if !index.add(&bare, sizes) {
+        let ptr = Rc::as_ptr(&rule.prelude).cast::<u8>().addr();
+        let entries = if let Some(cached) = compiled_preludes.get(&ptr) {
+            Rc::clone(cached)
+        } else {
+            let built = compile_prelude_subjects(
+                &mut index,
+                &rule.prelude,
+                false,
+                &mut parsed_prelude_bytes,
+            )?;
+            compiled_preludes.insert(ptr, Rc::clone(&built));
+            built
+        };
+        for &(bucket, ref subject) in entries.iter() {
+            if !index.add_compiled(bucket, subject, sizes) {
                 return Err(());
             }
         }
@@ -4442,6 +4911,9 @@ fn has_svg_data_css(text: &str) -> bool {
 fn refuse_svg_data(doc: &Doc, root_id: usize) -> Result<(), HtmlScreenError> {
     let mut stack = vec![root_id];
     while let Some(id) = stack.pop() {
+        if !check_budget() {
+            return Err(HtmlScreenError::TimedOut);
+        }
         let Some(node) = doc.get(id) else {
             continue;
         };
@@ -4551,10 +5023,7 @@ fn full_size(
     );
     let mut matched = !own.is_empty();
     let class_str = attr_of(attrs, "class").unwrap_or("").to_lowercase();
-    let classes: HashSet<String> = split_js_ws_all(&class_str)
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let classes: HashSet<&str> = split_js_ws(&class_str).collect();
     let id = attr_of(attrs, "id").map(str::to_lowercase);
     sizing.visit_matching(tag, id.as_deref(), &classes, sizing_steps, MAX_STEPS, |r| {
         matched = true;
@@ -4587,6 +5056,9 @@ fn pictures_area(
     let mut area = 0.0f64;
     let mut stack = vec![start_id];
     while let Some(id) = stack.pop() {
+        if !check_budget() {
+            return Err(());
+        }
         let Some(node) = doc.get(id) else {
             continue;
         };
@@ -4624,9 +5096,12 @@ fn pictures_area(
     Ok(area)
 }
 
-fn sheet_image_area(sheets: &[String]) -> f64 {
+fn sheet_image_area(sheets: &[String]) -> Result<f64, ()> {
     let mut area = 0.0f64;
     for sheet in sheets {
+        if !check_budget() {
+            return Err(());
+        }
         let mut css = unescape_css(&strip_comments(sheet));
         if let Some(re) = SHEET_IMPORT_RE.as_ref() {
             css = re.replace_all(&css, " ").into_owned();
@@ -4639,7 +5114,7 @@ fn sheet_image_area(sheets: &[String]) -> f64 {
             .map_or(0, |re| re.find_iter(&css).count());
         area += (count as f64) * 600.0 * 400.0;
     }
-    area
+    Ok(area)
 }
 
 fn push_new_node(doc: &mut Doc, kind: NodeKind, parent: Option<usize>) -> usize {
@@ -4666,7 +5141,7 @@ fn pass_document(
     } else {
         parse_document(html, false)
     }
-    .ok_or(HtmlScreenError::TooLarge)?;
+    .ok_or_else(screen_limit_err)?;
 
     let html_id = doc
         .get(doc.root)
@@ -4678,7 +5153,7 @@ fn pass_document(
                 )
             })
         })
-        .ok_or(HtmlScreenError::TooLarge)?;
+        .ok_or_else(screen_limit_err)?;
 
     let mut ensure_part = |tag: &str| -> usize {
         if let Some(found) = doc.get(html_id).and_then(|h| {
@@ -4714,18 +5189,22 @@ fn pass_document(
     }
 
     let mut sheets = Vec::new();
-    collect_html_sheets(&doc, html_id, &mut sheets);
-    let mut inliner = Inliner::build_checked(&sheets, &doc, html_id, kept)
-        .map_err(|()| HtmlScreenError::TooLarge)?;
+    collect_html_sheets(&doc, html_id, &mut sheets).map_err(|()| screen_limit_err())?;
+    let mut inliner =
+        Inliner::build_checked(&sheets, &doc, html_id, kept).map_err(|()| screen_limit_err())?;
     let sizing = if kept {
-        Some(sizing_rules(&sheets).map_err(|()| HtmlScreenError::TooLarge)?)
+        Some(sizing_rules(&sheets).map_err(|()| screen_limit_err())?)
     } else {
         None
     };
     let mut sizing_steps = 0usize;
     let mut seen_text = false;
     let mut words = 0usize;
-    let mut image_area = if kept { sheet_image_area(&sheets) } else { 0.0 };
+    let mut image_area = if kept {
+        sheet_image_area(&sheets).map_err(|()| screen_limit_err())?
+    } else {
+        0.0
+    };
 
     // Clean document, <html>, and <head> (skipped when `kept = true` since markup is not emitted).
     if !kept {
@@ -4749,6 +5228,9 @@ fn pass_document(
         let mut kept_head = Vec::with_capacity(head_kids.len() + 1);
         let mut has_charset = false;
         for cid in head_kids {
+            if !check_budget() {
+                return Err(HtmlScreenError::TimedOut);
+            }
             let is_meta = matches!(
                 doc.get(cid).map(|n| &n.kind),
                 Some(NodeKind::Element { name, .. }) if name == "meta"
@@ -4811,10 +5293,10 @@ fn pass_document(
     };
     let (body_state, body_style) = inliner
         .styles_for(body_id, &body_attrs_orig, |merged| {
-            let (st, kept_map) = compute_styled_full("body", &body_attrs_clean, initial, merged);
-            (st, kept_map.format_style())
+            let (st, kept_map) = compute_styled_full("body", &body_attrs_clean, initial, merged)?;
+            Ok((st, kept_map.format_style()))
         })
-        .map_err(|()| HtmlScreenError::TooLarge)?;
+        .map_err(|()| screen_limit_err())?;
     if !kept {
         if !body_style.is_empty() {
             body_attrs_clean.push(Attr {
@@ -4850,9 +5332,12 @@ fn pass_document(
         state: body_state,
     }];
     while let Some(frame) = frames.pop() {
+        if !check_budget() {
+            return Err(HtmlScreenError::TimedOut);
+        }
         match frame {
             Frame::PostLi { li_id } => {
-                let empty_li = words_in(&doc, li_id) == 0;
+                let empty_li = words_in(&doc, li_id).map_err(|()| screen_limit_err())? == 0;
                 if let Some(Frame::Children { parent, idx, .. }) = frames.last_mut() {
                     if empty_li {
                         if let Some(p) = doc.nodes.get_mut(*parent)
@@ -4887,7 +5372,7 @@ fn pass_document(
                     }
                     if !js_trim(&cleaned).is_empty() {
                         seen_text = true;
-                        words += visible_words_count(&cleaned);
+                        words += visible_words_count(&cleaned).map_err(|()| screen_limit_err())?;
                         if !kept && contrast(state.color, state.background) < READABLE {
                             let ink = if contrast([0, 0, 0], state.background)
                                 >= contrast([255, 255, 255], state.background)
@@ -4946,7 +5431,7 @@ fn pass_document(
                 let Some((tag, orig_attrs)) = elem_info else {
                     if let Some(sz) = sizing.as_ref() {
                         image_area += pictures_area(&doc, nid, sz, &mut sizing_steps)
-                            .map_err(|()| HtmlScreenError::TooLarge)?;
+                            .map_err(|()| screen_limit_err())?;
                     }
                     if let Some(p) = doc.nodes.get_mut(parent) {
                         p.children.remove(idx);
@@ -4973,7 +5458,7 @@ fn pass_document(
                     && is_picture(&tag, &orig_attrs)
                 {
                     full_size(&tag, &orig_attrs, sz, &mut sizing_steps)
-                        .map_err(|()| HtmlScreenError::TooLarge)?
+                        .map_err(|()| screen_limit_err())?
                 } else {
                     None
                 };
@@ -4986,11 +5471,14 @@ fn pass_document(
                                 .iter()
                                 .find(|d| d.property == "display")
                                 .is_some_and(|d| js_trim(&d.value).eq_ignore_ascii_case("none"));
-                        let styled_out = (!is_disp_none && allowed.is_some())
-                            .then(|| compute_styled_full(&tag, &clean_attrs, state, merged));
-                        (is_hidden_style, is_disp_none, styled_out)
+                        let styled_out = if !is_disp_none && allowed.is_some() {
+                            Some(compute_styled_full(&tag, &clean_attrs, state, merged)?)
+                        } else {
+                            None
+                        };
+                        Ok((is_hidden_style, is_disp_none, styled_out))
                     })
-                    .map_err(|()| HtmlScreenError::TooLarge)?;
+                    .map_err(|()| screen_limit_err())?;
 
                 let kids = doc.get(nid).map(|n| n.children.clone()).unwrap_or_default();
                 let all_text = kids
@@ -5050,7 +5538,7 @@ fn pass_document(
                 if is_disp_none {
                     if let Some(sz) = sizing.as_ref() {
                         image_area += pictures_area(&doc, nid, sz, &mut sizing_steps)
-                            .map_err(|()| HtmlScreenError::TooLarge)?;
+                            .map_err(|()| screen_limit_err())?;
                     }
                     if let Some(p) = doc.nodes.get_mut(parent) {
                         p.children.remove(idx);
@@ -5188,7 +5676,7 @@ fn pass_document(
     }
 
     let mut out = String::from("<!DOCTYPE html>");
-    serialize_outer_into(&doc, html_id, &mut out);
+    serialize_outer_into(&doc, html_id, &mut out).map_err(|()| screen_limit_err())?;
     Ok(out)
 }
 
@@ -5248,13 +5736,16 @@ fn escape_text_into(value: &str, out: &mut String) {
 
 /// Iterative outer-HTML serializer matching `parse5`'s `serializeOuter` (with default
 /// `scriptingEnabled: true` and `entities/escape`).
-fn serialize_outer_into(doc: &Doc, root: usize, out: &mut String) {
+fn serialize_outer_into(doc: &Doc, root: usize, out: &mut String) -> Result<(), ()> {
     enum Step<'a> {
         Node(usize),
         Close(&'a str),
     }
     let mut stack = vec![Step::Node(root)];
     while let Some(step) = stack.pop() {
+        if !check_budget() {
+            return Err(());
+        }
         match step {
             Step::Close(tag) => {
                 out.push_str("</");
@@ -5322,6 +5813,7 @@ fn serialize_outer_into(doc: &Doc, root: usize, out: &mut String) {
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5586,9 +6078,9 @@ mod tests {
         assert!(!has_svg_data_css("url(data\u{0085}:image/svg)"));
         assert_eq!(
             sheet_image_area(&["@font-face\u{feff}{src:url(a)}".to_owned()]),
-            0.0
+            Ok(0.0)
         );
-        assert!(sheet_image_area(&["@font-face\u{0085}{src:url(a)}".to_owned()]) > 0.0);
+        assert!(sheet_image_area(&["@font-face\u{0085}{src:url(a)}".to_owned()]).unwrap() > 0.0);
         // Empty HTML is passed through untouched (matching TS `hostedCopy`).
         assert_eq!(hosted_copy_html("", Some("preview"), true), Ok(None));
         assert_eq!(hosted_copy_html("", None, false), Ok(None));
@@ -5665,5 +6157,382 @@ mod tests {
             .expect("spawn 1 MiB stack thread")
             .join()
             .expect("walk_sel must not overflow a 1 MiB stack");
+    }
+
+    #[test]
+    fn parse_pieces_avoids_exponential_blowup_and_preserves_parity() {
+        // Depth-60 nested `f(x,f(x,...))` (~383 bytes) would take O(2^60) with double-parsing.
+        let nested = format!("{}\"hi\"{}", "f(x,".repeat(60), ")".repeat(60));
+        let html = format!("<style>p::before{{content:{nested}}}</style><p></p>");
+        let started = std::time::Instant::now();
+        let read = read_html_signals(&html).expect("depth 60 succeeds without blowup");
+        assert!(read.text.contains("hi"), "{:?}", read.text);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "took {:?}",
+            started.elapsed()
+        );
+
+        // Depth > 64 fails closed instead of silently dropping inner tokens.
+        let too_deep = format!("{}\"hidden\"{}", "f(".repeat(65), ")".repeat(65));
+        let mut steps = 0usize;
+        assert!(parse_pieces(&too_deep, 0, &mut steps).is_err());
+
+        // `attr()` and `var()` preserve fallbacks; `url()` arguments are skipped.
+        let mut steps = 0usize;
+        let url_pieces = parse_pieces(r#"url("https://a.example", "not-text")"#, 0, &mut steps)
+            .expect("url parses");
+        assert!(url_pieces.is_empty());
+
+        let fallback_html = "<style>:root{--ok:\"yes\"}p::before{content:attr(data-x, var(--missing, \"fb\")) \" \" var(--ok, \"no\")}</style><p></p>";
+        let fb = read_html_signals(fallback_html).expect("fallback parity");
+        assert!(fb.text.contains("fb yes"), "{:?}", fb.text);
+
+        let attr_html =
+            "<style>p::before{content:attr(data-x, \"fb\")}</style><p data-x=\"val\"></p><p></p>";
+        let attr_res = read_html_signals(attr_html).expect("attr parity");
+        assert!(attr_res.text.contains("fb") && attr_res.text.contains("val"));
+
+        // Deeply nested function over a large payload trips CSS_STEPS cleanly.
+        let big_nested = format!(
+            "{}\"{}\"{}",
+            "f(".repeat(30),
+            "a".repeat(200_000),
+            ")".repeat(30)
+        );
+        let mut steps = 0usize;
+        assert!(parse_pieces(&big_nested, 0, &mut steps).is_err());
+    }
+
+    #[test]
+    fn matches_compound_charges_bytes_and_preserves_includes_parity() {
+        // Exact equivalence with JS `s.split(/\s+/).includes(expected)` without allocation.
+        let cases = [
+            ("", "", true),
+            ("   ", "", true),
+            (" a", "", true),
+            ("a ", "", true),
+            ("a  b", "", false),
+            ("ab", "", false),
+            ("a  b", "b", true),
+            ("a\u{feff}b", "b", true),
+            ("a\u{3000}b", "a", true),
+            ("a\u{0085}b", "a", false),
+            ("a\u{0085}b", "a\u{0085}b", true),
+        ];
+        for (hay, needle, expected) in cases {
+            assert_eq!(
+                matches_js_ws_part(hay, needle),
+                expected,
+                "{hay:?} ~= {needle:?}"
+            );
+        }
+
+        // Valid case-insensitive `#id` and `~=` remain exact.
+        let ok_html = "<!doctype html><style>#Hero[data-tags~=\"vip\"]{color:#112233}</style><p id=\"HERO\" data-tags=\"new  vip\">Hi</p>";
+        let out = screened_html(ok_html, None).expect("valid match");
+        assert!(out.contains("#112233"), "{out}");
+
+        // ~200 KiB attribute value across many rules trips MAX_MATCH_BYTES cleanly for *= and ~=.
+        let big_val = "a".repeat(200_000);
+        for op_sel in [
+            "p[data-x*=\"nope\"]{color:red}",
+            "p[data-x~=\"nope\"]{color:red}",
+        ] {
+            let css = op_sel.repeat(300);
+            let html = format!("<!doctype html><style>{css}</style><p data-x=\"{big_val}\">x</p>");
+            let doc = parse_document(&html, false).expect("within tree budget");
+            let started = std::time::Instant::now();
+            assert!(
+                matches!(screened_html_stats(&doc), Err(ReadHtmlError::OverLimit)),
+                "{op_sel}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(2), "{op_sel}");
+        }
+
+        // Equal-length `=` still trips MAX_MATCH_BYTES quickly (120 * 60 * 4_000 = 28.8 MB > 16 MiB).
+        let eq_val = "a".repeat(4_000);
+        let eq_css = format!("p[data-x=\"{eq_val}\"]{{color:red}}").repeat(60);
+        let eq_nodes = format!("<p data-x=\"{eq_val}\">x</p>").repeat(120);
+        let eq_html = format!("<!doctype html><style>{eq_css}</style>{eq_nodes}");
+        let eq_doc = parse_document(&eq_html, false).expect("within tree budget");
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            screened_html_stats(&eq_doc),
+            Err(ReadHtmlError::OverLimit)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // Unequal-length `=` and short prefix/suffix/dash checks charge O(expected), not actual.len().
+        for cheap_sel in [
+            "p[data-x=\"nope\"]{color:red}",
+            "p[data-x^=\"https://\"]{color:red}",
+            "p[data-x$=\".png\"]{color:red}",
+            "p[data-x|=\"en\"]{color:red}",
+        ] {
+            let css = cheap_sel.repeat(300);
+            let html = format!("<!doctype html><style>{css}</style><p data-x=\"{big_val}\">x</p>");
+            let doc = parse_document(&html, false).expect("within tree budget");
+            assert!(screened_html_stats(&doc).is_ok(), "{cheap_sel}");
+        }
+
+        // Direct `matches_compound` charge: `[src^="https://"]` on a 200 KiB `data:` URI charges <= 9 bytes.
+        let data_uri = format!("data:image/png;base64,{}", "A".repeat(200 * 1024));
+        let mut attrs = HashMap::new();
+        attrs.insert(String::from("src"), data_uri);
+        let facts = Facts {
+            tag: String::from("img"),
+            id_lower: None,
+            attrs,
+            classes: HashSet::new(),
+            parent: None,
+            index: 1,
+            type_index: 1,
+            siblings: 1,
+            type_siblings: 1,
+            previous: None,
+        };
+        let prefix_compound = Compound {
+            tag: Some(String::from("img")),
+            attributes: vec![AttrSel {
+                name: String::from("src"),
+                op: Some(AttrOp::Prefix),
+                value: Some(String::from("https://")),
+            }],
+            ..Compound::default()
+        };
+        let (mut steps, mut match_bytes) = (0usize, 0usize);
+        assert_eq!(
+            matches_compound(&facts, &prefix_compound, &mut steps, &mut match_bytes),
+            Ok(false)
+        );
+        assert!(
+            match_bytes <= 9,
+            "expected <= 9 charged bytes, got {match_bytes}"
+        );
+        assert_eq!(match_bytes, 9);
+
+        let eq_diff_compound = Compound {
+            tag: Some(String::from("img")),
+            attributes: vec![AttrSel {
+                name: String::from("src"),
+                op: Some(AttrOp::Eq),
+                value: Some(String::from("https://")),
+            }],
+            ..Compound::default()
+        };
+        let (mut eq_steps, mut eq_bytes) = (0usize, 0usize);
+        assert_eq!(
+            matches_compound(&facts, &eq_diff_compound, &mut eq_steps, &mut eq_bytes),
+            Ok(false)
+        );
+        assert_eq!(eq_bytes, 1);
+
+        // ~200 KiB `#id` across many rules trips MAX_MATCH_BYTES without per-check allocation.
+        // Indexing `.c#other` under `.c` with an ancestor `#other` passes `active_needs` and enters
+        // `matches_compound`'s `#id` loop directly.
+        let big_id = "I".repeat(200_000);
+        let id_css = ".c#other{color:red}".repeat(200);
+        let id_html = format!(
+            "<!doctype html><style>{id_css}</style><div id=\"other\"><p class=\"c\" id=\"{big_id}\">x</p></div>"
+        );
+        let id_doc = parse_document(&id_html, false).expect("within tree budget");
+        assert!(screened_html_stats(&id_doc).is_err());
+
+        // Matches against a compound containing `#id` directly via exact key still succeed once.
+        let exact_id_css = format!("#{}{}", "i".repeat(200_000), "{color:red}");
+        let exact_id_html =
+            format!("<!doctype html><style>{exact_id_css}</style><p id=\"{big_id}\">x</p>");
+        let exact_doc = parse_document(&exact_id_html, false).expect("within tree budget");
+        assert!(screened_html_stats(&exact_doc).is_ok());
+
+        let tag_id_css = "p:not(#nope){color:red}".repeat(200);
+        let tag_id_html =
+            format!("<!doctype html><style>{tag_id_css}</style><p id=\"{big_id}\">x</p>");
+        let tag_id_doc = parse_document(&tag_id_html, false).expect("within tree budget");
+        assert!(screened_html_stats(&tag_id_doc).is_err());
+    }
+
+    #[test]
+    fn normalize_style_value_is_linear_and_matches_edge_cases() {
+        let cases = [
+            ("", ""),
+            ("   ", " "),
+            ("(((", "((("),
+            (")(", ")("),
+            ("()", "()"),
+            ("((a)", "((a)"),
+            ("( , , )", "(,,)"),
+            ("(a  b, c)", "(a,b,c)"),
+            ("  (  a  )  ( b", "(a) ( b"),
+            ("  (  a )  ", "(a) "),
+            ("rgb( 1 , 2 )", "rgb(1,2)"),
+            ("  foo  (bar)", " foo(bar)"),
+            ("RGB( 255 , 0 , 128 , 0.5 )", "rgb(255,0,128,0.5)"),
+            ("\t(\u{3000}A\u{feff},\nB\u{00a0})\r\n  (c", "(a,b) (c"),
+            ("a ( b ) c ( d ) e", "a(b) c(d) e"),
+            ("   (   )   x", "() x"),
+            ("   (a   b   c)   (d", "(a,b,c) (d"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(normalize_style_value(input), expected, "{input:?}");
+        }
+
+        let parens = "(".repeat(200_000);
+        assert_eq!(normalize_style_value(&parens), parens);
+
+        let spaces = " ".repeat(200_000);
+        assert_eq!(normalize_style_value(&spaces), " ");
+
+        let mixed = " (".repeat(100_000);
+        assert_eq!(normalize_style_value(&mixed), mixed);
+    }
+
+    #[test]
+    fn css_rules_caps_nested_preludes_and_memory() {
+        let big_prelude = "a".repeat(100_000);
+
+        // 5,000 nested `@media{` hits MAX_CSS_DEPTH immediately.
+        let nested_open = format!("{big_prelude}{{{}", "@media{".repeat(5_000));
+        assert!(css_rules(&nested_open).is_err());
+
+        let nested_decls = format!("{big_prelude}{{{}", "@media{a:b;".repeat(5_000));
+        assert!(css_rules(&nested_decls).is_err());
+
+        // 5,000 sibling `@media{}` share one `Rc<str>` prelude (no 500 MB copy).
+        let siblings_empty = format!("{big_prelude}{{{}}}", "@media{}".repeat(5_000));
+        let rules = css_rules(&siblings_empty).expect("siblings share Rc<str>");
+        assert_eq!(rules.len(), 5_002);
+        let parent_prelude = &rules[1].prelude;
+        assert!(
+            rules[2..]
+                .iter()
+                .all(|r| Rc::ptr_eq(&r.prelude, parent_prelude))
+        );
+
+        // 5,000 sibling `@media{a:b}` stay fast in `read_html_signals` (non-displaying decls skipped).
+        let siblings_inert = format!(
+            "<style>{big_prelude}{{{}}}</style><p>hi</p>",
+            "@media{a:b}".repeat(5_000)
+        );
+        assert!(read_html_signals(&siblings_inert).is_ok());
+
+        // 4,100 sibling `@media{display:block}` deduplicates parsing and trips MAX_RULES.
+        let siblings_display = format!(
+            "<style>{big_prelude}{{{}}}</style><p>hi</p>",
+            "@media{display:block}".repeat(MAX_RULES + 100)
+        );
+        assert!(read_html_signals(&siblings_display).is_err());
+
+        // 3,900 sibling `@media{width:10px}` under a 100 KiB tag deduplicates `Rc<Subject>`.
+        let siblings_sizing = format!("{big_prelude}{{{}}}", "@media{width:10px}".repeat(3_900));
+        let sizing = sizing_rules(&[siblings_sizing]).expect("deduplicated sizing rules");
+        assert_eq!(sizing.size, 3_900);
+
+        // Exceeding MAX_CSS_RULES or MAX_CSS_PRELUDE_BYTES fails closed.
+        let too_many_rules = "a{}".repeat(MAX_CSS_RULES + 1);
+        assert!(css_rules(&too_many_rules).is_err());
+
+        // A valid 300 KiB `<style>` data-URI declaration inside the 512 KiB UTF-16 input bound passes.
+        let large_data_css = format!(
+            "<style>p{{background:url(data:image/png;base64,{})}}</style><p>hi</p>",
+            "A".repeat(300_000)
+        );
+        assert!(read_html_signals(&large_data_css).is_ok());
+
+        let half = MAX_CSS_PRELUDE_BYTES / 2 + 16;
+        let too_many_prelude_bytes = format!("{}{{}}{}{{}}", "a".repeat(half), "b".repeat(half));
+        assert!(css_rules(&too_many_prelude_bytes).is_err());
+
+        // `@scope` inside root resolves to `*`; nested `@media` inside `p` shares `p`.
+        let scoped = css_rules("@scope(.x){color:red} p{@media all{color:blue}}").expect("valid");
+        assert_eq!(&*scoped[1].prelude, "*");
+        assert!(Rc::ptr_eq(&scoped[2].prelude, &scoped[3].prelude));
+    }
+
+    #[test]
+    fn cooperative_budget_aborts_html_screen_entry_points() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        let cancel = Arc::new(AtomicBool::new(true));
+        let doc = parse_document("<!doctype html><p>Hello world</p>", false).unwrap();
+        let past = std::time::Instant::now().checked_sub(Duration::from_millis(1));
+        for (deadline, flag) in [(None, Some(cancel)), (past, None)] {
+            crate::html::with_budget(deadline, flag, || {
+                assert_eq!(inspect_html_supported("<p>hi</p>"), HtmlSupport::TimedOut);
+                assert!(matches!(
+                    read_html_signals("<p>hi</p>"),
+                    Err(ReadHtmlError::TimedOut)
+                ));
+                assert!(matches!(
+                    screened_html_stats(&doc),
+                    Err(ReadHtmlError::TimedOut)
+                ));
+                let val_err =
+                    validate_html_urls("<a href=\"https://a.example\">x</a>").unwrap_err();
+                assert_eq!(val_err, ValidateHtmlError::TimedOut);
+                let val_fail = val_err.into_failure(Some(0));
+                assert_eq!(val_fail.status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(val_fail.code, "SCREENING_TIMEOUT");
+                assert!(val_fail.retryable);
+                assert_eq!(val_fail.retry_after, Some("1"));
+
+                let scr_err = screened_html("<p>hi</p>", None).unwrap_err();
+                assert_eq!(scr_err, HtmlScreenError::TimedOut);
+                let scr_fail = scr_err.into_failure(Some(0));
+                assert_eq!(scr_fail.status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(scr_fail.code, "SCREENING_TIMEOUT");
+                assert!(scr_fail.retryable);
+                assert_eq!(scr_fail.retry_after, Some("1"));
+
+                assert_eq!(
+                    assert_kept_images("<p>hi</p>"),
+                    Err(HtmlScreenError::TimedOut)
+                );
+            });
+        }
+
+        // Deterministic `MAX_NODES` overflow still returns OverLimit / TooComplex / TooLarge (422).
+        let future = std::time::Instant::now().checked_add(Duration::from_secs(30));
+        let many_nodes = "<i></i>".repeat(crate::html::MAX_NODES + 8);
+        crate::html::with_budget(future, None, || {
+            assert_eq!(inspect_html_supported(&many_nodes), HtmlSupport::OverLimit);
+            assert!(matches!(
+                read_html_signals(&many_nodes),
+                Err(ReadHtmlError::OverLimit)
+            ));
+            let val_err = validate_html_urls(&many_nodes).unwrap_err();
+            assert_eq!(val_err, ValidateHtmlError::TooComplex);
+            let val_fail = val_err.into_failure(None);
+            assert_eq!(val_fail.status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(!val_fail.retryable);
+
+            let scr_err = screened_html(&many_nodes, None).unwrap_err();
+            assert_eq!(scr_err, HtmlScreenError::TooLarge);
+            assert_eq!(
+                scr_err.into_failure(None).status,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        });
+    }
+
+    #[test]
+    fn root_attribute_table_shapes_do_not_panic_in_html_screen() {
+        for shape in [
+            "<table><html a=1>",
+            "<html a=1><table><html b=2>",
+            "<table><body a=1>",
+            "<table><thead><html a=1>",
+            "<table><colgroup><html a=1>",
+            "<table><tr><td><html a=1>",
+            "<template><table><html a=1>",
+            "<table><html a=1><html a=2 b=3>",
+        ] {
+            let _unused = inspect_html_supported(shape);
+            drop(read_html_signals(shape));
+            let _unused = validate_html_urls(shape);
+            drop(screened_html(shape, None));
+            drop(assert_kept_images(shape));
+        }
     }
 }

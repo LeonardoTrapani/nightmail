@@ -31,7 +31,7 @@ use crate::clock;
 use crate::config::{HostedSendConfig, Owned, ScreenMode};
 use crate::db::{self, Database, DbError, Statement, WriteTx, column};
 use crate::emails::Outcome;
-use crate::html_screen::{self, HtmlScreenError, ValidateHtmlError};
+use crate::html_screen::{self, HtmlScreenError, ReadHtmlError, ValidateHtmlError};
 use crate::log;
 use crate::reads::SharedState;
 use crate::respond::{Failure, RequestId};
@@ -170,7 +170,7 @@ pub(crate) struct ResolvedAttachment {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PreparedHtml {
     pub(crate) validation: Option<Result<(), ValidateHtmlError>>,
-    pub(crate) read: Option<Result<(String, Vec<String>), ()>>,
+    pub(crate) read: Option<Result<(String, Vec<String>), ReadHtmlError>>,
     pub(crate) standard: Option<Result<(), HtmlScreenError>>,
     pub(crate) probation: Option<Result<String, HtmlScreenError>>,
 }
@@ -1774,7 +1774,7 @@ impl Pass<'_, '_> {
         &mut self,
         html: Option<&str>,
         text: Option<&str>,
-    ) -> Result<Result<jevf::ScreenMeasure, ScreenRefusal>, HtmlCacheMiss> {
+    ) -> Result<Result<jevf::ScreenMeasure, ReadHtmlError>, HtmlCacheMiss> {
         let Some(html) = html else {
             return Ok(Ok(jevf::measure_plain_screen(text, None)));
         };
@@ -1799,8 +1799,9 @@ impl Pass<'_, '_> {
                 .cloned()
                 .ok_or(HtmlCacheMiss)?,
         };
-        let Ok((rendered, signals)) = read else {
-            return Ok(Err(ScreenRefusal::Unreadable { index: None }));
+        let (rendered, signals) = match read {
+            Ok(pair) => pair,
+            Err(err) => return Ok(Err(err)),
         };
         Ok(Ok(jevf::measure_screen_parts(
             &rendered, signals, text, None,
@@ -1926,11 +1927,13 @@ async fn queue_mailbox_email(
     );
     let oversize = if hs.hosted_screen && !bypassed {
         let limit = hs.screen_limits.message_bytes;
-        pass.measure_screen(html, text)?
-            .and_then(|measure| {
-                jevf::assert_screenable(&measure, limit, ScreenScope::Message, None)
-            })
-            .err()
+        match pass.measure_screen(html, text)? {
+            Ok(measure) => {
+                jevf::assert_screenable(&measure, limit, ScreenScope::Message, None).err()
+            }
+            Err(ReadHtmlError::OverLimit) => Some(ScreenRefusal::Unreadable { index: None }),
+            Err(ReadHtmlError::TimedOut) => return Err(html_screen::timeout_failure().into()),
+        }
     } else {
         None
     };
@@ -2177,7 +2180,8 @@ async fn queue_mailbox_email(
                 Err(ScreenError::Refused(refusal)) => {
                     return Err(jevf::screen_refusal_to_failure(&refusal).into());
                 }
-                Err(_) => return Err(Failure::internal().into()),
+                Err(ScreenError::TimedOut) => return Err(html_screen::timeout_failure().into()),
+                Err(ScreenError::Unavailable { .. }) => return Err(Failure::internal().into()),
             };
             match found {
                 // Recorded for the pass under the locks to decide, refusals included.
@@ -3600,6 +3604,18 @@ mod tests {
             bad_entry.validation,
             Some(Err(ValidateHtmlError::UnsafeProtocol))
         );
+
+        let past = std::time::Instant::now().checked_sub(Duration::from_millis(1));
+        crate::html::with_budget(past, None, || {
+            let timed = precompute_html_only("<!doctype html><p>Hello</p>");
+            let entry = timed.html_cache.values().next().unwrap();
+            assert_eq!(entry.validation, Some(Err(ValidateHtmlError::TimedOut)));
+            let failure = entry.validation.unwrap().unwrap_err().into_failure(None);
+            assert_eq!(failure.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(failure.code, "SCREENING_TIMEOUT");
+            assert!(failure.retryable);
+            assert_eq!(failure.retry_after, Some("1"));
+        });
         assert!(
             bad_entry.read.is_none()
                 && bad_entry.standard.is_none()
