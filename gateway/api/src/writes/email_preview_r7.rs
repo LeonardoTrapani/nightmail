@@ -322,9 +322,6 @@ impl RenderBudget {
 
     #[inline]
     fn is_cancelled(&self) -> bool {
-        if self.deadline.is_none() && self.cancel.is_none() {
-            return false;
-        }
         let current = self.checks.get();
         self.checks.set(current.wrapping_add(1));
         if current & 0xff != 0 {
@@ -340,8 +337,13 @@ impl RenderBudget {
         {
             return true;
         }
-        self.deadline
+        if self
+            .deadline
             .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return true;
+        }
+        !crate::html::check_budget_now()
     }
 
     #[inline]
@@ -6387,6 +6389,17 @@ mod tests {
         );
         assert_eq!(mso_conditional("[if !mso]><p>x</p><![endif]"), None);
         assert_eq!(mso_conditional(" [IF MSO]>x<![ENDIF] "), Some("x"));
+    }
+
+    #[test]
+    fn lint_html_and_unbounded_render_budget_respect_active_html_budget() {
+        let doc = parse_document("<style>p{color:red}</style><p>hi</p>", true).expect("parse");
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let res = crate::html::with_budget(None, Some(cancelled), || {
+            analyze(&doc, true, &RenderBudget::unbounded())
+        });
+        assert!(matches!(res, Err(PreviewErr::Limit(_))));
+        assert!(analyze(&doc, true, &RenderBudget::unbounded()).is_ok());
     }
 
     #[test]
