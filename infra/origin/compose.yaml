@@ -44,6 +44,7 @@ services:
     <<: *service
     image: "${RUST_REPOSITORY:?Use release.sh}@sha256:${RUST_SHA256:?Missing Rust digest}"
     user: "65532:65532"
+    cpus: 6
     env_file:
       - path: "${ORIGIN_ENV_DIR:?Missing env directory}/rust.env"
         format: raw
