@@ -4413,6 +4413,53 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   runtime.config.accountRequiredAcr=[googleAcr];
 });
 
+// The account service down, slow or overloaded while a sign-in starts (discovery or the pushed request): a retryable 503
+// ACCOUNT_SERVICE_UNAVAILABLE, never a 500 INTERNAL_ERROR that reads as a fault here; a failed discovery is not kept,
+// so the next sign-in after the service is back starts as usual.
+test('Dashboard sign-in: an account service that is unreachable, times out or answers 5xx or 429 while a sign-in starts answers a retryable 503 ACCOUNT_SERVICE_UNAVAILABLE, and the next sign-in starts once it is back', async t => {
+  const {drizzle} = await import('drizzle-orm/node-postgres');
+  const {loadConfig} = await import('./src/config.js');
+  const {createApp} = await import('./src/app.js');
+  const db = await fixtureDatabase(t), app = createApp();
+  const origin = 'https://dashboard.example.org', issuer = 'https://account-down.example.org', rp = generateKeyPairSync('ec',{namedCurve:'P-256'});
+  const runtime: import('./src/core/types.js').Runtime = { config:loadConfig({PUBLIC_URL:origin, ACCOUNT_ISSUER:issuer, ACCOUNT_CLIENT_ID:'dashboard',
+    ACCOUNT_CLIENT_PRIVATE_KEY:JSON.stringify({...rp.privateKey.export({format:'jwk'}),kid:'rp'}), BANE_ROOT_SECRET:'local-fixture-'.repeat(4), MULTI_TENANT:'true', ACCOUNT_REQUIRED_ACR:'urn:anomaly:acr:google'}),
+    db:drizzle(db), snsCertificateState:new SnsCertificateState(), storage:{async put(){throw Error('unused');},async delete(){throw Error('unused');},async get(){throw Error('unused');}} };
+  // How the account service fails, at which step: unreachable (fetch rejects), a timeout, or an HTTP status.
+  type Failure = { step: 'discovery' | 'par'; fail: 'network' | 'timeout' | number } | null;
+  let failure: Failure = null, peer = 0;
+  const failed = (step: 'discovery' | 'par') => {
+    if (failure?.step !== step) return null;
+    if (failure.fail === 'network') throw new TypeError('fetch failed');
+    if (failure.fail === 'timeout') throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+    return new Response('unavailable', {status:failure.fail, headers:{'content-type':'text/plain'}});
+  };
+  t.mock.method(globalThis,'fetch',async (url: string|URL) => {
+    assert.equal(new URL(url).origin,issuer);
+    switch(new URL(url).pathname) {
+      case '/.well-known/openid-configuration': return failed('discovery') ?? Response.json({issuer,authorization_endpoint:issuer+'/authorize',token_endpoint:issuer+'/token',jwks_uri:issuer+'/keys',pushed_authorization_request_endpoint:issuer+'/par',response_modes_supported:['query']});
+      case '/par': return failed('par') ?? Response.json({request_uri:'urn:fixture:request',expires_in:60},{status:201});
+      default: throw Error('unexpected issuer endpoint');
+    }
+  });
+  const start = async () => {
+    peer++;
+    const response = await app.fetch(new Request(origin+'/api/auth/sign-in/account',{method:'POST',headers:{origin,'content-type':'application/json','x-nightmail-client-ip':`198.51.100.${peer}`},body:JSON.stringify({callbackURL:origin+'/'})}),runtime);
+    const body = await response.json() as { url?: string; error?: { code: string; retryable: boolean } };
+    return response.status === 200 ? [200, new URL(body.url!).origin] : [response.status, body.error?.code, body.error?.retryable];
+  };
+  for (const f of [{step:'discovery',fail:'network'},{step:'discovery',fail:'timeout'},{step:'discovery',fail:503},{step:'discovery',fail:429},
+    {step:'par',fail:'network'},{step:'par',fail:'timeout'},{step:'par',fail:502},{step:'par',fail:429}] as const) {
+    // Discovery is kept per configuration for 10 minutes: a new client key makes the next start read it again.
+    if (f.step === 'discovery') runtime.config.accountClient = {...runtime.config.accountClient!, privateKey:JSON.stringify({...generateKeyPairSync('ec',{namedCurve:'P-256'}).privateKey.export({format:'jwk'}),kid:'rp'})};
+    failure = f;
+    assert.deepEqual(await start(), [503, 'ACCOUNT_SERVICE_UNAVAILABLE', true], JSON.stringify(f));
+    // Back: the next sign-in reads discovery again and starts.
+    failure = null;
+    assert.deepEqual(await start(), [200, issuer], `after ${JSON.stringify(f)}`);
+  }
+});
+
 // The sign-up limit (src/auth/signups.ts): an operator opens a number of places. A new account signing in with a mailbox
 // its sign-in proves takes one while there is one, a raise lets the oldest waiting addresses in first, two people racing
 // for the last place can't both have it, and staff and invitees sign in as before, uncounted.
