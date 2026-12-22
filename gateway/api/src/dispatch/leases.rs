@@ -29,6 +29,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
+use tokio::sync::{RwLock, RwLockReadGuard};
 use tokio::time::{Instant, sleep};
 use tokio_postgres::Row;
 use tokio_postgres::types::Type;
@@ -448,7 +449,9 @@ struct Round {
 }
 
 /// Coordinates partition discovery, `dispatch.owner` caching, and fenced Postgres leases.
-/// Neither mutex is ever held across an `.await`, nor both at once.
+/// Neither mutex is ever held across an `.await`, nor both at once. `claim_gate` is never held
+/// together with `state` or `owners`: `worker::claim_group` shares it for its connection and claim
+/// statement, `acquire_or_renew` holds it alone for its transaction.
 pub(crate) struct LeaseManager {
     mode: DispatchMode,
     owner_host: String,
@@ -459,6 +462,7 @@ pub(crate) struct LeaseManager {
     default_rust: Vec<PartitionKey>,
     state: Mutex<LeaseState>,
     owners: Mutex<OwnerCache>,
+    claim_gate: RwLock<()>,
 }
 
 impl LeaseManager {
@@ -487,6 +491,7 @@ impl LeaseManager {
             default_rust,
             state: Mutex::default(),
             owners: Mutex::default(),
+            claim_gate: RwLock::new(()),
         }
     }
 
@@ -589,13 +594,20 @@ impl LeaseManager {
         }
     }
 
+    /// Holds the shared side of the claim/renewal gate while `claimGroup` runs in Postgres so
+    /// concurrent claims cannot starve a waiting `acquire_or_renew` on the lease row.
+    pub(crate) async fn claim_guard(&self) -> RwLockReadGuard<'_, ()> {
+        self.claim_gate.read().await
+    }
+
     /// Attempts to acquire (`current_epoch == 0`) or renew (`current_epoch >= 1`) a partition lease.
     ///
     /// Serializes per `<account>:<region>` base key via a transaction-scoped advisory lock and
     /// refuses acquisition when a live lease holds a conflicting shard layout. `Ok(None)` means
     /// another owner holds the lease or a conflicting live shard layout exists. The lease returned
-    /// counts its TTL from before the `LEASE_ACQUIRE` statement was sent, so the round trip only
-    /// ever shortens it. It is not served until the lease loop has accepted it.
+    /// counts its TTL from before the `LEASE_ACQUIRE` statement was sent (and after the claim gate
+    /// is held), so waiting or the round trip only ever shortens it. It is not served until the
+    /// lease loop has accepted it.
     pub(crate) async fn acquire_or_renew(
         &self,
         db: &Database,
@@ -605,33 +617,10 @@ impl LeaseManager {
         if !self.mode.is_on() {
             return Err(LeaseError::ShadowMode);
         }
-        let mut conn = match db.connect_write().await {
-            Ok(conn) => conn,
-            Err(failure) => return Err(self.fail_acquire(partition, &failure)),
-        };
-        let deadline = Instant::now() + READ_STATEMENT_DEADLINE;
-        let mut tx = match conn.transaction(deadline).await {
-            Ok(tx) => tx,
-            Err(failure) => return Err(self.fail_acquire(partition, &failure)),
-        };
-        match self.acquire_in_tx(&mut tx, partition, current_epoch).await {
-            Ok(AcquireOutcome::Granted(lease)) => match tx.commit().await {
-                Ok(()) => {
-                    conn.recycle();
-                    Ok(Some(lease))
-                }
-                Err(failure) => Err(self.fail_acquire(partition, &failure)),
-            },
-            Ok(AcquireOutcome::Contended) => {
-                if tx.rollback().await {
-                    conn.recycle();
-                }
-                Ok(None)
-            }
+        match self.acquire_gated(db, partition, current_epoch).await {
+            Ok(AcquireOutcome::Granted(lease)) => Ok(Some(lease)),
+            Ok(AcquireOutcome::Contended) => Ok(None),
             Ok(AcquireOutcome::LayoutConflict(conflicting)) => {
-                if tx.rollback().await {
-                    conn.recycle();
-                }
                 if self.should_warn("DISPATCH_LAYOUT_CONFLICT", Instant::now()) {
                     tracing::warn!(
                         code = "DISPATCH_LAYOUT_CONFLICT",
@@ -642,11 +631,38 @@ impl LeaseManager {
                 }
                 Ok(None)
             }
+            Err(failure) => Err(self.fail_acquire(partition, &failure)),
+        }
+    }
+
+    async fn acquire_gated(
+        &self,
+        db: &Database,
+        partition: &PartitionKey,
+        current_epoch: i64,
+    ) -> Result<AcquireOutcome, Failure> {
+        // The connection first: waiting for one behind the gate would hold up every claim as well.
+        let mut conn = db.connect_write().await?;
+        let _gate = self.claim_gate.write().await;
+        let deadline = Instant::now() + READ_STATEMENT_DEADLINE;
+        let mut tx = conn.transaction(deadline).await?;
+        match self.acquire_in_tx(&mut tx, partition, current_epoch).await {
+            Ok(AcquireOutcome::Granted(lease)) => {
+                tx.commit().await?;
+                conn.recycle();
+                Ok(AcquireOutcome::Granted(lease))
+            }
+            Ok(other) => {
+                if tx.rollback().await {
+                    conn.recycle();
+                }
+                Ok(other)
+            }
             Err(failure) => {
                 if tx.rollback().await {
                     conn.recycle();
                 }
-                Err(self.fail_acquire(partition, &failure))
+                Err(failure)
             }
         }
     }

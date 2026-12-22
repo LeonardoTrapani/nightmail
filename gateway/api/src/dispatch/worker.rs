@@ -74,6 +74,7 @@ pub(crate) const LOCAL_LEASE_TTL_MS: i64 = 120_000;
 pub(crate) const LOCAL_LEASE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 #[allow(dead_code)]
 pub(crate) const CLAIM_LOCK_MS: i64 = 1_000;
+const CLAIM_SLOW_MS: u64 = 1_000;
 pub(crate) const CLAIM_BUSY_MS: i64 = 5_000;
 pub(crate) const QUOTA_REFRESH_MS: i64 = 60_000;
 #[allow(dead_code)]
@@ -318,22 +319,30 @@ const CLAIM_GROUP_PARAMS: &[Type] = &[
 /// region. `$7`: `receivingPolicy`. `$8`: `platformPolicy`. `$9`: the platform domain workspace
 /// (or null). `$10`: the account issuer.
 ///
-/// `lease_ok` takes `FOR SHARE` on the matching lease row before `input` is built so a peer's
+/// `lock_cfg` sets transaction-local `lock_timeout = 1000` before `lease_ok` takes `FOR SHARE` on
+/// the matching lease row, and leaves it in place through `AFTER` triggers (the statement runs
+/// autocommit on its connection). `lease_ok` runs before `input` is built so a peer's
 /// `ON CONFLICT DO UPDATE` waits for this statement to commit instead of taking over mid-claim.
+/// `conn_rows` waits for a locked connection rather than skipping it (skipped rows count as claimed
+/// elsewhere and are dropped), and reads the connection's own marketing hold from the row it locked:
+/// one committed during that wait is newer than the snapshot `hosted_marketing_held` reads.
 /// When the lease is not this host's at this epoch, `input` has no rows, so nothing is locked,
 /// `hosted_burst_ok` is never called and the update matches nothing. The update repeats the check.
-const CLAIM_GROUP_SQL: &str = r##"WITH lease_ok AS MATERIALIZED (
+const CLAIM_GROUP_SQL: &str = r##"WITH lock_cfg AS MATERIALIZED (
+  SELECT set_config('lock_timeout','1000',true) AS timeout
+), lease_ok AS MATERIALIZED (
   SELECT EXISTS (
     SELECT 1 FROM dispatch_partition_leases dpl
-    WHERE dpl.partition_key = $1 AND dpl.owner_host = $2 AND dpl.owner_slot = $3 AND dpl.epoch = $4
+    WHERE lock_cfg.timeout IS NOT NULL
+      AND dpl.partition_key = $1 AND dpl.owner_host = $2 AND dpl.owner_slot = $3 AND dpl.epoch = $4
       AND dpl.lease_until > clock_timestamp()
     FOR SHARE
   ) AS ok
-), before AS MATERIALIZED (SELECT current_setting('lock_timeout') AS lock),
-input AS MATERIALIZED (
+  FROM lock_cfg
+), input AS MATERIALIZED (
   SELECT x.* FROM (SELECT * FROM jsonb_to_recordset($5::jsonb)
     AS x(id text, workspace_id text, dispatch_version int, status text, campaign_id text, actor_key_id text, sender text, mcp_allowed boolean, hosted boolean, feedback_topic text, binding jsonb, destinations jsonb, marketing boolean, notice boolean, topic_id text, held_stream boolean, reply_authors jsonb, snapshot jsonb, token_hash text, token_email text, token_page text, event_id text, external_id text, attempt int)) x
-  WHERE (SELECT ok FROM lease_ok) AND (SELECT set_config('lock_timeout','1000',true) FROM before) IS NOT NULL
+  WHERE (SELECT ok FROM lease_ok)
 ), key_state AS MATERIALIZED (
   SELECT id, workspace_id, permissions, domains FROM api_keys WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())
     AND (workspace_id, id) IN (SELECT workspace_id, actor_key_id FROM input)
@@ -354,6 +363,16 @@ input AS MATERIALIZED (
   FROM workspaces me JOIN workspaces o ON o.quota_sponsor=me.quota_sponsor AND o.id<>me.id AND NOT o.exempt_hosted_quotas
   JOIN provider_connections sp ON sp.workspace_id=o.id AND sp.kind='shared'
   WHERE me.id IN (SELECT workspace_id FROM input) AND me.quota_sponsor IS NOT NULL AND NOT me.exempt_hosted_quotas ORDER BY sp.id FOR SHARE OF sp
+), conn_rows AS MATERIALIZED (
+  SELECT pc.workspace_id, pc.kind='shared' AND pc.marketing_held_at IS NOT NULL AS marketing_held
+  FROM provider_connections pc
+  WHERE pc.workspace_id IN (SELECT DISTINCT workspace_id FROM input) AND pc.paused_at IS NULL
+  ORDER BY pc.id FOR SHARE
+), conn_state AS MATERIALIZED (
+  SELECT cw.workspace_id,
+    CASE WHEN cw.any_held THEN c.marketing_held OR hosted_marketing_held(cw.workspace_id) ELSE false END AS marketing_held
+  FROM (SELECT workspace_id, bool_or(held_stream) AS any_held FROM input GROUP BY workspace_id) cw
+  JOIN (SELECT workspace_id, bool_or(marketing_held) AS marketing_held FROM conn_rows GROUP BY workspace_id) c ON c.workspace_id = cw.workspace_id
 ), pinned_routes AS MATERIALIZED (
   SELECT keys.*,r.* FROM (SELECT DISTINCT workspace_id,split_part(sender,'@',2) AS host FROM input WHERE binding IS NOT NULL) keys
     CROSS JOIN LATERAL regional_sender(keys.workspace_id,keys.host,false,$8::text::jsonb) r
@@ -445,8 +464,7 @@ input AS MATERIALIZED (
   FROM input x JOIN eligibility el ON el.id = x.id JOIN budget b ON b.id=x.id
   WHERE e.workspace_id = x.workspace_id AND e.id = x.id AND e.status = x.status AND e.dispatch_version = x.dispatch_version
     AND (SELECT ok FROM lease_ok)
-    AND EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id=x.workspace_id AND pc.paused_at IS NULL
-      AND NOT (x.held_stream AND hosted_marketing_held(x.workspace_id)) FOR SHARE SKIP LOCKED)
+    AND EXISTS (SELECT 1 FROM conn_state cs WHERE cs.workspace_id = x.workspace_id AND NOT (x.held_stream AND cs.marketing_held))
     AND NOT EXISTS (SELECT 1 FROM sponsor_state ss WHERE ss.workspace_id=x.workspace_id AND ss.paused)
     AND (e.sender_id IS NULL OR EXISTS (SELECT 1 FROM senders sp WHERE sp.workspace_id=e.workspace_id AND sp.id=e.sender_id AND sp.status='active' FOR SHARE SKIP LOCKED))
   RETURNING e.id,e.workspace_id,e.status,e.region,e.simulated,e.error_code,e.suppression_reason,e.dispatch_version
@@ -479,8 +497,8 @@ input AS MATERIALIZED (
 ), webhook_jobs AS (
   INSERT INTO jobs(id,workspace_id,type,payload) SELECT public.row_id('job'),workspace_id,'operation.webhook',jsonb_build_object('deliveryId',id,'generation',0) FROM deliveries RETURNING id
 )
-SELECT c.id, c.status::text AS status, c.error_code, (SELECT count(*)::int FROM webhook_jobs) AS webhooks, (SELECT ok FROM lease_ok) AS lease_ok
-FROM (SELECT set_config('lock_timeout',(SELECT lock FROM before),true) FROM (SELECT count(*) FROM claimed) n) restored LEFT JOIN claimed c ON true"##;
+SELECT c.id, c.status::text AS status, c.error_code, (SELECT count(*)::int FROM webhook_jobs) AS webhooks, lease_ok.ok AS lease_ok
+FROM lease_ok LEFT JOIN claimed c ON true"##;
 
 static CLAIM_GROUP: Statement = Statement::send_write(
     "disp_r9_work_claim_group",
@@ -904,6 +922,7 @@ impl WorkerPool {
         self.inner
             .claim_group(lease, region, inputs_json)
             .await
+            .map(|(result, _)| result)
             .map_err(ClaimFailure::error)
     }
 
@@ -957,21 +976,28 @@ fn guard_live(mode: DispatchMode) -> Result<(), WorkerError> {
 }
 
 /// Why a claim statement gave no result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ClaimFailure {
     /// Shadow mode, or a configuration the claim's parameters cannot be built from.
     Refused(WorkerError),
     /// Postgres answered with an error: the statement changed nothing.
-    RolledBack(WorkerError),
+    RolledBack {
+        error: WorkerError,
+        ms: u64,
+        database_code: Option<String>,
+    },
     /// No answer came back: the claim may have committed.
-    Unknown,
+    Unknown {
+        ms: u64,
+        database_code: Option<String>,
+    },
 }
 
 impl ClaimFailure {
     fn error(self) -> WorkerError {
         match self {
-            Self::Refused(error) | Self::RolledBack(error) => error,
-            Self::Unknown => WorkerError::Database,
+            Self::Refused(error) | Self::RolledBack { error, .. } => error,
+            Self::Unknown { .. } => WorkerError::Database,
         }
     }
 }
@@ -1750,13 +1776,37 @@ impl WorkerInner {
                 .map(|item| item.claim_input.clone())
                 .collect(),
         );
-        let claimed = match self.claim_group(lease, partition.region(), &inputs).await {
+        let (claimed, claim_ms) = match self.claim_group(lease, partition.region(), &inputs).await {
             Ok(claimed) => claimed,
             Err(failure) => {
                 self.claim_failed(key, failure, sendable).await;
                 return;
             }
         };
+        if claim_ms >= CLAIM_SLOW_MS {
+            let held_stream = sendable
+                .iter()
+                .filter(|item| {
+                    item.claim_input.get("held_stream").and_then(Value::as_bool) == Some(true)
+                })
+                .count();
+            let workspaces = sendable
+                .iter()
+                .map(|item| item.workspace_id.as_str())
+                .collect::<HashSet<_>>()
+                .len();
+            crate::log::write(
+                "warn",
+                vec![
+                    ("code", "DISPATCH_CLAIM_SLOW".into()),
+                    ("partition", key.into()),
+                    ("count", sendable.len().into()),
+                    ("ms", claim_ms.into()),
+                    ("heldStream", held_stream.into()),
+                    ("workspaces", workspaces.into()),
+                ],
+            );
+        }
         if claimed.lease_lost {
             // Another host owns the partition now: nothing was claimed, so nothing is sent.
             add(&self.counters.claim_lost, sendable.len());
@@ -1929,30 +1979,36 @@ impl WorkerInner {
     async fn claim_failed(&self, key: &str, failure: ClaimFailure, sendable: Vec<Prepared>) {
         let count = sendable.len();
         let ids: Vec<String> = sendable.into_iter().map(|item| item.email_id).collect();
-        let (outcome, error) = match failure {
-            ClaimFailure::RolledBack(error) => {
+        let (outcome, error, ms, database_code) = match failure {
+            ClaimFailure::RolledBack {
+                error,
+                ms,
+                database_code,
+            } => {
                 self.requeue_local(ids, CLAIM_BUSY_MS).await;
-                ("requeued", error.code())
+                ("requeued", error.code(), ms, database_code)
             }
             ClaimFailure::Refused(error) => {
                 self.drop_local(ids).await;
-                ("dropped", error.code())
+                ("dropped", error.code(), 0, None)
             }
-            ClaimFailure::Unknown => {
+            ClaimFailure::Unknown { ms, database_code } => {
                 self.drop_local(ids).await;
-                ("unknown", "SEND_RESULT_UNKNOWN")
+                ("unknown", "SEND_RESULT_UNKNOWN", ms, database_code)
             }
         };
-        crate::log::write(
-            "warn",
-            vec![
-                ("code", "DISPATCH_CLAIM_FAILED".into()),
-                ("partition", key.into()),
-                ("count", count.into()),
-                ("outcome", outcome.into()),
-                ("error", error.into()),
-            ],
-        );
+        let mut fields = vec![
+            ("code", Value::from("DISPATCH_CLAIM_FAILED")),
+            ("partition", key.into()),
+            ("count", count.into()),
+            ("outcome", outcome.into()),
+            ("error", error.into()),
+            ("ms", ms.into()),
+        ];
+        if let Some(database_code) = database_code {
+            fields.push(("databaseCode", Value::from(database_code)));
+        }
+        crate::log::write("warn", fields);
     }
 
     async fn hydrate(
@@ -2061,7 +2117,7 @@ impl WorkerInner {
         lease: &OwnedLease,
         region: &str,
         inputs_json: &Value,
-    ) -> Result<ClaimGroupResult, ClaimFailure> {
+    ) -> Result<(ClaimGroupResult, u64), ClaimFailure> {
         guard_live(self.mode).map_err(ClaimFailure::Refused)?;
         let policy = self
             .policy
@@ -2074,55 +2130,74 @@ impl WorkerInner {
             lease.owner_slot.as_str(),
         );
         let issuer = self.owned.settings.account_issuer.as_str();
-        let rows = self
-            .owned
-            .db
-            .query(
-                &CLAIM_GROUP,
-                &[
-                    &key,
-                    &host,
-                    &slot,
-                    &lease.epoch,
-                    &input,
-                    &region,
-                    &policy.receiving,
-                    &policy.platform,
-                    &policy.platform_workspace,
-                    &issuer,
-                ],
-            )
-            .await
-            .map_err(|failure| {
-                if failure.code == "SEND_RESULT_UNKNOWN" {
-                    ClaimFailure::Unknown
-                } else {
-                    ClaimFailure::RolledBack(db_error(failure))
+        let (rows, ms) = {
+            let _gate = self.leases.claim_guard().await;
+            let started = Instant::now();
+            let result = self
+                .owned
+                .db
+                .query(
+                    &CLAIM_GROUP,
+                    &[
+                        &key,
+                        &host,
+                        &slot,
+                        &lease.epoch,
+                        &input,
+                        &region,
+                        &policy.receiving,
+                        &policy.platform,
+                        &policy.platform_workspace,
+                        &issuer,
+                    ],
+                )
+                .await;
+            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            match result {
+                Ok(rows) => (rows, ms),
+                Err(failure) => {
+                    let database_code = failure.database_code.clone();
+                    return Err(if failure.code == "SEND_RESULT_UNKNOWN" {
+                        ClaimFailure::Unknown { ms, database_code }
+                    } else {
+                        ClaimFailure::RolledBack {
+                            error: db_error(failure),
+                            ms,
+                            database_code,
+                        }
+                    });
                 }
-            })?;
-        // The statement answered, so it committed: a row this cannot read is still claimed.
-        let Some(first) = rows.first() else {
-            return Err(ClaimFailure::Unknown);
+            }
         };
-        let lease_ok: bool = column(first, "lease_ok").map_err(|_| ClaimFailure::Unknown)?;
-        let webhooks_queued: i32 = column(first, "webhooks").map_err(|_| ClaimFailure::Unknown)?;
+        // The statement answered, so it committed: a row this cannot read is still claimed.
+        let decode_unknown = || ClaimFailure::Unknown {
+            ms,
+            database_code: None,
+        };
+        let Some(first) = rows.first() else {
+            return Err(decode_unknown());
+        };
+        let lease_ok: bool = column(first, "lease_ok").map_err(|_| decode_unknown())?;
+        let webhooks_queued: i32 = column(first, "webhooks").map_err(|_| decode_unknown())?;
         let mut statuses = Vec::with_capacity(rows.len());
         for row in &rows {
-            let id: Option<String> = column(row, "id").map_err(|_| ClaimFailure::Unknown)?;
+            let id: Option<String> = column(row, "id").map_err(|_| decode_unknown())?;
             let Some(id) = id else { continue };
-            let status: Option<String> =
-                column(row, "status").map_err(|_| ClaimFailure::Unknown)?;
+            let status: Option<String> = column(row, "status").map_err(|_| decode_unknown())?;
             let error_code: Option<String> =
-                column(row, "error_code").map_err(|_| ClaimFailure::Unknown)?;
+                column(row, "error_code").map_err(|_| decode_unknown())?;
             if let Some(status) = claimed_status(status.as_deref(), error_code.as_deref()) {
                 statuses.push((id, status));
             }
         }
-        Ok(ClaimGroupResult {
-            statuses,
-            webhooks_queued,
-            lease_lost: !lease_ok,
-        })
+        Ok((
+            ClaimGroupResult {
+                statuses,
+                webhooks_queued,
+                lease_lost: !lease_ok,
+            },
+            ms,
+        ))
     }
 
     // ── Send ─────────────────────────────────────────────────────────────────────────────────
@@ -5049,23 +5124,36 @@ mod tests {
     #[test]
     fn claim_is_fenced_by_the_lease_before_it_spends_or_updates_anything() {
         let sql = CLAIM_GROUP.sql;
+        let lock_cfg = sql.find("lock_cfg AS MATERIALIZED").unwrap();
         let lease = sql.find("lease_ok AS MATERIALIZED").unwrap();
         let input = sql.find("input AS MATERIALIZED").unwrap();
-        let gate = sql.find("WHERE (SELECT ok FROM lease_ok) AND").unwrap();
+        let gate = sql.find("WHERE (SELECT ok FROM lease_ok)").unwrap();
+        let conn = sql.find("conn_state AS MATERIALIZED").unwrap();
         let burst = sql.find("hosted_burst_ok(").unwrap();
         let update = sql.find("UPDATE sending_emails").unwrap();
-        assert!(lease < input && input < gate && gate < burst && burst < update);
+        assert!(
+            lock_cfg < lease
+                && lease < input
+                && input < gate
+                && gate < conn
+                && conn < burst
+                && burst < update
+        );
+        assert!(sql[lock_cfg..lease].contains("set_config('lock_timeout','1000',true)"));
+        assert!(!sql.contains("current_setting('lock_timeout')"));
         assert!(sql.contains("dpl.partition_key = $1 AND dpl.owner_host = $2 AND dpl.owner_slot = $3 AND dpl.epoch = $4"));
         assert!(sql.contains("dpl.lease_until > clock_timestamp()"));
         assert!(sql[lease..input].contains("FOR SHARE"));
+        assert!(sql[lease..input].contains("FROM lock_cfg"));
         // The election itself: only a row still queued at the leased version, under the lease.
         let election = &sql[update..];
         assert!(
             election.contains("e.status = x.status AND e.dispatch_version = x.dispatch_version")
         );
         assert!(election.contains("AND (SELECT ok FROM lease_ok)"));
+        assert!(election.contains("FROM conn_state cs"));
+        assert!(!election.contains("hosted_marketing_held("));
         assert!(!sql.contains("e.status = 'queued'"));
-        assert!(sql.contains("set_config('lock_timeout','1000',true)"));
         assert!(sql.contains("clock_timestamp()\n  FROM claimed c JOIN input x"));
         assert!(sql.ends_with("LEFT JOIN claimed c ON true"));
     }
