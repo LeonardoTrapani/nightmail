@@ -607,3 +607,70 @@ fn hostile_batches_cost_one_pass() {
         started.elapsed()
     );
 }
+
+#[test]
+fn declined_names_schema_members_and_nothing_the_caller_wrote() {
+    let mail = |extra: &str| {
+        format!(
+            r#"{{"from":"sender@example.com","to":"reader@example.net","subject":"Hello","text":"Hi there"{extra}}}"#
+        )
+    };
+    let single = |extra: &str, expected: &str| {
+        let body = mail(extra);
+        assert!(owned_hosted(body.as_bytes(), None).is_none(), "{extra}");
+        assert_eq!(declined(body.as_bytes(), None, false), expected, "{extra}");
+    };
+    single(r#","kind":"marketing","topicId":"t""#, "kind,topicId");
+    single(
+        r#","attachments":[{"filename":"private.pdf","size":1}]"#,
+        "attachments",
+    );
+    single(
+        r#","screen":true,"scheduledAt":"2030-01-01T00:00:00Z""#,
+        "scheduledAt,screen",
+    );
+    single(r#","private name":1"#, "unknown");
+    single(r#","cc":null"#, "cc");
+    single(r#","cc":["not an address"]"#, "cc");
+    single(
+        r#","headers":[{"name":"two words","value":"1"}]"#,
+        "headers",
+    );
+    single(r#","headers":["x"]"#, "shape");
+    single(r#","text":"twice""#, "strict");
+    assert_eq!(declined(b"{", None, false), "json");
+    assert_eq!(declined(b"{}", None, false), "shape");
+    assert_eq!(
+        declined(BODY.as_bytes(), Some("a b"), false),
+        "idempotencyKey"
+    );
+
+    let batch = |body: String, expected: &str| {
+        assert!(
+            owned_batch_hosted(body.as_bytes(), None).is_none(),
+            "{body}"
+        );
+        assert_eq!(declined(body.as_bytes(), None, true), expected, "{body}");
+    };
+    batch(
+        format!(
+            r#"{{"emails":[{},{}]}}"#,
+            mail(""),
+            mail(r#","template":{}"#)
+        ),
+        "template",
+    );
+    batch(
+        format!(r#"{{"senderId":"s","emails":[{}]}}"#, mail("")),
+        "senderId",
+    );
+    batch(r#"{"emails":[]}"#.to_owned(), "shape");
+    batch(
+        format!(
+            r#"{{"emails":[{},{}]}}"#,
+            mail(""),
+            mail(r#","region":"nowhere""#)
+        ),
+        "region",
+    );
+}

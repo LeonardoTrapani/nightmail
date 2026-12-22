@@ -8,8 +8,10 @@
 pub(crate) mod hygiene;
 mod json;
 
+use std::collections::BTreeSet;
+
 use json::Json;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::auth::digest;
 
@@ -72,6 +74,119 @@ pub(crate) fn owned_batch(body: &[u8], idempotency_key: Option<&str>) -> Option<
 /// Hosted-send variant of [`owned_batch`] where each item may also carry an optional `html` string.
 pub(crate) fn owned_batch_hosted(body: &[u8], idempotency_key: Option<&str>) -> Option<Batch> {
     owned_batch_inner(body, idempotency_key, &json::BATCH_HOSTED, true)
+}
+
+/// Why Rust does not own a hosted body, for the log: names of the schema's members (SingleSendInput, BatchInput), comma
+/// separated, never a value or a name the caller made up. Asked only once [`owned_hosted`] or [`owned_batch_hosted`]
+/// gave None.
+pub(crate) fn declined(body: &[u8], idempotency_key: Option<&str>, batch: bool) -> String {
+    let Ok(Value::Object(members)) = serde_json::from_slice(body) else {
+        return "json".to_owned();
+    };
+    let mut names = BTreeSet::new();
+    if batch {
+        names.extend(
+            members
+                .keys()
+                .filter(|key| *key != "emails")
+                .map(|key| member_name(key)),
+        );
+        let emails = members.get("emails").and_then(Value::as_array);
+        for mail in emails.into_iter().flatten().filter_map(Value::as_object) {
+            names.extend(unread(mail));
+        }
+    } else {
+        names.extend(unread(&members));
+    }
+    if names.is_empty() {
+        names.insert(refused_value(body, idempotency_key, batch));
+    }
+    names.into_iter().collect::<Vec<_>>().join(",")
+}
+
+/// The members [`Send::read`] does not take: ones it never reads, and ones of another kind or value.
+fn unread(mail: &Map<String, Value>) -> impl Iterator<Item = &'static str> {
+    mail.iter()
+        .filter(|(name, value)| match (name.as_str(), value) {
+            (
+                "from" | "fromName" | "to" | "region" | "subject" | "text" | "html",
+                Value::String(_),
+            )
+            | ("to" | "cc" | "bcc" | "replyTo" | "headers", Value::Array(_))
+            | ("tracking", Value::Bool(_))
+            | ("screen", Value::Bool(false))
+            | ("unsubscribe", Value::Object(_)) => false,
+            ("kind", Value::String(kind)) => kind != "transactional",
+            ("attachments", Value::Array(files)) => !files.is_empty(),
+            _ => true,
+        })
+        .map(|(name, _)| member_name(name))
+}
+
+/// The schema's own spelling of a member, or "unknown".
+fn member_name(name: &str) -> &'static str {
+    const MEMBERS: [&str; 22] = [
+        "attachments",
+        "bcc",
+        "cc",
+        "from",
+        "fromName",
+        "headers",
+        "html",
+        "kind",
+        "region",
+        "replyAddressId",
+        "replyMailboxId",
+        "replyTo",
+        "scheduledAt",
+        "screen",
+        "senderId",
+        "subject",
+        "template",
+        "text",
+        "to",
+        "topicId",
+        "tracking",
+        "unsubscribe",
+    ];
+    MEMBERS
+        .into_iter()
+        .find(|member| *member == name)
+        .unwrap_or("unknown")
+}
+
+/// What stops a body whose members are all ones Rust reads: the Idempotency-Key, the strict reader (`strict`), a
+/// missing or malformed member (`shape`), or the member whose value is out of bounds.
+fn refused_value(body: &[u8], idempotency_key: Option<&str>, batch: bool) -> &'static str {
+    if idempotency_key.is_some_and(|key| !valid_key(key)) {
+        return "idempotencyKey";
+    }
+    let limits = if batch {
+        &json::BATCH_HOSTED
+    } else {
+        &json::SEND_HOSTED
+    };
+    let Some((members, _)) = object(body, None, limits) else {
+        return "strict";
+    };
+    let mails = if batch {
+        let Some((_, Json::Arr(emails))) = members.into_iter().next() else {
+            return "shape";
+        };
+        emails
+    } else {
+        vec![Json::Obj(members)]
+    };
+    mails
+        .into_iter()
+        .find_map(|mail| match mail {
+            Json::Obj(members) => match Send::read(members, None, true) {
+                Some(send) => send.refused(),
+                None => Some("shape"),
+            },
+            _ => Some("shape"),
+        })
+        .unwrap_or("shape")
 }
 
 fn owned_batch_inner(
@@ -192,37 +307,52 @@ impl Send {
 
     /// The send, when every field holds what the schema and the contract accept.
     fn checked(self) -> Option<Self> {
+        self.refused().is_none().then_some(self)
+    }
+
+    /// The first member whose value the schema or the contract does not accept.
+    fn refused(&self) -> Option<&'static str> {
         let to: &[String] = match &self.to {
             To::One(address) => std::slice::from_ref(address),
             To::Many(addresses) => addresses,
         };
-        let ok = address(&self.from)
-            && self.from_name.as_deref().is_none_or(display_name)
-            && (1..=50).contains(&to.len())
-            && self.cc.len() <= 49
-            && self.bcc.len() <= 49
-            && self.reply_to.len() <= 10
-            && to.len() + self.cc.len() + self.bcc.len() <= 50
-            && to
-                .iter()
-                .chain(&self.cc)
-                .chain(&self.bcc)
-                .chain(&self.reply_to)
-                .all(|a| address(a))
-            && self.region.as_deref().is_none_or(region)
-            && subject(&self.subject)
-            && self
-                .text
-                .as_deref()
+        let addresses = |list: &[String]| list.iter().all(|a| address(a));
+        let body = |text: &Option<String>| {
+            text.as_deref()
                 .is_none_or(|t| (1..=512 * 1024).contains(&t.encode_utf16().count()))
-            && self
-                .html
-                .as_deref()
-                .is_none_or(|h| (1..=512 * 1024).contains(&h.encode_utf16().count()))
-            && self.headers.as_deref().is_none_or(headers)
-            // api/src/sending/mime.ts sesHeaders: at most 15, the two unsubscribe headers counted.
-            && self.headers.as_ref().map_or(0, Vec::len) + 2 * usize::from(self.unsubscribe.is_some()) <= 15;
-        ok.then_some(self)
+        };
+        // api/src/sending/mime.ts sesHeaders: at most 15, the two unsubscribe headers counted.
+        let header_count =
+            self.headers.as_ref().map_or(0, Vec::len) + 2 * usize::from(self.unsubscribe.is_some());
+        [
+            ("from", address(&self.from)),
+            (
+                "fromName",
+                self.from_name.as_deref().is_none_or(display_name),
+            ),
+            (
+                "to",
+                (1..=50).contains(&to.len())
+                    && to.len() + self.cc.len() + self.bcc.len() <= 50
+                    && addresses(to),
+            ),
+            ("cc", self.cc.len() <= 49 && addresses(&self.cc)),
+            ("bcc", self.bcc.len() <= 49 && addresses(&self.bcc)),
+            (
+                "replyTo",
+                self.reply_to.len() <= 10 && addresses(&self.reply_to),
+            ),
+            ("region", self.region.as_deref().is_none_or(region)),
+            ("subject", subject(&self.subject)),
+            ("text", body(&self.text)),
+            ("html", body(&self.html)),
+            (
+                "headers",
+                self.headers.as_deref().is_none_or(headers) && header_count <= 15,
+            ),
+        ]
+        .into_iter()
+        .find_map(|(member, ok)| (!ok).then_some(member))
     }
 
     /// The request's Idempotency-Key, if it sent one.

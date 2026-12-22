@@ -659,6 +659,8 @@ async fn send_hosted(
         tracing::info!(
             code = "HOSTED_SEND_UNOWNED",
             reason = "prepare",
+            declined =
+                crate::send::declined(&bytes, head.idempotency_key.as_deref(), kind.is_batch()),
             path = head.sending.path(),
             bytes = bytes.len()
         );
