@@ -6762,9 +6762,737 @@
    }
   },
   {
-   "name": "excluded-name-from",
+   "name": "name-from",
    "body": "{\"from\":\"Acme <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
-   "idempotencyKey": "key-excluded-name-from",
+   "idempotencyKey": "key-name-from",
+   "typescript": {
+    "schema": "valid",
+    "excluded": null,
+    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"fromName\":\"Acme\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "d89288693f39764cf89d8c60b97a4855c869251d71be0c103e329a6b9dfdf052",
+    "rows": [
+     {
+      "ord": 0,
+      "id": "email_<ID>",
+      "snapshot": {
+       "testCampaignId": null,
+       "untrustedContent": false,
+       "from": "sender@example.com",
+       "fromName": "Acme",
+       "to": [
+        "reader@example.net"
+       ],
+       "cc": [],
+       "bcc": [],
+       "replyTo": [],
+       "region": "",
+       "kind": "transactional",
+       "subject": "Hello",
+       "text": "Hi there",
+       "attachments": [],
+       "tracking": false,
+       "headers": []
+      },
+      "screened": true,
+      "count_screened": false,
+      "marketing": false,
+      "destinations": [
+       "reader@example.net"
+      ],
+      "reply_authors": []
+     }
+    ],
+    "policyMails": [
+     {
+      "host": "example.com",
+      "kind": "transactional",
+      "attachments": [],
+      "bodyBytes": 13,
+      "duplicate": false,
+      "invalid": false,
+      "oversize": false
+     }
+    ],
+    "billable": 1,
+    "claimReceipt": {
+     "id": "email_<ID>",
+     "status": "queued",
+     "simulated": true
+    },
+    "response": {
+     "status": 202,
+     "body": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":true}"
+    },
+    "wake": ":us-east-1"
+   }
+  },
+  {
+   "name": "name-from-quoted",
+   "body": "{\"from\":\"\\\"Acme, Inc.\\\" <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
+   "idempotencyKey": "key-name-from-quoted",
+   "typescript": {
+    "schema": "valid",
+    "excluded": null,
+    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"fromName\":\"Acme, Inc.\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "f3e67868b4a82f5aa657b5fd71ee4aca282881604c9d8c590ebeea8259dc7226",
+    "rows": [
+     {
+      "ord": 0,
+      "id": "email_<ID>",
+      "snapshot": {
+       "testCampaignId": null,
+       "untrustedContent": false,
+       "from": "sender@example.com",
+       "fromName": "Acme, Inc.",
+       "to": [
+        "reader@example.net"
+       ],
+       "cc": [],
+       "bcc": [],
+       "replyTo": [],
+       "region": "",
+       "kind": "transactional",
+       "subject": "Hello",
+       "text": "Hi there",
+       "attachments": [],
+       "tracking": false,
+       "headers": []
+      },
+      "screened": true,
+      "count_screened": false,
+      "marketing": false,
+      "destinations": [
+       "reader@example.net"
+      ],
+      "reply_authors": []
+     }
+    ],
+    "policyMails": [
+     {
+      "host": "example.com",
+      "kind": "transactional",
+      "attachments": [],
+      "bodyBytes": 13,
+      "duplicate": false,
+      "invalid": false,
+      "oversize": false
+     }
+    ],
+    "billable": 1,
+    "claimReceipt": {
+     "id": "email_<ID>",
+     "status": "queued",
+     "simulated": true
+    },
+    "response": {
+     "status": 202,
+     "body": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":true}"
+    },
+    "wake": ":us-east-1"
+   }
+  },
+  {
+   "name": "name-from-conflicting-fromName",
+   "body": "{\"from\":\"Acme <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\",\"fromName\":\"Other\"}",
+   "idempotencyKey": "key-name-from-conflicting-fromName",
+   "typescript": {
+    "schema": "invalid"
+   }
+  },
+  {
+   "name": "name-from-no-key",
+   "body": "{\"from\":\"Acme <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
+   "idempotencyKey": null,
+   "typescript": {
+    "schema": "valid",
+    "excluded": null,
+    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"fromName\":\"Acme\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "d89288693f39764cf89d8c60b97a4855c869251d71be0c103e329a6b9dfdf052",
+    "rows": [
+     {
+      "ord": 0,
+      "id": "email_<ID>",
+      "snapshot": {
+       "testCampaignId": null,
+       "untrustedContent": false,
+       "from": "sender@example.com",
+       "fromName": "Acme",
+       "to": [
+        "reader@example.net"
+       ],
+       "cc": [],
+       "bcc": [],
+       "replyTo": [],
+       "region": "",
+       "kind": "transactional",
+       "subject": "Hello",
+       "text": "Hi there",
+       "attachments": [],
+       "tracking": false,
+       "headers": []
+      },
+      "screened": true,
+      "count_screened": false,
+      "marketing": false,
+      "destinations": [
+       "reader@example.net"
+      ],
+      "reply_authors": []
+     }
+    ],
+    "policyMails": [
+     {
+      "host": "example.com",
+      "kind": "transactional",
+      "attachments": [],
+      "bodyBytes": 13,
+      "duplicate": false,
+      "invalid": false,
+      "oversize": false
+     }
+    ],
+    "billable": 1,
+    "claimReceipt": null,
+    "response": {
+     "status": 202,
+     "body": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":true}"
+    },
+    "wake": ":us-east-1"
+   }
+  },
+  {
+   "name": "name-from-html",
+   "body": "{\"from\":\"Acme <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\",\"html\":\"<p>Hi</p>\"}",
+   "idempotencyKey": "key-name-from-html",
+   "typescript": {
+    "schema": "valid",
+    "excluded": "contract:html",
+    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"fromName\":\"Acme\",\"html\":\"<p>Hi</p>\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "d675a0d9f45fbd0e8dc5044cce2cf32b71e550247257a7dcfc052b29e32ff054"
+   }
+  },
+  {
+   "name": "name-from-html-no-key",
+   "body": "{\"from\":\"Acme <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\",\"html\":\"<p>Hi</p>\"}",
+   "idempotencyKey": null,
+   "typescript": {
+    "schema": "valid",
+    "excluded": "contract:html",
+    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"fromName\":\"Acme\",\"html\":\"<p>Hi</p>\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "d675a0d9f45fbd0e8dc5044cce2cf32b71e550247257a7dcfc052b29e32ff054"
+   }
+  },
+  {
+   "name": "name-from-quoted-no-key",
+   "body": "{\"from\":\"\\\"Acme, Inc.\\\" <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
+   "idempotencyKey": null,
+   "typescript": {
+    "schema": "valid",
+    "excluded": null,
+    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"fromName\":\"Acme, Inc.\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "f3e67868b4a82f5aa657b5fd71ee4aca282881604c9d8c590ebeea8259dc7226",
+    "rows": [
+     {
+      "ord": 0,
+      "id": "email_<ID>",
+      "snapshot": {
+       "testCampaignId": null,
+       "untrustedContent": false,
+       "from": "sender@example.com",
+       "fromName": "Acme, Inc.",
+       "to": [
+        "reader@example.net"
+       ],
+       "cc": [],
+       "bcc": [],
+       "replyTo": [],
+       "region": "",
+       "kind": "transactional",
+       "subject": "Hello",
+       "text": "Hi there",
+       "attachments": [],
+       "tracking": false,
+       "headers": []
+      },
+      "screened": true,
+      "count_screened": false,
+      "marketing": false,
+      "destinations": [
+       "reader@example.net"
+      ],
+      "reply_authors": []
+     }
+    ],
+    "policyMails": [
+     {
+      "host": "example.com",
+      "kind": "transactional",
+      "attachments": [],
+      "bodyBytes": 13,
+      "duplicate": false,
+      "invalid": false,
+      "oversize": false
+     }
+    ],
+    "billable": 1,
+    "claimReceipt": null,
+    "response": {
+     "status": 202,
+     "body": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":true}"
+    },
+    "wake": ":us-east-1"
+   }
+  },
+  {
+   "name": "name-from-quoted-escapes",
+   "body": "{\"from\":\"\\\"Acme \\\\\\\"Billing\\\\\\\" \\\\\\\\ Team\\\" <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
+   "idempotencyKey": "key-name-from-quoted-escapes",
+   "typescript": {
+    "schema": "valid",
+    "excluded": null,
+    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"fromName\":\"Acme \\\"Billing\\\" \\\\ Team\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "ead099b29a92ef0c8f5770c65bfead272d272e5d0c419788c0b5efed7d4136fb",
+    "rows": [
+     {
+      "ord": 0,
+      "id": "email_<ID>",
+      "snapshot": {
+       "testCampaignId": null,
+       "untrustedContent": false,
+       "from": "sender@example.com",
+       "fromName": "Acme \"Billing\" \\ Team",
+       "to": [
+        "reader@example.net"
+       ],
+       "cc": [],
+       "bcc": [],
+       "replyTo": [],
+       "region": "",
+       "kind": "transactional",
+       "subject": "Hello",
+       "text": "Hi there",
+       "attachments": [],
+       "tracking": false,
+       "headers": []
+      },
+      "screened": true,
+      "count_screened": false,
+      "marketing": false,
+      "destinations": [
+       "reader@example.net"
+      ],
+      "reply_authors": []
+     }
+    ],
+    "policyMails": [
+     {
+      "host": "example.com",
+      "kind": "transactional",
+      "attachments": [],
+      "bodyBytes": 13,
+      "duplicate": false,
+      "invalid": false,
+      "oversize": false
+     }
+    ],
+    "billable": 1,
+    "claimReceipt": {
+     "id": "email_<ID>",
+     "status": "queued",
+     "simulated": true
+    },
+    "response": {
+     "status": 202,
+     "body": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":true}"
+    },
+    "wake": ":us-east-1"
+   }
+  },
+  {
+   "name": "name-from-extra-spaces",
+   "body": "{\"from\":\"  Acme Billing   <  sender@example.com  >  \",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
+   "idempotencyKey": "key-name-from-extra-spaces",
+   "typescript": {
+    "schema": "valid",
+    "excluded": null,
+    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"fromName\":\"Acme Billing\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "b4f63d7ab597329d0508ed3539dff45a61e4dc60f35c0d14773fe7fcffd1cec2",
+    "rows": [
+     {
+      "ord": 0,
+      "id": "email_<ID>",
+      "snapshot": {
+       "testCampaignId": null,
+       "untrustedContent": false,
+       "from": "sender@example.com",
+       "fromName": "Acme Billing",
+       "to": [
+        "reader@example.net"
+       ],
+       "cc": [],
+       "bcc": [],
+       "replyTo": [],
+       "region": "",
+       "kind": "transactional",
+       "subject": "Hello",
+       "text": "Hi there",
+       "attachments": [],
+       "tracking": false,
+       "headers": []
+      },
+      "screened": true,
+      "count_screened": false,
+      "marketing": false,
+      "destinations": [
+       "reader@example.net"
+      ],
+      "reply_authors": []
+     }
+    ],
+    "policyMails": [
+     {
+      "host": "example.com",
+      "kind": "transactional",
+      "attachments": [],
+      "bodyBytes": 13,
+      "duplicate": false,
+      "invalid": false,
+      "oversize": false
+     }
+    ],
+    "billable": 1,
+    "claimReceipt": {
+     "id": "email_<ID>",
+     "status": "queued",
+     "simulated": true
+    },
+    "response": {
+     "status": 202,
+     "body": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":true}"
+    },
+    "wake": ":us-east-1"
+   }
+  },
+  {
+   "name": "name-from-equal-fromName",
+   "body": "{\"from\":\"Acme <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\",\"fromName\":\"Acme\"}",
+   "idempotencyKey": "key-name-from-equal-fromName",
+   "typescript": {
+    "schema": "valid",
+    "excluded": null,
+    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"fromName\":\"Acme\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "d89288693f39764cf89d8c60b97a4855c869251d71be0c103e329a6b9dfdf052",
+    "rows": [
+     {
+      "ord": 0,
+      "id": "email_<ID>",
+      "snapshot": {
+       "testCampaignId": null,
+       "untrustedContent": false,
+       "from": "sender@example.com",
+       "fromName": "Acme",
+       "to": [
+        "reader@example.net"
+       ],
+       "cc": [],
+       "bcc": [],
+       "replyTo": [],
+       "region": "",
+       "kind": "transactional",
+       "subject": "Hello",
+       "text": "Hi there",
+       "attachments": [],
+       "tracking": false,
+       "headers": []
+      },
+      "screened": true,
+      "count_screened": false,
+      "marketing": false,
+      "destinations": [
+       "reader@example.net"
+      ],
+      "reply_authors": []
+     }
+    ],
+    "policyMails": [
+     {
+      "host": "example.com",
+      "kind": "transactional",
+      "attachments": [],
+      "bodyBytes": 13,
+      "duplicate": false,
+      "invalid": false,
+      "oversize": false
+     }
+    ],
+    "billable": 1,
+    "claimReceipt": {
+     "id": "email_<ID>",
+     "status": "queued",
+     "simulated": true
+    },
+    "response": {
+     "status": 202,
+     "body": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":true}"
+    },
+    "wake": ":us-east-1"
+   }
+  },
+  {
+   "name": "name-from-quoted-equal-fromName",
+   "body": "{\"from\":\"\\\"Acme \\\\\\\"Co\\\\\\\"\\\" <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\",\"fromName\":\"Acme \\\"Co\\\"\"}",
+   "idempotencyKey": "key-name-from-quoted-equal-fromName",
+   "typescript": {
+    "schema": "valid",
+    "excluded": null,
+    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"fromName\":\"Acme \\\"Co\\\"\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "a1e5d2a4ef1c3cdc134ba59cada2ce0561064fe0590a082fe5bb35ab1cfff8a1",
+    "rows": [
+     {
+      "ord": 0,
+      "id": "email_<ID>",
+      "snapshot": {
+       "testCampaignId": null,
+       "untrustedContent": false,
+       "from": "sender@example.com",
+       "fromName": "Acme \"Co\"",
+       "to": [
+        "reader@example.net"
+       ],
+       "cc": [],
+       "bcc": [],
+       "replyTo": [],
+       "region": "",
+       "kind": "transactional",
+       "subject": "Hello",
+       "text": "Hi there",
+       "attachments": [],
+       "tracking": false,
+       "headers": []
+      },
+      "screened": true,
+      "count_screened": false,
+      "marketing": false,
+      "destinations": [
+       "reader@example.net"
+      ],
+      "reply_authors": []
+     }
+    ],
+    "policyMails": [
+     {
+      "host": "example.com",
+      "kind": "transactional",
+      "attachments": [],
+      "bodyBytes": 13,
+      "duplicate": false,
+      "invalid": false,
+      "oversize": false
+     }
+    ],
+    "billable": 1,
+    "claimReceipt": {
+     "id": "email_<ID>",
+     "status": "queued",
+     "simulated": true
+    },
+    "response": {
+     "status": 202,
+     "body": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":true}"
+    },
+    "wake": ":us-east-1"
+   }
+  },
+  {
+   "name": "name-from-empty",
+   "body": "{\"from\":\"<sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
+   "idempotencyKey": "key-name-from-empty",
+   "typescript": {
+    "schema": "invalid"
+   }
+  },
+  {
+   "name": "name-from-empty-quoted",
+   "body": "{\"from\":\"\\\"   \\\" <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
+   "idempotencyKey": "key-name-from-empty-quoted",
+   "typescript": {
+    "schema": "invalid"
+   }
+  },
+  {
+   "name": "name-from-200",
+   "body": "{\"from\":\"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
+   "idempotencyKey": "key-name-from-200",
+   "typescript": {
+    "schema": "valid",
+    "excluded": null,
+    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"fromName\":\"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "b9e1c0cfe4406356130c2f4fc715c02af3b606ff5f357186962ca54a44974e51",
+    "rows": [
+     {
+      "ord": 0,
+      "id": "email_<ID>",
+      "snapshot": {
+       "testCampaignId": null,
+       "untrustedContent": false,
+       "from": "sender@example.com",
+       "fromName": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+       "to": [
+        "reader@example.net"
+       ],
+       "cc": [],
+       "bcc": [],
+       "replyTo": [],
+       "region": "",
+       "kind": "transactional",
+       "subject": "Hello",
+       "text": "Hi there",
+       "attachments": [],
+       "tracking": false,
+       "headers": []
+      },
+      "screened": true,
+      "count_screened": false,
+      "marketing": false,
+      "destinations": [
+       "reader@example.net"
+      ],
+      "reply_authors": []
+     }
+    ],
+    "policyMails": [
+     {
+      "host": "example.com",
+      "kind": "transactional",
+      "attachments": [],
+      "bodyBytes": 13,
+      "duplicate": false,
+      "invalid": false,
+      "oversize": false
+     }
+    ],
+    "billable": 1,
+    "claimReceipt": {
+     "id": "email_<ID>",
+     "status": "queued",
+     "simulated": true
+    },
+    "response": {
+     "status": 202,
+     "body": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":true}"
+    },
+    "wake": ":us-east-1"
+   }
+  },
+  {
+   "name": "name-from-201",
+   "body": "{\"from\":\"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
+   "idempotencyKey": "key-name-from-201",
+   "typescript": {
+    "schema": "invalid"
+   }
+  },
+  {
+   "name": "name-from-460",
+   "body": "{\"from\":\"                                                                                                                                                                                                                                                                                                                                                                                                                                                   Acme <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
+   "idempotencyKey": "key-name-from-460",
+   "typescript": {
+    "schema": "valid",
+    "excluded": null,
+    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"fromName\":\"Acme\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "d89288693f39764cf89d8c60b97a4855c869251d71be0c103e329a6b9dfdf052",
+    "rows": [
+     {
+      "ord": 0,
+      "id": "email_<ID>",
+      "snapshot": {
+       "testCampaignId": null,
+       "untrustedContent": false,
+       "from": "sender@example.com",
+       "fromName": "Acme",
+       "to": [
+        "reader@example.net"
+       ],
+       "cc": [],
+       "bcc": [],
+       "replyTo": [],
+       "region": "",
+       "kind": "transactional",
+       "subject": "Hello",
+       "text": "Hi there",
+       "attachments": [],
+       "tracking": false,
+       "headers": []
+      },
+      "screened": true,
+      "count_screened": false,
+      "marketing": false,
+      "destinations": [
+       "reader@example.net"
+      ],
+      "reply_authors": []
+     }
+    ],
+    "policyMails": [
+     {
+      "host": "example.com",
+      "kind": "transactional",
+      "attachments": [],
+      "bodyBytes": 13,
+      "duplicate": false,
+      "invalid": false,
+      "oversize": false
+     }
+    ],
+    "billable": 1,
+    "claimReceipt": {
+     "id": "email_<ID>",
+     "status": "queued",
+     "simulated": true
+    },
+    "response": {
+     "status": 202,
+     "body": "{\"id\":\"email_<ID>\",\"status\":\"queued\",\"simulated\":true}"
+    },
+    "wake": ":us-east-1"
+   }
+  },
+  {
+   "name": "name-from-461",
+   "body": "{\"from\":\"                                                                                                                                                                                                                                                                                                                                                                                                                                                    Acme <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
+   "idempotencyKey": "key-name-from-461",
+   "typescript": {
+    "schema": "invalid"
+   }
+  },
+  {
+   "name": "name-from-at-sign",
+   "body": "{\"from\":\"a@b <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
+   "idempotencyKey": "key-name-from-at-sign",
+   "typescript": {
+    "schema": "invalid"
+   }
+  },
+  {
+   "name": "name-from-angle",
+   "body": "{\"from\":\"Acme <x <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
+   "idempotencyKey": "key-name-from-angle",
+   "typescript": {
+    "schema": "invalid"
+   }
+  },
+  {
+   "name": "name-from-control",
+   "body": "{\"from\":\"Ac\\u0007me <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
+   "idempotencyKey": "key-name-from-control",
+   "typescript": {
+    "schema": "invalid"
+   }
+  },
+  {
+   "name": "name-from-tab",
+   "body": "{\"from\":\"Acme\\t<sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
+   "idempotencyKey": "key-name-from-tab",
    "typescript": {
     "schema": "valid",
     "excluded": "contract:nameFrom",
@@ -6773,20 +7501,42 @@
    }
   },
   {
-   "name": "excluded-name-from-quoted",
-   "body": "{\"from\":\"\\\"Acme, Inc.\\\" <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
-   "idempotencyKey": "key-excluded-name-from-quoted",
+   "name": "name-from-non-ascii",
+   "body": "{\"from\":\"Élodie <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
+   "idempotencyKey": "key-name-from-non-ascii",
    "typescript": {
     "schema": "valid",
     "excluded": "contract:nameFrom",
-    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"fromName\":\"Acme, Inc.\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
-    "hash": "f3e67868b4a82f5aa657b5fd71ee4aca282881604c9d8c590ebeea8259dc7226"
+    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"fromName\":\"Élodie\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "af4826b9b771e4b944eddcd9f8ffd148a164401ac06ac8381591104faf6f063c"
    }
   },
   {
-   "name": "name-from-conflicting-fromName",
-   "body": "{\"from\":\"Acme <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\",\"fromName\":\"Other\"}",
-   "idempotencyKey": "key-name-from-conflicting-fromName",
+   "name": "name-from-emoji",
+   "body": "{\"from\":\"Acme 🚀 <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
+   "idempotencyKey": "key-name-from-emoji",
+   "typescript": {
+    "schema": "valid",
+    "excluded": "contract:nameFrom",
+    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"fromName\":\"Acme 🚀\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "c68114deb4cab503f9e0c8d7f9338703880214863f46413850b3e731f80a4caf"
+   }
+  },
+  {
+   "name": "name-from-encoded-word",
+   "body": "{\"from\":\"=?utf-8?q?Acme?= <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
+   "idempotencyKey": "key-name-from-encoded-word",
+   "typescript": {
+    "schema": "valid",
+    "excluded": "contract:nameFrom",
+    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"fromName\":\"=?utf-8?q?Acme?=\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "e842079b1274dee786b824bf6d9bd6eaa9ecd8229f7c6339cfe1001cc938db10"
+   }
+  },
+  {
+   "name": "name-from-several-brackets",
+   "body": "{\"from\":\"Acme <one@example.com> <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
+   "idempotencyKey": "key-name-from-several-brackets",
    "typescript": {
     "schema": "invalid"
    }

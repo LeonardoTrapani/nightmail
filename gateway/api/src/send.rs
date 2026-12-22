@@ -56,13 +56,13 @@ struct Header {
 /// idempotency_key is the request's one Idempotency-Key header, if it has one.
 pub(crate) fn owned(body: &[u8], idempotency_key: Option<&str>) -> Option<Send> {
     let (members, key) = object(body, idempotency_key, &json::SEND)?;
-    Send::read(members, key, false)?.checked()
+    Send::read(members, key, false)?.checked(true)
 }
 
 /// Hosted-send variant of [`owned`] that also accepts an optional `html` string without parsing it.
 pub(crate) fn owned_hosted(body: &[u8], idempotency_key: Option<&str>) -> Option<Send> {
     let (members, key) = object(body, idempotency_key, &json::SEND_HOSTED)?;
-    Send::read(members, key, true)?.checked()
+    Send::read(members, key, true)?.checked(true)
 }
 
 /// A POST /v1/emails/batch body Rust owns (BatchInput): exactly {"emails": [1 to 100 items]}, each item a send this
@@ -181,7 +181,7 @@ fn refused_value(body: &[u8], idempotency_key: Option<&str>, batch: bool) -> &'s
         .into_iter()
         .find_map(|mail| match mail {
             Json::Obj(members) => match Send::read(members, None, true) {
-                Some(send) => send.refused(),
+                Some(send) => send.refused(!batch),
                 None => Some("shape"),
             },
             _ => Some("shape"),
@@ -206,7 +206,7 @@ fn owned_batch_inner(
     let items = emails
         .into_iter()
         .map(|item| match item {
-            Json::Obj(members) => Send::read(members, None, allow_html)?.checked(),
+            Json::Obj(members) => Send::read(members, None, allow_html)?.checked(false),
             _ => None,
         })
         .collect::<Option<Vec<_>>>()?;
@@ -306,12 +306,22 @@ impl Send {
     }
 
     /// The send, when every field holds what the schema and the contract accept.
-    fn checked(self) -> Option<Self> {
-        self.refused().is_none().then_some(self)
+    /// Single sends (`allow_named_from`) normalise `"Display Name <address>"` as `normalizeSender` does.
+    fn checked(mut self, allow_named_from: bool) -> Option<Self> {
+        if self.refused(allow_named_from).is_some() {
+            return None;
+        }
+        if allow_named_from && let Some((bare, Some(name))) = parse_sender(&self.from) {
+            self.from = bare.to_owned();
+            if self.from_name.is_none() {
+                self.from_name = Some(name);
+            }
+        }
+        Some(self)
     }
 
     /// The first member whose value the schema or the contract does not accept.
-    fn refused(&self) -> Option<&'static str> {
+    fn refused(&self, allow_named_from: bool) -> Option<&'static str> {
         let to: &[String] = match &self.to {
             To::One(address) => std::slice::from_ref(address),
             To::Many(addresses) => addresses,
@@ -324,12 +334,26 @@ impl Send {
         // api/src/sending/mime.ts sesHeaders: at most 15, the two unsubscribe headers counted.
         let header_count =
             self.headers.as_ref().map_or(0, Vec::len) + 2 * usize::from(self.unsubscribe.is_some());
-        [
-            ("from", address(&self.from)),
+        let (from_ok, from_name_ok) = if allow_named_from {
+            match parse_sender(&self.from) {
+                Some((_, Some(in_from))) => (
+                    true,
+                    self.from_name
+                        .as_deref()
+                        .is_none_or(|name| name == in_from && display_name(name)),
+                ),
+                Some((_, None)) => (true, self.from_name.as_deref().is_none_or(display_name)),
+                None => (false, true),
+            }
+        } else {
             (
-                "fromName",
+                address(&self.from),
                 self.from_name.as_deref().is_none_or(display_name),
-            ),
+            )
+        };
+        [
+            ("from", from_ok),
+            ("fromName", from_name_ok),
             (
                 "to",
                 (1..=50).contains(&to.len())
@@ -642,8 +666,8 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
-    /// canonical() of {emails: [each item's schema output]}: one key, then the items as a single send writes them (they
-    /// are never normalised, and owned senders are bare addresses anyway).
+    /// canonical() of {emails: [each item's schema output]}: one key, then the items as a single send writes them
+    /// (TypeScript hashes batches without normalising senders, so owned batch items are bare addresses only).
     pub(crate) fn canonical(&self) -> String {
         let mut out = String::from("{\"emails\":[");
         for (i, item) in self.items.iter().enumerate() {
@@ -975,6 +999,55 @@ fn display_name(name: &str) -> bool {
             .bytes()
             .all(|b| (0x20..=0x7e).contains(&b) && !b"@<>".contains(&b))
         && !name.contains("=?")
+}
+
+/// api/src/sending/outbound-content.ts parseSenderAddress and schemas.ts SendFrom (max 460), within the contract:
+/// either a bare address or printable ASCII (0x20..=0x7e) "Name <address>" (optionally double-quoted with \" and \\
+/// unescaped) whose name passes `display_name` and whose address passes `address`. Odd whitespace, non-ASCII,
+/// encoded words and invalid shapes return None so TypeScript decides those.
+fn parse_sender(raw: &str) -> Option<(&str, Option<String>)> {
+    if address(raw) {
+        return Some((raw, None));
+    }
+    if raw.len() > 460 || !raw.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return None;
+    }
+    let inner = raw.trim_matches(' ').strip_suffix('>')?;
+    let (before, after) = inner.rsplit_once('<')?;
+    let addr = after.trim_matches(' ');
+    if !address(addr) {
+        return None;
+    }
+    let name_part = before.trim_matches(' ');
+    let name = match name_part
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        Some(quoted) => {
+            let mut unescaped = String::with_capacity(quoted.len());
+            let mut bytes = quoted.bytes();
+            while let Some(byte) = bytes.next() {
+                if byte == b'\\' {
+                    match bytes.next() {
+                        Some(next @ (b'"' | b'\\')) => unescaped.push(char::from(next)),
+                        Some(next) => {
+                            unescaped.push('\\');
+                            unescaped.push(char::from(next));
+                        }
+                        None => unescaped.push('\\'),
+                    }
+                } else {
+                    unescaped.push(char::from(byte));
+                }
+            }
+            unescaped.trim_matches(' ').to_owned()
+        }
+        None => name_part.to_owned(),
+    };
+    if name.is_empty() || !display_name(&name) {
+        return None;
+    }
+    Some((addr, Some(name)))
 }
 
 /// api/src/ses/region-state.ts regionPattern, ^[a-z]{2}(?:-[a-z]+)+-\d$, within the schema's 40 characters.

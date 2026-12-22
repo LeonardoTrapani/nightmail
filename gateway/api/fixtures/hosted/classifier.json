@@ -44,7 +44,7 @@
             "content-type"
           ],
           "model": "jevf",
-          "requests": 1187,
+          "requests": 1257,
           "url": "https://jevf-inference.opencode.ai/v1/systemone"
         },
         "thresholdApplied": "flagged at configured.threshold, not just under it (checked)"

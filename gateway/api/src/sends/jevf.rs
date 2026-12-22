@@ -2432,6 +2432,26 @@ mod tests {
         );
     }
 
+    /// Normalises the sender of an owned single-send vector, matching TypeScript's `normalizeSender`.
+    fn normalized_sender(raw: &str, body: &Value) -> (String, Option<String>) {
+        if let Some(send) = crate::send::owned(raw.as_bytes(), None) {
+            let canonical: Value = serde_json::from_str(&send.canonical()).unwrap();
+            return (
+                canonical["from"].as_str().unwrap().to_owned(),
+                canonical
+                    .get("fromName")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+        (
+            body["from"].as_str().unwrap().to_owned(),
+            body.get("fromName")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        )
+    }
+
     #[test]
     fn screen_vectors_match_typescript() {
         let cfg = config(0.5, false);
@@ -2441,12 +2461,14 @@ mod tests {
             for vector in file["vectors"].as_array().unwrap() {
                 vectors += 1;
                 let name = vector["name"].as_str().unwrap();
-                let body: Value = serde_json::from_str(vector["body"].as_str().unwrap()).unwrap();
+                let raw = vector["body"].as_str().unwrap();
+                let body: Value = serde_json::from_str(raw).unwrap();
                 assert!(body.get("html").is_none(), "{name}");
+                let (from, from_name) = normalized_sender(raw, &body);
                 let text = body.get("text").and_then(Value::as_str);
                 let snapshot = ScreenSnapshot {
-                    from: body["from"].as_str().unwrap(),
-                    from_name: body.get("fromName").and_then(Value::as_str),
+                    from: &from,
+                    from_name: from_name.as_deref(),
                     kind: body
                         .get("kind")
                         .and_then(Value::as_str)
@@ -2553,25 +2575,26 @@ mod tests {
                         continue;
                     };
                     // The built-in domain's run sends a body of its own.
-                    let body = match (outcome.as_str(), ran.get("body").and_then(Value::as_str)) {
+                    let raw = match (outcome.as_str(), ran.get("body").and_then(Value::as_str)) {
                         ("builtin", Some(body)) => body,
                         _ => vector["body"].as_str().unwrap(),
                     };
-                    let body: Value = serde_json::from_str(body).unwrap();
+                    let body: Value = serde_json::from_str(raw).unwrap();
+                    let (from, raw_from_name) = normalized_sender(raw, &body);
                     // A probation sender's mail (a built-in domain's always) is screened as its copy.
                     let stripped = matches!(outcome.as_str(), "probation" | "builtin");
-                    let member = |member: &str| {
-                        let value = body.get(member).and_then(Value::as_str)?;
-                        Some(if stripped {
+                    let clean = |value: &str| {
+                        if stripped {
                             probation_text(value)
                         } else {
                             value.to_owned()
-                        })
+                        }
                     };
-                    let (from_name, subject, text) =
-                        (member("fromName"), member("subject"), member("text"));
+                    let member = |member: &str| body.get(member).and_then(Value::as_str).map(clean);
+                    let from_name = raw_from_name.as_deref().map(clean);
+                    let (subject, text) = (member("subject"), member("text"));
                     let snapshot = ScreenSnapshot {
-                        from: body["from"].as_str().unwrap(),
+                        from: &from,
                         from_name: from_name.as_deref(),
                         kind: body
                             .get("kind")

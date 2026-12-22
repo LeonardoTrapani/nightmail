@@ -5101,8 +5101,13 @@ mod tests {
         ] {
             assert!(single(&with(extra)).is_none(), "{extra}");
         }
+        let named_single = SEND.replace("sender@hosted.example", "Sender <sender@hosted.example>");
+        let prep_named = single(&named_single).unwrap();
+        assert_eq!(prep_named.items[0].from, "sender@hosted.example");
+        assert_eq!(prep_named.items[0].from_name.as_deref(), Some("Sender"));
+        assert_eq!(prep_named.items[0].host(), "hosted.example");
         for body in [
-            SEND.replace("sender@hosted.example", "Sender <sender@hosted.example>"),
+            SEND.replace("sender@hosted.example", "Élodie <sender@hosted.example>"),
             SEND.replace("Thanks for your order.", &"x".repeat(70_000)),
             format!("\u{feff}{SEND}"),
             SEND.replace('}', ""),
@@ -5117,6 +5122,8 @@ mod tests {
         let owned = prepare(SendKind::Batch, batch.as_bytes(), None).unwrap();
         assert_eq!(owned.items.len(), 2);
         assert!(owned.kind.is_batch());
+        let batch_named = format!(r#"{{"emails":[{SEND},{named_single}]}}"#);
+        assert!(prepare(SendKind::Batch, batch_named.as_bytes(), None).is_none());
         let html = batch.replacen(r#""subject""#, r#""html":"<p>x</p>","subject""#, 1);
         let prep_batch_html = prepare(SendKind::Batch, html.as_bytes(), None).unwrap();
         assert_eq!(prep_batch_html.items[0].html.as_deref(), Some("<p>x</p>"));
