@@ -1,13 +1,8 @@
 import { Component, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate, useNavigationType, type NavLinkProps } from 'react-router'
 import * as DropdownPrimitive from '@radix-ui/react-dropdown-menu'
-import { useQueryClient } from '@tanstack/react-query'
-import { BookOpen, Bot, Building2, Gauge, Globe, Inbox, KeyRound, LayoutGrid, LifeBuoy, Lock, LogOut, MessageCircleQuestionMark, Moon, Newspaper, ChevronsRight, PanelLeft, ScrollText, Search, Send, Server, Settings, ShieldCheck, StickyNote, Sun, UserPlus, Users, Workflow, type LucideIcon } from 'lucide-react'
+import { BookOpen, Bot, Building2, Gauge, Globe, Inbox, KeyRound, LayoutGrid, LifeBuoy, Lock, MessageCircleQuestionMark, Moon, MoreHorizontal, Newspaper, ChevronsRight, PanelLeft, ScrollText, Search, Send, Server, Settings, ShieldCheck, StickyNote, Sun, Users, Workflow, type LucideIcon } from 'lucide-react'
 import { useRegion, useSession, useWorkspaceAccess } from '../data/context'
-import { isAbortError } from '../data/live'
-import { accountApi, accountsKey, useAccounts, withOwnAccount, type ConnectedAccount } from '../data/accounts'
-import { useMembershipCache } from '../data/workspaces'
-import { errorText } from '../data/types'
 import { bootPrefetchPaths, preloadRouteChunk, sidebarPaths, usePrefetchQueries, usePrefetchRoute, useRouteIntent } from '../data/prefetch'
 import { useRegionCatalog, useRegionDiscovery } from '../data/regions'
 import { label, number, percent } from '../lib/format'
@@ -22,7 +17,7 @@ import { isTyping, useHotkey } from '../lib/hotkeys'
 import { modKey, useCompactShell } from '../lib/media'
 import { RouteSkeleton } from './RouteSkeleton'
 import { useTheme } from '../lib/theme'
-import { AccountAvatar, AccountLabel, AccountSwitcher } from './AccountSwitcher'
+import { AccountLabel, AccountSwitcher } from './AccountSwitcher'
 import { Notices } from './Notices'
 import { AgentWaiting } from './AgentWaiting'
 import { LegalFooterLinks } from './LegalLinks'
@@ -57,10 +52,10 @@ const navigation: readonly NavItem[] = [['/overview', 'Overview'], ['/logs', 'Lo
 const staffLinks: readonly NavItem[] = [['/support', 'Support'], ['/operator', 'Operator'], ['/glass', 'Glass']]
 // A self-hosted installation has no operator area; the same address is its Health page (features/operator/health.tsx).
 const selfHostedLinks: readonly NavItem[] = [['/operator', 'Health']]
-// The shell is the OpenCode Console's. From 900 px: the sidebar on the deep frame (the workspace, Search, then every page
-// as a row, Inbound, Outbound and a page's own pages as groups; components/ShellSidebar.tsx) beside the app in one
-// rounded panel, whose first row is a bar with the sidebar's toggle, where the page sits in the sidebar, the sender
-// score, Help and More. Below it: a top bar on the frame (the wordmark, the workspace, ⌘K and More), then the panel,
+// The shell is the OpenCode Console's. From 900 px: the sidebar on the deep frame (the account and its workspaces,
+// Search, then every page as a row, Inbound, Outbound and a page's own pages as groups; components/ShellSidebar.tsx)
+// beside the app in one rounded panel, whose first row is a bar with the sidebar's toggle, where the page sits in the
+// sidebar, the sender score, Help and More. Below it: a top bar on the frame (the wordmark, the workspace, ⌘K and More), then the panel,
 // whose first row is every page as a tab; a row too long for its width scrolls sideways, its clipped end fading, the
 // page you're on brought into view. What isn't a page (Connect your agent, the theme, privacy mode, the legal links,
 // SES's quota) is in More.
@@ -288,7 +283,7 @@ export function AppShell() {
   const scoreHost = (scoreAbout.open || scoreAboutMounted) && <Suspense fallback={null}><ScoreAboutHost /></Suspense>
   const connectHost = (connecting || connectMounted) && <Suspense fallback={null}><ConnectAgentHost /></Suspense>
   const context = <>
-    {access.multiTenant && <AccountSwitcher actions={false} />}
+    {access.multiTenant && <AccountSwitcher />}
     {access.canAdminister && !access.multiTenant && <Select id="sidebar-view-region" aria-label="Viewing region" value={current?.region ?? ''} onValueChange={changeRegion} options={enabled.map(region => ({ value: region.region, label: region.region }))} disabled={regions.isPending || !enabled.length} placeholder={regions.isPending ? 'Loading regions…' : 'No enabled regions'} />}
     {access.canAdminister && !access.multiTenant && regions.isError && <Button variant="ghost" onClick={() => regions.refetch()}>Retry regions</Button>}
   </>
@@ -480,29 +475,19 @@ const issued = new Set<string>()
 type MoreActions = { help: (() => void) | null; preloadHelp: () => void }
 function ShellMenu({ compact, footer, score, actions }: { compact: boolean; footer: ReactNode; score: ReactNode; actions: MoreActions }) {
   const location = useLocation(), navigate = useNavigate(), moreButton = useRef<HTMLButtonElement>(null)
-  const session = useSession(), access = useWorkspaceAccess(), toast = useToast(), client = useQueryClient(), memberships = useMembershipCache()
+  const session = useSession(), access = useWorkspaceAccess()
   const identity = session?.identity
+  // The switcher has the account where there is one (AccountSwitcher); a self-hosted installation's person is named here.
+  const self = identity && !access.multiTenant && (identity.email || identity.name) ? { name: identity.name ?? '', email: identity.email } : null
   const { theme, toggleTheme } = useTheme()
   const themeLabel = theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode', themeGlyph = theme === 'dark' ? Sun : Moon
   const [menuOpen, setMenuOpen] = useState(false)
-  const [busy, setBusy] = useState(false)
-  const opening = useRef(false)
   // Only an entry opened in this visit counts: a reload on it shows the page, not a stale sheet.
   const token = (location.state as { more?: string } | null)?.more
   const open = compact && Boolean(token && issued.has(token))
-  const list = useAccounts(access.multiTenant && (menuOpen || open))
-  const loadAccounts = () => client.fetchQuery({ queryKey: accountsKey, queryFn: ({ signal }) => accountApi.list(signal), staleTime: 30_000 })
-  const intent = () => { if (access.multiTenant) void loadAccounts().catch(() => {}) }
   const notesOn = useUiNotesMode(identity?.uiNotes === true)
-  const self: ConnectedAccount | null = identity
-    ? { id: identity.id, name: identity.name ?? '', email: identity.email, workspaces: identity.workspaces ?? [] }
-    : null
-  const accounts = self ? withOwnAccount(self, list.data) : []
-  const limit = list.data?.limit ?? 5
-  const multiAccount = accounts.length > 1
-  const full = accounts.length >= limit
   // The menu or sheet itself takes focus when it opens, and an address reveals while focus is on anything that holds it:
-  // focus the first action instead, so the account's address stays masked until it is pointed at.
+  // focus the first action instead, so the address stays masked until it is pointed at.
   useEffect(() => {
     if (compact ? !open : !menuOpen) return
     const frame = requestAnimationFrame(() => {
@@ -511,34 +496,17 @@ function ShellMenu({ compact, footer, score, actions }: { compact: boolean; foot
     })
     return () => cancelAnimationFrame(frame)
   }, [menuOpen, open, compact])
-  async function show() {
-    if (opening.current) return
-    opening.current = true
-    try {
-      if (access.multiTenant) { try { await loadAccounts() } catch { /* The sheet still opens with this tab's account. */ } }
-      const next = `${Date.now()}:${Math.random()}`
-      issued.add(next)
-      navigate({ pathname: location.pathname, search: location.search, hash: location.hash }, { state: { more: next } })
-    } finally { opening.current = false }
+  function show() {
+    if (open) return
+    const next = `${Date.now()}:${Math.random()}`
+    issued.add(next)
+    navigate({ pathname: location.pathname, search: location.search, hash: location.hash }, { state: { more: next } })
   }
   const close = () => { if (open) navigate(-1) }
-  async function run(action: () => Promise<void> | void, failure: string) {
-    setMenuOpen(false)
-    if (open) close()
-    setBusy(true)
-    try { await action() }
-    catch (error) { if (isAbortError(error)) return; toast(errorText(error, failure), 'error'); void memberships.refresh() }
-    finally { setBusy(false) }
-  }
-  const addAccount = () => {
-    if (full) toast(`Up to ${limit} accounts. Sign out of one first.`, 'error')
-    else session!.addAccount()
-  }
-  const avatar = <AccountAvatar name={identity?.name} email={identity?.email} size="round" />
-  if (!compact) return <DropdownPrimitive.Root open={menuOpen} onOpenChange={next => { setMenuOpen(next); if (next) intent() }}>
-    <DropdownPrimitive.Trigger asChild><IconButton className="topbar__button" label="More" onPointerEnter={intent} onPointerDown={intent} onFocus={intent}>{avatar}</IconButton></DropdownPrimitive.Trigger>
+  if (!compact) return <DropdownPrimitive.Root open={menuOpen} onOpenChange={setMenuOpen}>
+    <DropdownPrimitive.Trigger asChild><IconButton className="topbar__button" label="More"><Icon icon={MoreHorizontal} /></IconButton></DropdownPrimitive.Trigger>
     <DropdownPrimitive.Portal><DropdownPrimitive.Content align="end" sideOffset={6} collisionPadding={8} className="ui-popover ui-menu shell-menu" data-private>
-      {self && (self.email || self.name) && <>
+      {self && <>
         <DropdownPrimitive.Label className="account-menu__label"><AccountLabel account={self} /></DropdownPrimitive.Label>
         <DropdownPrimitive.Separator className="ui-menu-separator" />
       </>}
@@ -551,18 +519,12 @@ function ShellMenu({ compact, footer, score, actions }: { compact: boolean; foot
       <DropdownPrimitive.Separator className="ui-menu-separator" />
       {/* A link in the foot leaves the menu behind. */}
       <div className="shell-menu__footer" onClick={event => { if ((event.target as HTMLElement).closest('a')) setMenuOpen(false) }}>{footer}</div>
-      {access.multiTenant && self && <>
-        <DropdownPrimitive.Separator className="ui-menu-separator" />
-        <DropdownPrimitive.Item className="ui-menu-item" disabled={busy} data-analytics="account/add" onSelect={addAccount}><span className="ui-menu-icon"><UserPlus /></span>Add account</DropdownPrimitive.Item>
-        <DropdownPrimitive.Item className="ui-menu-item" disabled={busy} data-analytics="account/sign-out" onSelect={() => void run(() => session!.signOutAccount(self.id), 'Couldn’t sign out.')}><span className="ui-menu-icon"><LogOut /></span>Sign out</DropdownPrimitive.Item>
-        {multiAccount && <DropdownPrimitive.Item className="ui-menu-item ui-menu-item--danger" disabled={busy} data-analytics="account/sign-out-all" onSelect={() => void run(() => session!.signOutAll(), 'Couldn’t sign out.')}><span className="ui-menu-icon"><LogOut /></span>Sign out of all accounts</DropdownPrimitive.Item>}
-      </>}
     </DropdownPrimitive.Content></DropdownPrimitive.Portal>
   </DropdownPrimitive.Root>
   return <>
-    <IconButton ref={moreButton} className="topbar__button" label="More" aria-haspopup="dialog" aria-expanded={open} onPointerEnter={intent} onPointerDown={intent} onFocus={intent} onClick={() => void show()}>{avatar}</IconButton>
+    <IconButton ref={moreButton} className="topbar__button" label="More" aria-haspopup="dialog" aria-expanded={open} onClick={show}><Icon icon={MoreHorizontal} /></IconButton>
     <Sheet open={open} onOpenChange={next => { if (!next) close() }} title="More" hideTitle className="more-sheet" returnFocus={moreButton}>
-      {self && (self.email || self.name) && <div className="more-sheet__account" data-private><AccountLabel account={self} /></div>}
+      {self && <div className="more-sheet__account" data-private><AccountLabel account={self} /></div>}
       <div className="more-sheet__links more-sheet__actions">
         <button type="button" className="more-sheet__link" onPointerDown={preloadConnectAgent} onClick={() => { close(); openConnectAgent() }}><span className="more-sheet__icon" aria-hidden="true"><Icon icon={Bot} size="lg" /></span>Connect your agent</button>
         <button type="button" className="more-sheet__link" onClick={toggleTheme}><span className="more-sheet__icon" aria-hidden="true"><Icon icon={themeGlyph} size="lg" /></span>{themeLabel}</button>
@@ -570,11 +532,6 @@ function ShellMenu({ compact, footer, score, actions }: { compact: boolean; foot
         {actions.help && <button type="button" className="more-sheet__link" onPointerDown={actions.preloadHelp} onClick={() => { close(); actions.help!() }}><span className="more-sheet__icon" aria-hidden="true"><Icon icon={MessageCircleQuestionMark} size="lg" /></span>Help</button>}
       </div>
       <div className="more-sheet__footer" onClick={event => { if ((event.target as HTMLElement).closest('a')) close() }}>{footer}{score}</div>
-      {access.multiTenant && self && <div className="more-sheet__links more-sheet__account-actions" data-private>
-        <button type="button" className="more-sheet__link" disabled={busy} data-analytics="account/add" onClick={() => { close(); addAccount() }}><span className="more-sheet__icon" aria-hidden="true"><Icon icon={UserPlus} size="lg" /></span>Add account</button>
-        <button type="button" className="more-sheet__link" disabled={busy} data-analytics="account/sign-out" onClick={() => void run(() => session!.signOutAccount(self.id), 'Couldn’t sign out.')}><span className="more-sheet__icon" aria-hidden="true"><Icon icon={LogOut} size="lg" /></span>Sign out</button>
-        {multiAccount && <button type="button" className="more-sheet__link more-sheet__link--danger" disabled={busy} data-analytics="account/sign-out-all" onClick={() => void run(() => session!.signOutAll(), 'Couldn’t sign out.')}><span className="more-sheet__icon" aria-hidden="true"><Icon icon={LogOut} size="lg" /></span>Sign out of all accounts</button>}
-      </div>}
     </Sheet>
   </>
 }

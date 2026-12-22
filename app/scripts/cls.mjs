@@ -508,7 +508,7 @@ const pages = ids => [
   ['Overview · sender score dialog · not graded', '/overview', { user: 'nia', dialog: 'Sender score' }],
   ['Overview · daily limit dialog · evaluation', '/overview', { user: 'nia', dialog: 'Daily limit' }],
   // Connect your agent: in More, at the top bar's end (a menu on a desktop, a sheet on a phone). The agents list loads (and
-  // polls) inside a dialog of fixed height. More itself, on a phone: the account's address, Connect your agent, the theme, Help, the footer and the account's actions (Add account, Sign out).
+  // polls) inside a dialog of fixed height. More itself, on a phone: Connect your agent, the theme, Help and the footer.
   ['Overview · connect agent dialog', '/overview', { menu: ['More', 'Connect your agent', 'Connect your agent'] }],
   ['Overview · connect agent sheet', '/overview', { menu: ['More', 'Connect your agent', 'Connect your agent'], phoneOnly: true }],
   ['Overview · More sheet', '/overview', { dialog: 'More', phoneOnly: true }],

@@ -252,14 +252,13 @@ html[data-privacy='on']:not([data-peek]) .private-field:not(:focus)::placeholder
 .account-avatar { display: inline-flex; flex: none; align-items: center; justify-content: center; border-radius: var(--radius-xs); background: var(--color-layer-3); color: var(--color-text); font-weight: var(--font-weight-medium); line-height: 1; letter-spacing: 0; text-overflow: clip; }
 .account-avatar--md { width: 28px; height: 28px; border-radius: var(--radius-sm); font-size: var(--text-xs); }
 .account-avatar--sm { width: 16px; height: 16px; border-radius: var(--radius-xs); color: var(--color-muted); font-size: var(--text-label); }
-.account-avatar--round { width: 18px; height: 18px; border-radius: 50%; color: var(--color-muted); font-size: var(--text-label); }
 .account-menu { display: flex; flex-direction: column; width: 280px; max-height: min(480px, var(--radix-dropdown-menu-content-available-height)); }
 /* Groups of the menu sit apart by a hairline across it, as every menu's do (ui.css, .ui-menu-separator). */
 .account-menu__group + .account-menu__group { margin-top: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--color-border-muted); }
 /* Actions stay below the workspace list, separated by a hairline and in view however long the list gets. */
 .account-menu__separator { flex: none; }
 .account-menu__actions { flex: none; }
-/* Non-interactive group label shown only when more than one account is connected. */
+/* Whose workspaces the rows under it are: an account's address, not a control. */
 .account-menu__label { display: flex; align-items: center; min-width: 0; padding: var(--space-6) var(--space-12) var(--space-4); color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); cursor: default; user-select: none; }
 /* Names wrap, so a long one is always readable in full; the trigger's title carries it where it is cut to one line. */
 .account-menu__name, .account-menu__workspace-name { overflow-wrap: anywhere; }
@@ -332,7 +331,7 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--dock-clear); }
 .command-trigger:focus-visible { color: var(--color-text); }
 :is(.command-trigger, .topbar__button):active { background: var(--color-pressed); }
 @media (pointer: coarse) { :is(.command-trigger, .topbar__button)::after { content: ''; position: absolute; inset: calc(-1 * var(--space-8)) calc(-1 * var(--space-2)); } }
-/* The workspace switcher (components/AccountSwitcher.tsx), in the bar: the workspace's mark, name and chevron,
+/* The account and workspace switcher (components/AccountSwitcher.tsx), in the bar: the workspace's mark, name and chevron,
    with no box of its own until it is pointed at or open. */
 .account-switcher { display: flex; align-items: center; width: auto; max-width: min(280px, 100%); height: var(--control-height); gap: var(--space-8); padding: var(--space-4) var(--space-8) var(--space-4) var(--space-6); border: 0; border-radius: var(--radius-sm); background: var(--color-transparent); color: var(--color-faint); font: inherit; font-size: var(--text-md); font-weight: var(--font-weight-medium); line-height: var(--leading-xs); cursor: pointer; transition: background-color 85ms ease-out, color 85ms ease-out; }
 .account-switcher:disabled { opacity: 1; }
@@ -502,16 +501,13 @@ a.sidenav__row:focus-visible { outline-offset: 1px; }
 .app-shell--compact .page-surface { --page-pad: max(var(--page-pad-x), env(safe-area-inset-left), env(safe-area-inset-right)); height: auto; min-height: 0; padding: var(--page-pad-top) var(--page-pad) var(--page-pad-bottom); overflow-x: clip; overflow-y: visible; overscroll-behavior: auto; border-radius: 0 0 var(--radius-panel-end) var(--radius-panel-end); }
 /* A phone scrolls the document: Tab brings a control clear of the window's edge and its ring. */
 html:has(.app-shell--compact) { scroll-padding-bottom: calc(env(safe-area-inset-bottom) + var(--focus-reach)); }
-/* More as a sheet: Connect your agent, the theme, Help and Sign out, then the foot and the sender score card. */
+/* More as a sheet: Connect your agent, the theme and Help, then the foot and the sender score card. */
 .more-sheet__account { display: flex; align-items: center; min-width: 0; margin-bottom: var(--space-8); padding: var(--space-4) var(--space-4) var(--space-12); border-bottom: 1px solid var(--color-border-muted); color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); cursor: default; user-select: none; }
 .more-sheet__links { display: flex; flex-direction: column; margin: 0 calc(-1 * var(--focus-reach)); }
-.more-sheet__account-actions { margin-top: var(--space-12); padding-top: var(--space-8); border-top: 1px solid var(--color-border-muted); }
 .more-sheet__link { display: flex; align-items: center; gap: var(--space-12); width: 100%; min-height: 52px; margin: 0; padding-inline: calc(var(--space-8) - var(--focus-reach)); border: 0; border-radius: var(--radius-sm); background: none; color: var(--color-text); font: inherit; font-size: var(--text-lg); text-align: left; text-decoration: none; cursor: pointer; }
 .more-sheet__link:focus-visible { background: var(--color-hover); outline: none; }
 .more-sheet__link:active { background: var(--color-pressed); }
-.more-sheet__link--danger { color: var(--color-danger); }
 .more-sheet__icon { display: grid; place-items: center; width: 28px; color: var(--color-muted); }
-.more-sheet__link--danger .more-sheet__icon { color: var(--color-danger); }
 .more-sheet__icon svg { width: 20px; height: 20px; stroke-width: 1.6; }
 .more-sheet__footer { display: flex; flex-direction: column; gap: 0; margin-top: var(--space-16); padding-top: var(--space-8); border-top: 1px solid var(--color-border-muted); }
 .more-sheet__footer .legal-footer-links a { display: flex; align-items: center; min-height: 44px; }
