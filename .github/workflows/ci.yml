@@ -4,11 +4,14 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled, edited]
   # The merge queue on dev tests each pull request merged onto the latest dev and the entries ahead of it, and merges
-  # only if all six required checks pass there (docs/ci.md).
+  # only if build and preview pass there (docs/ci.md).
   merge_group:
     types: [checks_requested]
   push:
     branches: [dev]
+  # The suites on dev's tip: dev-suites.yml starts them when it has something new. By hand, to release sooner:
+  # gh workflow run ci.yml --ref dev
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -34,6 +37,7 @@ jobs:
       gateway: ${{ steps.scope.outputs.gateway }}
       support: ${{ steps.scope.outputs.support }}
       audit: ${{ steps.scope.outputs.audit }}
+      suites: ${{ steps.scope.outputs.suites }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -74,7 +78,8 @@ jobs:
           key: bun-1.3.14-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('*/bun.lock', '.github/s3-fixture/bun.lock') }}
       - run: for pkg in api sdk app; do (cd "$pkg" && bun install --frozen-lockfile); done
       # docs:check compiles the regenerated SDK.
-      - if: needs.changes.outputs.api == 'true' || needs.changes.outputs.sdk == 'true' || needs.changes.outputs.acceptance == 'true'
+      # The acceptance tests, checked here, import dashboard modules too.
+      - if: needs.changes.outputs.api == 'true' || needs.changes.outputs.sdk == 'true' || needs.changes.outputs.dashboard == 'true' || needs.changes.outputs.acceptance == 'true'
         run: cd api && bun run check
       - name: Type-check the live SDK CLI probe
         if: needs.changes.outputs.api == 'true' || needs.changes.outputs.sdk == 'true'
@@ -534,22 +539,18 @@ jobs:
             '{id:$id,ran:$run[0].numPassedTests,total:($list[0] | length)}' > "$RUNNER_TEMP/shard-report.jsonl"
       - *publish-shard
 
-  # Don't publish all six protected checks at once after the slowest shard. The dev queue saw
-  # them go green together while branch protection still saw build in progress on the batch tip.
-  required:
-    name: &protected-name ${{ matrix.check }}
-    needs: [changes, build-work, preview-work, gateway-work, support-work]
-    if: &report-required always() && (github.event_name != 'push' || github.actor != 'github-merge-queue[bot]')
+  # The two checks dev's branch protection requires. Don't publish them at once: the dev queue saw checks go green
+  # together while branch protection still saw build in progress on the batch tip.
+  required-preview:
+    name: &check-name ${{ matrix.check }}
+    needs: [changes, preview-work]
+    if: &report-required always() && github.event_name != 'workflow_dispatch' && (github.event_name != 'push' || github.actor != 'github-merge-queue[bot]')
     runs-on: blacksmith-2vcpu-ubuntu-2404
     strategy:
-      fail-fast: false
       matrix:
         include:
-          - { check: build, job: build-work, flag: build }
           - { check: preview, job: preview-work, flag: preview }
-          - { check: gateway, job: gateway-work, flag: gateway }
-          - { check: support, job: support-work, flag: support }
-    steps: &verify-required
+    steps: &verify-suite
       - name: Verify suite result
         env:
           SCOPE: ${{ needs.changes.result }}
@@ -602,33 +603,57 @@ jobs:
           print(f'::notice title=Shard coverage::{suite}: {grand}/{grand} {"measurements" if suite == "cls" else "cases"}')
           PYTHON
 
-  required-cls:
-    name: *protected-name
-    needs: [changes, cls-shard]
+  required-build:
+    name: *check-name
+    needs: [changes, build-work, required-preview]
     if: *report-required
     runs-on: blacksmith-2vcpu-ubuntu-2404
     strategy:
       matrix:
         include:
-          - { check: cls, job: cls-shard, flag: cls }
-    steps: *verify-required
+          - { check: build, job: build-work, flag: build }
+    steps: *verify-suite
 
-  # The acceptance shards still run in parallel with all the work above. Only publication
-  # of their verdict waits for the other five protected checks to finish.
-  required-acceptance:
-    name: *protected-name
-    needs: [changes, acceptance-shard, required, required-cls]
-    if: *report-required
+  # One check for each suite. On dev, dev-proof.sh reads them by name before a production deploy.
+  suites:
+    name: *check-name
+    needs: [changes, acceptance-shard, cls-shard, gateway-work, support-work]
+    if: always() && needs.changes.outputs.suites == 'true'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { check: acceptance, job: acceptance-shard, flag: acceptance }
-    steps: *verify-required
+          - { check: cls, job: cls-shard, flag: cls }
+          - { check: gateway, job: gateway-work, flag: gateway }
+          - { check: support, job: support-work, flag: support }
+    steps: *verify-suite
+
+  # No pull request waits on a suite run on dev, so a failure opens (or comments on) one issue and a pass closes it.
+  report-dev:
+    needs: [changes, suites]
+    if: always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.suites.result }}
+        run: bash .github/scripts/dev-suites-issue.sh
 
   # The failed checks live on a synthetic commit, not on the PR that entered the queue.
   report-queue-failure:
-    needs: [audit, required, required-cls, required-acceptance]
+    needs: [required-preview, required-build]
     if: failure() && github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/dev'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
@@ -648,7 +673,7 @@ jobs:
           run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
           failed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
             --jq '[.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name]
-                  | select(any(.[]; IN("build", "acceptance", "cls", "preview", "gateway", "support"))) | join(", ")')
+                  | select(any(.[]; IN("build", "preview"))) | join(", ")')
           [[ -n $failed ]] || exit 0
 
           # A failed follower can be rebuilt without being ejected. Match its PR, reason and exact group SHA.

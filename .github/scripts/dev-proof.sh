@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Usage: dev-proof.sh <sha>. Require live dev E2E and queue CI (or a full direct dev push CI) for this exact SHA.
+# Usage: dev-proof.sh <sha>. Require live dev E2E and every CI check for this exact SHA: build and preview from the merge
+# queue and the suites from a run on dev, or all of them from a direct dev push.
 set -euo pipefail
-sha=$1 repo="repos/$GITHUB_REPOSITORY" wait=${CI_WAIT_SECONDS:-1500} poll=${CI_POLL_SECONDS:-5}
+sha=$1 repo="repos/$GITHUB_REPOSITORY" wait=${CI_WAIT_SECONDS:-1500} poll=${CI_POLL_SECONDS:-15}
 [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "usage: $0 <sha>" >&2; exit 2; }
 
 # The dev deploy job's name comes from the same pinned output as its checkout, so its E2E step proves this commit.
@@ -25,51 +26,47 @@ echo "Live dev E2E passed for $sha in run $e2e."
 
 deadline=$((SECONDS + wait))
 while :; do
-  # A queue push produces an all-skipped green CI run. Only the queue's own CI on the
-  # dev queue ref (or the full CI of a direct dev push) can prove this SHA.
-  # Check the six required jobs rather than the whole run's conclusion so non-required jobs
-  # (such as acceptance-rust or audit) neither stall nor block production promotion.
-  proof=$(gh api "$repo/actions/workflows/ci.yml/runs?head_sha=$sha&per_page=100" |
+  # Take each check's newest result among this commit's own runs: the queue's on the dev queue ref, a suite run on dev, or
+  # the full CI of a direct dev push. A queue push's all-skipped run, a pull request's and another branch's prove nothing.
+  # Read the six checks rather than a run's conclusion, so other jobs (acceptance-rust, audit) can't block a release.
+  runs=$(gh api "$repo/actions/workflows/ci.yml/runs?head_sha=$sha&per_page=100" |
     jq -c --arg sha "$sha" --arg repo "$GITHUB_REPOSITORY" '[.workflow_runs[] |
       select(.head_sha == $sha and .head_repository.full_name == $repo) |
       select((.event == "merge_group" and (.head_branch | startswith("gh-readonly-queue/dev/"))) or
-             (.event == "push" and .head_branch == "dev" and .actor.login != null and .actor.login != "github-merge-queue[bot]"))] |
-      max_by(.id) | {id, event, status}')
-  run_id=$(jq -r '.id' <<< "$proof")
-  if [[ $run_id == null ]]; then
-    echo "::error::No dev merge-group or direct dev push CI run for $sha."
-    exit 1
-  fi
-  run_event=$(jq -r '.event' <<< "$proof")
-  run_status=$(jq -r '.status' <<< "$proof")
-  state=$(gh api --paginate --slurp "$repo/actions/runs/$run_id/jobs?filter=latest&per_page=100" |
-    jq -c '
-      ["build", "acceptance", "cls", "preview", "gateway", "support"] as $req |
-      [.[].jobs[]] as $jobs |
-      ($req | map(. as $name | ($jobs | map(select(.name == $name)) | max_by(.id)) as $j |
-        { name: $name, status: ($j.status // "missing"), conclusion: ($j.conclusion // null) })) as $checks |
+             (.event == "workflow_dispatch" and .head_branch == "dev") or
+             (.event == "push" and .head_branch == "dev" and .actor.login != null and .actor.login != "github-merge-queue[bot]")) |
+      {id, event, status}]')
+  jobs='[]'
+  for run_id in $(jq -r '.[].id' <<< "$runs"); do
+    jobs=$(gh api --paginate --slurp "$repo/actions/runs/$run_id/jobs?filter=latest&per_page=100" |
+      jq -c --argjson jobs "$jobs" '["build", "preview", "acceptance", "cls", "gateway", "support"] as $req |
+        $jobs + [.[].jobs[] | select(.name | IN($req[])) | {id, run_id, name, status, conclusion}]')
+  done
+  state=$(jq -c '
+      . as $jobs |
+      (["build", "preview", "acceptance", "cls", "gateway", "support"] | map(. as $name | ([$jobs[] | select(.name == $name)] | max_by(.id)) as $j |
+        { name: $name, run: $j.run_id, status: ($j.status // "missing"), conclusion: ($j.conclusion // null) })) as $checks |
       {
         ok: ($checks | all(.status == "completed" and .conclusion == "success")),
-        failed: [$checks[] | select(.status == "completed" and (.conclusion | IN("failure", "cancelled", "timed_out", "action_required"))) | "\(.name) (\(.conclusion))"],
-        pending: [$checks[] | select(.status != "completed" or .conclusion != "success") | "\(.name) (\(.conclusion // .status))"]
-      }')
-  if [[ $(jq -r '.ok' <<< "$state") == true ]]; then
-    echo "CI passed for $sha: $run_event run $run_id (all 6 required checks succeeded)."; exit 0
+        runs: ([$checks[].run | values | tostring] | unique | join(", ")),
+        failed: ([$checks[] | select(.status == "completed" and .conclusion != "success") | "\(.name) (\(.conclusion))"] | join(", ")),
+        pending: ([$checks[] | select(.status != "completed") | "\(.name) (\(.status))"] | join(", "))
+      }' <<< "$jobs")
+  if [[ $(jq -r .ok <<< "$state") == true ]]; then
+    echo "CI passed for $sha: all 6 checks succeeded (runs $(jq -r .runs <<< "$state"))."; exit 0
   fi
-  failed=$(jq -r '.failed | join(", ")' <<< "$state")
-  if [[ -n $failed ]]; then
-    echo "::error::Required CI check(s) failed for $sha in $run_event run $run_id: $failed."
-    exit 1
-  fi
-  pending=$(jq -r '.pending | join(", ")' <<< "$state")
-  if [[ $run_status == completed ]]; then
-    echo "::error::No passing dev merge-group or direct dev push CI for $sha ($run_event run $run_id completed without all 6 required checks succeeding: $pending)."
+  failed=$(jq -r .failed <<< "$state")
+  pending=$(jq -r .pending <<< "$state")
+  # A run still going may be the retry of a failed check, or not have reached its checks yet.
+  if jq -e 'all(.status == "completed")' <<< "$runs" >/dev/null; then
+    if [[ -n $failed ]]; then echo "::error::CI failed for $sha: $failed."; exit 1; fi
+    echo "::error::CI hasn't passed for $sha: $pending. If it is dev's tip, start the suites with: gh workflow run ci.yml --ref dev"
     exit 1
   fi
   if (( SECONDS >= deadline )); then
-    echo "::error::CI for $sha was still running after $((wait / 60)) minutes (pending: $pending)."
+    echo "::error::CI for $sha was still running after $((wait / 60)) minutes (${failed:+failed: $failed; }pending: ${pending:-none})."
     exit 1
   fi
-  echo "CI for $sha is still running (pending: $pending); checking again in ${poll}s."
+  echo "CI for $sha is still running (${failed:+failed: $failed; }pending: ${pending:-none}); checking again in ${poll}s."
   sleep "$poll"
 done

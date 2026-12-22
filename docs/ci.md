@@ -1,23 +1,43 @@
 # CI: what runs where, and how to fix it
 
-Every change reaches production through `dev`: a PR merges into `dev`, the dev deploy migrates the dev database, deploys the Worker and runs the live E2E (`api/scripts/e2e.ts`) against `dev.nightmail.dev`. Production requires a green live E2E and green dev merge-group CI (or full CI on a direct dev push) for the exact SHA.
+Every change reaches production through `dev`: a PR merges into `dev`, the dev deploy migrates the dev database, deploys the Worker and runs the live E2E (`api/scripts/e2e.ts`) against `dev.nightmail.dev`. The slow suites run on dev's tip on a timer, not on each PR. Production requires a green live E2E and every CI check for the exact SHA.
 
 ## Merging into `dev`: the merge queue
 
-`gh pr merge <n>` enqueues a PR. The queue is enabled on the **classic `dev` branch protection**, not the disabled `dev merge queue` ruleset. It merges onto the latest `dev` and the entries ahead of it only after the required `merge_group` checks (`build`, `acceptance`, `cls`, `preview`, `gateway`, `support`) pass. Only accounts allowed to push `dev` can enqueue.
+`gh pr merge <n>` enqueues a PR. The queue is enabled on the **classic `dev` branch protection**, not the disabled `dev merge queue` ruleset. It merges onto the latest `dev` and the entries ahead of it only after the required `merge_group` checks (`build` and `preview`) pass. Only accounts allowed to push `dev` can enqueue.
 
 - **Why:** with "require branches to be up to date", parallel PRs went BEHIND after every merge and re-ran CI each time; without it, two PRs that pass alone could break `dev` together (a migration number both picked, a route one added and the other's check missed). The queue removes both.
-- **PR checks:** PRs from this repository run the full build and audit. Their five heavy suites wait for the queue; fork PRs still run every suite selected by their changed paths.
-- **Full CI before queueing:** add the `full-ci` label to run every suite on the PR, even for docs-only changes.
+- **PR checks:** PRs from this repository run the full build and audit, and the queue adds `preview`: a migration that dev has applied can't be taken back, so it is tried first. The suites (`acceptance`, `cls`, `gateway`, `support`) run after merging; see **The suites on dev**. Fork PRs still run every suite selected by their changed paths.
+- **Full CI before merging:** add the `full-ci` label to run every suite on the PR, for a risky change or even a docs-only one.
   Remove it to return to the default; either label change starts a new PR run.
-- **Path-gated checks:** the six required check names always report a result. A check passes only if its selected suite succeeded, or path detection succeeded and deliberately skipped it. Detection uses the PR merge checkout's first parent, or the **live dev tip** on a queue entry's first-parent chain (including pending PRs ahead of it). If dev has already advanced past the group, run everything.
+- **Path-gated checks:** the two required check names always report a result. A check passes only if its selected suite succeeded, or path detection succeeded and deliberately skipped it. Detection uses the PR merge checkout's first parent, or the **live dev tip** on a queue entry's first-parent chain (including pending PRs ahead of it). If dev has already advanced past the group, run everything.
 - **Failures:** when a required check fails, CI waits up to three minutes for GitHub to record a failed-check ejection of that PR at that exact queue commit. It then comments with the failed checks and run link. Fix and re-add the ejected PR. Rebuilt followers and audit-only failures get no comment.
 - **Deploys:** the queue pushes `dev` as `github-merge-queue[bot]`. The dev deploy accepts that push when the PR merged at exactly that commit was merged (enqueued) by thdxr or R44VC0RP; anything else still fails "Only thdxr and R44VC0RP may deploy".
 - **Breaking API changes:** each queue entry is compared with its first parent, which already includes the PRs ahead of it. Only the `api-breaking` label on the PR supplying this entry's head can waive its breaks. An unlabelled entry must still pass, even if it undoes an earlier entry's change.
 
+## The suites on dev
+
+`acceptance`, `cls`, `gateway` and `support` test dev's tip, so one run covers every PR merged since the last one. `.github/workflows/dev-suites.yml` looks at the tip every 30 minutes and starts them (`ci.yml`, by dispatch, always all of them) unless they passed on that commit, are running on it, or failed on it twice. A run takes about five minutes. To release sooner, start one by hand:
+
+```sh
+gh workflow run ci.yml --ref dev
+```
+
+A green run, with the queue's `build` and `preview` and the live dev E2E for the same commit, is what lets production deploy it. A commit that was never the tip when a run started has no proof: release the tip that has.
+
+### When the suites fail on dev
+
+An issue labeled `dev-suites` opens (or gets a comment) with the failed jobs and the commits not in production yet, and closes itself once a run passes. dev keeps accepting merges; production waits.
+
+1. The failed test usually names the change. If it doesn't, the listed commits since production are the suspects.
+2. Fix forward or revert in a PR, with the `full-ci` label to run the suites on it before it merges.
+3. A flake passes on the timer's second try. Quarantine it (**Flakes** below) so the next one doesn't hold a release.
+
 ## Which changes select which suites
 
-| Changed input | Suites selected on a fork PR or queue entry |
+A run on dev, a direct dev push and the `full-ci` label select everything. The queue uses this table for `build` and `preview` only.
+
+| Changed input | Suites selected on a fork PR |
 | --- | --- |
 | Workflow, shared action, CI/deploy script, or dependency lockfile | Everything. Non-queue pushes to dev also run everything. |
 | API code (including the hosted MCP), configuration, migrations or tests | Build (API types, both Worker bundles, pre-merge checks and generated contract/SDK), acceptance, preview and CLS (its fixture runs this API's migrations, server and read limits and seeds its tables with raw SQL). Bundling needs Vite's static assets, not a separate dashboard type-check. |
@@ -27,29 +47,30 @@ Every change reaches production through `dev`: a PR merges into `dev`, the dev d
 | Support Worker | Support, including its bundled system prompt and voice guide. Also selected by its API dependencies: brand, log, billing rates, mail-servers, the output gate, plain text and the production Wrangler config. |
 | Gateway | Rust format, lint and tests. |
 | Other fixture/test inputs | Acceptance for Domain Connect templates, shared AWS policies, the Pulumi receiving alarm, the S3 fixture, `api/README.md`'s executable example or the asserted `docs/mcp-coverage.md`. |
-| Other Markdown/docs | No heavy suites. Nightly still runs the full acceptance and CLS suites on dev. |
+| Other Markdown/docs | None. |
 
-`audit` runs on every PR, queue entry and direct dev push: advisories are published against unchanged lockfiles, and production's proof is that run's conclusion. The routing table lives in `.github/scripts/ci-scope.sh`. Update it when a suite starts reading files outside its package. Renames select both the old and the new path.
+`audit` runs on every PR, queue entry, suite run and direct dev push, because advisories are published against unchanged lockfiles. It is not required, to merge or to deploy. The routing table lives in `.github/scripts/ci-scope.sh`. Update it when a suite starts reading files outside its package. Renames select both the old and the new path.
 
 ## What runs where
 
 | When | Job | What it proves |
 | --- | --- | --- |
 | PR, merge group, direct `dev` push | `build` | Types, SDK and docs regenerate cleanly, both Workers bundle, the public API stays compatible, and the **pre-merge invariants** below |
-| PR, merge group, direct `dev` push | `acceptance` | Four isolated Postgres/S3 shards (two integration, two simulated), each with the **deadlock guard** |
-| PR, merge group, direct `dev` push | `preview` | The real Worker under `wrangler dev` on a database upgraded from `dev`'s schema; see **Preview stack** |
-| PR, merge group, direct `dev` push | `audit`, `gateway`, `cls`, `support` | Dependency advisories, the Rust mail gateway (selected by the table above), layout shift on every main page across nine independent runners, and the support Worker tests on two fixtures |
+| `dev`'s tip every 30 minutes if it is new, or by hand; fork and `full-ci` PRs; direct `dev` push | `acceptance` | Five isolated Postgres/S3 shards (three integration, two simulated), each with the **deadlock guard** |
+| Merge group, fork and `full-ci` PRs, direct `dev` push | `preview` | The real Worker under `wrangler dev` on a database upgraded from `dev`'s schema; see **Preview stack** |
+| With `acceptance` | `gateway`, `cls`, `support` | The Rust mail gateway, layout shift on every main page across nine independent runners, and the support Worker tests on two fixtures |
+| Every CI run | `audit` | Dependency advisories |
 | Every `dev` push | Deploy dev | Migrate, deploy, health and live dev E2E. Support prepares alongside the main Worker but waits for its health check before changing D1 or its service binding. |
 | Daily 07:17 UTC, or by hand | Nightly | The acceptance suite (quarantined tests included) and the CLS gate, once each by default (5, 10 or 20 by hand), reported in one issue |
 | `production` push | Deploy production | Requires a passing live dev E2E and CI proof (see **Releasing to production**) |
 | Daily 03:00 ET, on Ryan's Mac | Nightly report | The last 24 hours of production and dev logs against the previous week; files `nightly` issues and starts a self-improve session (below) |
 | On demand (`api/ bun run tear:ci`) | Model-based tear suite | Runs on demand against a disposable local Postgres (`anomalyco/tear` is private); public CI's `acceptance` shard verifies the disposable-DB guard on every real `api/tear/**/*.host.ts` process |
 
-CI, nightly and deploy use Blacksmith Ubuntu 24.04 (4 vCPUs for builds, tests and deploys; 2 for the PR/queue acceptance and support shards and lightweight checks). `release.yml` stays on GitHub-hosted runners for npm trusted publishing. Blacksmith routes `actions/cache` to its local cache. Postgres runs on tmpfs; the CLS cache holds the locked Playwright browser and an exact-SHA Vite build, never a deploy artifact. Each protected suite check requires every selected matrix job to succeed. Acceptance, support and CLS also require a report from each expected shard and check the sum against the unsharded inventory (production and TV separately for CLS). Acceptance counts runnable registered cases; opt-in skips and nightly-only quarantines are excluded, and nested subtests run with their parent.
+CI, nightly and deploy use Blacksmith Ubuntu 24.04 (4 vCPUs for builds, tests and deploys; 2 for the support shards and lightweight checks). `release.yml` stays on GitHub-hosted runners for npm trusted publishing. Blacksmith routes `actions/cache` to its local cache. Postgres runs on tmpfs; the CLS cache holds the locked Playwright browser and an exact-SHA Vite build, never a deploy artifact. Each suite check requires every selected matrix job to succeed. Acceptance, support and CLS also require a report from each expected shard and check the sum against the unsharded inventory (production and TV separately for CLS). Acceptance counts runnable registered cases; opt-in skips and nightly-only quarantines are excluded, and nested subtests run with their parent.
 
 ## Releasing to production
 
-1. **Prove the commit.** Merge to `dev`. Wait for the main dev deploy and its live E2E for the merge SHA. Its successful `ci.yml` run on `gh-readonly-queue/dev/…` already proves the exact commit; the queue bot’s all-skipped dev push CI is never proof. A direct dev push still needs full push CI. PR checks or a green result for a different SHA do not count. Nothing ships to production automatically.
+1. **Prove the commit.** Merge to `dev`. Wait for the main dev deploy and its live E2E, and for the suites to pass on the same SHA (start them by hand if you don't want to wait for the timer). The queue's `ci.yml` run on `gh-readonly-queue/dev/…` already proved its `build` and `preview`; a direct dev push proves all six checks itself. `.github/scripts/dev-proof.sh` takes each check's newest result: PR checks, the queue bot’s all-skipped dev push CI and a green result for a different SHA do not count. Nothing ships to production automatically.
 2. **Promote it.** Fast-forward `production` to that SHA: `git push origin <sha>:refs/heads/production`. Only this push starts a production deployment. Under the stage lock, Authorize checks that the SHA is on `dev`, descends from the last healthy production deploy and has both proofs. Only `thdxr` and `R44VC0RP` may push; privileged jobs recheck the branch tip and the `PROD_DEPLOY_ENABLED` freeze switch. No separate reviewer approval is needed.
 3. **Verify it.** Watch the production push run through the Worker (`/health` and `/health/ready`, which loads the full runtime and verifies PostgreSQL) and support health checks. The branch names the release; if a push is pending or fails, `GITHUB_REPOSITORY=anomalyco/nightmail bash .github/scripts/deployed-sha.sh production` reports the last healthy main Worker SHA. Retry the full push run while it is still the tip, or fix forward. To undo a change, prove a revert on `dev` and fast-forward to it; never move `production` backwards.
 4. **Emergency Worker rollback.** If a bad Worker deploy spikes errors and waiting ~10–15 minutes for a revert through `dev` is too slow, run `node api/scripts/rollback-worker.mjs production <version-uuid>` from a current full checkout with the stage lock held. It checks the immutable version’s deploy SHA against the latest reviewed stage rollback floor before invoking Wrangler. Use this only if the bad deploy ran no destructive or incompatible schema migration; direct dashboard and CLI rollbacks do not check the floor. Immediately follow up with a revert PR on `dev` and fast-forward `production` to it so Git history and `deployed-sha.sh` match live production again.
@@ -192,7 +213,7 @@ Locally: `PGPORT=<port> PG_CONTAINER=<container> RUNNER_TEMP=$(mktemp -d) bash .
 
 ## Flakes: quarantine and the nightly runs
 
-A flaky check costs every PR a re-run and teaches everyone to ignore red. The policy:
+A flaky check holds back a release or a PR and teaches everyone to ignore red. The policy:
 
 - **Fix it first.** Most flakes are a race with something else in the shared fixture, or a measurement that depends on timing. Two fixed this way: `database connection refusals…` claimed whichever job was due, so under the full suite it could take another test's job (it now shadows the queue with a transaction-scoped `CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP`, as the campaign-run tests do); and the CLS gate's `Settings · webhook` phone measurement (below).
 - **Quarantine while you fix it.** Open an issue, then add `[flaky #<issue>]` to the test's name. The required `acceptance` job skips it; the nightly runs it. `check-premerge.ts` fails the build if the tag names no issue or a closed one. Remove the tag when the fix lands, or when the nightly report lists it as passing every run.
@@ -202,11 +223,11 @@ A flaky check costs every PR a re-run and teaches everyone to ignore red. The po
 
 ### Acceptance through the Rust front (`acceptance-rust`)
 
-`acceptance-rust` runs the same four acceptance shards with the Rust server (`nightmail-api`, `gateway/api`) on each shard's port and the Node server behind it on that port + 2000 (`API_TARGET=rust bash ../.github/scripts/acceptance.sh`), whenever the gateway or the API changed. Before the shards start, `nightmail-api --check-statements` prepares every SQL statement the Rust server owns against the migrated schema; a statement that no longer fits fails the job by name. It is not required yet: it fails no required check and not the run, so read its own result. **When it fails** and `acceptance` passes, the Rust front changed behaviour: read `rust.log` and `server.log` at the end of the job's output, and fix the front, not the test.
+`acceptance-rust` runs the same five acceptance shards with the Rust server (`nightmail-api`, `gateway/api`) on each shard's port and the Node server behind it on that port + 2000 (`API_TARGET=rust bash ../.github/scripts/acceptance.sh`), with every suite run on dev. Before the shards start, `nightmail-api --check-statements` prepares every SQL statement the Rust server owns against the migrated schema; a statement that no longer fits fails the job by name. It is not required yet: it fails no required check and not the run, so read its own result. **When it fails** and `acceptance` passes, the Rust front changed behaviour: read `rust.log` and `server.log` at the end of the job's output, and fix the front, not the test.
 
 ### CLS shards
 
-PR/queue CI hashes each shared measurement's page, viewport/theme and mode across eight Postgres/browser fixtures. A ninth runs the exclusive pages one at a time and the television build, and a tenth (`docs`) the painted docs pages' comparison, beside them. Each job keeps its original global page index, network timing, viewport, theme and 0.001 threshold. A failing shard uploads its own shift sources. Local and nightly runs default to the whole production list; to reproduce one CI shard use `CLS_SHARD_INDEX=0 CLS_SHARD_COUNT=9 bun run cls` from `app/` (indices 0–7 or `alone`).
+CI hashes each shared measurement's page, viewport/theme and mode across eight Postgres/browser fixtures. A ninth runs the exclusive pages one at a time and the television build, and a tenth (`docs`) the painted docs pages' comparison, beside them. Each job keeps its original global page index, network timing, viewport, theme and 0.001 threshold. A failing shard uploads its own shift sources. Local and nightly runs default to the whole production list; to reproduce one CI shard use `CLS_SHARD_INDEX=0 CLS_SHARD_COUNT=9 bun run cls` from `app/` (indices 0–7 or `alone`).
 
 ### CLS: web fonts load before any text, every run
 

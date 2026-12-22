@@ -8,8 +8,8 @@ run-name: Deploy ${{ github.ref_name }} ${{ github.sha }}
 # No credential still needed by the serving version is retired before cutover.
 #
 # A dev deploy starts on the push itself. Production deploys only a pushed
-# commit with passing dev merge-group (or direct dev push) CI and a passing
-# live dev E2E for that SHA (dev-proof.sh), and needs no
+# commit whose CI (the merge queue's build and the suites run on dev) and live
+# dev E2E passed for that SHA (dev-proof.sh), and needs no
 # reviewer: the proof, the production branch's ruleset and its fast-forward
 # history gate it (docs/ci.md).
 on:

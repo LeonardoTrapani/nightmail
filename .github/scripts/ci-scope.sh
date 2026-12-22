@@ -18,6 +18,7 @@ case "$GITHUB_EVENT_NAME" in
       all=true
     fi ;;
   push) base=$EVENT_BASE; all=true ;;
+  workflow_dispatch) base=$(git rev-parse HEAD^1); all=true ;;
   *) echo "::error::Unknown CI event: $GITHUB_EVENT_NAME"; exit 1 ;;
 esac
 [[ $base =~ ^[0-9a-f]{40}$ ]]
@@ -72,12 +73,19 @@ if $api || $dashboard || $sdk; then build=true; fi
 if $api || $dashboard; then preview=true; fi
 # The CLS fixture runs this API (migrations, server, read limits) and seeds its tables with raw SQL.
 if $api || $dashboard; then cls=true; fi
-# Same-repository PRs build here; the queue classifies its combined diff independently.
-if [[ $GITHUB_EVENT_NAME == pull_request && ${PR_FULL_CI:-} != true &&
-      -n ${PR_HEAD_REPO_ID:-} && $PR_HEAD_REPO_ID == "${GITHUB_REPOSITORY_ID:-}" ]]; then
-  api=true sdk=true dashboard=true build=true
-  acceptance=false cls=false preview=false support=false gateway=false
-fi
+# The suites (acceptance, cls, gateway, support) run on dev's tip, not on each PR or queue entry. A same-repository PR
+# builds; the queue classifies its combined diff independently, and adds preview, because a migration dev has applied
+# can't be taken back. A suite run leaves out both: the queue passed them on the same commit.
+suites=true
+case "$GITHUB_EVENT_NAME" in
+  pull_request)
+    if [[ ${PR_FULL_CI:-} != true && -n ${PR_HEAD_REPO_ID:-} && $PR_HEAD_REPO_ID == "${GITHUB_REPOSITORY_ID:-}" ]]; then
+      api=true sdk=true dashboard=true build=true preview=false suites=false
+    fi ;;
+  merge_group) suites=false ;;
+  workflow_dispatch) build=false preview=false ;;
+esac
+if ! $suites; then acceptance=false cls=false gateway=false support=false; fi
 cat <<EOF | tee -a "$GITHUB_OUTPUT"
 base=$base
 api=$api
@@ -90,4 +98,5 @@ cls=$cls
 gateway=$gateway
 support=$support
 audit=$audit
+suites=$suites
 EOF

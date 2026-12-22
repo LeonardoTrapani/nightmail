@@ -1,8 +1,8 @@
 // Every docs page painted from its HTML (app/site-pages.ts, features/docs/prerender.tsx) says, word for word, what the
 // app's page says once it takes over, and the reader keeps their place (the page's scroll and the contents'): the
 // overview, the guides and every operation's reference, served by the CLS fixture at the address the build painted them
-// for. The CLS gate measures a few of them in full (scripts/cls.mjs); this reads all of them, in the merge queue (ci.yml,
-// the cls job's `alone` shard), so a change anywhere the docs draw from can't land with a painted page the app disagrees with.
+// for. The CLS gate measures a few of them in full (scripts/cls.mjs); this reads all of them, on dev's tip (ci.yml,
+// the cls job's `docs` shard), so a change anywhere the docs draw from can't ship with a painted page the app disagrees with.
 //
 //   node scripts/docs-sweep.mjs                    every page at 1440 × 900, light; the overview and guides also dark and at 390 × 844
 //   DOCS_SWEEP_ALL=1 node scripts/docs-sweep.mjs   every page in all four
@@ -91,6 +91,6 @@ try {
 }
 console.log(`${done} docs pages read, painted and in the app (${guides.length} guides and overview, ${reference.length} reference pages${all ? ', each in four views' : ''}); slowest takeover ${slowest} ms; ${waited} read again after the server's limit of a minute; ${((Date.now() - started) / 1000).toFixed(0)} s`)
 for (const problem of problems) console.log(`  ${problem}`)
-// CI's shard coverage (ci.yml, required-cls): this runner's report, the pages read of the pages to read.
+// CI's shard coverage (ci.yml, suites): this runner's report, the pages read of the pages to read.
 if (process.env.SHARD_REPORT) appendFileSync(process.env.SHARD_REPORT, JSON.stringify({ id: 'docs', ran: done, total: planned }) + '\n')
 if (problems.length) process.exitCode = 1
