@@ -291,7 +291,8 @@ export function logError(error: unknown, fields: Record<string, unknown> & { cod
     try { known = error instanceof ApiError; } catch { /* A proxy: treat as unexpected. */ }
     // `code` usually comes from an ApiError; it is logged only as an error-code-shaped string.
     // A schema refusal (our own parse of an answer or a stored value) says where and what kind, never the value (schemaIssues).
-    entry = { ...fields, code: errorCodeOf(fields.code), errorType: known ? undefined : errorTypeOf(error), databaseCode: databaseCodeOf(error), schema: known ? undefined : schemaIssues(error),
+    // A lost connection has no SQLSTATE; its reason is the driver's fixed words, never a detail they quote.
+    entry = { reason: known ? undefined : transientReason(error), ...fields, code: errorCodeOf(fields.code), errorType: known ? undefined : errorTypeOf(error), databaseCode: databaseCodeOf(error), schema: known ? undefined : schemaIssues(error),
       stack: known ? undefined : stackFrames(error) };
   } catch { return logFallback(); }
   log(level, entry);
