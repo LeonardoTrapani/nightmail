@@ -1222,6 +1222,50 @@ test('origin edge strips wake/shadow headers, fires 202 wakes, uses 20s send tim
   }
 });
 
+test('Nightly report: a day with too few samples is no p95 baseline, and a real regression is still found', async t => {
+  const { mkdtemp, mkdir, writeFile, readFile, rm } = await import('node:fs/promises');
+  const { execFileSync } = await import('node:child_process');
+  const { tmpdir } = await import('node:os'), { join, delimiter } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'nightly-report-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const end = Date.parse('2026-01-08T08:00:00.000Z'), day = 86_400_000;
+  const state = join(dir, 'state', 'production'), bin = join(dir, 'bin');
+  await Promise.all([mkdir(state, { recursive: true }), mkdir(bin)]);
+  await writeFile(join(bin, 'gh'), '#!/bin/sh\necho "[]"\n', { mode: 0o755 }); // No open issues; nothing reaches GitHub.
+  // Three cached days. The batch route's two quiet days hold one fast request each and its busy day is as slow as today;
+  // the send route is steady at 1 s on ten samples a day.
+  for (const [ago, batch] of [[1, { n: 82, p95: 4000 }], [2, { n: 1, p95: 2400 }], [3, { n: 1, p95: 900 }]] as const) {
+    const to = new Date(end - ago * day).toISOString();
+    const route = (path: string, value: { n: number; p95: number }) => ({ method: 'POST', route: path, total: value.n, c4: 0, c5: 0, codes: {}, failures: {}, ...value });
+    await writeFile(join(state, `${to.slice(0, 13)}.json`), JSON.stringify({ stage: 'production', from: new Date(end - (ago + 1) * day).toISOString(), to, events: 1, expected: 1, complete: true,
+      requests: { total: 1, c4: 0, c5: 0 }, codes: {}, deploys: {}, background: {},
+      routes: { 'POST /v1/emails/batch': route('/v1/emails/batch', batch), 'POST /v1/emails/send': route('/v1/emails/send', { n: 10, p95: 1000 }) } }));
+  }
+  // Workers Logs: 25 successful requests of 4.1 s on each route in today's production window, and nothing else.
+  const lines = ['/v1/emails/batch', '/v1/emails/send'].flatMap(route => Array.from({ length: 25 }, (_, i) => ({ timestamp: end - 60_000, $metadata: { id: `${route}:${i}` },
+    source: { event: 'request', level: 'info', method: 'POST', route, status: 202, durationMs: 4100, sampleRate: 1 } })));
+  const preload = join(dir, 'workers-logs.mjs');
+  await writeFile(preload, `const lines = ${JSON.stringify(lines)};
+globalThis.fetch = async (url, init) => {
+  if (!String(url).startsWith('https://api.cloudflare.com/')) throw new Error('Unexpected request');
+  const { view, timeframe, parameters: { filters } } = JSON.parse(init.body);
+  const today = timeframe.to === ${end} && filters[0].value === 'nightmail-production' && filters.some(item => item.key === 'method' && item.operation === 'exists');
+  const found = today ? lines : [];
+  return Response.json({ success: true, result: view === 'events' ? { events: { events: found } } : { calculations: [{ aggregates: [{ count: found.length }] }] } });
+};
+`);
+  const { NIGHTLY_FILE_ISSUES: _files, NIGHTLY_AWS_PROFILE_DEV: _dev, NIGHTLY_AWS_PROFILE_PRODUCTION: _production, ...env } = process.env;
+  execFileSync(process.execPath, ['--import', 'tsx', '--import', preload, 'scripts/nightly-report.ts'], { encoding: 'utf8', timeout: 60_000,
+    env: { ...env, PATH: `${bin}${delimiter}${process.env.PATH}`, CLOUDFLARE_API_TOKEN: 'synthetic', NIGHTLY_REPORT_DIR: dir, NIGHTLY_END: new Date(end).toISOString() } });
+  const summary = JSON.parse(await readFile(join(dir, 'nightly-2026-01-08.json'), 'utf8')) as { notFiled: { fingerprint: string; title: string }[] };
+  assert.deepEqual(summary.notFiled.map(item => [item.fingerprint, item.title]),
+    [['p95|POST /v1/emails/send', 'POST /v1/emails/send p95 latency rose from 1,000 ms to 4,100 ms']]);
+  // The report's table reads the same baseline.
+  const report = await readFile(join(dir, 'nightly-2026-01-08.md'), 'utf8');
+  assert.match(report, /\| `POST \/v1\/emails\/send` \| 4100 ms \| 1000 ms \| ×4\.10 \| 25 \|/);
+  assert.doesNotMatch(report, /`POST \/v1\/emails\/batch` \| 4100 ms/);
+});
+
 test('dispatch.owner runtime override: schema parity with leases.rs, precedence, expiry, fail-closed worker, and dispatcher/DO residual drain behavior', async t => {
   const {
     OVERRIDE_KEYS,

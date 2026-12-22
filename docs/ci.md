@@ -293,7 +293,7 @@ To find a request: Workers Logs for `nightmail-dev` or `nightmail-production`, f
 
 - the top failing routes by count and by failure rate, with their error codes;
 - error codes not logged in the previous seven days;
-- p95 latency regressions of successful requests (25% or more in the table; an issue at 1.5× and 250 ms over at least 20 samples);
+- p95 latency regressions of successful requests (25% or more in the table; an issue at 1.5× and 250 ms over at least 20 samples), against the median daily p95 of the days with at least five samples;
 - 5xx by deploy SHA (older lines are matched to their Worker version and the deploy run that created it);
 - dispatcher, runner and job failures, and webhook delivery failures;
 - the gateway's auth failures (`GATEWAY_AUTH_FAILED`, and `GATEWAY_AUTH_UNAVAILABLE` when the API did not answer).

@@ -299,6 +299,15 @@ function publicIssueBody(problem: Problem, windowEnd: string) {
     + 'Nightly issues carry error codes, route templates and counts only; the request IDs and details are in the private report.';
 }
 
+// A route's usual p95: the median of its daily p95s. A p95 of a few requests is only the slowest of them, so a day with
+// fewer than MIN_SAMPLES, the least a route needs today to be compared at all, says nothing about what is usual.
+const MIN_SAMPLES = 5;
+function usualP95(baseline: Window[], key: string) {
+  const days = baseline.map(day => day.routes[key]).filter((item): item is Route => item?.p95 !== undefined && item.n >= MIN_SAMPLES);
+  return { days: days.length, samples: days.reduce((sum, item) => sum + item.n, 0),
+    p95: days.map(item => item.p95!).sort((a, b) => a - b)[Math.floor(days.length / 2)] };
+}
+
 // Per-request records, not errors: a classifier request that failed and an email the dispatcher deferred are logged at warn
 // on purpose (src/screening/classifier.ts, src/sending/dispatcher.ts). The report counts them like any code but never files them as new.
 const RECORD_CODES = ['CONTENT_SCREEN_CALL', 'DISPATCH_EMAIL'];
@@ -330,14 +339,12 @@ function problems(target: Stage, today: Window, baseline: Window[]): Problem[] {
   }
   for (const route of Object.values(today.routes)) {
     const raw = `${route.method} ${route.route}`, key = publicText.route(raw);
-    const history = baseline.map(day => day.routes[raw]).filter((item): item is Route => Boolean(item?.p95 !== undefined && item.n));
-    const n = history.reduce((sum, item) => sum + item.n, 0);
-    if (route.p95 === undefined || route.n < 20 || n < 20) continue;
-    const before = history.map(item => item.p95!).sort((a, b) => a - b)[Math.floor(history.length / 2)]!;
+    const { days, samples, p95: before } = usualP95(baseline, raw);
+    if (route.p95 === undefined || before === undefined || route.n < 20 || samples < 20) continue;
     if (route.p95 < Math.max(before * 1.5, before + 250)) continue;
     found.push({ fingerprint: `p95|${key}`, kind: 'p95', stages: [target.name], severity: (route.p95 - before) / 10 * (target.name === 'production' ? 10 : 1),
       title: `${key} p95 latency rose from ${publicText.count(before)} ms to ${publicText.count(route.p95)} ms`,
-      facts: [`${stageName}: successful \`${key}\` requests had a p95 of ${publicText.count(route.p95)} ms over ${route.n} sampled requests, against a median daily p95 of ${publicText.count(before)} ms over the previous ${history.length} day(s) (${n} samples).`] });
+      facts: [`${stageName}: successful \`${key}\` requests had a p95 of ${publicText.count(route.p95)} ms over ${route.n} sampled requests, against a median daily p95 of ${publicText.count(before)} ms over the previous ${days} day(s) with enough samples (${samples} samples).`] });
   }
   if (today.gateway && baseline.some(day => day.gateway)) {
     const days = baseline.filter(day => day.gateway);
@@ -360,9 +367,8 @@ function stageSection(target: Stage, today: Window, baseline: Window[], shas: Ma
   const known = new Set(baseline.flatMap(day => Object.keys(day.codes)));
   const fresh = Object.entries(today.codes).filter(([code]) => !known.has(code)).sort((a, b) => b[1].count - a[1].count);
   const topCodes = (codes: Record<string, number>) => Object.entries(codes).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([code, count]) => `${code} ×${round(count)}`).join(', ');
-  const latency = routes.filter(route => route.p95 !== undefined && route.n >= 5).map(route => {
-    const history = baseline.map(day => day.routes[`${route.method} ${route.route}`]).filter(item => item?.p95 !== undefined && item.n) as Route[];
-    const before = history.length ? history.map(item => item.p95!).sort((a, b) => a - b)[Math.floor(history.length / 2)] : undefined;
+  const latency = routes.filter(route => route.p95 !== undefined && route.n >= MIN_SAMPLES).map(route => {
+    const before = usualP95(baseline, `${route.method} ${route.route}`).p95;
     return { route, before, change: before ? route.p95! / before : undefined };
   }).filter(item => item.change !== undefined && item.change >= 1.25).sort((a, b) => b.change! - a.change!).slice(0, 10);
   const deploys = Object.entries(today.deploys).filter(([, value]) => value.c5).sort((a, b) => b[1].c5 - a[1].c5);
