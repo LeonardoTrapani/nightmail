@@ -1,6 +1,7 @@
 import { runtimeLine } from '../protocol/admission.js';
 import { digest, id, secureResponse } from '../core/admission.js';
 import { log } from '../log.js';
+import { routeTemplate } from '../analytics-events.js';
 import { apiKeyBearer, clientIpHeader, clientNetworkHeader, legacyClientIpHeaders, requestHeaderNames, setting } from '../brand.js';
 
 const dispatchWakeHeader = 'x-nightmail-dispatch-wake';
@@ -483,6 +484,13 @@ type OriginOutcome =
   | { kind: 'response'; response: Response }
   | { kind: 'fallback'; body?: ArrayBuffer };
 
+// Why the origin gave no usable answer, for the log line only: the caller gets the same 503 for each.
+class OriginFailure extends Error {
+  constructor(readonly reason: 'timeout' | 'client_closed' | 'unreachable' | 'unexpected_response', readonly originStatus?: number) {
+    super(`Origin failure: ${reason}`);
+  }
+}
+
 async function fetchOrigin(origin: OriginForward, env: object): Promise<OriginOutcome> {
   const trip = await readCircuit(new URL(origin.target).origin, env);
   if (!trip) return { kind: 'fallback' };
@@ -499,7 +507,8 @@ async function fetchOrigin(origin: OriginForward, env: object): Promise<OriginOu
     outgoingHeaders.delete('authorization');
     outgoingHeaders.set('x-nightmail-key-hash', await digest(origin.bearerKey));
   }
-  const signal = AbortSignal.any([origin.source.signal, AbortSignal.timeout(origin.timeoutMs)]);
+  const deadline = AbortSignal.timeout(origin.timeoutMs);
+  const signal = AbortSignal.any([origin.source.signal, deadline]);
   // Copy the buffered ArrayBuffer for the subrequest so detachment in workerd cannot corrupt local fallback.
   const outgoing = new Request(origin.target, {
     method: origin.method, headers: outgoingHeaders, redirect: 'manual', signal, cache: 'no-store',
@@ -509,9 +518,11 @@ async function fetchOrigin(origin: OriginForward, env: object): Promise<OriginOu
   try {
     // Only the private binding can carry the proof to the loopback listener.
     response = await origin.service.fetch(outgoing, { signal });
-  } catch (error) {
-    if (!origin.source.signal.aborted) await trip();
-    throw error;
+  } catch {
+    if (origin.source.signal.aborted) throw new OriginFailure('client_closed');
+    const reason = deadline.aborted ? 'timeout' : 'unreachable';
+    await trip();
+    throw new OriginFailure(reason);
   }
   // A private handoff (emitted by proxy.rs in reads/owned modes for unowned requests) is the
   // only empty response that authorizes an immediate local call without tripping the circuit.
@@ -549,7 +560,7 @@ async function fetchOrigin(origin: OriginForward, env: object): Promise<OriginOu
   void response.body?.cancel().catch(() => {});
   await trip();
   if (status === 503 && requestId === null && headers.get('x-nightmail-not-forwarded') === '1') return { kind: 'fallback', body };
-  throw new Error('Unexpected origin response');
+  throw new OriginFailure('unexpected_response', status);
 }
 
 function cancelUnusedBody(response: Response | undefined) {
@@ -631,9 +642,11 @@ export async function originOrLocal(
     return response;
   }
   const duration = () => Math.round(performance.now() - runtimeStarted);
+  const { pathname } = new URL(origin.target);
+  const route = routeTemplate(pathname) ?? undefined;
   let outcome: OriginOutcome;
   try { outcome = await fetchOrigin(origin, env); }
-  catch {
+  catch (error) {
     const requestId = id('req');
     const write = origin.method !== 'GET';
     // A write may already have executed before the failure; only mark it retryable when an Idempotency-Key was forwarded.
@@ -644,12 +657,14 @@ export async function originOrLocal(
       : retryable
         ? 'The request result is unknown. Check whether it took effect, or retry with the same Idempotency-Key.'
         : 'The request result is unknown. Check whether it took effect before retrying.';
-    log('error', { code, requestId, status: 503, method: origin.method, retryable, durationMs: duration() });
+    // Anything but an OriginFailure happened before the request was sent.
+    const { reason, originStatus } = error instanceof OriginFailure ? error : { reason: 'not_sent', originStatus: undefined };
+    log('error', { code, requestId, status: 503, method: origin.method, route, reason, originStatus, retryable, durationMs: duration() });
     return Response.json({ error: { code, message, requestId, retryable } },
       { status: 503, headers: { 'x-request-id': requestId, 'cache-control': 'no-store' } });
   }
   if (outcome.kind === 'fallback') {
-    log('warn', { code: 'ORIGIN_READ_FALLBACK', method: origin.method, durationMs: duration() });
+    log('warn', { code: 'ORIGIN_READ_FALLBACK', method: origin.method, route, durationMs: duration() });
     return local(outcome.body);
   }
   const raw = outcome.response;
@@ -663,7 +678,13 @@ export async function originOrLocal(
     }
   }
   const answer = withoutOriginHeaders(raw);
+  let originCode: string | undefined;
+  if (answer.status >= 400) {
+    const copy = answer.clone();
+    originCode = (await readShadowDigest(answer.status, pathname, copy)).code;
+    cancelUnusedBody(copy);
+  }
   log(answer.status < 400 ? 'info' : 'warn', { code: 'ORIGIN_RESPONSE', requestId,
-    status: answer.status, method: origin.method, durationMs: duration() });
+    status: answer.status, method: origin.method, route, originCode, durationMs: duration() });
   return answer;
 }

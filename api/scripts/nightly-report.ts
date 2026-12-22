@@ -153,9 +153,19 @@ function category(line: Json): Background['category'] {
   if (/^(?:DISPATCH|SES_|RUNNER_)/.test(code) || line.shard !== undefined || /^dispatch/.test(operation)) return 'dispatch';
   return 'jobs';
 }
+// The edge's ORIGIN_ lines template a path by its shape alone, so a segment can still be a caller's word. Only the API's
+// published template for it is used.
+const publishedRoutes = Object.keys(JSON.parse(readFileSync(join(here, '../openapi.json'), 'utf8')).paths as Json)
+  .map(path => path.replace(/\{(\w+)\}/g, ':$1').split('/'));
+function publishedRoute(route?: string) {
+  const path = route?.split('/'), params = (template: string[]) => template.filter(segment => segment.startsWith(':')).length;
+  return path && publishedRoutes.filter(template => template.length === path.length && template.every((segment, i) => segment.startsWith(':') || segment === path[i]))
+    .sort((a, b) => params(a) - params(b))[0]?.join('/');
+}
 // Legacy lines (before the request line carried `route` and `code`) named the route `operation`; an auth failure
 // logged the middleware's `/v1/*`, and the error line the handler's template when it threw there.
 function routeOf(line: Json, error?: Json) {
+  if (line.event !== 'request' && str(line.code)?.startsWith('ORIGIN_')) return publishedRoute(str(line.route)) ?? 'unmatched';
   if (str(line.route)) return line.route as string;
   const named = [error?.operation, line.operation].find(value => typeof value === 'string' && !value.endsWith('*')) ?? str(line.operation) ?? 'unmatched';
   return named === '/*' ? 'unmatched' : named;
@@ -183,7 +193,7 @@ async function aggregate(target: Stage, from: number, to: number): Promise<Windo
     if (source.operation === 'worker-runtime' || typeof source.status !== 'number') continue;
     const status = source.status, error = errors.get(source.requestId);
     const weight = typeof source.sampleRate === 'number' && source.sampleRate > 0 ? 1 / source.sampleRate
-      : source.event === undefined && source.level === 'info' && (status === 200 || status === 202) ? 100 : 1; // Legacy lines sampled 200/202 at 1%.
+      : source.event === undefined && source.code !== 'ORIGIN_RESPONSE' && source.level === 'info' && (status === 200 || status === 202) ? 100 : 1; // Legacy lines sampled 200/202 at 1%.
     const method = str(source.method) ?? 'GET', route = routeOf(source, error), key = `${method} ${route}`;
     const entry = window.routes[key] ??= { method, route, total: 0, c4: 0, c5: 0, codes: {}, failures: {}, n: 0 };
     entry.total += weight; window.requests.total += weight;
@@ -191,7 +201,7 @@ async function aggregate(target: Stage, from: number, to: number): Promise<Windo
     const release = window.deploys[deploy] ??= { total: 0, c5: 0 };
     release.total += weight;
     if (status < 400) { const list = samples.get(key) ?? []; if (typeof source.durationMs === 'number') list.push({ ms: source.durationMs, weight }); samples.set(key, list); continue; }
-    const code = str(source.code) ?? str(error?.code) ?? `HTTP_${status}`;
+    const code = str(source.originCode) ?? str(source.code) ?? str(error?.code) ?? `HTTP_${status}`;
     entry.codes[code] = (entry.codes[code] ?? 0) + weight;
     note(code, status >= 500 ? 'error' : 'warn', key, weight);
     if (status >= 500) {
