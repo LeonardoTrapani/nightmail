@@ -266,6 +266,11 @@ export function transientDatabaseError(error: unknown) {
     });
   } catch { return false; } // A hostile proxy is not a database error.
 }
+/** How a connection was lost, for logs: the socket's code, or the driver's or Hyperdrive's fixed words, cut before any detail they quote. */
+export const transientReason = (error: unknown) => errorChain(error).map(e => {
+  const code = (e as { code?: unknown }).code;
+  return typeof code === 'string' && TRANSIENT_SOCKET_CODES.has(code) ? code : TRANSIENT_DRIVER_MESSAGE.exec(e.message)?.[0].split(':')[0];
+}).find(Boolean);
 /** A transaction Postgres rolled back to break a deadlock (40P01) or a serialization conflict (40001): nothing it wrote
  * was kept, so the same request or job can safely run again. */
 export const databaseConflict = (error: unknown) => !(error instanceof ApiError) && ['40P01', '40001'].includes(databaseCodeOf(error) ?? '');

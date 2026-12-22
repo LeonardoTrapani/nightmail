@@ -1,5 +1,5 @@
 import { Client, Pool } from 'pg';
-import { drizzle } from 'drizzle-orm/node-postgres';
+import { pooledDb } from '../db/pooled.js';
 import dns from 'node:dns';
 import { request } from 'node:https';
 import { isIP, isIPv4, type LookupFunction } from 'node:net';
@@ -110,7 +110,7 @@ export function nodeLogFacetLane(runtime:Runtime, connectionString:string|undefi
     if(!worker) {
       pool=new Pool({...postgresConnection(connectionString),max:5,idleTimeoutMillis:30000,application_name:'logs-facet-background'});
       pool.on('error',()=>log('warn',{code:'LOG_FACET_POOL_ERROR'}));
-      worker={...runtime,db:drizzle(pool),startLogFacetFold:undefined,startLogFacetAggregate:undefined};
+      worker={...runtime,db:pooledDb(pool),startLogFacetFold:undefined,startLogFacetAggregate:undefined};
     }
     return worker;
   };
@@ -332,6 +332,6 @@ export function nodeRuntime(env: Record<string, string | undefined>): { runtime:
   const counters = new Pool({ ...postgresConnection(env.DATABASE_URL), max: 2, connectionTimeoutMillis: 1000, idleTimeoutMillis: 30000 });
   counters.on('error', () => log('error', { code: 'DEPRECATED_COUNTER_POOL_ERROR' }));
   const jobWake = nodeJobWake(postgresConnection(env.DATABASE_URL));
-  const runtime: Runtime = { db: drizzle(pool), deprecatedCallDb: drizzle(counters), storage: s3Storage(env), config: loadConfig(env), webhookFetch: nodeWebhookFetch, inboxWake, wake: jobWake.wake };
+  const runtime: Runtime = { db: pooledDb(pool), deprecatedCallDb: pooledDb(counters), storage: s3Storage(env), config: loadConfig(env), webhookFetch: nodeWebhookFetch, inboxWake, wake: jobWake.wake };
   return { runtime, jobWake, close: async () => { await Promise.all([inboxWake.close(), jobWake.close()]); await Promise.all([pool.end(), counters.end()]); } };
 }
