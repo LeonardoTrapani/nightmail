@@ -4525,7 +4525,7 @@ test('Dashboard sign-in: an account service that is unreachable, times out or an
   for (const f of [{step:'discovery',fail:'network'},{step:'discovery',fail:'timeout'},{step:'discovery',fail:503},{step:'discovery',fail:429},
     {step:'par',fail:'network'},{step:'par',fail:'timeout'},{step:'par',fail:502},{step:'par',fail:429}] as const) {
     // Discovery is kept per configuration for 10 minutes: a new client key makes the next start read it again.
-    if (f.step === 'discovery') runtime.config.accountClient = {...runtime.config.accountClient!, privateKey:JSON.stringify({...generateKeyPairSync('ec',{namedCurve:'P-256'}).privateKey.export({format:'jwk'}),kid:'rp'})};
+    if (f.step === 'discovery') runtime.config.accountClient = {...runtime.config.accountClient!, clientSecret:undefined, privateKey:JSON.stringify({...generateKeyPairSync('ec',{namedCurve:'P-256'}).privateKey.export({format:'jwk'}),kid:'rp'})};
     failure = f;
     assert.deepEqual(await start(), [503, 'ACCOUNT_SERVICE_UNAVAILABLE', true], JSON.stringify(f));
     // Back: the next sign-in reads discovery again and starts.
