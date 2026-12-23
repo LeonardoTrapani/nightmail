@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Navigate, useLocation, useNavigate, useSearchParams } from 'react-router'
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
 import { Bot, Mail, MessageSquare } from 'lucide-react'
-import { Button, DataTable, DropdownMenu, EmptyState, ErrorState, PageHeader, StatusBadge, type Column } from '../../components/ui'
+import { Button, ButtonLink, DataTable, DropdownMenu, EmptyState, ErrorState, PageHeader, StatusBadge, type Column } from '../../components/ui'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { listQuery, prefetchConversation, scopes, type Channel, type InboxScope, type InboxView, type SupportConversation } from '../../data/support-inbox'
 import { ago } from '../../lib/format'
@@ -149,7 +149,7 @@ function InboxPage({ scope }: { scope: InboxScope }) {
   </div>
   return <>
     {feedback ? <FeedbackFrame>{body}</FeedbackFrame> : <>
-      <PageHeader title="Support" actions={<DropdownMenu label="Support menu" title="Support" items={[{ label: 'Your agents', onSelect: () => navigate('/operator/agents') }]} />} />
+      <PageHeader title="Support" actions={<ButtonLink variant="ghost" to="/operator/agents">Your agents</ButtonLink>} />
       {body}
     </>}
     <ConfirmAction confirming={confirming} onClose={() => setConfirming(null)} actions={actions} />

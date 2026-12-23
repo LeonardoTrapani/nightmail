@@ -77,21 +77,81 @@ export function linksPaused(domain: string) {
 }
 
 const linkDay = sql`(now() AT TIME ZONE 'UTC')::date`;
+export type LinkWarmup = NonNullable<Config['linkWarmup']>;
+export const LINK_ALLOWANCE_MAX_DAYS = 60;
+/** One UTC day's shared link allowance at warm-up `age` (0 = first active day): the domain's total `limit` and one workspace's `share`. */
+export function linkDayAllowance(policy: LinkWarmup, age: number): { limit: number; share: number } {
+  const day = Math.max(0, age);
+  const limit = day >= policy.days - 1 ? policy.full : Math.floor(policy.initial * (policy.full / policy.initial) ** (day / (policy.days - 1)));
+  const share = Math.max(1, Math.floor(limit * policy.workspacePercent / 100));
+  return { limit, share };
+}
+/**
+ * Walk the shared link warm-up curve day by day from `age` (with `left` remaining on day 0) to cover `recipients`,
+ * capped at `maxDays` UTC days.
+ */
+export function linkWarmupWalk(policy: LinkWarmup, age: number, left: number, recipients: number, maxDays = LINK_ALLOWANCE_MAX_DAYS): { days: number } {
+  let remaining = Math.max(0, recipients);
+  for (let offset = 0; offset < maxDays; offset++) {
+    const cap = offset === 0 ? Math.max(0, Math.floor(left)) : linkDayAllowance(policy, age + offset).share;
+    remaining -= cap;
+    if (remaining <= 0) return { days: offset + 1 };
+  }
+  return { days: maxDays };
+}
+// Display (`ownLeft`) and enforcement (`left`) differ intentionally: enforcement enforces the shared pool headroom
+// (`limit - used`), whereas display estimates expose only this account's remaining share (`share - mine`, summed across
+// non-exempt workspaces sharing `quota_sponsor`) so a caller cannot infer unrelated workspaces' live consumption.
+export type LinkBudget = { age: number; used: number; limit: number; share: number; nextShare: number; left: number; ownLeft: number; until: string };
+/**
+ * Shared link allowance estimate starting `dayOffset` UTC days from today (0 = today, >= 1 = future scheduled UTC day).
+ * Returns null when `recipients` fits within the workspace's own remaining share on the start day.
+ * `cap(index)` advances the warm-up curve without clamping at 60 days so duration estimates stay accurate when manual
+ * pacing or the ramp stretches sending past the walked `days`.
+ */
+export function sharedLinkEstimate(policy: LinkWarmup, budget: LinkBudget, recipients: number, dayOffset = 0) {
+  const offset = Math.max(0, Math.floor(dayOffset));
+  const startAge = budget.age + offset;
+  const startShare = offset === 0 ? budget.share : linkDayAllowance(policy, startAge).share;
+  // Today's own usage applies only when releasing today; a future UTC day starts with its full workspace share.
+  const startLeft = offset === 0 ? budget.ownLeft : startShare;
+  if (!(recipients > startLeft)) return null;
+  const nextShare = linkDayAllowance(policy, startAge + 1).share;
+  const { days } = linkWarmupWalk(policy, startAge, startLeft, recipients);
+  const cap = (index: number) => index === 0 ? startLeft : linkDayAllowance(policy, startAge + index).share;
+  return {
+    estimate: { today: startShare, left: startLeft, next: nextShare, days },
+    cap,
+  };
+}
 // The first positive day and today's use come from the same ledger that release writes at commit.
 // Without a valid warm-up policy (NIGHTMAIL_LINK_WARMUP unset, or invalid and so disabled with OPTIONAL_FEATURE_DISABLED)
 // there is no allowance to keep: nothing is paced, as before the policy existed.
-export async function linkBudget(db: DbExecutor, config: Config, workspaceId?: string) {
+// Unlocked by design for display reads; enforcement (linkAllowance) acquires lockLinkDomain before reading.
+// Matches hosted sponsor pooling (hosted_sponsor_hold / hosted_allowance_read / sending/claim.ts): non-exempt workspaces
+// sharing quota_sponsor share one daily `share`; exempt (first-party) workspaces neither inherit nor pass on sibling usage.
+export async function linkBudget(db: DbExecutor, config: Config, workspaceId?: string): Promise<LinkBudget | null> {
   const host = config.linkHost, p = config.linkWarmup;
   if (!host || !p) return null;
-  const [r] = (await db.execute<{ age: number; used: number; mine: number; until: string }>(sql`SELECT
+  const siblings = workspaceId ? sql`WITH siblings AS MATERIALIZED (
+    SELECT ${workspaceId}::text AS id
+    UNION ALL
+    SELECT o.id FROM workspaces me
+    JOIN workspaces o ON o.quota_sponsor = me.quota_sponsor AND o.id <> me.id AND NOT o.exempt_hosted_quotas
+    WHERE me.id = ${workspaceId} AND me.quota_sponsor IS NOT NULL AND NOT me.exempt_hosted_quotas
+  ) ` : sql``;
+  const [r] = (await db.execute<{ age: number; used: number; mine: number; until: string }>(sql`${siblings}SELECT
     coalesce(${linkDay}-(SELECT min(day) FROM link_fallback_days WHERE host=${host} AND recipients>0),0) AS age,
-    coalesce(sum(recipients),0)::float8 AS used,coalesce(sum(recipients) FILTER (WHERE workspace_id=${workspaceId ?? null}),0)::float8 AS mine,
+    coalesce(sum(f.recipients),0)::float8 AS used,
+    ${workspaceId ? sql`coalesce(sum(f.recipients) FILTER (WHERE s.id IS NOT NULL),0)::float8` : sql`0::float8`} AS mine,
     ((${linkDay}+1)::timestamp AT TIME ZONE 'UTC')::text AS until
-    FROM link_fallback_days WHERE host=${host} AND day=${linkDay} AND recipients>0`)).rows;
-  const age = Math.max(0, r!.age);
-  const limit = age >= p.days-1 ? p.full : Math.floor(p.initial * (p.full/p.initial)**(age/(p.days-1)));
-  const share = Math.max(1, Math.floor(limit*p.workspacePercent/100));
-  return { used: r!.used, limit, left: Math.max(0,Math.min(limit-r!.used, share-r!.mine)), until: new Date(r!.until).toISOString() };
+    FROM link_fallback_days f ${workspaceId ? sql`LEFT JOIN siblings s ON s.id = f.workspace_id` : sql``}
+    WHERE f.host=${host} AND f.day=${linkDay} AND f.recipients>0`)).rows;
+  const age = Math.max(0, Number(r!.age));
+  const { limit, share } = linkDayAllowance(p, age);
+  const nextShare = linkDayAllowance(p, age + 1).share;
+  const ownLeft = Math.max(0, share - r!.mine);
+  return { age, used: r!.used, limit, share, nextShare, left: Math.max(0, Math.min(limit - r!.used, ownLeft)), ownLeft, until: new Date(r!.until).toISOString() };
 }
 
 // The same transaction lock orders releases and confirmed listings, including the first ever check for a domain.

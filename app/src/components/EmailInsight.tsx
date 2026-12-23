@@ -482,7 +482,7 @@ export function EmailViews({ source, previewSource, check, original, fill = fals
             open={Boolean(about.key && openIssues[about.key])} onOpenChange={open => setOpenIssues(state => ({ ...state, [about.key!]: open }))} panel={`${id}-${column.key}`} /> })}
       </div>}
       {compact && held && <HeldImages why={heldImages!.why} onLoad={heldImages!.onLoad} />}
-      <div ref={canvas} className={fill ? 'ev-canvas ui-scroll-fade' : 'ev-canvas'}>
+      <div ref={canvas} className="ev-canvas">
         {sourceView && original ? <pre className="email-source">{view === 'html' ? original.html || 'No HTML part.' : view === 'headers' ? original.headers || 'No headers stored.' : original.text || 'No plain-text part.'}</pre>
           : view === 'original' && original && !hasHtml ? <pre className="email-text" data-scheme={shownTheme}>{original.text || 'This email has no body.'}</pre>
           : failedQuery ? <Alert tone="neutral" title="Couldn’t emulate the email clients"><ErrorText error={failedQuery.error} /><div className="ei-retry"><Button size="sm" onClick={() => void failedQuery.refetch()}>Try again</Button></div></Alert>

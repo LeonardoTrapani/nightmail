@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 import { useQueryClient } from '@tanstack/react-query'
-import { ArrowLeftRight, Bot, Check, ChevronRight, CornerDownLeft, Eye, EyeOff, Globe, KeyRound, Lock, LogOut, Mail, MessageCircleQuestionMark, Moon, Search, Send, Server, Sun, type LucideIcon } from 'lucide-react'
+import { ArrowLeftRight, Bot, Check, ChevronRight, Clock, CornerDownLeft, Eye, EyeOff, Globe, KeyRound, Lock, LogOut, Mail, MessageCircleQuestionMark, Moon, Search, Send, Server, Sun, type LucideIcon } from 'lucide-react'
 import { sectionPath, useApi, useSession, useWorkspaceAccess } from '../data/context'
 import { useAccounts, withOwnAccount } from '../data/accounts'
 import { isAbortError, request } from '../data/live'
@@ -12,6 +12,7 @@ import { errorText } from '../data/types'
 import { openConnectAgent } from '../lib/connect-agent'
 import { togglePrivacy, usePrivacy } from '../lib/privacy'
 import { useTheme } from '../lib/theme'
+import { toggleTimeZone, useTimeZone } from '../lib/timezone'
 import { readStorage, writeStorage } from '../lib/storage'
 import { useMailServers } from '../features/docs/mail-settings'
 import { Dialog, Icon, Kbd, useToast } from './ui'
@@ -146,7 +147,7 @@ function Palette({ close, pages, help, signOut }: { close: () => void; pages: re
   let index = -1
   const option = (command: Command) => {
     const mine = ++index
-    return <div key={command.id} id={`${id}-${mine}`} role="option" aria-selected={mine === at} aria-disabled={command.current || undefined} className="command-menu__item"
+    return <div key={command.path ?? command.id} id={`${id}-${mine}`} role="option" aria-selected={mine === at} aria-disabled={command.current || undefined} className="command-menu__item"
       data-analytics={`command/${command.personal ? 'workspace' : command.id}`} data-private={command.personal || undefined}
       onMouseMove={() => { if (mine !== at) setActive(mine) }} onClick={() => run(command)}>
       <span className="command-menu__icon" aria-hidden="true">{command.icon && <Icon icon={command.icon} size="sm" />}</span>
@@ -192,6 +193,7 @@ function useActions({ help, signOut }: { help: (() => void) | null; signOut: (()
   const navigate = useNavigate(), toast = useToast(), api = useApi(), client = useQueryClient()
   const { theme, toggleTheme } = useTheme()
   const privacy = usePrivacy()
+  const timeZone = useTimeZone()
   const identity = useSession()?.identity
   const mail = useMailServers() !== null
   const { canAdminister, multiTenant } = useWorkspaceAccess()
@@ -222,11 +224,12 @@ function useActions({ help, signOut }: { help: (() => void) | null; signOut: (()
       ] : [],
       ...help ? [action({ id: 'help', title: 'Help', icon: MessageCircleQuestionMark, words: 'support chat question contact', run: help })] : [],
       action({ id: 'theme', title: theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode', icon: theme === 'dark' ? Sun : Moon, words: 'theme appearance dark light', run: toggleTheme }),
+      action({ id: 'timezone', title: timeZone === 'utc' ? 'Show times in local time' : 'Show times in UTC', icon: Clock, words: 'time zone timezone local utc clock', run: toggleTimeZone }),
       action({ id: 'privacy', title: privacy ? 'Show email addresses' : 'Blur email addresses', icon: privacy ? Eye : EyeOff, words: 'privacy hide mask', shortcut: { keys: ['⇧', 'P'], label: 'Shift+P' }, run: togglePrivacy }),
       ...multiTenant && identity ? [action({ id: 'switch-workspace', title: 'Switch workspace', icon: ArrowLeftRight, words: 'account change team', opens: 'workspaces' })] : [],
       ...signOut ? [action({ id: 'sign-out', title: 'Sign out', icon: LogOut, words: 'log out logout', run: signOut })] : [],
     ]
-  }, [api, client, navigate, toast, theme, toggleTheme, privacy, identity, mail, canAdminister, multiTenant, help, signOut])
+  }, [api, client, navigate, toast, theme, toggleTheme, timeZone, privacy, identity, mail, canAdminister, multiTenant, help, signOut])
 }
 
 // Hosted: every workspace of the accounts this browser connected, as the account menu lists them (the tab's own account

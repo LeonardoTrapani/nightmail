@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createOpenApiApp } from '../src/app.js';
 import { createLlmsText, createMarkdownDocs, createOpenApiDocument, createTagMarkdownDocs, tagSlug } from '../src/docs/openapi-docs.js';
+import { GUIDE_INDEX } from '../src/docs/guide-index.js';
 import { NO_FIELD_BODIES } from '../src/docs/schema-fields.js';
 
 // Agents load these files whole, so each must fit comfortably in a model's context. The reference is split by tag
@@ -17,6 +18,10 @@ assert.match(llms, /Markdown API reference index: \/docs\.md/);
 assert.match(llms, /OpenAPI 3\.1 definition: \/openapi\.json/);
 assert.ok(bytes(llms) < INDEX_LIMIT, `llms.txt is ${bytes(llms)} bytes; it must remain below ${INDEX_LIMIT}.`);
 assert.ok(bytes(index) < INDEX_LIMIT, `/docs.md is ${bytes(index)} bytes; it must remain below ${INDEX_LIMIT}.`);
+for (const guide of GUIDE_INDEX) {
+  const path = `/docs/${guide.id}.md`;
+  assert.ok(llms.includes(path) && index.includes(`(${path})`), `Guide ${guide.id} is missing from llms.txt or /docs.md.`);
+}
 const tags = [...new Set(operations.map(operation => (operation.tags?.[0] ?? 'API') as string))];
 const slugs = new Set<string>();
 let largest = 0;

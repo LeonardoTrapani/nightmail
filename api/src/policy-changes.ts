@@ -5,7 +5,6 @@
 //   by it: updated on `announced`, then updated and effective on `from`. A page built before `from` says both, which
 //   stays true after it; the first build after `from` keeps only the later wording. The build refuses a `from` less than
 //   31 days after `announced` (30 days' notice, and a day for the change to reach customers after it merges).
-// - The dashboard shows the notice from `announced` until `from` (app/src/components/PolicyBanner.tsx).
 // - api/scripts/check-premerge.ts refuses a new or edited `announced` that isn't the day the check runs (UTC), so the date
 //   the pages give and the 31 days count from the day the change merges. A change that lets us do more than what was
 //   announced needs a new `announced` day, and so a new 31 days.

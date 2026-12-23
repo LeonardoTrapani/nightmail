@@ -5,7 +5,14 @@ use sha2::{Digest, Sha256};
 
 use crate::clock;
 use crate::emails::Found;
-use crate::respond::{Details, Failure, SEND_EMAIL_ON, SENT_MAIL_READ};
+use crate::respond::{
+    CONFIGURATION_ONLY, CONFIGURATION_READ, CONFIGURATION_READ_WORKSPACE, CONFIGURATION_WRITE,
+    CONFIGURATION_WRITE_ADMIN, CONFIGURATION_WRITE_WORKSPACE, CREDENTIAL_SIGN_IN, Details, Failure,
+    PERSON_ADMIN, RECEIVED_MAIL_DELIVERY, RECEIVED_MAIL_READ, RECEIVED_MAIL_READ_WORKSPACE,
+    RECEIVING_RULES_READ, RECEIVING_RULES_READ_WORKSPACE, RECEIVING_RULES_WRITE,
+    RECEIVING_RULES_WRITE_WORKSPACE, Required, SEND_EMAIL_ON, SENT_MAIL_READ,
+    SENT_MAIL_READ_WORKSPACE,
+};
 
 /// The key in an Authorization header, exactly as sent: `^Bearer (.+)$` and API_KEY of api/src/auth/keys.ts. Anything else
 /// is not this server's to answer.
@@ -141,18 +148,420 @@ pub fn approval_ended() -> Failure {
     Failure::unauthorized("The originating management approval is no longer active.")
 }
 
+const FULL_ACCESS_KEY: &str = "create one in the dashboard under API keys → Create key → Full access, or with a full-access key via POST /v1/api-keys";
+
+fn permission_label(permission: &str) -> &'static str {
+    match permission {
+        "sentMail" => "Sent mail",
+        "audience" => "Audience & content",
+        "configuration" => "Configuration",
+        "sendEmail" => "Send email",
+        "receivedMail" => "Received mail",
+        "inboxes" => "Inboxes",
+        "receivingRules" => "Receiving rules",
+        _ => "Configuration",
+    }
+}
+
 /// Refuses a key that may not read sent mail (api/src/core/access.ts missingPermission).
 pub fn may_read(key: &KeyRow) -> Result<(), Failure> {
+    require_read(key, &SENT_MAIL_READ)
+}
+
+/// Mirrors `api/src/core/errors.ts denied()`'s trailing `" Needs ..."` sentence (omitted when `permission` is `None`).
+fn needs_suffix(required: &Required) -> String {
+    let Some(permission) = required.permission else {
+        return String::new();
+    };
+    let label = permission_label(permission);
+    let level = match required.level {
+        Some(lvl) if lvl != "on" => format!(": {lvl}"),
+        _ => String::new(),
+    };
+    let scope = match required.scope {
+        Some("workspace") => " on the whole workspace".to_owned(),
+        Some("allAddresses") => " on every address".to_owned(),
+        Some(other) => match other.split_once(':') {
+            Some((_, rest)) => format!(" for {rest}"),
+            None => String::new(),
+        },
+        None => String::new(),
+    };
+    format!(" Needs {label}{level}{scope}.")
+}
+
+/// Refuses a key that lacks `read` (or `manage`) for `required` (api/src/core/access.ts actor + missingPermission).
+pub fn require_read(key: &KeyRow, required: &'static Required) -> Result<(), Failure> {
     if key.manages() || key.may("read") {
         return Ok(());
     }
     let message = format!(
-        "{} Add Read to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: create one in the dashboard under API keys → Create key → Full access, or with a full-access key via POST /v1/api-keys. Needs Sent mail: read.",
-        limits(key)
+        "{} Add Read to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: {FULL_ACCESS_KEY}.{}",
+        limits(key),
+        needs_suffix(required)
     );
     let mut failure = Failure::new(StatusCode::FORBIDDEN, "PERMISSION_DENIED", message);
-    failure.required = Some(&SENT_MAIL_READ);
+    failure.required = Some(required);
     Err(failure)
+}
+
+/// Refuses a key that lacks `send` (or `manage`) for `required` (api/src/core/access.ts actor(c, 'send') + missingPermission).
+pub fn require_send(key: &KeyRow, required: &'static Required) -> Result<(), Failure> {
+    if key.manages() || key.may("send") {
+        return Ok(());
+    }
+    let message = format!(
+        "{} Add Send to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: {FULL_ACCESS_KEY}.{}",
+        limits(key),
+        needs_suffix(required)
+    );
+    let mut failure = Failure::new(StatusCode::FORBIDDEN, "PERMISSION_DENIED", message);
+    failure.required = Some(required);
+    Err(failure)
+}
+
+/// Refuses a key that lacks `manage` for `required` (api/src/core/access.ts actor(c, 'manage') + missingPermission).
+pub fn require_manage(key: &KeyRow, required: &'static Required) -> Result<(), Failure> {
+    if key.manages() {
+        return Ok(());
+    }
+    let message = format!(
+        "{} Make it Full access in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: {FULL_ACCESS_KEY}.{}",
+        limits(key),
+        needs_suffix(required)
+    );
+    let mut failure = Failure::new(StatusCode::FORBIDDEN, "PERMISSION_DENIED", message);
+    failure.required = Some(required);
+    Err(failure)
+}
+
+/// Refuses an ordinary API key on receiving-configuration write routes (`/v1/endpoints*`, etc.),
+/// mirroring `api/src/core/access.ts receivingAdminRefusal(actor, change)`.
+pub fn require_receiving_admin_write(key: &KeyRow) -> Result<(), Failure> {
+    if !key.manages() {
+        return require_manage(key, &RECEIVING_RULES_WRITE);
+    }
+    if !key.domains.is_empty() {
+        let message = format!(
+            "{} Receiving configuration covers every address in the workspace, so it needs a full-access key: {FULL_ACCESS_KEY}.{}",
+            limits(key),
+            needs_suffix(&RECEIVING_RULES_WRITE_WORKSPACE)
+        );
+        let mut failure = Failure::new(StatusCode::FORBIDDEN, "ADMIN_REQUIRED", message);
+        failure.required = Some(&RECEIVING_RULES_WRITE_WORKSPACE);
+        return Err(failure);
+    }
+    Ok(())
+}
+
+/// Refusal for `POST /v1/agent-tokens` when called with an API key
+/// (`api/src/core/access.ts agentTokenMintRefusal`).
+pub fn agent_token_mint_refusal() -> Failure {
+    let mut failure = Failure::new(
+        StatusCode::FORBIDDEN,
+        "MCP_AUTHORIZATION_REQUIRED",
+        "Temporary agent tokens can only be delegated directly from an MCP OAuth approval.",
+    );
+    failure.required = Some(&CREDENTIAL_SIGN_IN);
+    failure
+}
+
+/// Refusal when a key created through agent setup tries to mint inbox keys or mail client passwords
+/// (`api/src/core/access.ts agentCredentialRefusal`).
+pub fn agent_credential_refusal() -> Failure {
+    let mut failure = Failure::new(
+        StatusCode::FORBIDDEN,
+        "PERMISSION_DENIED",
+        "A key an agent received at setup can't create inbox keys or mail client passwords: they would outlive it when it is revoked. An owner or admin does that in the dashboard.",
+    );
+    failure.required = Some(&PERSON_ADMIN);
+    failure
+}
+
+/// Refuses a sender-domain-restricted key on a workspace-wide route (api/src/app.ts unrestrictedRoute middleware).
+/// Call BEFORE `require_read` / `require_manage`, matching the middleware ordering in api/src/app.ts:465-469.
+pub fn require_unrestricted(
+    key: &KeyRow,
+    area: &str,
+    required: &'static Required,
+) -> Result<(), Failure> {
+    if key.domains.is_empty() {
+        return Ok(());
+    }
+    let message = format!(
+        "{} {area} a full-access key: {FULL_ACCESS_KEY}.{}",
+        limits(key),
+        needs_suffix(required)
+    );
+    let mut failure = Failure::new(StatusCode::FORBIDDEN, "UNRESTRICTED_KEY_REQUIRED", message);
+    failure.required = Some(required);
+    Err(failure)
+}
+
+/// Refuses an agent-setup key on `/v1/billing*` (api/src/core/access.ts agentSetupRefusal).
+/// Call AFTER `require_unrestricted` and BEFORE `!multi_tenant` / `require_read` / `require_manage`.
+pub fn require_not_agent_setup_billing(key: &KeyRow) -> Result<(), Failure> {
+    if !key.agent_setup {
+        return Ok(());
+    }
+    let mut failure = Failure::new(
+        StatusCode::FORBIDDEN,
+        "PERMISSION_DENIED",
+        "A key an agent received at setup can't read or change billing. An owner or admin does that in the dashboard (Settings → Billing).",
+    );
+    failure.required = Some(&PERSON_ADMIN);
+    Err(failure)
+}
+
+/// Refusal for API keys on `/v1/activity`, `/v1/workspaces/current/members` and `/v1/workspaces/current/invitations`
+/// (`api/src/core/access.ts memberAdminRefusal`).
+pub fn dashboard_auth_required() -> Failure {
+    let mut failure = Failure::new(
+        StatusCode::FORBIDDEN,
+        "DASHBOARD_AUTH_REQUIRED",
+        "Members, invitations and Activity are for an owner or admin in person: a signed-in dashboard session or their own MCP sign-in. API keys and agent tokens cannot.",
+    );
+    failure.required = Some(&PERSON_ADMIN);
+    failure
+}
+
+/// Refuses an unrestricted API key without `manage` on `GET /v1/app-passwords`
+/// (`api/src/mailbox/inboxes/passwords.ts managerRequired` + `fullAccessRefusal`).
+/// Call AFTER `require_unrestricted`.
+pub fn require_app_password_manager(key: &KeyRow, key_id: &str) -> Result<(), Failure> {
+    if key.manages() {
+        return Ok(());
+    }
+    let message = format!(
+        "{} Mail client passwords need Full access: make this key Full access in the dashboard (API keys → Edit; it keeps its secret) or with a full-access key: PATCH /v1/api-keys/{key_id} with {{\"permissions\":[\"read\",\"send\",\"manage\"]}}. Until then this key gets the same answer.{}",
+        limits(key),
+        needs_suffix(&CONFIGURATION_WRITE_WORKSPACE)
+    );
+    let mut failure = Failure::new(StatusCode::FORBIDDEN, "ADMIN_REQUIRED", message);
+    failure.required = Some(&CONFIGURATION_WRITE_WORKSPACE);
+    Err(failure)
+}
+
+/// Refuses an API key that cannot read received mail on `GET /v1/logs` when `direction=received` or
+/// `status` is `received`/`spam` (`api/src/logs/routes.ts logAccess`). Call AFTER `require_read`.
+pub fn require_received_mail(key: &KeyRow) -> Result<(), Failure> {
+    if key.domains.is_empty() && key.manages() {
+        return Ok(());
+    }
+    if !key.domains.is_empty() {
+        return require_unrestricted(key, "Received mail needs", &RECEIVED_MAIL_READ_WORKSPACE);
+    }
+    let mut failure = Failure::new(
+        StatusCode::FORBIDDEN,
+        "ADMIN_REQUIRED",
+        "Received mail requires a dashboard session or a manage credential. Needs Received mail: read.",
+    );
+    failure.required = Some(&RECEIVED_MAIL_READ);
+    Err(failure)
+}
+
+/// Formats `key.domains` exactly like `credentialLimits` / `receivedMailRefusal`.
+fn domain_list_phrase(domains: &[String]) -> String {
+    match domains {
+        [] => String::new(),
+        [one] => one.clone(),
+        [one, two] => format!("{one} and {two}"),
+        [one, two, more @ ..] => format!("{one}, {two} and {} more", more.len()),
+    }
+}
+
+/// Refuses an ordinary API key on receiving-configuration read routes (`/v1/routing*`, `/v1/rules*`),
+/// mirroring `api/src/core/access.ts receivingAdminRefusal(actor)` (no `receivingConsent`, no `grantId`,
+/// no `role`). Checks `manage` permission first, then sender-domain restriction.
+pub fn require_receiving_admin(key: &KeyRow) -> Result<(), Failure> {
+    if !key.manages() {
+        return require_manage(key, &RECEIVING_RULES_READ);
+    }
+    if !key.domains.is_empty() {
+        let message = format!(
+            "{} Receiving configuration covers every address in the workspace, so it needs a full-access key: {FULL_ACCESS_KEY}.{}",
+            limits(key),
+            needs_suffix(&RECEIVING_RULES_READ_WORKSPACE)
+        );
+        let mut failure = Failure::new(StatusCode::FORBIDDEN, "ADMIN_REQUIRED", message);
+        failure.required = Some(&RECEIVING_RULES_READ_WORKSPACE);
+        return Err(failure);
+    }
+    Ok(())
+}
+
+const ADDRESS_KEY_NOTE: &str =
+    " For mail at some addresses only, a key limited to those addresses also works.";
+
+/// Refuses an ordinary API key on admin-only `mailboxAuth` routes (all non-`receivedMailRead` routes
+/// under `/v1/inbound/*` and `/v1/inboxes/*`), mirroring `api/src/mailbox/routes.ts mailboxAuth`.
+/// Checks sender-domain restriction first (`UNRESTRICTED_KEY_REQUIRED`), then `manage` (`ADMIN_REQUIRED`).
+pub fn require_mailbox_admin(
+    key: &KeyRow,
+    key_id: &str,
+    area: &str,
+    required: &'static Required,
+    required_workspace: &'static Required,
+) -> Result<(), Failure> {
+    if !key.domains.is_empty() {
+        let message = format!(
+            "{} {area} a full-access key: {FULL_ACCESS_KEY}.{ADDRESS_KEY_NOTE}{}",
+            limits(key),
+            needs_suffix(required_workspace)
+        );
+        let mut failure = Failure::new(StatusCode::FORBIDDEN, "UNRESTRICTED_KEY_REQUIRED", message);
+        failure.required = Some(required_workspace);
+        return Err(failure);
+    }
+    if !key.manages() {
+        let message = format!(
+            "{} {area} Full access: make this key Full access in the dashboard (API keys → Edit; it keeps its secret) or with a full-access key: PATCH /v1/api-keys/{key_id} with {{\"permissions\":[\"read\",\"send\",\"manage\"]}}.{ADDRESS_KEY_NOTE} Until then this key gets the same answer.{}",
+            limits(key),
+            needs_suffix(required)
+        );
+        let mut failure = Failure::new(StatusCode::FORBIDDEN, "ADMIN_REQUIRED", message);
+        failure.required = Some(required);
+        return Err(failure);
+    }
+    Ok(())
+}
+
+const ADDRESS_KEY_HOW: &str = "with a full-access key, find their IDs with GET /v1/inbound/addresses, then POST /v1/api-keys with {\"name\":\"Replies\",\"access\":{\"type\":\"addresses\",\"addressIds\":[\"mbx_…\"],\"mail\":[\"read\",\"send\"]}}; or in the dashboard, API keys → Create key → Mail at chosen addresses";
+
+/// Checks `mailboxAuth` + `domainMailAccess` on `GET /v1/inbound/threads` and `GET /v1/inbound/messages`,
+/// returning `Ok(true)` for unrestricted `manage` (workspace admin) and `Ok(false)` for a sender-domain-limited
+/// key with `read` or `manage` (`domainMailAccess`). Refusals mirror `api/src/core/errors.ts receivedMailRefusal`.
+pub fn require_domain_mail_read(key: &KeyRow, key_id: &str, origin: &str) -> Result<bool, Failure> {
+    if key.domains.is_empty() {
+        if key.manages() {
+            return Ok(true);
+        }
+        let message = format!(
+            "{} Received mail needs Full access, or a key limited to receiving addresses. Make this key Full access in the dashboard (API keys → Edit; it keeps its secret) or with a full-access key: PATCH /v1/api-keys/{key_id} with {{\"permissions\":[\"read\",\"send\",\"manage\"]}}. Or, for replies at some addresses only, use a key limited to them: {ADDRESS_KEY_HOW}. Docs: {origin}/docs/operations/createApiKey.md{}",
+            limits(key),
+            needs_suffix(&RECEIVED_MAIL_READ)
+        );
+        let mut failure = Failure::new(StatusCode::FORBIDDEN, "ADMIN_REQUIRED", message);
+        failure.required = Some(&RECEIVED_MAIL_READ);
+        return Err(failure);
+    }
+    if key.manages() || key.may("read") {
+        return Ok(false);
+    }
+    let domains_phrase = domain_list_phrase(&key.domains);
+    let mut perms = key.permissions.clone();
+    perms.push("read".to_owned());
+    let perms_json = serde_json::to_string(&perms).map_err(|_| Failure::internal())?;
+    let domains_json = serde_json::to_string(&key.domains).map_err(|_| Failure::internal())?;
+    let message = format!(
+        "{} To read the replies to {domains_phrase}, it needs Read: add Read to it in the dashboard (API keys → Edit; it keeps its secret) or with a full-access key: PATCH /v1/api-keys/{key_id} with {{\"permissions\":{perms_json}}}. Or create a key with Read and Send limited to {domains_phrase}, in the dashboard (API keys → Create key) or with a full-access key: POST /v1/api-keys with {{\"name\":\"Agent\",\"permissions\":[\"read\",\"send\"],\"domains\":{domains_json}}}. It reads only received mail addressed to {domains_phrase}. Docs: {origin}/docs/operations/createApiKey.md{}",
+        limits(key),
+        needs_suffix(&RECEIVED_MAIL_READ_WORKSPACE)
+    );
+    let mut failure = Failure::new(StatusCode::FORBIDDEN, "UNRESTRICTED_KEY_REQUIRED", message);
+    failure.required = Some(&RECEIVED_MAIL_READ_WORKSPACE);
+    Err(failure)
+}
+
+/// Refusal for `GET /v1/inbound/messages?includeDelivery=true` on a non-admin key
+/// (`api/src/mailbox/inbound/threads.ts messageScope`).
+pub fn delivery_details_refusal() -> Failure {
+    let mut failure = Failure::new(
+        StatusCode::FORBIDDEN,
+        "ADMIN_REQUIRED",
+        "Delivery details require a workspace owner or admin session, or an API key with manage permission on all domains that wasn’t created over MCP. Needs Received mail: read on every address.",
+    );
+    failure.required = Some(&RECEIVED_MAIL_DELIVERY);
+    failure
+}
+
+/// Checks `mailboxAuth` on `GET /v1/inbound/webhooks` and `GET /v1/inbound/webhooks/{id}`
+/// (`api/src/core/access.ts workspaceMailAccess`). Unrestricted `manage` returns `Ok(true)` (header
+/// hints shown), unrestricted `read` returns `Ok(false)` (header names only), and all other keys
+/// fail with the exact `require_mailbox_admin` refusal for configuration read.
+pub fn require_inbound_webhook_read(key: &KeyRow, key_id: &str) -> Result<bool, Failure> {
+    if key.domains.is_empty() {
+        if key.manages() {
+            return Ok(true);
+        }
+        if key.may("read") {
+            return Ok(false);
+        }
+    }
+    require_mailbox_admin(
+        key,
+        key_id,
+        "Received mail and inboxes need",
+        &CONFIGURATION_READ,
+        &CONFIGURATION_READ_WORKSPACE,
+    )?;
+    Ok(true)
+}
+
+/// `api/src/core/access.ts senderDomainAllowed`: empty `allowed` permits any domain; otherwise
+/// `candidate` must equal or be a subdomain of one entry (case-insensitive ASCII).
+pub fn sender_domain_allowed(allowed: &[String], candidate: &str) -> bool {
+    if allowed.is_empty() {
+        return true;
+    }
+    let domain = candidate.to_ascii_lowercase();
+    allowed.iter().any(|value| {
+        let parent = value.to_ascii_lowercase();
+        domain == parent
+            || (domain.len() > parent.len()
+                && domain.ends_with(&parent)
+                && domain.as_bytes()[domain.len() - parent.len() - 1] == b'.')
+    })
+}
+
+/// `api/src/domains/hosted.ts allowedDomain(a, name, false)` refusal for `GET /v1/domains/{id}`.
+pub fn domain_not_allowed() -> Failure {
+    let mut failure = Failure::new(
+        StatusCode::FORBIDDEN,
+        "DOMAIN_NOT_ALLOWED",
+        format!(
+            "The API key is not authorized for this domain or its parent domain.{}",
+            needs_suffix(&CONFIGURATION_ONLY)
+        ),
+    );
+    failure.required = Some(&CONFIGURATION_ONLY);
+    failure
+}
+
+/// `GET /v1/sender-score` refusal ordering: `unrestrictedRoute` (`app.ts:467`) before `actor(c, 'read')`.
+pub fn require_sender_score_read(key: &KeyRow) -> Result<(), Failure> {
+    require_unrestricted(
+        key,
+        "Workspace-wide numbers need",
+        &SENT_MAIL_READ_WORKSPACE,
+    )?;
+    require_read(key, &SENT_MAIL_READ)
+}
+
+/// Refuses an API key that cannot administer keys or agent tokens (api/src/core/access.ts keyAdminRefusal + manageKeys).
+pub fn require_key_admin(key: &KeyRow) -> Result<(), Failure> {
+    if !key.manages() || !key.domains.is_empty() {
+        let sentence = limits(key);
+        let base = sentence.strip_suffix('.').unwrap_or(&sentence);
+        let (required, where_clause) = if key.manages() {
+            (&CONFIGURATION_WRITE_WORKSPACE, " on the whole workspace")
+        } else {
+            (&CONFIGURATION_WRITE, "")
+        };
+        let message = format!(
+            "{base}, so it can't create, list or revoke API keys. Create keys in the dashboard under API keys → Create key, or with a full-access key via POST /v1/api-keys. Needs Configuration: write{where_clause}."
+        );
+        let mut failure = Failure::new(StatusCode::FORBIDDEN, "PERMISSION_DENIED", message);
+        failure.required = Some(required);
+        return Err(failure);
+    }
+    if key.agent_setup {
+        let message = "A key an agent received at setup can't create, list or revoke API keys. An owner or admin does that in the dashboard (API keys). Needs Configuration: write.";
+        let mut failure = Failure::new(StatusCode::FORBIDDEN, "PERMISSION_DENIED", message);
+        failure.required = Some(&CONFIGURATION_WRITE_ADMIN);
+        return Err(failure);
+    }
+    Ok(())
 }
 
 /// Refuses a key that may not send (api/src/core/access.ts actor(c, 'send') and missingPermission): an ApiError of
@@ -162,7 +571,7 @@ pub fn may_send(key: &KeyRow) -> Result<(), Failure> {
         return Ok(());
     }
     let message = format!(
-        "{} Add Send to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: create one in the dashboard under API keys → Create key → Full access, or with a full-access key via POST /v1/api-keys. Needs Send email.",
+        "{} Add Send to it in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: {FULL_ACCESS_KEY}. Needs Send email.",
         limits(key)
     );
     let mut failure = Failure::known(StatusCode::FORBIDDEN, "PERMISSION_DENIED", message);
@@ -170,7 +579,7 @@ pub fn may_send(key: &KeyRow) -> Result<(), Failure> {
     Err(failure)
 }
 
-/// api/src/core/errors.ts credentialLimits, for a key without manage that lacks read or send (so never both).
+/// api/src/core/errors.ts credentialLimits, for an API key.
 fn limits(key: &KeyRow) -> String {
     let domains = match key.domains.as_slice() {
         [] => String::new(),
@@ -178,11 +587,19 @@ fn limits(key: &KeyRow) -> String {
         [one, two] => format!("{one} and {two}"),
         [one, two, more @ ..] => format!("{one}, {two} and {} more", more.len()),
     };
-    match (key.may("send"), domains.is_empty()) {
-        (true, true) => "This key can only send.".to_owned(),
-        (true, false) => format!("This key can only send from {domains}."),
-        (false, true) => "This key can only read.".to_owned(),
-        (false, false) => format!("This key can only read mail sent from {domains}."),
+    let plural = if key.domains.len() > 1 { "s" } else { "" };
+    if key.manages() {
+        return format!("This key is limited to the sender domain{plural} {domains}.");
+    }
+    match (key.may("send"), key.may("read"), domains.is_empty()) {
+        (true, true, true) => "This key can only send and read what was sent.".to_owned(),
+        (true, true, false) => {
+            format!("This key can only send from {domains} and read what was sent from there.")
+        }
+        (true, false, true) => "This key can only send.".to_owned(),
+        (true, false, false) => format!("This key can only send from {domains}."),
+        (false, _, true) => "This key can only read.".to_owned(),
+        (false, _, false) => format!("This key can only read mail sent from {domains}."),
     }
 }
 
@@ -466,5 +883,186 @@ pub(crate) mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn r2_refusal_helpers_match_ts_wording() {
+        use crate::respond::PERSON_ADMIN_WORKSPACE;
+        let scoped = key(&["send"], &["acme.com"]);
+        let b_scope =
+            require_unrestricted(&scoped, "Billing needs", &PERSON_ADMIN_WORKSPACE).unwrap_err();
+        assert_eq!(b_scope.code, "UNRESTRICTED_KEY_REQUIRED");
+        assert!(!b_scope.message.contains("Needs "));
+        let send_only = key(&["send"], &[]);
+        let b_read = require_read(&send_only, &PERSON_ADMIN).unwrap_err();
+        assert_eq!(b_read.code, "PERMISSION_DENIED");
+        assert!(!b_read.message.contains("Needs "));
+        let read_only = key(&["read"], &[]);
+        let b_mgr = require_manage(&read_only, &PERSON_ADMIN).unwrap_err();
+        assert!(b_mgr.message.contains("Make it Full access"));
+        assert!(!b_mgr.message.contains("Needs "));
+        let mut agent = key(&["manage"], &[]);
+        agent.agent_setup = true;
+        assert_eq!(
+            require_not_agent_setup_billing(&agent).unwrap_err().code,
+            "PERMISSION_DENIED"
+        );
+        assert_eq!(dashboard_auth_required().code, "DASHBOARD_AUTH_REQUIRED");
+        let app_pw = require_app_password_manager(&read_only, "key_123").unwrap_err();
+        assert_eq!(app_pw.code, "ADMIN_REQUIRED");
+        assert!(app_pw.message.contains("PATCH /v1/api-keys/key_123"));
+        assert!(
+            app_pw
+                .message
+                .ends_with("Needs Configuration: write on the whole workspace.")
+        );
+        let recv_ro = require_received_mail(&read_only).unwrap_err();
+        assert_eq!(recv_ro.code, "ADMIN_REQUIRED");
+        assert_eq!(recv_ro.required, Some(&RECEIVED_MAIL_READ));
+        let recv_scoped = require_received_mail(&key(&["manage"], &["acme.com"])).unwrap_err();
+        assert_eq!(recv_scoped.code, "UNRESTRICTED_KEY_REQUIRED");
+        assert_eq!(recv_scoped.required, Some(&RECEIVED_MAIL_READ_WORKSPACE));
+    }
+
+    #[test]
+    fn r3_receiving_and_mailbox_auth_match_typescript() {
+        use crate::respond::{INBOXES_READ, INBOXES_READ_WORKSPACE};
+        let full = key(&["read", "send", "manage"], &[]);
+        let read_only = key(&["read"], &[]);
+        let dom_manage = key(&["manage"], &["a.com"]);
+        let dom_rs = key(&["read", "send"], &["a.com"]);
+        let dom_send = key(&["send"], &["a.com"]);
+
+        assert!(require_receiving_admin(&full).is_ok());
+        let ra_read = require_receiving_admin(&read_only).unwrap_err();
+        assert_eq!(ra_read.code, "PERMISSION_DENIED");
+        assert_eq!(
+            ra_read.message,
+            "This key can only read. Make it Full access in the dashboard (API keys → Edit; it keeps its secret), or use a full-access key: create one in the dashboard under API keys → Create key → Full access, or with a full-access key via POST /v1/api-keys. Needs Receiving rules: read."
+        );
+        let ra_dom = require_receiving_admin(&dom_manage).unwrap_err();
+        assert_eq!(ra_dom.code, "ADMIN_REQUIRED");
+        assert_eq!(
+            ra_dom.message,
+            "This key is limited to the sender domain a.com. Receiving configuration covers every address in the workspace, so it needs a full-access key: create one in the dashboard under API keys → Create key → Full access, or with a full-access key via POST /v1/api-keys. Needs Receiving rules: read on the whole workspace."
+        );
+
+        assert!(
+            require_mailbox_admin(
+                &full,
+                "key_1",
+                "Inbound addresses need",
+                &INBOXES_READ,
+                &INBOXES_READ_WORKSPACE
+            )
+            .is_ok()
+        );
+        let ma_dom = require_mailbox_admin(
+            &dom_rs,
+            "key_1",
+            "Inbound addresses need",
+            &INBOXES_READ,
+            &INBOXES_READ_WORKSPACE,
+        )
+        .unwrap_err();
+        assert_eq!(ma_dom.code, "UNRESTRICTED_KEY_REQUIRED");
+        assert_eq!(
+            ma_dom.message,
+            "This key can only send from a.com and read what was sent from there. Inbound addresses need a full-access key: create one in the dashboard under API keys → Create key → Full access, or with a full-access key via POST /v1/api-keys. For mail at some addresses only, a key limited to those addresses also works. Needs Inboxes: read on the whole workspace."
+        );
+        let ma_read = require_mailbox_admin(
+            &read_only,
+            "key_1",
+            "Inbound addresses need",
+            &INBOXES_READ,
+            &INBOXES_READ_WORKSPACE,
+        )
+        .unwrap_err();
+        assert_eq!(ma_read.code, "ADMIN_REQUIRED");
+        assert_eq!(
+            ma_read.message,
+            r#"This key can only read. Inbound addresses need Full access: make this key Full access in the dashboard (API keys → Edit; it keeps its secret) or with a full-access key: PATCH /v1/api-keys/key_1 with {"permissions":["read","send","manage"]}. For mail at some addresses only, a key limited to those addresses also works. Until then this key gets the same answer. Needs Inboxes: read."#
+        );
+
+        assert_eq!(
+            require_domain_mail_read(&full, "key_1", "https://mail.example"),
+            Ok(true)
+        );
+        assert_eq!(
+            require_domain_mail_read(&dom_rs, "key_1", "https://mail.example"),
+            Ok(false)
+        );
+        assert_eq!(
+            require_domain_mail_read(&dom_manage, "key_1", "https://mail.example"),
+            Ok(false)
+        );
+        let rm_dom_send =
+            require_domain_mail_read(&dom_send, "key_1", "https://mail.example").unwrap_err();
+        assert_eq!(rm_dom_send.code, "UNRESTRICTED_KEY_REQUIRED");
+        assert_eq!(
+            rm_dom_send.message,
+            r#"This key can only send from a.com. To read the replies to a.com, it needs Read: add Read to it in the dashboard (API keys → Edit; it keeps its secret) or with a full-access key: PATCH /v1/api-keys/key_1 with {"permissions":["send","read"]}. Or create a key with Read and Send limited to a.com, in the dashboard (API keys → Create key) or with a full-access key: POST /v1/api-keys with {"name":"Agent","permissions":["read","send"],"domains":["a.com"]}. It reads only received mail addressed to a.com. Docs: https://mail.example/docs/operations/createApiKey.md Needs Received mail: read on the whole workspace."#
+        );
+        let rm_read =
+            require_domain_mail_read(&read_only, "key_1", "https://mail.example").unwrap_err();
+        assert_eq!(rm_read.code, "ADMIN_REQUIRED");
+        assert_eq!(
+            rm_read.message,
+            r#"This key can only read. Received mail needs Full access, or a key limited to receiving addresses. Make this key Full access in the dashboard (API keys → Edit; it keeps its secret) or with a full-access key: PATCH /v1/api-keys/key_1 with {"permissions":["read","send","manage"]}. Or, for replies at some addresses only, use a key limited to them: with a full-access key, find their IDs with GET /v1/inbound/addresses, then POST /v1/api-keys with {"name":"Replies","access":{"type":"addresses","addressIds":["mbx_…"],"mail":["read","send"]}}; or in the dashboard, API keys → Create key → Mail at chosen addresses. Docs: https://mail.example/docs/operations/createApiKey.md Needs Received mail: read."#
+        );
+
+        let del = delivery_details_refusal();
+        assert_eq!(del.code, "ADMIN_REQUIRED");
+        assert_eq!(
+            del.required.unwrap().header,
+            r#"received_mail=read; scope="allAddresses"; credential=not_delegated"#
+        );
+        assert!(body(&del).contains(r#""required":{"permission":"receivedMail","level":"read","scope":"allAddresses","credential":"notDelegated"}"#));
+    }
+
+    #[test]
+    fn r4_inbound_webhook_domain_and_sender_score_auth_match_typescript() {
+        let full = key(&["read", "send", "manage"], &[]);
+        let read_only = key(&["read"], &[]);
+        let send_only = key(&["send"], &[]);
+        let dom_manage = key(&["read", "send", "manage"], &["a.com"]);
+        let dom_read = key(&["read"], &["a.com"]);
+
+        assert_eq!(require_inbound_webhook_read(&full, "key_1"), Ok(true));
+        assert_eq!(require_inbound_webhook_read(&read_only, "key_1"), Ok(false));
+        assert_eq!(
+            require_inbound_webhook_read(&send_only, "key_1")
+                .unwrap_err()
+                .code,
+            "ADMIN_REQUIRED"
+        );
+        let dom_err = require_inbound_webhook_read(&dom_manage, "key_1").unwrap_err();
+        assert_eq!(dom_err.code, "UNRESTRICTED_KEY_REQUIRED");
+        assert!(dom_err.message.contains("Received mail and inboxes need"));
+
+        assert!(sender_domain_allowed(&[], "anything.example"));
+        assert!(sender_domain_allowed(&["A.COM".into()], "a.com"));
+        assert!(sender_domain_allowed(&["a.com".into()], "mail.a.com"));
+        assert!(!sender_domain_allowed(&["a.com".into()], "bada.com"));
+        let dna = domain_not_allowed();
+        assert_eq!(dna.code, "DOMAIN_NOT_ALLOWED");
+        assert_eq!(
+            dna.message,
+            "The API key is not authorized for this domain or its parent domain. Needs Configuration."
+        );
+        assert_eq!(dna.required.unwrap().header, "configuration");
+
+        assert!(require_sender_score_read(&read_only).is_ok());
+        let ss_dom = require_sender_score_read(&dom_read).unwrap_err();
+        assert_eq!(ss_dom.code, "UNRESTRICTED_KEY_REQUIRED");
+        assert!(ss_dom.message.contains("Workspace-wide numbers need"));
+        assert_eq!(
+            ss_dom.required.unwrap().header,
+            r#"sent_mail=read; scope="workspace""#
+        );
+        assert_eq!(
+            require_sender_score_read(&send_only).unwrap_err().code,
+            "PERMISSION_DENIED"
+        );
     }
 }

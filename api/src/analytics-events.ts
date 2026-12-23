@@ -7,7 +7,7 @@ export const ANALYTICS_PATH = '/internal/v1/analytics';
 export const ANALYTICS_EVENT_TYPES = ['page_view', 'page_hide', 'click', 'dialog_open', 'dialog_close', 'form_submit', 'form_invalid', 'api_error', 'track', 'sign_in', 'bot_view'] as const;
 export type AnalyticsEventType = typeof ANALYTICS_EVENT_TYPES[number];
 /** The funnel steps the dashboard reports with track() (signed_up is the API's own: src/analytics/rollups.ts). focus_chosen names the picks, the lead first: focus/agents/developer,
- *  or focus/skip; or landing/agents[/<comparison page slug>] for a focus a landing link brought. onboarding names a step
+ *  or focus/skip; or landing/agents[/<comparison's slug, pricing-<slug>, alternatives-<slug> or a page by use's name>] for a focus a landing link brought. onboarding names a step
  *  and what happened on it: start/shown (Get started) and finished. Before 26 Nov 2026 it also named email/shown,
  *  email/sent, email/replied, email/skip, focus/shown, focus/skip and next/<focus>/shown (screens Get started replaced). */
 export const FUNNEL_STEPS = ['domain_added', 'domain_verified', 'first_send', 'key_created', 'inbox_created', 'campaign_sent', 'byo_connected', 'focus_chosen', 'onboarding'] as const;

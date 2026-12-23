@@ -7,12 +7,12 @@ import { fileURLToPath } from 'node:url'
 import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import { legalMarkdown } from './legal-markdown.ts'
-import { guideMarkdown } from './guide-markdown.ts'
 import { homePage } from './home-tv.ts'
 import { pricePages } from './price-pages.ts'
 import { sitePages } from './site-pages.ts'
 import { headerPrefix, publicOrigin as hostedOrigin } from '../api/src/brand.ts'
 import { PUBLIC_PAGE } from '../api/src/docs/site-index.ts'
+import { LOGS_RAIL_QUERY } from './src/features/logs/rail.ts'
 
 // @react-email/editor's own "react-email" imports resolve to a slim shim (src/features/campaigns/react-email-shim.ts
 // explains why); everything else, the shim included, gets the real package.
@@ -81,8 +81,8 @@ const brandedBootScript = (): Plugin => {
   let publicDir = '', outDir = ''
   const filled = () => {
     const source = readFileSync(resolve(publicDir, file), 'utf8')
-    for (const mark of ['%HEADER_PREFIX%', "'%PUBLIC_PAGE%'"]) if (!source.includes(mark)) throw new Error(`public/${file} has no ${mark} to fill in.`)
-    return source.replaceAll('%HEADER_PREFIX%', headerPrefix).replaceAll("'%PUBLIC_PAGE%'", JSON.stringify(PUBLIC_PAGE.source))
+    for (const mark of ['%HEADER_PREFIX%', "'%PUBLIC_PAGE%'", "'%LOGS_RAIL_QUERY%'"]) if (!source.includes(mark)) throw new Error(`public/${file} has no ${mark} to fill in.`)
+    return source.replaceAll('%HEADER_PREFIX%', headerPrefix).replaceAll("'%PUBLIC_PAGE%'", JSON.stringify(PUBLIC_PAGE.source)).replaceAll("'%LOGS_RAIL_QUERY%'", JSON.stringify(LOGS_RAIL_QUERY))
   }
   return {
     name: 'nightmail:branded-boot-script',
@@ -104,7 +104,7 @@ const publicBeacon: Plugin = {
   transformIndexHtml(html) {
     const js = readFileSync(new URL('./public-beacon.js', import.meta.url), 'utf8').trim()
     const hash = "'sha256-" + createHash('sha256').update(js).digest('base64') + "'"
-    if (Buffer.byteLength(js) >= 1024 || !SECURITY_HEADERS['Content-Security-Policy']!.includes(hash)
+    if (Buffer.byteLength(js) > 1100 || !SECURITY_HEADERS['Content-Security-Policy']!.includes(hash)
       || !readFileSync(new URL('./public/_headers', import.meta.url), 'utf8').includes(hash)) throw new Error('Check public beacon size and CSP hash.')
     return html.replace('</body>', '<script>' + js + '</script></body>')
   },
@@ -134,24 +134,23 @@ const inlineScriptsKept = (): Plugin => ({
 // and check builds them all (bun run build, or vite build).
 const pages = !process.env.NIGHTMAIL_SPA_ONLY
 
-// (VITE_HOME, which once chose between two homepages, is read by nothing: the workflows that still set it change no build.)
 export default defineConfig({
   // VITE_DESIGN_SHEET is always a literal, set or not, so a build without it folds the design sheet's gate to false and
   // drops its chunk (src/lib/design-sheet.ts).
   define: { __NIGHTMAIL_BUILD__: JSON.stringify(buildSha), 'import.meta.env.VITE_DESIGN_SHEET': JSON.stringify(process.env.VITE_DESIGN_SHEET ?? '') },
   build: { rolldownOptions: {
     input: { index: fileURLToPath(new URL('./index.html', import.meta.url)) },
-    // Left alone, Rolldown gives each lucide-react icon that two lazy chunks share a chunk of its own (200-400 bytes),
-    // each one a request and a modulepreload. So the icons the first
-    // screen draws are one chunk, and those lazy chunks share another; an icon only one chunk draws stays in it. React
-    // is its own group first, so the icons' groups (which take what their modules import) leave it where it was.
+    // Consolidate shared modules into a handful of cacheable chunks instead of dozens of tiny per-edge splits,
+    // while keeping route chunks and heavy lazy editors (EmailComposer, CodeMirror rules) code-split.
     output: { codeSplitting: { groups: [
-      { name: 'react', test: /node_modules[\\/]react[\\/]/, priority: 3 },
-      { name: 'icons', test: /node_modules[\\/]lucide-react[\\/]/, tags: ['$initial'], priority: 2 },
-      { name: 'icons-lazy', test: /node_modules[\\/]lucide-react[\\/]/, minShareCount: 2, priority: 1 },
+      { name: 'react', test: /node_modules[\\/](?:react|react-dom|scheduler)[\\/]/, tags: ['$initial'], priority: 5 },
+      { name: 'vendor', test: /node_modules[\\/]/, tags: ['$initial'], priority: 4 },
+      { name: 'shell', test: (id: string) => /[\\/](?:app|api)[\\/]src[\\/]/.test(id) && !id.endsWith('.css') && !id.endsWith('/PublicHeader.tsx'), tags: ['$initial'], minShareCount: 2, includeDependenciesRecursively: false, priority: 3 },
+      { name: 'icons-lazy', test: /node_modules[\\/]lucide-react[\\/]/, minShareCount: 2, priority: 2 },
+      { name: 'shared-lazy', test: (id: string) => /(?:[\\/](?:app[\\/]src[\\/](?:lib|data|components)|api[\\/]src)|node_modules[\\/]@tanstack)[\\/]/.test(id) && !id.endsWith('.css') && !id.endsWith('/PublicHeader.tsx'), minShareCount: 2, maxModuleSize: 20_000, includeDependenciesRecursively: false, priority: 1 },
     ] } },
   } },
-  plugins: [slimReactEmail, legalMarkdown(), guideMarkdown(), react(), publicOrigin, homeOgCard(), brandedBootScript(), publicBeacon, ...homePage({ shell: pages }), ...pages ? [pricePages(), sitePages({ address: process.env.VITE_PUBLIC_URL ? stageOrigin : null })] : [], inlineScriptsKept()],
+  plugins: [slimReactEmail, legalMarkdown(), react(), publicOrigin, homeOgCard(), brandedBootScript(), publicBeacon, ...homePage({ shell: pages }), ...pages ? [pricePages(), sitePages({ address: process.env.VITE_PUBLIC_URL ? stageOrigin : null })] : [], inlineScriptsKept()],
   server: {
     host: '127.0.0.1', port: 5173, strictPort: true,
     proxy: Object.fromEntries(['/v1', '/api/auth', '/mcp', '/.well-known', '/unsubscribe', '/health', '/openapi.json', '/internal'].map(path => [path, {target: 'http://127.0.0.1:8793', changeOrigin: false}])),

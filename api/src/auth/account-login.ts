@@ -59,6 +59,27 @@ function loginIssue(error: unknown, requiredAcr?: string[]) {
   if (issuerError === 'interaction_required') return {reason:'interaction_required', message:'Your identity provider needs you to complete sign-in. Try again and follow its prompts.'};
 }
 
+/**
+ * One request to the account service: discovery, or a sign-in's pushed request. Unreachable, timed out, or answering that
+ * it can't now (5xx or 429): a retryable 503 ACCOUNT_SERVICE_UNAVAILABLE, logged with the step and the error type or status, never a 500
+ * that reads as a fault here. Any other answer is the caller's to read.
+ */
+async function accountService(step: 'discovery' | 'par', request: () => Promise<Response>) {
+  const unavailable = (facts: { errorType?: string; status?: number }) => {
+    log('warn', { code: 'ACCOUNT_SERVICE_UNAVAILABLE', step, ...facts });
+    return new ApiError(503, 'ACCOUNT_SERVICE_UNAVAILABLE', 'The account service could not be reached. Try signing in again in a moment.', undefined, true);
+  };
+  let response: Response;
+  try { response = await request(); }
+  catch (error) {
+    // oauth4webapi's own argument checks (a TypeError with an ERR_ code) are a fault here, not the service's.
+    if (error instanceof ApiError || typeof (error as { code?: unknown } | null)?.code === 'string') throw error;
+    throw unavailable({ errorType: error instanceof Error ? error.name : typeof error });
+  }
+  if (response.status >= 500 || response.status === 429) { await response.body?.cancel().catch(() => {}); throw unavailable({ status: response.status }); }
+  return response;
+}
+
 // The issuer's discovery document and our client key, kept by this isolate for 10 minutes: every sign-in read them
 // before, a round trip to the account service each. Keeping the same metadata object also lets oauth4webapi keep the
 // issuer's JWKS (5 minutes), which it caches per metadata object, so an ID token's signature check stops fetching it.
@@ -84,7 +105,7 @@ async function provider(runtime: Runtime, metrics?: AccountRequestMetrics): Prom
   const value = (async () => {
     const issuer = new URL(accountIssuer);
     const options = { signal: () => AbortSignal.timeout(6000) };
-    const metadata = await oidc.processDiscoveryResponse(issuer, await oidc.discoveryRequest(issuer, options));
+    const metadata = await oidc.processDiscoveryResponse(issuer, await accountService('discovery', () => oidc.discoveryRequest(issuer, options)));
     const client: oidc.Client = { client_id: accountClient.id, id_token_signed_response_alg: accountClient.algorithm };
     const authentication = await clientAuthentication(accountClient);
     const callback = new URL('/api/auth/callback/account',publicUrl).href;
@@ -195,9 +216,9 @@ export async function beginAccountLogin(runtime: Runtime, returnUrl: URL, peer: 
   if (metadata.pushed_authorization_request_endpoint) {
     const endPar = timer('oidc-par');
     try {
-      const response = await oidc.pushedAuthorizationRequest(metadata, client, authentication, params, {
+      const response = await accountService('par', () => oidc.pushedAuthorizationRequest(metadata, client, authentication, params, {
         ...options, [oidc.customFetch]: countFetch(metrics, 'parRequests', fetch),
-      });
+      }));
       const pushed = await oidc.processPushedAuthorizationResponse(metadata, client, response);
       params = new URLSearchParams({client_id:client.client_id, request_uri:pushed.request_uri});
     } finally { endPar(); }

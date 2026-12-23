@@ -4,10 +4,10 @@ import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClie
 import { Alert, Button, ButtonLink, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, FacetRail, Field, Input, MutationError, PageHeader, SectionHeader, Skeleton, SplitPane, StatusBadge, Textarea, useToast, type Column, type MenuItem, type Tone } from '../../components/ui'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { useSession } from '../../data/context'
-import { isoTime, operatorApi, type AbuseAccount, type AbuseAlert, type AbuseBand, type AbuseCluster, type AbuseClusterDetail, type AbuseLink, type AbuseReason, type AbuseReview, type AbuseWorkspace, type SlackCard } from '../../data/operator'
+import { isoTime, operatorApi, type AbuseAccount, type AbuseAlert, type AbuseBand, type AbuseCluster, type AbuseClusterDetail, type AbuseLink, type AbuseReason, type AbuseReview, type AbuseWorkspace, type SenderObservation, type SlackCard } from '../../data/operator'
 import { errorText } from '../../data/types'
 import { label, number, shortDateTime } from '../../lib/format'
-import { abuseFacets, abuseView, alertColumnDefs, bandLabel, bandTone, ClusterBodySkeleton, clusterAccountColumnDefs, clusterColumnDefs, clusterFacts, ClusterRailSkeleton, clusterWorkspaceColumnDefs, dailyLimitError, reviewActions, StaffOnly } from './skeletons'
+import { abuseFacets, abuseView, alertColumnDefs, bandLabel, bandTone, ClusterBodySkeleton, clusterAccountColumnDefs, clusterColumnDefs, clusterFacts, ClusterRailSkeleton, clusterWorkspaceColumnDefs, dailyLimitError, reviewActions, senderColumnDefs, StaffOnly } from './skeletons'
 import { ListsView } from './lists'
 import { At, InfiniteMore, reasonCheck, StepBadge, useShown, when } from './shared'
 import { columnDef } from '../../lib/columns'
@@ -56,7 +56,7 @@ const alertColumns = (open: (row: AbuseAlert) => void, posting: boolean): Column
   { ...columnDef(alertColumnDefs, 'created'), render: row => <At value={row.createdAt} /> },
 ]
 
-/** The Abuse tab of /operator: a facet rail (risk levels, the outbox) beside the clusters or the alerts. */
+/** The Abuse tab of /operator: a facet rail (risk levels, the outbox, observed senders) beside the clusters, the alerts or the senders. */
 export function AbuseView() {
   const [params, setParams] = useSearchParams()
   const view = abuseView(params.toString())
@@ -69,14 +69,38 @@ export function AbuseView() {
   const groups = abuseFacets({ ...view, counts: first?.counts, outbox: first?.alerts,
     onBand: band => set(next => { next.set('view', 'abuse'); next.delete('show'); if (band) next.set('band', band); else next.delete('band') }),
     onAlerts: () => set(next => { next.set('view', 'abuse'); next.delete('band'); next.set('show', 'alerts') }),
+    onSenders: () => set(next => { next.set('view', 'abuse'); next.delete('band'); next.set('show', 'senders') }),
     onLists: () => set(next => { next.set('view', 'lists'); next.delete('band'); next.delete('show') }) })
   return <SplitPane className="op-abuse" collapse="row" rail={<FacetRail label="Abuse views" groups={groups} />}>
-    {view.lists ? <ListsView /> : view.alerts ? <Alerts /> : clusters.isError && !clusters.data ? <ErrorState error={clusters.error} onRetry={() => void clusters.refetch()} /> : <>
+    {view.lists ? <ListsView /> : view.alerts ? <Alerts /> : view.senders ? <Senders /> : clusters.isError && !clusters.data ? <ErrorState error={clusters.error} onRetry={() => void clusters.refetch()} /> : <>
       <DataTable loading={clusters.isPending} skeletonRows={6} rows={rows} rowKey={row => row.id} rowHref={row => `/operator/abuse/${row.id}`} columns={clusterColumns}
         empty={<EmptyState title={first && !first.monitoring ? 'Abuse monitoring is off' : view.band ? `No ${bandLabel[view.band].toLowerCase()}-risk clusters` : 'No related accounts found'} action={view.band ? <Button onClick={() => set(next => next.delete('band'))}>Show all</Button> : undefined} />} />
       <InfiniteMore query={clusters} />
     </>}
   </SplitPane>
+}
+
+// New senders whose first mail met a rule, newest first, with what a daily limit would have kept back since. Read only: it
+// is measured, and nothing is done about it here. The lines a rule uses live on the server only.
+const ruleText: Record<SenderObservation['rule'], string> = { FIRST_CONTACT_TRANSACTIONAL: 'First contact, transactional', NEW_ACCOUNT_BROADCAST: 'New account, marketing' }
+const percent = (share: number) => `${(100 * share).toFixed(share > 0 && share < 0.1 ? 1 : 0)}%`
+const countText = (row: SenderObservation) => `${number(row.evidence.people)} people in ${number(row.emails)} emails`
+const shareText = ({ evidence: e }: SenderObservation) => `${percent(e.marketing)} marketing · ${percent(e.plainText)} plain · ${percent(e.unsubscribe)} unsubscribe`
+const twoLines = (first: string, second: string) => <><span className="op-cell" title={first}>{first}</span><span className="op-cell muted" title={second}>{second}</span></>
+const senderColumns: Column<SenderObservation>[] = [
+  { ...columnDef(senderColumnDefs, 'workspace'), render: row => twoLines(row.workspaceName ?? row.workspaceId, ruleText[row.rule]), cardRender: row => row.workspaceName ?? row.workspaceId },
+  { ...columnDef(senderColumnDefs, 'rule'), render: row => ruleText[row.rule] },
+  { ...columnDef(senderColumnDefs, 'mail'), render: row => twoLines(countText(row), shareText(row)), cardRender: countText },
+  { ...columnDef(senderColumnDefs, 'shares'), render: shareText },
+  { ...columnDef(senderColumnDefs, 'later'), render: row => number(row.laterRecipients), cardRender: row => `${number(row.laterRecipients)} sent later` },
+  { ...columnDef(senderColumnDefs, 'over'), render: row => row.perDay === null ? '—' : <span title={`Past ${number(row.perDay)} a day, on ${number(row.overDays)} days`}>{number(row.overRecipients)}</span>, cardRender: row => row.perDay === null ? 'no limit compared' : `${number(row.overRecipients)} over ${number(row.perDay)} a day` },
+  { ...columnDef(senderColumnDefs, 'met'), render: row => <At value={row.metAt} /> },
+]
+function Senders() {
+  const senders = useQuery({ queryKey: ['operator', 'abuse', 'senders'], queryFn: ({ signal }) => operatorApi.senderObservations(signal) })
+  if (senders.isError && !senders.data) return <ErrorState error={senders.error} onRetry={() => void senders.refetch()} />
+  return <DataTable className="ui-table--two-line" loading={senders.isPending} skeletonRows={6} rows={senders.data?.data ?? []} rowKey={row => `${row.workspaceId}:${row.rule}`} rowHref={row => `/operator/workspaces/${encodeURIComponent(row.workspaceId)}`} columns={senderColumns}
+    empty={<EmptyState title={senders.data?.observing === false ? 'New senders aren’t being observed' : 'No matches yet'} />} />
 }
 
 // The outbox: each alert with the Slack card it posted, or would post once a webhook is set.

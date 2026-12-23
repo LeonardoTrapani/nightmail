@@ -2,6 +2,7 @@ import { Button, CopyButton, Dialog, Field, SecretCode, type SelectOption } from
 import type { InboundAddress, MailAddress, WebhookSecrets } from '../../data/types'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { cleanName, nameParts } from '../../lib/private-address'
+import { compactWhen } from '../../lib/format'
 
 export { cleanName }
 /** A secret shown once (an inbox's API key, a webhook endpoint's signing secret) with its copy button, and the one thing
@@ -30,11 +31,7 @@ export function freeKey(base: string, taken: Set<string>, fallback: string) {
   for (let n = 1; ; n++) { const name = n === 1 ? stem : `${stem}-${n}`; if (!taken.has(name)) return name }
 }
 export const addressName = (addresses: Map<string, InboundAddress>, id: string) => addresses.get(id)?.address ?? id
-export function when(value: string) {
-  const at = new Date(value), now = new Date()
-  if (at.toDateString() === now.toDateString()) return at.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
-  return at.toLocaleDateString('en-US', { month: 'short', day: 'numeric', ...(at.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }) })
-}
+export const when = (value: string) => compactWhen(value)
 
 /** A rule's page. A rule named "new" shares its path with the add screen, so its page is /new/code (recipes.tsx, NewRecipeRoute). */
 export const rulePath = (key: string) => key === 'new' ? '/receiving/rules/new/code' : `/receiving/rules/${encodeURIComponent(key)}`

@@ -69,7 +69,7 @@ export function TestSend({ domain, onSent, onSettled, primary = false, onLeave, 
     <div className="first-send-test">
       <Button variant={primary ? 'primary' : undefined} loading={test.isPending} disabled={!verified || test.isSuccess} onClick={() => test.mutate()}><Send size={14} aria-hidden />Send your first email</Button>
       <span className="muted" role="status">{test.isSuccess ? <TestSentLine id={test.data.id} to={to} simulated={test.data.simulated} onLeave={onLeave} onSettled={onSettled} /> : verified ? <>From <PrivateAddress value={from} /> to <PrivateAddress value={to} /></>
-        : domain.builtIn ? `Available in a moment, once ${domain.name} is ready.` : `Available once ${domain.name} is verified.`}</span>
+        : domain.builtIn ? `Available once ${domain.name} is ready.` : `Available once ${domain.name} is verified.`}</span>
     </div>
     {test.error ? <Alert tone="danger"><ErrorText error={test.error} /></Alert> : null}
   </>
@@ -92,7 +92,7 @@ export function FirstSend({ domain, apiKey = null, title = 'Send your first emai
       <CopyButton key={language} value={snippets[language as 'curl' | 'sdk']} label={`Copy ${language === 'curl' ? 'cURL' : 'TypeScript'} example`} look="compact" variant="ghost" size="sm" className="developer-copy-icon" />
     </div>
     <div className="developer-client-panels developer-client-panels--fit" data-sensitive={apiKey ? true : undefined}>{sendLanguages.map(item => <pre key={item.value} className="developer-code developer-client-panel" tabIndex={0} aria-label={`${item.label} example`} data-active={item.value === language || undefined} inert={item.value !== language}><code><MaskedText text={snippets[item.value as 'curl' | 'sdk']} /></code></pre>)}</div>
-    {!compact && <p className="muted developer-copy">To test each outcome without a real inbox, send to {simulator.map((address, index) => <span key={address}>{index > 0 && (index === simulator.length - 1 ? ' or ' : ', ')}<code>{address}</code></span>)}. They use your daily limit like any send, but never count towards your sender score.</p>}
+    {!compact && <p className="muted developer-copy">Test without a real inbox: {simulator.map((address, index) => <span key={address}>{index > 0 && (index === simulator.length - 1 ? ' or ' : ', ')}<code>{address}</code></span>)}. Uses daily limit; excluded from sender score.</p>}
     {testButton && domain && <TestSend domain={domain} />}
   </section>
 }

@@ -6,25 +6,25 @@
     "description": "Send, receive and reply to email on your own domains. 202 means queued, not delivered.",
     "x-quickstart": [
       {
-        "title": "Add and verify your domain",
-        "text": "In the dashboard, open Domains and add it, or call POST /v1/domains with {\"name\":\"acme.com\"}. Publish the DNS records it returns at your DNS provider. Sending works once GET /v1/domains/{id} reports sending: \"verified\", usually within minutes of the records resolving. A domain whose records are still unproven after 72 hours is released."
+        "title": "Add a domain",
+        "text": "Add it in Domains or call POST /v1/domains with {\"name\":\"acme.com\"}, then publish its DNS records. Ready when GET /v1/domains/{id} reports sending: \"verified\". Unverified domains expire after 72 hours."
       },
       {
         "title": "Create an API key",
-        "text": "In the dashboard, open API keys in the sidebar and choose Create key. A Send only key restricted to your domain is enough to send; it can’t read logs, so add Read permission if your code should look up outcomes. Store it as NIGHTMAIL_API_KEY on your server and never ship it to a browser."
+        "text": "Under API keys, create a Send key scoped to your domain; add Read to inspect delivery status. Store it as NIGHTMAIL_API_KEY on the server only."
       },
       {
         "title": "Send",
-        "text": "202 means queued, not delivered. Follow the outcome in the dashboard’s Logs, or with GET /v1/emails/{id} and a key that has Read permission (a Send only key gets 403). Leave out region: the sender domain decides it. To test without reaching a real inbox, send to success@simulator.amazonses.com (or bounce@, complaint@, ooto@ and suppressionlist@ the same domain). Simulator sends use your daily sending limit like any other send, but never count towards your sender score.",
+        "text": "Omit region—it comes from the From domain. Check status in Logs or GET /v1/emails/{id} (requires Read; Send-only gets 403). Test outcomes with success@, bounce@, complaint@, ooto@, or suppressionlist@simulator.amazonses.com (counts toward daily limit, not sender score).",
         "code": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/emails/send' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --header \"Idempotency-Key: $(uuidgen)\" \\\n  --data '{\"from\":\"hello@acme.com\",\"to\":\"you@acme.com\",\"subject\":\"Hello from Nightmail\",\"text\":\"It works.\"}'"
       },
       {
         "title": "Receive (optional)",
-        "text": "Publish the receiving MX record from the domain page. Hosted Nightmail receives on a free subdomain such as reply.<your domain>, so the domain’s existing mailboxes keep working; it uses the domain itself only when its MX already points to Nightmail, or when you choose it. Create an inbox with POST /v1/inboxes and read mail with GET /v1/inboxes/{id}/messages (or subscribe to message.received with POST /v1/inbound/webhooks)."
+        "text": "Publish the domain’s receiving MX record (Hosted defaults to reply.<domain> so existing mailboxes keep working). Create an inbox via POST /v1/inboxes and read via GET /v1/inboxes/{id}/messages, or subscribe to message.received via POST /v1/inbound/webhooks."
       },
       {
         "title": "Reply",
-        "text": "POST /v1/inbound/threads/{threadId}/reply answers the newest message from its receiving address and sets In-Reply-To and References."
+        "text": "POST /v1/inbound/threads/{threadId}/reply replies from the receiving address with In-Reply-To and References set."
       }
     ]
   },
@@ -1937,6 +1937,99 @@
           "createdAt",
           "updatedAt"
         ]
+      },
+      "BatchUpsertContactsResult": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Contact"
+            }
+          },
+          "created": {
+            "type": "integer"
+          },
+          "updated": {
+            "type": "integer"
+          },
+          "skipped": {
+            "type": "integer",
+            "description": "Contacts skipped because their address belongs to a deleted retained-consent record."
+          }
+        },
+        "required": [
+          "data",
+          "created",
+          "updated",
+          "skipped"
+        ]
+      },
+      "BatchUpsertContactsInput": {
+        "type": "object",
+        "properties": {
+          "contacts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "email": {
+                  "type": "string",
+                  "maxLength": 254,
+                  "format": "email",
+                  "pattern": "^[\\x21-\\x7e]+$"
+                },
+                "name": {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                "properties": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 2000
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "default": {},
+                  "description": "Up to 50 key/value pairs, at most 16 KiB of JSON total."
+                },
+                "listIds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120
+                  },
+                  "maxItems": 200,
+                  "description": "Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission. A contact on more than 200 lists is not replaced this way (409 CONTACT_LISTS_TOO_MANY): use addListMembers and removeListMember."
+                }
+              },
+              "required": [
+                "email"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 1000,
+            "description": "Up to 1000 contacts to create or update by email. Duplicate emails in the same request keep the last entry. Never changes consent or suppression, and never restores a deleted contact."
+          }
+        },
+        "required": [
+          "contacts"
+        ],
+        "additionalProperties": false
       },
       "ContactDetail": {
         "type": "object",
@@ -4880,7 +4973,7 @@
           },
           "screen": {
             "type": "boolean",
-            "description": "Request outbound harm screening at accept time for live transactional mail. Hosted live screening is operator-controlled and cannot be disabled by setting this field to false. Simulated mail is not screened. A positive reject verdict fails the request synchronously with 422 CONTENT_REJECTED_SPAM (nothing queued); during a temporary outage of both classifiers, the message is accepted (202) and held unscreened until a classifier answers. Mandatory Hosted screening with no classifier configured returns retryable 503 CONTENT_SCREEN_UNAVAILABLE with Retry-After."
+            "description": "Request outbound harm screening at accept time for live transactional mail. Hosted live screening is operator-controlled and cannot be disabled by setting this field to false. Simulated mail is not screened. A positive reject verdict fails the request synchronously with 422 CONTENT_REJECTED_SPAM (nothing queued); during a temporary content classifier outage, the message is accepted (202) and held unscreened until the content classifier answers. Mandatory Hosted screening with no classifier configured returns retryable 503 CONTENT_SCREEN_UNAVAILABLE with Retry-After."
           },
           "replyAddressId": {
             "type": "string",
@@ -5149,7 +5242,7 @@
           },
           "screen": {
             "type": "boolean",
-            "description": "Request outbound harm screening at accept time for live transactional mail. Hosted live screening is operator-controlled and cannot be disabled by setting this field to false. Simulated mail is not screened. A positive reject verdict fails the request synchronously with 422 CONTENT_REJECTED_SPAM (nothing queued); during a temporary outage of both classifiers, the message is accepted (202) and held unscreened until a classifier answers. Mandatory Hosted screening with no classifier configured returns retryable 503 CONTENT_SCREEN_UNAVAILABLE with Retry-After."
+            "description": "Request outbound harm screening at accept time for live transactional mail. Hosted live screening is operator-controlled and cannot be disabled by setting this field to false. Simulated mail is not screened. A positive reject verdict fails the request synchronously with 422 CONTENT_REJECTED_SPAM (nothing queued); during a temporary content classifier outage, the message is accepted (202) and held unscreened until the content classifier answers. Mandatory Hosted screening with no classifier configured returns retryable 503 CONTENT_SCREEN_UNAVAILABLE with Retry-After."
           }
         },
         "required": [
@@ -6506,6 +6599,24 @@
                 ],
                 "description": "When present, the daily pacing window is the shared link allowance, or the link record is held for operator review."
               },
+              "linkDaily": {
+                "type": "object",
+                "properties": {
+                  "today": {
+                    "type": "integer",
+                    "description": "This workspace’s share of the shared link domain’s allowance today."
+                  },
+                  "next": {
+                    "type": "integer",
+                    "description": "This workspace’s share of the shared link domain’s allowance at the next 00:00 UTC reset."
+                  }
+                },
+                "required": [
+                  "today",
+                  "next"
+                ],
+                "description": "Present when linkHold is daily_budget: this workspace’s daily recipient share today and at the next 00:00 UTC reset."
+              },
               "until": {
                 "type": "string"
               }
@@ -6598,12 +6709,40 @@
           "ramp": {
             "$ref": "#/components/schemas/CampaignRamp"
           },
+          "linkAllowance": {
+            "type": "object",
+            "properties": {
+              "today": {
+                "type": "integer",
+                "description": "This workspace’s share of the shared link domain’s allowance on the first day it sends."
+              },
+              "left": {
+                "type": "integer",
+                "description": "Recipients left in this workspace’s own share on the first day it sends (today’s share minus this workspace’s use today, or the full share for a future scheduled day)."
+              },
+              "next": {
+                "type": "integer",
+                "description": "This workspace’s share of the shared link domain’s allowance at the next 00:00 UTC reset after the first day it sends."
+              },
+              "days": {
+                "type": "integer",
+                "description": "Estimated UTC days to release the remaining recipients under the shared link warm-up allowance, capped at 60."
+              }
+            },
+            "required": [
+              "today",
+              "left",
+              "next",
+              "days"
+            ],
+            "description": "Present when the campaign’s links go on the shared link domain and this workspace’s remaining share on the first day it sends is smaller than the recipient count."
+          },
           "seconds": {
             "type": [
               "integer",
               "null"
             ],
-            "description": "How long releasing the recipients left takes from when it starts (the campaign's last change, updatedAt, or scheduledAt): from the ramp, the daily cap (pacing.perDay), the rate share and the region's send rate. A draft is estimated without a daily cap at the full rate. An estimate: it assumes clean, prompt feedback and leaves out the list probe's wait, quota holds and other mail sharing the rate. Null when it cannot be told (no audience count or send rate yet)."
+            "description": "How long releasing the recipients left takes from when it starts (the campaign's last change, updatedAt, or scheduledAt): from the ramp, the daily cap (pacing.perDay), the shared link domain's daily allowance when it applies, the rate share and the region's send rate. A draft is estimated without a daily cap at the full rate. An estimate: it assumes clean, prompt feedback and leaves out the list probe's wait, quota holds and other mail sharing the rate. Null when it cannot be told (no audience count or send rate yet)."
           },
           "finishAt": {
             "type": [
@@ -12549,28 +12688,22 @@
         "type": "object",
         "properties": {
           "before": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/MailRoute"
               },
               {
-                "type": [
-                  "object",
-                  "null"
-                ]
+                "type": "null"
               }
             ]
           },
           "after": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/MailRoute"
               },
               {
-                "type": [
-                  "object",
-                  "null"
-                ]
+                "type": "null"
               }
             ]
           }
@@ -12720,28 +12853,22 @@
             "type": "string"
           },
           "before": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/MailRoute"
               },
               {
-                "type": [
-                  "object",
-                  "null"
-                ]
+                "type": "null"
               }
             ]
           },
           "after": {
-            "allOf": [
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/MailRoute"
               },
               {
-                "type": [
-                  "object",
-                  "null"
-                ]
+                "type": "null"
               }
             ]
           },
@@ -14236,7 +14363,7 @@
                     }
                   ]
                 },
-                "description": "Decision name → the answer the rule read: the scores passed in, recorded answers or each decision’s onError value."
+                "description": "Decision name → the answer the rule read: the scores passed in, live or recorded answers, or each decision’s onError value."
               }
             },
             "required": [
@@ -17790,16 +17917,13 @@
                   "description": "attachedTo as addresses: an inbox ID reads as its primary address."
                 },
                 "recipe": {
-                  "allOf": [
+                  "description": "The recipe it was made from (listRuleRecipes), while its source is still what the recipe writes; null for a script.",
+                  "anyOf": [
                     {
                       "$ref": "#/components/schemas/RuleRecipeRef"
                     },
                     {
-                      "type": [
-                        "object",
-                        "null"
-                      ],
-                      "description": "The recipe it was made from (listRuleRecipes), while its source is still what the recipe writes; null for a script."
+                      "type": "null"
                     }
                   ]
                 },
@@ -17881,16 +18005,13 @@
                   "description": "attachedTo as addresses: an inbox ID reads as its primary address."
                 },
                 "recipe": {
-                  "allOf": [
+                  "description": "The recipe it was made from (listRuleRecipes), while its source is still what the recipe writes; null for a script.",
+                  "anyOf": [
                     {
                       "$ref": "#/components/schemas/RitualRecipeRef"
                     },
                     {
-                      "type": [
-                        "object",
-                        "null"
-                      ],
-                      "description": "The recipe it was made from (listRuleRecipes), while its source is still what the recipe writes; null for a script."
+                      "type": "null"
                     }
                   ]
                 },
@@ -17991,16 +18112,13 @@
             "type": "string"
           },
           "address": {
-            "allOf": [
+            "description": "The address that owns this route (address, inbox and address-pattern rows).",
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/InboundAddress"
               },
               {
-                "type": [
-                  "object",
-                  "null"
-                ],
-                "description": "The address that owns this route (address, inbox and address-pattern rows)."
+                "type": "null"
               }
             ]
           },
@@ -20716,16 +20834,13 @@
         "type": "object",
         "properties": {
           "domains": {
-            "allOf": [
+            "description": "The ten newest domains, exactly as listDomains with limit=10 and refresh=false returns them (continue there with nextCursor). Null when listDomains would refuse the caller, such as a member or a self-hosted installation without live SES.",
+            "anyOf": [
               {
                 "$ref": "#/components/schemas/DomainPage"
               },
               {
-                "type": [
-                  "object",
-                  "null"
-                ],
-                "description": "The ten newest domains, exactly as listDomains with limit=10 and refresh=false returns them (continue there with nextCursor). Null when listDomains would refuse the caller, such as a member or a self-hosted installation without live SES."
+                "type": "null"
               }
             ]
           },
@@ -21864,7 +21979,7 @@
                     },
                     "canCreateWorkspace": {
                       "type": "boolean",
-                      "description": "Dashboard sessions: whether createWorkspace lets this session create another workspace. Hosted, only staff can for now; everyone else has one workspace and gets 403 WORKSPACE_LIMIT. False for keys, MCP and agent tokens."
+                      "description": "Dashboard sessions: whether createWorkspace currently lets this session create another workspace. Hosted: true for staff, or when the account owns or sponsors fewer than 3 workspaces, at least one workspace it owns and sponsors has finished its sending evaluation, and no owned or sponsored workspace is paused, restricted or under a marketing hold. False for keys, MCP and agent tokens."
                     },
                     "analytics": {
                       "type": "boolean",
@@ -21971,7 +22086,7 @@
                         "imap",
                         "smtp"
                       ],
-                      "description": "The hosts mail apps connect to: IMAP on 993 (TLS) or 143 (STARTTLS), SMTP on 465 (TLS) or 587 (STARTTLS). An app password signs in to both. SMTP also takes the username apikey with an SMTP login as the password: an API key that can only send and is limited to sender domains or addresses; a send-only key for every domain is refused. Null when this installation has no IMAP/SMTP gateway."
+                      "description": "The hosts mail apps connect to: IMAP on 993 (TLS) or 143 (STARTTLS), SMTP on 465 (TLS) or 587 (STARTTLS). An app password signs in to both. SMTP also takes the username apikey with an SMTP login as the password: an API key that can only send, for its sender domains, every domain or its addresses. Null when this installation has no IMAP/SMTP gateway."
                     }
                   },
                   "required": [
@@ -24744,6 +24859,177 @@
             "lang": "Shell",
             "label": "cURL",
             "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/contacts' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"email\": \"recipient@example.com\",\n  \"properties\": {}\n}'"
+          }
+        ]
+      }
+    },
+    "/v1/contacts/batch": {
+      "post": {
+        "operationId": "upsertContacts",
+        "tags": [
+          "Audience"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "dashboardSession": []
+          },
+          {
+            "secureDashboardSession": []
+          }
+        ],
+        "summary": "Upsert contacts in a batch",
+        "description": "Create or update up to 1,000 contacts by email in a single request. Existing active contacts keep their consent, suppression and risk, have properties merged (at most 50 keys and 16 KiB total), and are added to any supplied listIds (manage permission required). Deleted retained-consent contacts are skipped; use imports to restore them. Unknown email domains are checked asynchronously in the background.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchUpsertContactsInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchUpsertContactsResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "x-nightmail-permission": {
+          "permission": "audience",
+          "level": "write",
+          "scope": "workspace",
+          "text": "Needs Audience & content: write on the whole workspace."
+        },
+        "x-codeSamples": [
+          {
+            "lang": "TypeScript",
+            "label": "TypeScript SDK",
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { upsertContacts } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await upsertContacts({\n  client,\n  body: {\n    \"contacts\": [\n      {\n        \"email\": \"recipient@example.com\",\n        \"properties\": {}\n      }\n    ]\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+          },
+          {
+            "lang": "Shell",
+            "label": "cURL",
+            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/contacts/batch' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"contacts\": [\n    {\n      \"email\": \"recipient@example.com\",\n      \"properties\": {}\n    }\n  ]\n}'"
           }
         ]
       }
@@ -34268,7 +34554,7 @@
     "/v1/emails/send": {
       "post": {
         "operationId": "sendEmail",
-        "description": "Front-door admission and content screening: Hosted sending checks validation, recipient suppression/consent, balance, limits, and the outbound harm screen synchronously before queueing. Failing messages return an immediate error (422 RECIPIENT_INELIGIBLE, 422 CONTENT_REJECTED_SPAM, 422 CONTENT_TOO_LARGE_TO_SCREEN, or retryable 503 CONTENT_SCREEN_UNAVAILABLE with Retry-After when no mandatory classifier is configured) and nothing is queued; during a temporary outage of both classifiers, eligible mail is accepted (202) and held unscreened until a classifier answers. Screened-text limits: at most 65,536 UTF-8 bytes per message (installation default) and 150 distinct link hosts (3,000 bytes of host names), counting link labels that name another host; over either limit, error.details[0] holds { screenedBytes, limitBytes } or { linkHosts, linkHostLimit } (plus index in a batch). Marketing ramp: on Hosted sending, a workspace still ramping up (a new sender, exempt and first-party ones included) sends kind: marketing at most its ramp step's hourly ceiling (1,000, 2,500, 5,000, 10,000, 20,000, 40,000, 75,000, 150,000, 300,000 recipients an hour), shared with its campaigns. A send that would cross it is refused with nothing queued (a batch as a whole): retryable 429 RAMP_LIMIT_REACHED, with Retry-After (seconds until more room opens) and error.details[0] holding { step, steps, ceilingPerHour, usedThisHour, fitsNow, requested, stepOpensAt }. A scheduled marketing send is refused the same way when it is scheduled if it is larger than the step's whole ceiling, or if with the marketing already scheduled within 24 hours either side of its time it is more than the step sends in 24 hours (error.details[0] adds { scheduledBacklog, dailyBudget }); one that fits is held at its time until its hour has room (it stays scheduled, scheduledAt moving to when it tries again, with a dispatch_deferred event), never rejected for the ramp. While the workspace ramps and a campaign of it is stopped by the automatic pause, the list probe or the ramp's check (LIST_QUALITY, BOUNCE_RATE_HIGH, COMPLAINT_RATE_HIGH) and not resumed or canceled, marketing sends and schedules are refused with 409 RAMP_PAUSED (not retryable; error.details[0] holds { campaignId, pauseCode }): review and resume that campaign first. For a large list, send a campaign instead: campaigns are paced automatically. Transactional mail is never ramped or paused by it. Built-in domain (Hosted): every workspace has a subdomain of Nightmail's own domain (connection.builtinDomain in GET /v1/me) that sends until the workspace verifies a domain of its own: plain transactional email sent now, without attachments, custom headers, a stored template or a Reply-To elsewhere (422 BUILTIN_DOMAIN_UNSUPPORTED, once, listing every such field in error.details[].unsupported), to the recipients the installation allows (on hosted Nightmail, for now, only the verified sign-in addresses of the workspace's members: 422 BUILTIN_DOMAIN_RECIPIENT names any other recipient in error.details[0].notMembers; add a domain of your own to email anyone; where connection.builtinDomain.repliesToSenders is true, a thread reply (replyToInboundThread) may also go once to the authenticated sender of the message it answers, never to another built-in domain or to Nightmail's own addresses but its support), within a per-minute and a daily recipient cap (429 BUILTIN_DOMAIN_LIMIT), screened like a new sender's mail. Once a domain of its own verifies it stops sending and answers 409 OWN_DOMAIN_VERIFIED, with the same address at that domain to use instead in error.details[0].suggestedFrom (and every verified domain in verifiedDomains). Attachments: One file is at most 8 MiB decoded when sent as base64 in JSON (POST /v1/attachments), or 25 MiB as raw bytes (POST /v1/attachments/upload, with the name URI-encoded in X-Nightmail-Filename and the type in Content-Type). One email carries at most 100 files and 25 MiB of them together, decoded. A workspace keeps at most 100 GiB of uploaded files. For anything larger, link to the file from the email. filename: the file's name: 1 to 200 characters, without control characters, / or \\, and not an extension Amazon SES refuses (.exe, .bat, .js, .vbs and others). contentType: a MIME type such as application/pdf (type/subtype, optionally with ; parameters), at most 78 printable ASCII characters. disposition: attachment (the default) or inline; inline needs a contentId: 1 to 78 letters, digits, _ . @ or -, for an inline image the HTML shows as cid:<contentId>, unique within the email. Upload each file once, then list its ID in the email's attachments. A send with attachment problems is refused once, naming every problem: error.details lists each with its email (index, in a batch), attachment (its position in attachments), id, filename, code and message. Hosted senders on probation attach only standard types (images, PDF, office documents, archives, audio, video, plain text) whose name, declared type and content agree, inline only PNG, JPEG, GIF, WebP or BMP images, and never SVG.",
+        "description": "Front-door admission and content screening: Hosted sending checks validation, recipient suppression/consent, balance, limits, and the outbound harm screen synchronously before queueing. Failing messages return an immediate error (422 RECIPIENT_INELIGIBLE, 422 CONTENT_REJECTED_SPAM, 422 CONTENT_TOO_LARGE_TO_SCREEN, or retryable 503 CONTENT_SCREEN_UNAVAILABLE with Retry-After when no mandatory classifier is configured) and nothing is queued; during a temporary content classifier outage, eligible mail is accepted (202) and held unscreened until the content classifier answers. Screened-text limits: at most 65,536 UTF-8 bytes per message (installation default) and 150 distinct link hosts (3,000 bytes of host names), counting link labels that name another host; over either limit, error.details[0] holds { screenedBytes, limitBytes } or { linkHosts, linkHostLimit } (plus index in a batch). Marketing ramp: on Hosted sending, a workspace still ramping up (a new sender, exempt and first-party ones included) sends kind: marketing at most its ramp step's hourly ceiling (1,000, 2,500, 5,000, 10,000, 20,000, 40,000, 75,000, 150,000, 300,000 recipients an hour), shared with its campaigns. A send that would cross it is refused with nothing queued (a batch as a whole): retryable 429 RAMP_LIMIT_REACHED, with Retry-After (seconds until more room opens) and error.details[0] holding { step, steps, ceilingPerHour, usedThisHour, fitsNow, requested, stepOpensAt }. A scheduled marketing send is refused the same way when it is scheduled if it is larger than the step's whole ceiling, or if with the marketing already scheduled within 24 hours either side of its time it is more than the step sends in 24 hours (error.details[0] adds { scheduledBacklog, dailyBudget }); one that fits is held at its time until its hour has room (it stays scheduled, scheduledAt moving to when it tries again, with a dispatch_deferred event), never rejected for the ramp. While the workspace ramps and a campaign of it is stopped by the automatic pause, the list probe or the ramp's check (LIST_QUALITY, BOUNCE_RATE_HIGH, COMPLAINT_RATE_HIGH) and not resumed or canceled, marketing sends and schedules are refused with 409 RAMP_PAUSED (not retryable; error.details[0] holds { campaignId, pauseCode }): review and resume that campaign first. For a large list, send a campaign instead: campaigns are paced automatically. Transactional mail is never ramped or paused by it. Built-in domain (Hosted): every workspace has a subdomain of Nightmail's own domain (connection.builtinDomain in GET /v1/me) that sends until the workspace verifies a domain of its own: plain transactional email sent now, without attachments, custom headers, a stored template or a Reply-To elsewhere (422 BUILTIN_DOMAIN_UNSUPPORTED, once, listing every such field in error.details[].unsupported), to the recipients the installation allows (on hosted Nightmail, for now, only the verified sign-in addresses of the workspace's members: 422 BUILTIN_DOMAIN_RECIPIENT names any other recipient in error.details[0].notMembers; add a domain of your own to email anyone; where connection.builtinDomain.repliesToSenders is true, a thread reply (replyToInboundThread) may also go once to the authenticated sender of the message it answers, never to another built-in domain or to Nightmail's own addresses but its support), within a per-minute and a daily recipient cap (429 BUILTIN_DOMAIN_LIMIT), screened like a new sender's mail. Once a domain of its own verifies it stops sending and answers 409 OWN_DOMAIN_VERIFIED, with the same address at that domain to use instead in error.details[0].suggestedFrom (and every verified domain in verifiedDomains). Attachments: One file is at most 8 MiB decoded when sent as base64 in JSON (POST /v1/attachments), or 25 MiB as raw bytes (POST /v1/attachments/upload, with the name URI-encoded in X-Nightmail-Filename and the type in Content-Type). One email carries at most 100 files and 25 MiB of them together, decoded. A workspace keeps at most 100 GiB of uploaded files. For anything larger, link to the file from the email. filename: the file's name: 1 to 200 characters, without control characters, / or \\, and not an extension Amazon SES refuses (.exe, .bat, .js, .vbs and others). contentType: a MIME type such as application/pdf (type/subtype, optionally with ; parameters), at most 78 printable ASCII characters. disposition: attachment (the default) or inline; inline needs a contentId: 1 to 78 letters, digits, _ . @ or -, for an inline image the HTML shows as cid:<contentId>, unique within the email. Upload each file once, then list its ID in the email's attachments. A send with attachment problems is refused once, naming every problem: error.details lists each with its email (index, in a batch), attachment (its position in attachments), id, filename, code and message. Hosted senders on probation attach only standard types (images, PDF, office documents, archives, audio, video, plain text) whose name, declared type and content agree, inline only PNG, JPEG, GIF, WebP or BMP images, and never SVG.",
         "tags": [
           "Emails"
         ],
@@ -34454,7 +34740,7 @@
     "/v1/emails/batch": {
       "post": {
         "operationId": "sendEmailBatch",
-        "description": "Front-door admission and content screening: Hosted sending checks validation, recipient suppression/consent, balance, limits, and the outbound harm screen synchronously before queueing. Failing messages return an immediate error (422 RECIPIENT_INELIGIBLE, 422 CONTENT_REJECTED_SPAM, 422 CONTENT_TOO_LARGE_TO_SCREEN, or retryable 503 CONTENT_SCREEN_UNAVAILABLE with Retry-After when no mandatory classifier is configured) and nothing is queued; during a temporary outage of both classifiers, eligible mail is accepted (202) and held unscreened until a classifier answers. Screened-text limits: at most 65,536 UTF-8 bytes per message (installation default) and 150 distinct link hosts (3,000 bytes of host names), counting link labels that name another host; over either limit, error.details[0] holds { screenedBytes, limitBytes } or { linkHosts, linkHostLimit } (plus index in a batch). Marketing ramp: on Hosted sending, a workspace still ramping up (a new sender, exempt and first-party ones included) sends kind: marketing at most its ramp step's hourly ceiling (1,000, 2,500, 5,000, 10,000, 20,000, 40,000, 75,000, 150,000, 300,000 recipients an hour), shared with its campaigns. A send that would cross it is refused with nothing queued (a batch as a whole): retryable 429 RAMP_LIMIT_REACHED, with Retry-After (seconds until more room opens) and error.details[0] holding { step, steps, ceilingPerHour, usedThisHour, fitsNow, requested, stepOpensAt }. A scheduled marketing send is refused the same way when it is scheduled if it is larger than the step's whole ceiling, or if with the marketing already scheduled within 24 hours either side of its time it is more than the step sends in 24 hours (error.details[0] adds { scheduledBacklog, dailyBudget }); one that fits is held at its time until its hour has room (it stays scheduled, scheduledAt moving to when it tries again, with a dispatch_deferred event), never rejected for the ramp. While the workspace ramps and a campaign of it is stopped by the automatic pause, the list probe or the ramp's check (LIST_QUALITY, BOUNCE_RATE_HIGH, COMPLAINT_RATE_HIGH) and not resumed or canceled, marketing sends and schedules are refused with 409 RAMP_PAUSED (not retryable; error.details[0] holds { campaignId, pauseCode }): review and resume that campaign first. For a large list, send a campaign instead: campaigns are paced automatically. Transactional mail is never ramped or paused by it. Built-in domain (Hosted): every workspace has a subdomain of Nightmail's own domain (connection.builtinDomain in GET /v1/me) that sends until the workspace verifies a domain of its own: plain transactional email sent now, without attachments, custom headers, a stored template or a Reply-To elsewhere (422 BUILTIN_DOMAIN_UNSUPPORTED, once, listing every such field in error.details[].unsupported), to the recipients the installation allows (on hosted Nightmail, for now, only the verified sign-in addresses of the workspace's members: 422 BUILTIN_DOMAIN_RECIPIENT names any other recipient in error.details[0].notMembers; add a domain of your own to email anyone; where connection.builtinDomain.repliesToSenders is true, a thread reply (replyToInboundThread) may also go once to the authenticated sender of the message it answers, never to another built-in domain or to Nightmail's own addresses but its support), within a per-minute and a daily recipient cap (429 BUILTIN_DOMAIN_LIMIT), screened like a new sender's mail. Once a domain of its own verifies it stops sending and answers 409 OWN_DOMAIN_VERIFIED, with the same address at that domain to use instead in error.details[0].suggestedFrom (and every verified domain in verifiedDomains). Attachments: One file is at most 8 MiB decoded when sent as base64 in JSON (POST /v1/attachments), or 25 MiB as raw bytes (POST /v1/attachments/upload, with the name URI-encoded in X-Nightmail-Filename and the type in Content-Type). One email carries at most 100 files and 25 MiB of them together, decoded. A workspace keeps at most 100 GiB of uploaded files. For anything larger, link to the file from the email. filename: the file's name: 1 to 200 characters, without control characters, / or \\, and not an extension Amazon SES refuses (.exe, .bat, .js, .vbs and others). contentType: a MIME type such as application/pdf (type/subtype, optionally with ; parameters), at most 78 printable ASCII characters. disposition: attachment (the default) or inline; inline needs a contentId: 1 to 78 letters, digits, _ . @ or -, for an inline image the HTML shows as cid:<contentId>, unique within the email. Upload each file once, then list its ID in the email's attachments. A send with attachment problems is refused once, naming every problem: error.details lists each with its email (index, in a batch), attachment (its position in attachments), id, filename, code and message. Hosted senders on probation attach only standard types (images, PDF, office documents, archives, audio, video, plain text) whose name, declared type and content agree, inline only PNG, JPEG, GIF, WebP or BMP images, and never SVG.",
+        "description": "Front-door admission and content screening: Hosted sending checks validation, recipient suppression/consent, balance, limits, and the outbound harm screen synchronously before queueing. Failing messages return an immediate error (422 RECIPIENT_INELIGIBLE, 422 CONTENT_REJECTED_SPAM, 422 CONTENT_TOO_LARGE_TO_SCREEN, or retryable 503 CONTENT_SCREEN_UNAVAILABLE with Retry-After when no mandatory classifier is configured) and nothing is queued; during a temporary content classifier outage, eligible mail is accepted (202) and held unscreened until the content classifier answers. Screened-text limits: at most 65,536 UTF-8 bytes per message (installation default) and 150 distinct link hosts (3,000 bytes of host names), counting link labels that name another host; over either limit, error.details[0] holds { screenedBytes, limitBytes } or { linkHosts, linkHostLimit } (plus index in a batch). Marketing ramp: on Hosted sending, a workspace still ramping up (a new sender, exempt and first-party ones included) sends kind: marketing at most its ramp step's hourly ceiling (1,000, 2,500, 5,000, 10,000, 20,000, 40,000, 75,000, 150,000, 300,000 recipients an hour), shared with its campaigns. A send that would cross it is refused with nothing queued (a batch as a whole): retryable 429 RAMP_LIMIT_REACHED, with Retry-After (seconds until more room opens) and error.details[0] holding { step, steps, ceilingPerHour, usedThisHour, fitsNow, requested, stepOpensAt }. A scheduled marketing send is refused the same way when it is scheduled if it is larger than the step's whole ceiling, or if with the marketing already scheduled within 24 hours either side of its time it is more than the step sends in 24 hours (error.details[0] adds { scheduledBacklog, dailyBudget }); one that fits is held at its time until its hour has room (it stays scheduled, scheduledAt moving to when it tries again, with a dispatch_deferred event), never rejected for the ramp. While the workspace ramps and a campaign of it is stopped by the automatic pause, the list probe or the ramp's check (LIST_QUALITY, BOUNCE_RATE_HIGH, COMPLAINT_RATE_HIGH) and not resumed or canceled, marketing sends and schedules are refused with 409 RAMP_PAUSED (not retryable; error.details[0] holds { campaignId, pauseCode }): review and resume that campaign first. For a large list, send a campaign instead: campaigns are paced automatically. Transactional mail is never ramped or paused by it. Built-in domain (Hosted): every workspace has a subdomain of Nightmail's own domain (connection.builtinDomain in GET /v1/me) that sends until the workspace verifies a domain of its own: plain transactional email sent now, without attachments, custom headers, a stored template or a Reply-To elsewhere (422 BUILTIN_DOMAIN_UNSUPPORTED, once, listing every such field in error.details[].unsupported), to the recipients the installation allows (on hosted Nightmail, for now, only the verified sign-in addresses of the workspace's members: 422 BUILTIN_DOMAIN_RECIPIENT names any other recipient in error.details[0].notMembers; add a domain of your own to email anyone; where connection.builtinDomain.repliesToSenders is true, a thread reply (replyToInboundThread) may also go once to the authenticated sender of the message it answers, never to another built-in domain or to Nightmail's own addresses but its support), within a per-minute and a daily recipient cap (429 BUILTIN_DOMAIN_LIMIT), screened like a new sender's mail. Once a domain of its own verifies it stops sending and answers 409 OWN_DOMAIN_VERIFIED, with the same address at that domain to use instead in error.details[0].suggestedFrom (and every verified domain in verifiedDomains). Attachments: One file is at most 8 MiB decoded when sent as base64 in JSON (POST /v1/attachments), or 25 MiB as raw bytes (POST /v1/attachments/upload, with the name URI-encoded in X-Nightmail-Filename and the type in Content-Type). One email carries at most 100 files and 25 MiB of them together, decoded. A workspace keeps at most 100 GiB of uploaded files. For anything larger, link to the file from the email. filename: the file's name: 1 to 200 characters, without control characters, / or \\, and not an extension Amazon SES refuses (.exe, .bat, .js, .vbs and others). contentType: a MIME type such as application/pdf (type/subtype, optionally with ; parameters), at most 78 printable ASCII characters. disposition: attachment (the default) or inline; inline needs a contentId: 1 to 78 letters, digits, _ . @ or -, for an inline image the HTML shows as cid:<contentId>, unique within the email. Upload each file once, then list its ID in the email's attachments. A send with attachment problems is refused once, naming every problem: error.details lists each with its email (index, in a batch), attachment (its position in attachments), id, filename, code and message. Hosted senders on probation attach only standard types (images, PDF, office documents, archives, audio, video, plain text) whose name, declared type and content agree, inline only PNG, JPEG, GIF, WebP or BMP images, and never SVG.",
         "tags": [
           "Emails"
         ],
@@ -43859,7 +44145,7 @@
             "secureDashboardSession": []
           }
         ],
-        "description": "Read the endpoint's signing secret back. Only a dashboard session or an API key you created can: MCP approvals, the API keys they create and temporary agent tokens get 403 CREDENTIAL_DELEGATION_FORBIDDEN (they can rotate it instead). At most 10 reads a minute per workspace (429 REVEAL_RATE_LIMITED); each read is recorded with the credential and time.",
+        "description": "Read the endpoint's signing secret back. Only a dashboard session or an API key you created can: MCP approvals and the API keys they create get 403 CREDENTIAL_DELEGATION_FORBIDDEN (they can rotate it instead); temporary agent tokens get 403 CREDENTIAL_DELEGATION_FORBIDDEN and cannot rotate it either. At most 10 reads a minute per workspace (429 REVEAL_RATE_LIMITED); each read is recorded with the credential and time.",
         "parameters": [
           {
             "schema": {
@@ -50168,7 +50454,7 @@
         ],
         "operationId": "getEndpointReplyForwarding",
         "summary": "Read a forward’s reply forwarding",
-        "description": "Whether a forward’s recipient can answer forwarded mail from their own inbox and have the reply go out from the address the mail was sent to, the state of its setup test and, when a test reply was refused, what to fix. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE.",
+        "description": "Whether a forward’s recipient can answer forwarded mail from their own inbox and have the reply go out from the address the mail was sent to, the state of its setup test and, when a test reply was refused, what to fix. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE. What a relayed reply carries, hides and keeps: https://nightmail.dev/docs/receiving#privacy-when-replying-from-a-forwarded-address.",
         "parameters": [
           {
             "schema": {
@@ -50341,7 +50627,7 @@
         ],
         "operationId": "setEndpointReplyForwarding",
         "summary": "Turn reply forwarding on or off",
-        "description": "enabled true emails the forward’s recipient one test message and answers status testing; the switch turns on by itself when their reply to it arrives from the recipient’s address and passes the sender check. Sending it again sends a new test (at most 5 an hour); only a reply to the latest counts. Only one forward per address can have replies on (409 REPLY_FORWARDING_CONFLICT). enabled false turns it off at once: forwards go back to coming from the workspace with Reply-To set to the sender. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE.",
+        "description": "enabled true emails the forward’s recipient one test message and answers status testing; the switch turns on by itself when their reply to it arrives from the recipient’s address and passes the sender check. Sending it again sends a new test (at most 5 an hour); only a reply to the latest counts. Only one forward per address can have replies on (409 REPLY_FORWARDING_CONFLICT). enabled false turns it off at once: forwards go back to coming from the workspace with Reply-To set to the sender. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE. What a relayed reply carries, hides and keeps: https://nightmail.dev/docs/receiving#privacy-when-replying-from-a-forwarded-address.",
         "parameters": [
           {
             "schema": {
@@ -55800,7 +56086,7 @@
         ],
         "operationId": "testRules",
         "summary": "Test rules on a message",
-        "description": "Trace saved or proposed rules on a stored message or pasted MIME; never asks the AI or delivers mail.",
+        "description": "Trace saved or proposed rules on a stored message or pasted MIME; never delivers or stores mail. Pass evaluateDecisions: true to ask the configured AI classifier live (20/min and 500/day per workspace).",
         "requestBody": {
           "required": true,
           "content": {
@@ -55971,6 +56257,10 @@
                       "minimum": 0,
                       "maximum": 1
                     }
+                  },
+                  "evaluateDecisions": {
+                    "type": "boolean",
+                    "description": "Ask the configured AI classifier to evaluate the rule’s decisions(...) questions live (zero retention on the classifier, zero emails sent or stored, zero email bodies logged). Works for both messageId and pasted mime (up to 256 KiB). Capped at 20/min and 500/day per workspace. Cannot be combined with scores."
                   }
                 },
                 "additionalProperties": false
@@ -56004,6 +56294,15 @@
                     },
                     "steps": {
                       "type": "number"
+                    },
+                    "decisionScores": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1
+                      },
+                      "description": "Raw 0–1 classifier scores returned when evaluateDecisions is true, keyed by decision question."
                     }
                   },
                   "required": [

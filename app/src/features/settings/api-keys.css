@@ -20,6 +20,11 @@
 .keys-cell > span { max-width: 100%; overflow: clip; overflow-clip-margin: 4px; text-overflow: ellipsis; white-space: nowrap; }
 /* An agent's short-lived tokens sit under it, indented. */
 .keys-cell--nested, .keys-nested { padding-left: var(--space-16); }
+/* An address-limited key's access line keeps its label and the addresses: they give way, each ending in an ellipsis,
+   instead of the line being cut after "Addresses:". The spaces between them stay, as a card's segments keep theirs. */
+.keys-table .keys-cell > span:has(.private-address) { display: flex; white-space: pre; }
+.keys-table .keys-cell > span:has(.private-address) > span { min-width: 0; }
+.keys-table .keys-cell > span:has(.private-address) .private-address { min-width: 0; }
 
 /* Toolbar: type tabs on the left (only when 2+ credential types exist), Show inactive on the right. */
 .keys-toolbar { align-items: center; gap: var(--space-8) var(--space-16); min-height: var(--control-height); }
@@ -30,27 +35,34 @@
 .mail-settings .ui-identifier__value { font-size: inherit; white-space: normal; overflow-wrap: anywhere; }
 .mail-settings .ui-button { font-family: var(--font-body); }
 .mail-settings__server { display: flex; flex-direction: column; align-items: flex-start; }
-@media (pointer: coarse), (max-width: 899px) {
+@media (pointer: coarse), (max-width: 640px) {
   .mail-settings .ui-identifier .ui-icon-button { position: relative; }
   .mail-settings .ui-identifier .ui-icon-button::after { content: ''; position: absolute; inset: -10px; }
 }
-/* SMTP & IMAP: two borderless cards side by side (one column below 900px), each its icon and purpose, its settings as
-   rows on one label column, then the button that makes its password, level across both cards; app passwords below. */
-.mail-page__intro { margin: 0; color: var(--color-muted); font-size: var(--text-sm); line-height: var(--leading-sm); text-wrap: pretty; }
+/* SMTP & IMAP: two cards side by side (one column below 900px), each its icon and purpose, its settings as rows on one
+   label column, then the button that makes its password, level across both cards; app passwords a step below. */
 .mail-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-16); }
-.mail-card { display: flex; flex-direction: column; gap: var(--space-16); min-width: 0; padding: var(--space-20); border-radius: var(--radius-lg); background: var(--color-layer-1); scroll-margin-top: var(--space-16); }
+.mail-card { display: flex; flex-direction: column; gap: var(--space-16); min-width: 0; padding: var(--space-20); border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-card); scroll-margin-top: var(--space-16); }
+.mail-card:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.mail-card:where(:focus-visible) { border-color: var(--color-border-muted); }
 .mail-card__head { display: flex; align-items: flex-start; gap: var(--space-8); }
 .mail-card__head > svg { flex: none; margin-block: calc((var(--leading-md) - var(--space-16)) / 2); color: var(--color-muted); }
 .mail-card__text { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
 .mail-card__text h2 { margin: 0; font-size: var(--text-md); line-height: var(--leading-md); font-weight: var(--font-weight-semibold); }
 .mail-card__text p { margin: 0; color: var(--color-muted); font-size: var(--text-sm); line-height: var(--leading-sm); text-wrap: pretty; }
+.mail-card__text a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+@media (hover: hover) and (pointer: fine) { .mail-card__text a:hover { color: var(--color-text); } }
 .mail-card__facts.ui-kv { grid-template-columns: 96px minmax(0, 1fr); }
 /* A host's Copy button keeps to the row's 16px line, so every row of a card is as tall as the next. */
 .mail-card__facts .ui-identifier .ui-icon-button { margin-block: calc(-1 * var(--space-4)); }
+/* A host and its ports are both code in one column (a username that is prose says so on its own, .mail-card__note). */
+.mail-card__facts dd { font-family: var(--font-code); }
 .mail-card__server { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-2); }
 .mail-card__ports { color: var(--color-muted); }
 .mail-card__note { color: var(--color-muted); font-family: var(--font-body); }
 .mail-card__foot { display: flex; margin-top: auto; }
+/* App passwords start a step (32px) under the cards: the page's 12px gap and 20 more. */
+.page-surface > .stack.mail-page > .section { margin-top: var(--space-20); }
 @media (max-width: 899px) {
   .mail-cards { grid-template-columns: minmax(0, 1fr); }
   .mail-card__foot .ui-button { min-height: 44px; }
@@ -58,26 +70,24 @@
 /* Secondary links under the API key form for SMTP login and app password. */
 .keys-alt { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-8); margin-top: var(--space-16); font-size: var(--text-sm); }
 .keys-alt > .cluster { gap: var(--space-4); }
-@media (pointer: coarse), (max-width: 899px) { .keys-alt .ui-button { min-height: 44px; } }
+@media (pointer: coarse), (max-width: 640px) { .keys-alt .ui-button { min-height: 44px; } }
 .keys-form-note { margin: 0; font-size: var(--text-sm); }
 /* What this key can do: the choices above in plain lines, closed until asked for. */
 .keys-can ul { display: flex; flex-direction: column; gap: var(--space-6); margin: 0; padding-left: var(--space-16); font-size: var(--text-sm); line-height: var(--leading-sm); text-wrap: pretty; }
 
 /* Create key, second step: every choice visible, one radio list. */
-.keys-purpose { display: flex; flex-direction: column; gap: var(--space-12); min-width: 0; margin: 0; padding: 0; border: 0; }
+.keys-purpose { display: flex; flex-direction: column; gap: var(--space-8); min-width: 0; margin: 0; padding: 0; border: 0; }
 .keys-purpose > legend { padding: 0; margin-bottom: var(--space-8); }
-.keys-choice { display: flex; align-items: flex-start; gap: var(--space-8); cursor: pointer; }
-/* A radio is a solid fill like the checkboxes beside it (ui.css): unticked the checkbox grey, ticked the text colour
-   around a dot; hover and focus a stronger step, never a ring. */
-.keys-choice input { appearance: none; flex-shrink: 0; width: var(--space-16); height: var(--space-16); margin: calc((1lh - var(--space-16)) / 2) 0 0; border-radius: 50%; background: var(--color-checkbox); box-shadow: none; line-height: inherit; cursor: inherit; transition: box-shadow var(--motion-duration), background var(--motion-duration); }
-.keys-choice input:checked { background: var(--color-on-contrast); box-shadow: inset 0 0 0 5px var(--color-contrast); }
-@media (hover: hover) and (pointer: fine) { .keys-choice:hover input:not(:checked):enabled { background: var(--color-checkbox-focus); } }
-.keys-choice input:not(:checked):focus-visible { background: var(--color-checkbox-focus); }
-.keys-choice input:checked:focus-visible { box-shadow: inset 0 0 0 5px var(--color-contrast-hover); }
+/* Every option is one 28px row (44px on a touch screen, below), radio or checkbox, so the lists step evenly. */
+.keys-choice { display: flex; align-items: center; gap: var(--space-8); min-height: var(--control-height); cursor: pointer; }
+/* A radio is drawn like the checkboxes beside it (ui.css): unticked a hairline ring on the field's fill, ticked the one
+   blue around a white dot. */
+.keys-choice input { appearance: none; flex-shrink: 0; width: var(--space-16); height: var(--space-16); margin: 0; border: 1px solid var(--color-checkbox); border-radius: 50%; background: var(--color-field); line-height: inherit; cursor: inherit; transition: border-color var(--motion-duration), background var(--motion-duration); }
+.keys-choice input:checked { border: 5px solid var(--color-toggle); background: var(--color-on-toggle); }
+@media (hover: hover) and (pointer: fine) { .keys-choice:hover input:not(:checked):enabled { border-color: var(--color-checkbox-focus); background: var(--color-field-hover); } }
 .keys-purpose:disabled .keys-choice { color: var(--color-muted); cursor: not-allowed; }
-/* A checkbox among the radios (Organize, IMAP, SMTP) lines up with their two-line labels. */
-.keys-purpose .ui-check-field { align-items: flex-start; min-height: 0; }
-.keys-purpose .ui-checkbox { margin-top: calc((1lh - var(--space-16)) / 2); line-height: inherit; }
+/* A checkbox among the radios (Organize, IMAP, SMTP) is a row like theirs. */
+.keys-purpose .ui-check-field { align-items: center; min-height: var(--control-height); }
 /* The less common choices, closed under More until asked for (or chosen). */
 .keys-more > summary { display: inline-flex; align-items: center; gap: var(--space-4); width: fit-content; border-radius: var(--radius-xs); color: var(--color-muted); font-size: var(--text-sm); line-height: var(--leading-sm); list-style: none; cursor: pointer; }
 .keys-more > summary::-webkit-details-marker { display: none; }
@@ -86,18 +96,14 @@
 .keys-more[open] > summary > svg { transform: rotate(90deg); }
 @media (hover: hover) and (pointer: fine) { .keys-more > summary:hover { color: var(--color-text); } }
 .keys-more > summary:focus-visible { color: var(--color-text); }
-.keys-more__choices { display: flex; flex-direction: column; gap: var(--space-12); margin-top: var(--space-12); }
+.keys-more__choices { display: flex; flex-direction: column; gap: var(--space-8); margin-top: var(--space-8); }
 /* Touch: radios grow with the checkboxes beside them (20 px), and every one-line choice, radio or checkbox, is a 44 px
-   row; the rows touch, so the list stays as compact as the desktop's. */
-@media (pointer: coarse), (max-width: 899px) {
-  .keys-choice input { width: 20px; height: 20px; margin-top: 0; }
-  .keys-choice input:checked { box-shadow: inset 0 0 0 6px var(--color-contrast); }
-  .keys-choice input:checked:focus-visible { box-shadow: inset 0 0 0 6px var(--color-contrast-hover); }
+   row. */
+@media (pointer: coarse), (max-width: 640px) {
+  .keys-choice input { width: 20px; height: 20px; }
+  .keys-choice input:checked { border-width: 6px; }
   .settings-key-domain-options .keys-choice { min-height: 44px; align-items: center; }
-  .keys-purpose, .keys-more__choices { gap: 0; }
-  .keys-more__choices { margin-top: 0; }
   .keys-purpose :is(.keys-choice, .ui-check-field), .keys-more > summary { min-height: 44px; align-items: center; }
-  .keys-purpose .ui-checkbox { margin-top: 0; }
   .keys-purpose > .ui-input { margin-block: var(--space-4) var(--space-8); }
 }
 /* Forced colors drop the fills that draw the radio: hand it back to the system's own radio, in system colours. */
@@ -105,6 +111,10 @@
   .keys-choice input, .keys-choice input:checked, .keys-choice input:checked:focus-visible { appearance: auto; background: none; box-shadow: none; }
 }
 .keys-purpose > .ui-field__hint, .keys-purpose > .ui-field__error { margin: 0; }
+/* One 8px step between every option in the dialogs' lists too — the domains, addresses and inboxes to choose — from the
+   list's label down, keeping the focus ring's reach at its top edge as at its others. */
+.keys-form .settings-key-domains > legend { margin-bottom: var(--space-8); }
+.keys-form .settings-key-domain-options { gap: var(--space-8); padding-top: var(--focus-reach); margin-top: calc(-1 * var(--focus-reach)); }
 
 /* A row in full (click a row, or tap a card): what it reaches, then its dates, as key/value rows; values wrap. The two
    tabs share one cell: the details size it, the inactive tab is off screen and out of the accessibility tree, and a
@@ -116,11 +126,11 @@
 .keys-details { display: flex; flex-direction: column; }
 .keys-details > .ui-label { margin: var(--space-20) 0 var(--space-4); }
 .keys-details > .ui-label:first-child { margin-top: 0; }
-/* A key's changes: newest first, one row each set apart by its padding, what changed then when and who in mono. */
+/* A key's changes: newest first, one row each set apart by its padding, what changed then when and who. */
 .keys-change-list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; font-size: var(--text-sm); line-height: var(--leading-sm); }
 /* The action wraps whole: when it and its date don't fit on one line, the date goes under it. */
 .keys-change-list li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-4) var(--space-16); min-width: 0; min-height: 36px; padding-block: var(--space-8); overflow-wrap: anywhere; }
-.keys-change-list li > .muted { flex: none; font-family: var(--font-mono); font-size: var(--text-xs); }
+.keys-change-list li > .muted { flex: none; font-size: var(--text-xs); }
 /* Expiry's date and time sits under its two choices, as wide as a field. */
 .keys-purpose > .ui-input { max-width: 320px; }
 /* A card's title is a button once the card opens the details; keep its clipped name ending in an ellipsis. */
@@ -129,3 +139,10 @@
 /* A card's access line (an app password's or inbox key's address after what it can do): the address takes the room
    left and ends in an ellipsis, rather than the line clipping it away. */
 .keys-table .ui-card__segment > .private-address { min-width: 0; }
+/* On a phone an agent's short-lived tokens are entries of its card, not cards of their own: the card's box carries on
+   under them, each parted by a hairline instead of a 6px gap and a second border. */
+.ui-cards.keys-table .ui-card:has(+ .ui-card:has(.keys-nested))::before { inset-block-end: 0; border-end-start-radius: 0; border-end-end-radius: 0; }
+.ui-cards.keys-table .ui-card:has(.keys-nested)::before { border-top: 0; border-start-start-radius: 0; border-start-end-radius: 0; }
+/* Senders' empty state reads in a sentence's measure (48ch) rather than the empty state's 18rem, which broke its one
+   sentence into two narrow lines. */
+.senders-table .ui-empty-state p { max-width: 48ch; }

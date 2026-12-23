@@ -8,8 +8,8 @@ run-name: Deploy ${{ github.ref_name }} ${{ github.sha }}
 # No credential still needed by the serving version is retired before cutover.
 #
 # A dev deploy starts on the push itself. Production deploys only a pushed
-# commit with passing dev merge-group (or direct dev push) CI and a passing
-# live dev E2E for that SHA (dev-proof.sh), and needs no
+# commit whose CI (the merge queue's build and the suites run on dev) and live
+# dev E2E passed for that SHA (dev-proof.sh), and needs no
 # reviewer: the proof, the production branch's ruleset and its fast-forward
 # history gate it (docs/ci.md).
 on:
@@ -51,6 +51,7 @@ jobs:
       attempt: ${{ steps.stage.outputs.attempt }}
       pulumi: ${{ steps.paths.outputs.pulumi }}
       tenant_status: ${{ steps.paths.outputs.tenant_status }}
+      support: ${{ steps.support-paths.outputs.support }}
     steps:
       - id: stage
         name: Pick the stage from the branch
@@ -127,6 +128,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       - name: Check the production commit
@@ -160,6 +162,21 @@ jobs:
             echo 'Dispatch always runs Pulumi.' >> "$GITHUB_STEP_SUMMARY"
           else
             bash .github/scripts/pulumi-has-work.sh "$STAGE" "$GITHUB_SHA"
+          fi
+
+      - id: support-paths
+        name: Decide whether Deploy support has work
+        env:
+          EVENT: ${{ github.event_name }}
+          STAGE: ${{ steps.stage.outputs.stage }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ $EVENT == workflow_dispatch ]]; then
+            echo 'support=true' >> "$GITHUB_OUTPUT"
+            echo 'Dispatch always runs Deploy support.' >> "$GITHUB_STEP_SUMMARY"
+          elif ! bash .github/scripts/support-has-work.sh "$STAGE" "$GITHUB_SHA"; then
+            echo 'support=true' >> "$GITHUB_OUTPUT"
+            echo 'Support path check failed; running Deploy support.' >> "$GITHUB_STEP_SUMMARY"
           fi
 
   pulumi:
@@ -389,9 +406,9 @@ jobs:
       # The deploy secrets live in AWS Secrets Manager as nightmail/<stage>/* and are
       # read by the environment's own role (github/nightmail-<stage>). That role also
       # mints the short-lived Cloudflare token; no Cloudflare credential is stored.
-      # Optional ones (MAILGW_API_TOKEN, OPERATOR_SLACK_WEBHOOK_URL, JEVF_API_KEY,
-      # NIGHTMAIL_POSTMASTER_CREDENTIALS, NIGHTMAIL_LIST_RISK, NIGHTMAIL_RAMP) are read by deploy-worker.sh instead: this action
-      # fails on a secret that does not exist.
+      # Optional and stage-conditional ones (MAILGW_API_TOKEN, OPERATOR_SLACK_WEBHOOK_URL, JEVF_API_KEY,
+      # NIGHTMAIL_POSTMASTER_CREDENTIALS, NIGHTMAIL_LIST_RISK, NIGHTMAIL_RAMP, NIGHTMAIL_SENDER_OBSERVATIONS) are read by
+      # deploy-worker.sh instead: this action fails on a secret that does not exist.
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
@@ -406,7 +423,6 @@ jobs:
             DATABASE_URL,nightmail/${{ env.STAGE }}/DATABASE_URL
             BANE_ROOT_SECRET,nightmail/${{ env.STAGE }}/BETTER_AUTH_SECRET
             ACCOUNT_CLIENT_PRIVATE_KEY,nightmail/${{ env.STAGE }}/ACCOUNT_CLIENT_PRIVATE_KEY
-            TYPESAFE_API_KEY,nightmail/${{ env.STAGE }}/TYPESAFE_API_KEY
             STRIPE_SECRET_KEY,nightmail/${{ env.STAGE }}/STRIPE_SECRET_KEY
             STRIPE_WEBHOOK_SECRET,nightmail/${{ env.STAGE }}/STRIPE_WEBHOOK_SECRET
           parse-json-secrets: false
@@ -453,6 +469,12 @@ jobs:
           PUBLIC_URL: ${{ env.PUBLIC_URL }}
           DEFAULT_SES_REGION: us-east-2
           MULTI_TENANT: 'true'
+
+      - name: Bootstrap the private email reader's database role
+        working-directory: api
+        run: node --import tsx scripts/grant-origin-reads.ts
+        env:
+          DATABASE_URL: ${{ env.DATABASE_URL }}
 
       # The live E2E's fixture workspace is exempt from the Hosted warm-up quota, so E2E volume can never hold its
       # campaigns (Nov 12: three red deploys on hosted_daily_quota). Dev only, idempotent, audited in
@@ -610,7 +632,8 @@ jobs:
     if: >-
       !cancelled() && needs.authorize.result == 'success' &&
       (needs.pulumi.result == 'success' || needs.pulumi.result == 'skipped') &&
-      inputs.preview != true && vars.SUPPORT_DEPLOY == 'true'
+      inputs.preview != true && vars.SUPPORT_DEPLOY == 'true' &&
+      needs.authorize.outputs.support == 'true'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     permissions:

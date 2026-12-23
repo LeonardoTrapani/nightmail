@@ -1,29 +1,33 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import * as DropdownPrimitive from '@radix-ui/react-dropdown-menu'
 import { useQueryClient } from '@tanstack/react-query'
-import { Check, ChevronDown, LogOut, MessageCircleQuestionMark, Plus, StickyNote, UserPlus } from 'lucide-react'
+import { Check, ChevronDown, LogOut, MessageCircleQuestionMark, Plus, UserPlus } from 'lucide-react'
 import { sectionPath, useApiMutation, useSession } from '../data/context'
 import { isAbortError } from '../data/live'
-import { accountApi, accountsKey, initials, useAccounts, withOwnAccount, type ConnectedAccount } from '../data/accounts'
+import { accountApi, accountsKey, initials, useAccounts, withOwnAccount, workspaceMark, type ConnectedAccount } from '../data/accounts'
 import { useMembershipCache, workspaceApi } from '../data/workspaces'
 import { usePhone } from '../lib/media'
 import { PrivateAddress } from './PrivateAddress'
-import { Button, Dialog, Field, Input, Kbd, Sheet, useToast, fieldError, MutationError } from './ui'
-import { toggleUiNotesMode, useUiNotesMode } from '../lib/ui-notes-mode'
+import { Button, Dialog, Field, Input, Sheet, useToast, fieldError, MutationError } from './ui'
 import { errorText } from '../data/types'
 
-// One menu for who and where: the accounts this browser connected, each with its workspaces, then Add account and Sign
-// out, which stay in view below the list however long it gets. Picking a workspace of another account switches account
-// and workspace together. Multi-tenant only; shown in the dashboard sidebar, the phone's top bar (as a sheet) and the
-// onboarding header, which alone adds Help (`help` opens the support chat): in the dashboard Help is in the sidebar and More.
-type Entry = { key: string; label: ReactNode; text: string; icon?: ReactNode; checked?: boolean; disabled?: boolean; destructive?: boolean; heading?: boolean; onSelect: () => void }
-export function AccountAvatar({ name, email, size = 'md' }: { name: string | null | undefined; email?: string | null; size?: 'sm' | 'md' }) {
-  return <span className={`account-avatar account-avatar--${size}`} aria-hidden="true">{initials(name, email)}</span>
+// The account and workspace switcher: each connected account's address over its workspaces (one radio list), then a
+// separator, New workspace…, Add account and Sign out. Picking a workspace of another account switches account and
+// workspace together. Multi-tenant only. Onboarding has no shell, so it passes `help` and has Help here too.
+type WorkspaceChoice = { value: string; name: string; checked: boolean; onSelect: () => void }
+type ActionEntry = { key: string; label: ReactNode; icon: ReactNode; destructive?: boolean; onSelect: () => void }
+export function AccountAvatar({ name, email, size = 'md', kind = 'account' }: { name: string | null | undefined; email?: string | null; size?: 'sm' | 'md'; kind?: 'account' | 'workspace' }) {
+  const letters = kind === 'workspace'
+    ? workspaceMark(name, email)
+    : initials(name, email)
+  return <span className={`account-avatar account-avatar--${size}`} aria-hidden="true">{letters}</span>
 }
-function Who({ account }: { account: Pick<ConnectedAccount, 'name' | 'email'> }) {
-  return <span className="account-menu__who"><span className="account-menu__name">{account.name || account.email || 'Account'}</span>{account.email && <PrivateAddress className="account-menu__email" value={account.email} />}</span>
+export function AccountLabel({ account }: { account: Pick<ConnectedAccount, 'name' | 'email'> }) {
+  return account.email
+    ? <PrivateAddress className="account-menu__email" value={account.email} />
+    : <span className="account-menu__name">{account.name || 'Account'}</span>
 }
-export function AccountSwitcher({ help = null }: { help?: (() => void) | null } = {}) {
+export function AccountSwitcher({ help }: { help?: (() => void) | null } = {}) {
   const session = useSession()
   const toast = useToast()
   const phone = usePhone()
@@ -38,16 +42,17 @@ export function AccountSwitcher({ help = null }: { help?: (() => void) | null } 
   const helping = useRef(false)
   const list = useAccounts(open)
   // The menu itself takes focus when it opens, and an address reveals while focus is on anything that holds it: focus
-  // the current workspace instead, so the account's address stays masked until its own row is pointed at or highlighted.
+  // the current workspace (or the first action, where there is none) instead, so an account's address stays masked until
+  // it is pointed at.
   useEffect(() => {
     if (!open || phone) return
     const frame = requestAnimationFrame(() => {
       const menu = document.querySelector<HTMLElement>('.account-menu')
-      menu?.querySelector<HTMLElement>('[role="menuitem"]:has(.account-menu__check)')?.focus({ preventScroll: true })
+      const first = menu?.querySelector<HTMLElement>('[role="menuitemradio"][data-state="checked"]') ?? menu?.querySelector<HTMLElement>('[role="menuitem"]')
+      first?.focus({ preventScroll: true })
     })
     return () => cancelAnimationFrame(frame)
   }, [open, phone])
-  const notesOn = useUiNotesMode(identity?.uiNotes === true)
   const load = () => client.fetchQuery({ queryKey: accountsKey, queryFn: ({ signal }) => accountApi.list(signal), staleTime: 30_000 })
   const intent = () => { void load().catch(() => {}) }
   // The phone's sheet is anchored to the bottom of the screen and would grow upwards when the list arrived, so it opens
@@ -68,36 +73,48 @@ export function AccountSwitcher({ help = null }: { help?: (() => void) | null } 
     try { await action() } catch (error) { if (isAbortError(error)) return; toast(errorText(error, failure), 'error'); void memberships.refresh() } finally { setBusy(false) }
   }
   const oneWorkspace = identity.canCreateWorkspace === false
-  const sections: Entry[][] = accounts.map(account => {
+  const multiAccount = accounts.length > 1
+  const currentWorkspace = `${self.id}:${identity.workspaceId ?? ''}`
+  // A signed-in account with no workspace yet still has a row (its own name, under its label), so it can be switched to
+  // as it could when accounts were rows: it lands where such an account always has (onboarding). Alone, with nothing
+  // to switch between, it is only its label.
+  const workspaceGroups = accounts.map(account => {
     const active = account.id === self.id
-    return [
-      { key: `account:${account.id}`, heading: true, label: <><AccountAvatar name={account.name} email={account.email} /><Who account={account} /></>, text: account.name || account.email || 'Account',
-        disabled: active, onSelect: () => void run(() => session!.switchAccount(account.id, sectionPath()), 'Couldn’t switch account.') },
-      ...account.workspaces.map(item => ({ key: `workspace:${account.id}:${item.id}`, text: item.name, label: <span className="account-menu__workspace-name">{item.name}</span>,
-        checked: active && item.id === identity.workspaceId,
-        onSelect: () => void run(() => active ? session!.switchWorkspace(item.id, sectionPath()) : session!.switchAccount(account.id, sectionPath(), item.id), 'Couldn’t switch workspace.') })),
-      // Hosted, only staff can create more workspaces for now (GET /v1/me canCreateWorkspace): nobody else is offered it.
-      ...active && !oneWorkspace ? [{ key: 'new-workspace', text: 'New workspace…', label: 'New workspace…', icon: <Plus />, onSelect: () => { setOpen(false); setCreating(true) } }] : [],
-    ]
+    if (!account.workspaces.length) return { account, workspaces: !multiAccount ? [] : [{ value: `${account.id}:`, name: account.name || account.email || 'Account', checked: active,
+      onSelect: () => { if (active) { setOpen(false); return } void run(() => session!.switchAccount(account.id, sectionPath()), 'Couldn’t switch account.') } } satisfies WorkspaceChoice] }
+    return {
+      account,
+      workspaces: account.workspaces.map<WorkspaceChoice>(item => {
+        const checked = active && item.id === identity.workspaceId
+        return {
+          value: `${account.id}:${item.id}`,
+          name: item.name,
+          checked,
+          onSelect: () => {
+            if (checked) { setOpen(false); return }
+            void run(() => active ? session!.switchWorkspace(item.id, sectionPath()) : session!.switchAccount(account.id, sectionPath(), item.id), 'Couldn’t switch workspace.')
+          },
+        }
+      }),
+    }
   })
   const full = accounts.length >= limit
-  sections.push([
-    // Nightmail staff: UI notes mode, for leaving design and bug notes on the dashboard (⇧N anywhere).
-    ...identity.uiNotes === true ? [{ key: 'ui-notes', text: `UI notes ${notesOn ? 'on' : 'off'}`, icon: <StickyNote />, onSelect: () => { setOpen(false); toggleUiNotesMode() },
-      label: <span className="account-menu__toggle">UI notes<span className="account-menu__toggle-state">{notesOn ? 'On' : 'Off'}{!phone && <Kbd>⇧N</Kbd>}</span></span> }] : [],
-    ...help ? [{ key: 'help', text: 'Help', label: 'Help', icon: <MessageCircleQuestionMark />, onSelect: () => { helping.current = true; setOpen(false); help() } }] : [],
+  const menuActions: ActionEntry[] = [
+    // Offered when GET /v1/me reports canCreateWorkspace (false while ineligible or at the owned workspace cap).
+    ...!oneWorkspace ? [{ key: 'new-workspace', label: 'New workspace…', icon: <Plus />, onSelect: () => { setOpen(false); setCreating(true) } }] : [],
+    ...help ? [{ key: 'help', label: 'Help', icon: <MessageCircleQuestionMark />, onSelect: () => { helping.current = true; setOpen(false); help() } }] : [],
     // At the limit, Add account says why it can't, only when it is chosen.
-    { key: 'add', text: 'Add account', label: 'Add account', icon: <UserPlus />, onSelect: () => { setOpen(false); if (full) toast(`Up to ${limit} accounts. Sign out of one first.`, 'error'); else session!.addAccount() } },
-    { key: 'sign-out', text: 'Sign out', label: 'Sign out', icon: <LogOut />, onSelect: () => void run(() => session!.signOutAccount(self.id), 'Couldn’t sign out.') },
-    ...accounts.length > 1 ? [{ key: 'sign-out-all', text: 'Sign out of all accounts', label: 'Sign out of all accounts', icon: <LogOut />, destructive: true, onSelect: () => void run(() => session!.signOutAll(), 'Couldn’t sign out.') }] : [],
-  ])
+    { key: 'add', label: 'Add account', icon: <UserPlus />, onSelect: () => { setOpen(false); if (full) toast(`Up to ${limit} accounts. Sign out of one first.`, 'error'); else session!.addAccount() } },
+    { key: 'sign-out', label: 'Sign out', icon: <LogOut />, onSelect: () => void run(() => session!.signOutAccount(self.id), 'Couldn’t sign out.') },
+    ...multiAccount ? [{ key: 'sign-out-all', label: 'Sign out of all accounts', icon: <LogOut />, destructive: true, onSelect: () => void run(() => session!.signOutAll(), 'Couldn’t sign out.') }] : [],
+  ]
   // Names and workspaces are people's data: analytics (lib/analytics.ts) records these controls by name alone.
-  const named = (entry: Entry) => 'account/' + entry.key.split(':')[0]
-  const trigger = <button ref={triggerRef} type="button" id="sidebar-workspace" className="ui-input ui-select-trigger account-switcher" disabled={busy} data-private data-analytics="account/switcher"
+  const named = (key: string) => 'account/' + key
+  const trigger = <button ref={triggerRef} type="button" id="sidebar-workspace" className="ui-select-trigger account-switcher" disabled={busy} data-private data-analytics="account/switcher"
     aria-label={`${self.name || 'Account'}, ${workspace?.name ?? 'workspace'}. Switch account or workspace`} title={[workspace?.name, self.name].filter(Boolean).join(' · ')} onPointerEnter={intent} onPointerDown={intent} onFocus={intent} onClick={phone ? () => void openSheet() : undefined}>
-    <AccountAvatar name={self.name} email={self.email} size="sm" />
+    <AccountAvatar name={workspace?.name || self.name} email={workspace?.name ? undefined : self.email} size="sm" kind="workspace" />
     <span className="account-switcher__workspace">{workspace?.name ?? 'Workspace'}</span>
-    <span><ChevronDown size={14} aria-hidden="true" /></span>
+    <span><ChevronDown size={16} aria-hidden="true" /></span>
   </button>
   const refocus = () => requestAnimationFrame(() => document.getElementById('sidebar-workspace')?.focus())
   const create = <>
@@ -107,14 +124,25 @@ export function AccountSwitcher({ help = null }: { help?: (() => void) | null } 
   if (phone) return <>
     {trigger}
     <Sheet open={open} onOpenChange={setOpen} title="Accounts" className="ui-action-sheet account-sheet" returnFocus={triggerRef}>
-      {sections.map((section, index) => <div key={index} className="ui-action-sheet__items" role="group" data-private>{section.map(entry =>
-        <button key={entry.key} type="button" data-analytics={named(entry)} disabled={entry.disabled && !entry.heading} aria-disabled={entry.disabled || undefined} aria-current={entry.checked || (entry.heading && entry.disabled) ? 'true' : undefined}
-          className={['ui-action-sheet__item', entry.heading && 'account-sheet__account', entry.destructive && 'ui-action-sheet__item--danger', !entry.heading && !entry.icon && 'account-sheet__workspace'].filter(Boolean).join(' ')}
-          onClick={() => { if (entry.disabled) return; setOpen(false); setTimeout(entry.onSelect, 0) }}>
-          {entry.icon && <span className="ui-menu-icon">{entry.icon}</span>}
-          {entry.icon ? <span className="ui-action-sheet__label">{entry.label}</span> : entry.label}
-          {entry.checked && <Check className="account-menu__check" size={16} aria-label="Current workspace" />}
-        </button>)}</div>)}
+      <div className="ui-action-sheet__items" role="radiogroup" data-private>
+        {workspaceGroups.map(group => <div key={group.account.id} className="account-menu__sheet-group" role="group">
+          <div className="account-menu__sheet-label"><AccountLabel account={group.account} /></div>
+          {group.workspaces.map(item => <button key={item.value} type="button" role="radio" aria-checked={item.checked} data-analytics="account/workspace"
+            className="ui-action-sheet__item"
+            onClick={() => { setOpen(false); if (!item.checked) setTimeout(item.onSelect, 0) }}>
+            <AccountAvatar name={item.name} size="sm" kind="workspace" />
+            <span className="account-menu__workspace-name">{item.name}</span>
+            {item.checked && <Check className="account-menu__check" size={16} aria-label="Current workspace" />}
+          </button>)}
+        </div>)}
+      </div>
+      <div className="ui-action-sheet__items" role="group" data-private>{menuActions.map(action =>
+        <button key={action.key} type="button" data-analytics={named(action.key)}
+          className={['ui-action-sheet__item', action.destructive && 'ui-action-sheet__item--danger'].filter(Boolean).join(' ')}
+          onClick={() => { setOpen(false); setTimeout(action.onSelect, 0) }}>
+          <span className="ui-menu-icon">{action.icon}</span>
+          <span className="ui-action-sheet__label">{action.label}</span>
+        </button>)}</div>
       <button type="button" className="ui-action-sheet__item ui-action-sheet__cancel" onClick={() => setOpen(false)}>Cancel</button>
     </Sheet>
     {create}
@@ -125,21 +153,33 @@ export function AccountSwitcher({ help = null }: { help?: (() => void) | null } 
       <DropdownPrimitive.Trigger asChild>{trigger}</DropdownPrimitive.Trigger>
       <DropdownPrimitive.Portal><DropdownPrimitive.Content align="start" sideOffset={4} collisionPadding={12} className="ui-popover ui-menu account-menu" aria-label="Accounts and workspaces" data-private
         onCloseAutoFocus={event => { if (helping.current) { helping.current = false; event.preventDefault() } }}>
-        <div className="ui-popover-scroll">{sections.slice(0, -1).map((section, index) => <MenuGroup key={index} entries={section} named={named} />)}</div>
-        <MenuGroup entries={sections[sections.length - 1]} named={named} className="account-menu__actions" />
+        <div className="ui-popover-scroll">
+          <DropdownPrimitive.RadioGroup value={currentWorkspace}>
+            {workspaceGroups.map(group => <DropdownPrimitive.Group key={group.account.id} className="account-menu__group">
+              <DropdownPrimitive.Label className="account-menu__label"><AccountLabel account={group.account} /></DropdownPrimitive.Label>
+              {group.workspaces.map(item => <WorkspaceRadioItem key={item.value} item={item} />)}
+            </DropdownPrimitive.Group>)}
+          </DropdownPrimitive.RadioGroup>
+        </div>
+        <DropdownPrimitive.Separator className="ui-menu-separator account-menu__separator" />
+        <DropdownPrimitive.Group className="account-menu__actions">{menuActions.map(action =>
+          <DropdownPrimitive.Item key={action.key} onSelect={action.onSelect} data-analytics={named(action.key)}
+            className={['ui-menu-item', 'account-menu__action', action.destructive && 'ui-menu-item--danger'].filter(Boolean).join(' ')}>
+            <span className="ui-menu-icon">{action.icon}</span>{action.label}
+          </DropdownPrimitive.Item>)}
+        </DropdownPrimitive.Group>
       </DropdownPrimitive.Content></DropdownPrimitive.Portal>
     </DropdownPrimitive.Root>
     {create}
   </>
 }
 
-function MenuGroup({ entries, named, className }: { entries: Entry[]; named: (entry: Entry) => string; className?: string }) {
-  return <DropdownPrimitive.Group className={['account-menu__group', className].filter(Boolean).join(' ')}>{entries.map(entry => entry.heading && entry.disabled
-    ? <DropdownPrimitive.Label key={entry.key} className="ui-menu-item account-menu__account" aria-current="true">{entry.label}</DropdownPrimitive.Label>
-    : <DropdownPrimitive.Item key={entry.key} disabled={entry.disabled} onSelect={entry.onSelect} data-analytics={named(entry)}
-      className={['ui-menu-item', entry.heading ? 'account-menu__account' : entry.icon ? 'account-menu__action' : 'account-menu__workspace', entry.destructive && 'ui-menu-item--danger'].filter(Boolean).join(' ')}>
-      {entry.icon && <span className="ui-menu-icon">{entry.icon}</span>}{entry.label}{entry.checked && <Check className="account-menu__check" size={14} aria-label="Current workspace" />}
-    </DropdownPrimitive.Item>)}</DropdownPrimitive.Group>
+function WorkspaceRadioItem({ item }: { item: WorkspaceChoice }) {
+  return <DropdownPrimitive.RadioItem value={item.value} onSelect={item.onSelect} data-analytics="account/workspace" className="ui-menu-item account-menu__workspace">
+    <AccountAvatar name={item.name} size="sm" kind="workspace" />
+    <span className="account-menu__workspace-name">{item.name}</span>
+    <DropdownPrimitive.ItemIndicator className="account-menu__check"><Check size={14} aria-label="Current workspace" /></DropdownPrimitive.ItemIndicator>
+  </DropdownPrimitive.RadioItem>
 }
 
 // A new workspace starts like a new signup: switching to it opens onboarding.

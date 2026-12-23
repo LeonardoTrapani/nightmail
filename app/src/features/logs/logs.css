@@ -39,7 +39,7 @@
    place (Clamped, email-detail.tsx). */
 .delivery { flex-wrap: wrap; row-gap: var(--space-4); }
 .delivery__why { display: flex; flex-basis: 100%; align-items: baseline; gap: var(--space-12); min-width: 0; margin: 0; }
-.delivery__said { flex: 1 1 0; min-width: 0; overflow: hidden; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
+.delivery__said { flex: 1 1 0; min-width: 0; overflow: hidden; color: var(--color-muted); font-family: var(--font-code); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .delivery[data-vertical] .delivery__why { display: block; flex: none; text-wrap: pretty; }
 .delivery[data-vertical] .delivery__said { display: -webkit-box; margin-top: var(--space-4); line-height: var(--leading-xs); overflow-wrap: anywhere; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .email-detail-sheet .delivery[data-vertical] .delivery__said { display: block; margin-top: 0; }
@@ -50,7 +50,7 @@
 .delivery__zone { color: var(--color-faint); font-size: var(--text-xs); }
 .delivery > .ui-alert { flex: 1; }
 .delivery-tip { display: flex; flex-direction: column; gap: var(--space-4); }
-.delivery-tip code { font-family: var(--font-mono); }
+.delivery-tip code { font-family: var(--font-code); }
 /* Vertical (the details column, a phone): a step per row with its time at the end, rows apart by their rhythm. */
 .delivery[data-vertical] { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: var(--space-8); margin-bottom: 0; }
 .delivery[data-vertical] .delivery__steps { flex-direction: column; align-items: stretch; overflow: visible; white-space: normal; }
@@ -100,6 +100,8 @@
 .email-why { flex-basis: 100%; min-width: 0; margin: 0; text-wrap: pretty; }
 @media (hover: hover) and (pointer: fine) { .email-status__facts:hover { color: var(--color-text); } }
 .email-status__facts:focus-visible { color: var(--color-text); }
+/* A narrow phone: the status keeps its words, and its chips follow on a row below rather than cutting it to an ellipsis. */
+@media (max-width: 400px) { .email-status { flex-wrap: wrap; row-gap: var(--space-8); } }
 /* The sheets: the delivery above the facts; the checks. */
 .email-detail-sheet .ui-sheet__body { display: flex; flex-direction: column; gap: var(--space-16); }
 .email-fact-list { display: grid; grid-template-columns: minmax(64px, max-content) minmax(0, 1fr); gap: var(--space-12); margin: 0; padding-top: var(--space-16); }
@@ -129,7 +131,7 @@
 .email-detail__section > .ss__title { display: flex; align-items: center; min-height: var(--control-height); margin: 0; }
 .received-checks { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
 .received-checks > li { display: grid; grid-template-columns: 6px minmax(0, 1fr) auto; align-items: center; column-gap: var(--space-12); padding-block: var(--space-4); }
-.received-checks__verdict { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
+.received-checks__verdict { color: var(--color-muted); font-size: var(--text-xs); }
 .received-facts { display: grid; gap: var(--space-8); margin: 0; }
 .received-facts > div { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: var(--space-12); align-items: baseline; }
 .received-facts dt { color: var(--color-muted); font-size: var(--text-xs); }
@@ -146,20 +148,30 @@
 .email-detail[data-mode='stack'] .received-attachments-section { margin-top: var(--space-16); }
 /* The surface is a fixed-height flex column; headers, notices and toolbars keep their height when content overflows. */
 .page-surface .logs-page > :not(.logs-table, .logs-split) { flex-shrink: 0; }
-/* Logs' body (facets.tsx): the filters beside the stream from 1440 px, where the subject still has room; narrower, the
-   toolbar's pickers filter instead. The stream column needs a wider window still: Transactional reads in full or not at all. */
-.ui-split.logs-split { --facet-width: 228px; flex: 1; min-height: 0; }
+/* Logs' body (facets.tsx): from 1200 px the filters are the page's side selector, in every page's place: a 180px
+   column under the header, 64px from the toolbar and the stream (the split's two parts are laid out by the page's own
+   grid). Narrower, the toolbar's pickers filter instead, so each filter is on screen once. */
+.ui-split.logs-split { flex: 1; min-height: 0; padding: 0; }
+.logs-split > .ui-split__main { padding-left: 0; }
 .logs-split > .ui-split__main > :not(.logs-table) { flex-shrink: 0; }
-@media (max-width: 1439px) {
+@media (max-width: 1199px) {
   .ui-split.logs-split { grid-template-columns: minmax(0, 1fr); }
   .ui-split.logs-split > .ui-split__rail { display: none; }
-  .ui-split.logs-split > .ui-split__main { padding-left: 0; }
 }
-@media (min-width: 1440px) { .logs-page .logs-filter { display: none; } }
-.ui-split.logs-split > .ui-split__rail:empty { background: none; }
-/* Collapsed to no width rather than removed: a short list's spacer row spans every column, and a removed one would
+@media (min-width: 1200px) {
+  .page-surface > .logs-page { display: grid; grid-template-columns: var(--page-select) minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr); column-gap: var(--page-select-gap); }
+  .logs-page > .ui-page-header.logs-strip { grid-column: 1 / -1; }
+  .logs-page > :not(.logs-strip, .logs-split) { grid-column: 2; }
+  .ui-split.logs-split { display: contents; }
+  /* The selector scrolls when its list is long, so it clips: no row's fill reaches past its column. */
+  .logs-split > .ui-split__rail { grid-area: 2 / 1 / span 2; min-height: 0; padding: 0; overflow-y: auto; overscroll-behavior: contain; }
+  .logs-split > .ui-split__main { grid-area: 3 / 2; }
+  .logs-page .logs-filter { display: none; }
+}
+/* The stream is the selector's second group (and a card's line on a phone), so the table has no column for it.
+   Collapsed to no width rather than removed: a short list's spacer row spans every column, and a removed one would
    leave an empty column at the table's end. */
-@media (max-width: 1759px) { .logs-page .logs-table :is(th, td)[data-col='stream'] { width: 0 !important; padding: 0 !important; visibility: hidden; } }
+.logs-page .logs-table :is(th, td)[data-col='stream'] { width: 0 !important; padding: 0 !important; visibility: hidden; }
 
 /* Tablet: the table drops its stream column to fit without scrolling sideways. */
 @media (max-width: 1100px) {
@@ -171,6 +183,8 @@
 .ui-cards.logs-table .ui-card__segment:empty { display: none; }
 .ui-cards.logs-table .ui-card__segment:not(:last-child) { flex: none; }
 .ui-cards.logs-table .ui-card__segment:last-child { flex: 1 1 0; }
+/* A card's right column is the row menu's width whether or not its row has a menu, so every card's time ends on one edge. */
+.ui-cards.logs-table .ui-card__end { width: var(--control-height-sm); }
 /* The filter reads whole ("Campaign:"); only a long campaign's name after it truncates, so the filter row keeps one
    height and Export stays on it. The button's title says the name whole. */
 .logs-campaign-chip { display: inline-flex; min-width: 0; max-width: 220px; gap: var(--space-4); white-space: nowrap; }
@@ -189,29 +203,29 @@
 .thread__who { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thread__time { flex: none; color: var(--color-muted); font-variant-numeric: tabular-nums; }
 .thread__clip { flex: none; color: var(--color-muted); }
-.thread__count { color: var(--color-muted); font-weight: normal; font-variant-numeric: tabular-nums; }
+.thread__count { color: var(--color-muted); font-weight: var(--font-weight-regular); font-variant-numeric: tabular-nums; }
 :is(.thread-line__entry, .thread-rows__row):focus-visible { background: var(--color-hover); text-decoration: none; }
 .thread-line { display: flex; flex: none; flex-direction: column; gap: var(--space-8); }
 .thread-line__title { display: flex; align-items: center; gap: var(--space-6); min-height: var(--control-height); margin: 0; }
 /* Section titles beside an email: quiet sentence-case labels over their data. */
-.email-detail :is(.ss__title, .thread-line__title) { display: flex; align-items: center; gap: var(--space-8); color: var(--color-muted); font-family: var(--font-body); font-size: var(--text-xs); font-weight: 400; }
+.email-detail :is(.ss__title, .thread-line__title) { display: flex; align-items: center; gap: var(--space-8); color: var(--color-muted); font-size: var(--text-label); font-weight: var(--font-weight-medium); }
 .email-detail .thread__count { color: var(--color-faint); }
 .thread-line__steps { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
 .thread-line__step { position: relative; }
 /* Two short lines per message: the sender first (it never gives way to the status), its time at the end; the status
-   under the sender in small mono. */
+   under the sender in small type. */
 .thread-line__entry { display: grid; grid-template-columns: 6px minmax(0, 1fr) auto; grid-template-areas: 'dot top time' '. status status'; align-items: center; column-gap: var(--space-12); min-height: 44px; margin-inline: calc(-1 * var(--space-8)); padding: var(--space-4) var(--space-8); border-radius: var(--radius-xs); color: var(--color-text); text-decoration: none; }
 .thread-line__dot { grid-area: dot; width: 6px; height: 6px; border-radius: 50%; background: var(--color-faint); }
 .thread-line__dot[data-outbound] { background: var(--color-text); }
 .thread-line__top { display: flex; grid-area: top; align-items: center; gap: var(--space-8); min-width: 0; }
 .thread-line__entry > .thread__time { grid-area: time; }
-.thread-line__status { display: flex; grid-area: status; align-items: center; gap: var(--space-8); min-width: 0; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-label); line-height: 16px; white-space: nowrap; }
+.thread-line__status { display: flex; grid-area: status; align-items: center; gap: var(--space-8); min-width: 0; color: var(--color-muted); font-size: var(--text-label); line-height: 16px; white-space: nowrap; }
 .thread-line__top { line-height: 20px; }
-.thread-line .thread__time { font-family: var(--font-mono); font-size: var(--text-xs); }
+.thread-line .thread__time { font-size: var(--text-xs); }
 .thread-line__entry[data-focused] { background: var(--color-active-bg); }
 @media (hover: hover) and (pointer: fine) { a.thread-line__entry:hover { background: var(--color-hover); } }
 .email-detail-sheet .thread-line__steps { margin-inline: var(--space-8); }
-.thread-chip { position: relative; display: inline-flex; flex: none; align-items: center; gap: var(--space-4); height: 28px; margin-left: auto; padding: 0 var(--space-8) 0 var(--space-12); border: 0; border-radius: var(--radius-sm); background: var(--color-layer-2); color: var(--color-text); font: inherit; white-space: nowrap; }
+.thread-chip { position: relative; display: inline-flex; flex: none; align-items: center; gap: var(--space-4); height: 28px; margin-left: auto; padding: 0 var(--space-8) 0 var(--space-12); border: 1px solid var(--color-border); border-radius: var(--radius-sm); background: var(--color-layer-2); color: var(--color-text); font: inherit; white-space: nowrap; }
 .thread-chip::before { content: ''; position: absolute; inset: -8px -4px; }
 .thread-chip > svg { color: var(--color-muted); }
 .thread-chip + :is(.ss-chip, .ss-chip-skeleton) { margin-left: 0; }
@@ -222,25 +236,15 @@
 .thread-rows__status { min-width: 0; color: var(--color-muted); overflow-wrap: anywhere; }
 .thread-rows__more { display: flex; padding-left: var(--space-8); color: var(--color-muted); cursor: pointer; }
 @media (hover: hover) and (pointer: fine) { .thread-rows__row:is(a, button):hover { background: var(--color-hover); } }
-.log-subject > .log-thread { display: inline-flex; flex: none; align-items: center; gap: var(--space-4); height: 18px; padding: 0 var(--space-6); overflow: visible; border-radius: var(--radius-xs); background: var(--color-chip); color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-label); font-variant-numeric: tabular-nums; line-height: 18px; }
+.log-subject > .log-thread { display: inline-flex; flex: none; align-items: center; gap: var(--space-4); height: 18px; padding: 0 var(--space-6); overflow: visible; border-radius: var(--radius-xs); background: var(--color-chip); color: var(--color-muted); font-size: var(--text-label); font-variant-numeric: tabular-nums; line-height: 18px; }
 
-/* ── Console: Logs and a sent email, edge to edge from 900 px ── */
-/* Logs: every page's header (Overview's 44px strip: the title 16px in, the range and Export on the right), then one
-   28px toolbar (the direction, the search with its / key, the filters), over the facet rail and the dense stream, no
-   rule anywhere. Segmented switches (a solid track and a solid selected segment), as Overview's range. */
-.logs-page > .ui-page-header.logs-strip { flex: none; flex-wrap: nowrap; gap: var(--space-12); height: 44px; min-height: 44px; margin: 0; padding: 0 var(--space-16); }
+/* Logs: every page's header (the title, the range and Export on the right), then, beside the side selector, one 28px
+   toolbar (the direction, the search with its / key, the filters) over the stream, no rule anywhere. */
+.logs-page > .ui-page-header.logs-strip { flex: none; flex-wrap: nowrap; gap: var(--space-12); height: var(--control-height); margin: 0 0 var(--page-head-gap); }
 .logs-strip > .cluster:last-child { flex-wrap: nowrap; gap: var(--space-8); min-width: 0; }
-.logs-strip__region { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
+.logs-strip__region { color: var(--color-muted); font-size: var(--text-xs); }
 .logs-page .logs-controls { flex-wrap: nowrap; gap: var(--space-8); }
-.logs-page .logs-controls .ui-tabs { gap: 0; height: var(--control-height); min-height: 0; margin: 0; padding: var(--space-2); overflow: visible; border-radius: var(--radius-sm); background: var(--color-control); }
-.logs-page .logs-controls .ui-tabs__marker { display: none; }
-.logs-page .logs-controls .ui-tab { height: calc(var(--control-height) - 2 * var(--space-2)); padding: 0 var(--space-8); border-radius: var(--radius-xs); font-size: var(--text-xs); transition: background var(--motion-duration) var(--ease-standard), color var(--motion-duration) var(--ease-standard); }
-.logs-strip .logs-controls .ui-tab { min-width: 38px; font-family: var(--font-mono); }
-.logs-page .logs-controls .ui-tab::before { content: ''; position: absolute; inset: calc(-1 * var(--space-2)) 0; }
-.logs-page .logs-controls .ui-tab[aria-selected='true'] { background: var(--color-segment); color: var(--color-text); }
-.logs-page .logs-controls .ui-tab:focus-visible:not([aria-selected='true']) { background: var(--color-control-focus); }
-.logs-page .logs-controls .ui-tab[aria-selected='true']:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
-.logs-toolbar { display: flex; flex: none; align-items: center; gap: var(--space-8); min-width: 0; min-height: var(--control-height); padding: 0 var(--space-16) var(--space-8); }
+.logs-toolbar { display: flex; flex: none; align-items: center; gap: var(--space-8); min-width: 0; min-height: var(--control-height); padding: 0 0 var(--page-gap); }
 .logs-search.search-box { flex: 0 1 360px; width: auto; min-width: 160px; }
 .logs-search.search-box .ui-input { width: 100%; padding-inline-end: var(--space-32); }
 .logs-search > .ui-kbd { position: absolute; right: 5px; background: var(--color-kbd-inset); pointer-events: none; }
@@ -255,25 +259,13 @@
   .logs-toolbar:has(.logs-campaign-chip) .logs-search.search-box { flex: 1 1 auto; }
 }
 @media (max-width: 1279px) { .logs-export { width: var(--control-height); padding: 0; } .logs-export > span { display: none; } }
-/* The body sits on the page's 16px gutter. The rail: 188px on a solid surface step of its own (#141414 dark, #F6F6F6
-   light), 16px inside, 8px from the stream, no rule; its rows' hover and selection take the frame's solid steps. The
-   stream: 32px rows on their quiet band under a sticky 28px head bar, its text 12px inside the bar. */
-.ui-split.logs-split { column-gap: var(--space-24); padding: var(--space-4) var(--space-16) var(--space-16); }
-/* The rail scrolls, so it clips: it reaches 6px past its column on each side (and pads the same) so a row's hover and
-   selection, which sit 6px outside the dot and the count, are drawn whole. */
-.ui-split.logs-split > .ui-split__rail { min-height: 0; overflow-y: auto; overscroll-behavior: contain; margin-inline: calc(-1 * var(--space-6)); padding: var(--space-4) var(--space-6); background: none; }
-.ui-split.logs-split > .ui-split__main { padding-left: 0; }
-.logs-split .ui-facets { gap: var(--space-12); padding-top: 0; }
-.logs-split .ui-facet { min-height: 26px; }
-.logs-split li.ui-facet--slot { height: 26px; }
 .logs-page .logs-table .ui-table thead th { position: sticky; top: 0; z-index: 2; }
-.logs-page .logs-table .ui-table :is(th, td):first-child, .ov-table .ui-table :is(th, td):first-child { padding-left: var(--space-12); }
+.logs-page .logs-table .ui-table :is(th, td):first-child { padding-left: var(--space-12); }
 .logs-page .logs-table + .ui-pagination, .logs-page .ui-pagination { min-height: 40px; padding: var(--space-4) 0 0 var(--space-12); }
 /* The compact shell scrolls the document inside the page's margins: the header wraps as Overview's does, the toolbar
    wraps (the direction, then the search, then the filters) and every control is a 44px target. */
 @media (max-width: 899px) {
-  .logs-page > .ui-page-header.logs-strip { flex-wrap: wrap; height: auto; min-height: 0; margin-bottom: var(--space-12); padding: 0; }
-  .ui-split.logs-split { padding: 0; }
+  .logs-page > .ui-page-header.logs-strip { flex-wrap: wrap; height: auto; margin-bottom: var(--space-12); }
   .logs-page .logs-controls .ui-tab { min-width: 44px; }
   .logs-toolbar { flex-wrap: wrap; row-gap: var(--space-8); margin-bottom: var(--space-12); padding: 0; }
   .logs-search.search-box { flex: 1 1 100%; order: 1; }
@@ -286,44 +278,48 @@
   .logs-toolbar > .logs-controls .ui-tab { flex: 1; padding-inline: var(--space-8); }
 }
 
-/* A sent email on a desktop, with no rule anywhere: a 44px bar on the canvas (back, the kind as a solid mono tag, the
-   subject, its status and ID), a 36px facts strip on a solid surface (#1E1E1E dark, #F5F5F5 light), then the preview on
-   its matte (#131313, #EFEFEF) holding the white email, beside a 320px inspector (#141414, #F6F6F6) with the delivery's
-   waterfall and the checks. All on the page's 16px gutter, 8px apart. */
-.email-bar { display: flex; flex: none; align-items: center; gap: var(--space-12); height: 44px; padding: 0 var(--space-16) 0 var(--space-8); }
+/* A sent email on a desktop, flat: a 44px bar on the canvas (the back button, the kind as a solid tag, the subject, its
+   status and ID), a 36px facts strip on a solid surface (#1E1E1E dark, #F5F5F5 light), then the preview card on its matte
+   (#131313, #EFEFEF) holding the white email, beside a 320px inspector (#141414, #F6F6F6) with the delivery's waterfall
+   and the checks. All inside the page's one width, 8px apart. */
+.email-bar { display: flex; flex: none; align-items: center; gap: var(--space-12); height: var(--control-height); margin-bottom: var(--space-8); }
 .email-bar > .ui-button { box-shadow: none; background: none; color: var(--color-muted); }
 @media (hover: hover) and (pointer: fine) { .email-bar > .ui-button:hover { background: var(--color-hover); color: var(--color-text); } }
 .email-bar > .ui-button:focus-visible { background: var(--color-hover); color: var(--color-text); }
-.email-bar__tag { flex: none; height: 20px; padding: 0 var(--space-6); border-radius: var(--radius-xs); background: var(--color-chip); color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-label); line-height: 20px; letter-spacing: var(--tracking-label); text-transform: uppercase; white-space: nowrap; }
+.email-bar__tag { flex: none; height: 20px; padding: 0 var(--space-6); border-radius: var(--radius-xs); background: var(--color-chip); color: var(--color-muted); font-size: var(--text-label); font-weight: var(--font-weight-medium); line-height: 20px; white-space: nowrap; }
 .email-bar__title { flex: 1; min-width: 0; margin: 0; overflow: hidden; font-size: var(--text-title); line-height: var(--leading-title); font-weight: var(--font-weight-semibold); letter-spacing: var(--tracking-title); text-overflow: ellipsis; white-space: nowrap; }
 .email-bar__title > .ui-skeleton-line { height: 1lh !important; }
 .email-bar__end { display: flex; flex: none; align-items: center; gap: var(--space-16); }
-.email-bar__status { display: inline-flex; align-items: center; gap: var(--space-6); color: var(--color-text); font-family: var(--font-mono); font-size: var(--text-xs); white-space: nowrap; }
-.email-bar .ui-identifier { padding-left: var(--space-4); }
+.email-bar__status { display: inline-flex; align-items: center; gap: var(--space-6); color: var(--color-text); font-size: var(--text-xs); white-space: nowrap; }
+/* The copy button holds a 24px slot that only shows on hover: the bar's end takes it back, so the ID's last characters
+   end where the facts strip does, over the details column. */
+.email-bar .ui-identifier { padding-left: var(--space-4); margin-inline-end: calc(-1 * (var(--control-height-sm) + var(--space-4))); }
 .email-bar .ui-identifier__value { color: var(--color-muted); font-size: var(--text-xs); }
 /* The facts strip shares the body's columns: From and To over the preview, the rest over the details column (from 1200 px,
    where the column is always there), Stream's label on the column's edge and the last fact at the strip's end, as the
    column's times are. A longer group (Region, self-hosted) widens its track rather than clipping. */
-.email-detail > .email-facts { display: grid; flex: none; grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--space-24); height: 36px; margin: 0 var(--space-16); }
+.email-detail > .email-facts { display: grid; flex: none; grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--space-24); height: 36px; margin: 0; }
 .email-detail[data-mode='column'] > .email-facts { grid-template-columns: minmax(0, 1fr) minmax(var(--details-width), max-content); }
 .email-facts > .ui-facts-row { display: flex; gap: var(--space-24); min-width: 0; margin: 0; padding: 0; background: none; }
 .email-detail[data-mode='column'] > .email-facts > .ui-facts-row:last-child { justify-content: space-between; gap: var(--space-16); }
 .email-facts .ui-facts-row__item { flex-direction: row; align-items: center; gap: var(--space-8); min-width: 0; padding: 0; }
 .email-facts > .ui-facts-row:first-child > .ui-facts-row__item { flex: 1 1 0; }
 .email-facts > .ui-facts-row:last-child > .ui-facts-row__item { flex: none; }
-.email-facts dt { flex: none; color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); letter-spacing: var(--tracking-label); text-transform: uppercase; }
+.email-facts dt { flex: none; color: var(--color-muted); font-size: var(--text-label); font-weight: var(--font-weight-medium); }
 .email-facts dd { flex: 1 1 auto; height: 16px; font-size: var(--text-xs); line-height: 16px; }
 .email-facts dd.ui-facts-row__mono { font-size: var(--text-xs); }
 /* Between 900 and 1199 px the delivery runs as one line under the facts, on the canvas, its text level with theirs. */
-.email-detail[data-mode='panel'] > .delivery { min-height: 36px; margin: 0; padding: var(--space-4) var(--space-28); font-size: var(--text-xs); }
+.email-detail[data-mode='panel'] > .delivery { min-height: 36px; margin: 0; padding: var(--space-4) var(--space-12); font-size: var(--text-xs); }
 @media (min-width: 900px) {
-  /* A received message's notices, on the page's 16px gutter between the facts and the preview. */
-  .email-detail__notices { margin: var(--space-8) var(--space-16) 0; }
+  /* A received message's notices, between the facts and the preview. */
+  .email-detail__notices { margin: var(--space-8) 0 0; }
   /* The 8px between the preview and the inspector is the inspector's own margin, so a hidden panel leaves no gap and the
      matte's right edge stays level with the facts strip's. */
-  .email-detail__body { gap: 0; padding: var(--space-8) var(--space-16) var(--space-16); }
-  /* The matte: the preview's toolbar and its email on one recessed solid surface; the switches inside step off it. */
-  .email-detail__preview { padding: var(--space-12); border-radius: var(--radius-sm); background: var(--color-matte); }
+  .email-detail__body { gap: 0; padding: var(--space-8) 0 0; }
+  /* The matte: the preview's toolbar and its email on one card; the switches inside step off it. */
+  .email-detail__preview { padding: var(--space-12); border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-matte); }
+  .email-detail__preview:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+  .email-detail__preview:where(:focus-visible) { border-color: var(--color-border-muted); }
   .email-detail .ev[data-fill] .ev-stage, :root[data-theme='dark'] .email-detail .ev[data-fill] .ev-stage { border-radius: 0; background: none; }
   .email-detail .ev[data-fill] .ev-captions { padding-inline: 0; }
   .email-detail .ev[data-fill] .ev-canvas { padding: var(--space-8) 0 0; }
@@ -333,7 +329,7 @@
   .email-detail__side { --fade-pad-y: 0px; gap: var(--space-20); width: var(--details-width); margin: 0 0 0 var(--space-24); padding: var(--space-4) 0; background: none; }
   .email-detail[data-mode='panel'] .email-detail__side { padding-top: var(--space-4); }
   .email-detail__side > * { flex: none; }
-  .email-detail__side :is(.ss__title, .thread-line__title) { min-height: 24px; color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); letter-spacing: var(--tracking-label); text-transform: uppercase; }
+  .email-detail__side :is(.ss__title, .thread-line__title) { min-height: 24px; }
   .email-detail__delivery > .ss__title { min-height: 24px; }
   .email-detail__side .ui-waterfall__label { font-size: var(--text-md); }
 }

@@ -1360,6 +1360,9 @@ fn cut_return(bytes: &[u8]) -> Option<(Vec<u8>, Return)> {
         Some(mut list) => {
             let mut patterns = vec![];
             loop {
+                if patterns.len() >= LIST_PATTERNS {
+                    return None;
+                }
                 let (p, n) = token(list)?;
                 patterns.push(p.into_owned());
                 list = match &list[n..] {
@@ -1409,6 +1412,18 @@ fn list_extended(
     r: &mut Reply,
 ) -> Result<(), Error> {
     use std::{collections::BTreeSet, ops::Bound};
+    if patterns.len() > LIST_PATTERNS {
+        return Err(Error::Limit);
+    }
+    let total_bytes = patterns
+        .iter()
+        .filter(|p| !p.is_empty())
+        .try_fold(0usize, |acc, p| {
+            acc.checked_add(reference.len())?.checked_add(p.len())
+        });
+    if total_bytes.is_none_or(|n| n > LIST_BYTES) {
+        return Err(Error::Limit);
+    }
     let names = s.folders();
     let held: BTreeSet<&str> = names.iter().map(String::as_str).collect();
     let mut candidates = held.clone();
@@ -1425,7 +1440,7 @@ fn list_extended(
     let listed: usize = candidates.iter().map(|n| n.len() + 1).sum();
     let work: usize = globs
         .iter()
-        .map(|g| g.len() - g.iter().take_while(|c| !WILD.contains(c)).count())
+        .map(|g| (g.len() - g.iter().take_while(|c| !WILD.contains(c)).count()).max(1))
         .sum();
     if work.saturating_mul(listed) > LIST_WORK {
         return Err(Error::Limit);
@@ -1585,28 +1600,33 @@ fn earlier(
             uids.retain(|u| within(want, *u) && held.binary_search(u).is_err());
             runs(&uids)
         }
-        None => {
-            let top = f.next.saturating_sub(1);
-            let mut gaps = vec![];
-            for &(a, b) in want {
-                let (mut next, b) = (a.max(1), b.min(top));
-                for &u in held[held.partition_point(|&h| h < next)..]
-                    .iter()
-                    .take_while(|&&u| u <= b)
-                {
-                    if u > next {
-                        gaps.push((next, u - 1))
-                    }
-                    next = u + 1;
-                }
-                if next <= b {
-                    gaps.push((next, b))
-                }
-            }
-            gaps
-        }
+        None => missing_runs(&held, want, f.next.saturating_sub(1)),
     };
     Ok((!gone.is_empty()).then(|| format!("* VANISHED (EARLIER) {}", set(&gone))))
+}
+fn missing_runs(held: &[u32], want: &[(u32, u32)], top: u32) -> Vec<(u32, u32)> {
+    let mut gaps = vec![];
+    for &(a, b) in want {
+        let first = a.max(1);
+        let b = b.min(top);
+        let mut next = Some(first);
+        for &u in held[held.partition_point(|&h| h < first)..]
+            .iter()
+            .take_while(|&&u| u <= b)
+        {
+            let Some(start) = next else { break };
+            if u > start {
+                gaps.push((start, u - 1));
+            }
+            next = u.checked_add(1);
+        }
+        if let Some(start) = next
+            && start <= b
+        {
+            gaps.push((start, b));
+        }
+    }
+    gaps
 }
 /// RFC 4731: the requested MIN, MAX, COUNT and ALL of the matches, without MIN, MAX and ALL when nothing matched, and
 /// the MODSEQ a MODSEQ criterion asks for (RFC 7162 3.1.10).
@@ -1646,6 +1666,9 @@ const WILD: &[u8] = b"*%";
 /// Matching steps one LIST may spend past the pattern's literal start, across every folder:
 /// its wildcard part times the bytes of all names. Folder queries sit far below it.
 const LIST_WORK: usize = 1 << 20;
+/// Maximum patterns and combined reference+pattern bytes an extended LIST may hold.
+const LIST_PATTERNS: usize = 256;
+const LIST_BYTES: usize = 2 * wire::MAX_LINE;
 /// The pattern with each run of wildcards written as its widest member, which matches the same names.
 fn widest(pat: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
@@ -2536,6 +2559,14 @@ mod tests {
             step("c SELECT INBOX (QRESYNC (1 7 1:3,9))").ends_with(&tail(
                 "* VANISHED (EARLIER) 2\r\nc OK [READ-WRITE] Completed\r\n"
             ))
+        );
+        assert_eq!(
+            missing_runs(&[1, u32::MAX], &[(1, u32::MAX)], u32::MAX),
+            vec![(2, u32::MAX - 1)]
+        );
+        assert_eq!(
+            missing_runs(&[u32::MAX], &[(u32::MAX, u32::MAX)], u32::MAX),
+            vec![]
         );
     }
 

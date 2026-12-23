@@ -1,13 +1,11 @@
 import { dashboardReference } from './dashboard-reference.js';
 import { unreleasedOperations } from '../flows/gate.js';
 import { withoutSenderField } from '../senders/paths.js';
-import { webhookSignatureGuide } from '../webhook-signature-guide.js';
-import { builtinDomainGuide } from '../domains/builtin-limits.js';
-import { agentSetupGuide } from '../agent/setup-guide.js';
+import { GUIDE_INDEX } from './guide-index.js';
 import type { App } from '../core/types.js';
 import { apiKeyEnv, productName, publicOrigin, sdkPackage } from '../brand.js';
 import { permissionExtension, permissionOf } from '../core/operation-permissions.js';
-import { describeBody, responseRows, schemaType, type Field } from './schema-fields.js';
+import { describeBody, normalizeNullableRefs, responseRows, schemaType, type Field } from './schema-fields.js';
 
 type Json = Record<string, any>;
 const METHODS = ['get', 'post', 'put', 'patch', 'delete'] as const;
@@ -142,17 +140,12 @@ const quickstartCurl = `curl --request POST \\
   --header "Idempotency-Key: $(uuidgen)" \\
   --data '{"from":"hello@acme.com","to":"you@acme.com","subject":"Hello from ${productName}","text":"It works."}'`;
 export const quickstart: { title: string; text: string; code?: string }[] = [
-  { title: 'Add and verify your domain', text: 'In the dashboard, open Domains and add it, or call POST /v1/domains with {"name":"acme.com"}. Publish the DNS records it returns at your DNS provider. Sending works once GET /v1/domains/{id} reports sending: "verified", usually within minutes of the records resolving. A domain whose records are still unproven after 72 hours is released.' },
-  { title: 'Create an API key', text: `In the dashboard, open API keys in the sidebar and choose Create key. A Send only key restricted to your domain is enough to send; it can’t read logs, so add Read permission if your code should look up outcomes. Store it as ${apiKeyEnv} on your server and never ship it to a browser.` },
-  { title: 'Send', text: '202 means queued, not delivered. Follow the outcome in the dashboard’s Logs, or with GET /v1/emails/{id} and a key that has Read permission (a Send only key gets 403). Leave out region: the sender domain decides it. To test without reaching a real inbox, send to success@simulator.amazonses.com (or bounce@, complaint@, ooto@ and suppressionlist@ the same domain). Simulator sends use your daily sending limit like any other send, but never count towards your sender score.', code: quickstartCurl },
-  { title: 'Receive (optional)', text: `Publish the receiving MX record from the domain page. Hosted ${productName} receives on a free subdomain such as reply.<your domain>, so the domain’s existing mailboxes keep working; it uses the domain itself only when its MX already points to ${productName}, or when you choose it. Create an inbox with POST /v1/inboxes and read mail with GET /v1/inboxes/{id}/messages (or subscribe to message.received with POST /v1/inbound/webhooks).` },
-  { title: 'Reply', text: 'POST /v1/inbound/threads/{threadId}/reply answers the newest message from its receiving address and sets In-Reply-To and References.' },
+  { title: 'Add a domain', text: 'Add it in Domains or call POST /v1/domains with {"name":"acme.com"}, then publish its DNS records. Ready when GET /v1/domains/{id} reports sending: "verified". Unverified domains expire after 72 hours.' },
+  { title: 'Create an API key', text: `Under API keys, create a Send key scoped to your domain; add Read to inspect delivery status. Store it as ${apiKeyEnv} on the server only.` },
+  { title: 'Send', text: 'Omit region—it comes from the From domain. Check status in Logs or GET /v1/emails/{id} (requires Read; Send-only gets 403). Test outcomes with success@, bounce@, complaint@, ooto@, or suppressionlist@simulator.amazonses.com (counts toward daily limit, not sender score).', code: quickstartCurl },
+  { title: 'Receive (optional)', text: 'Publish the domain’s receiving MX record (Hosted defaults to reply.<domain> so existing mailboxes keep working). Create an inbox via POST /v1/inboxes and read via GET /v1/inboxes/{id}/messages, or subscribe to message.received via POST /v1/inbound/webhooks.' },
+  { title: 'Reply', text: 'POST /v1/inbound/threads/{threadId}/reply replies from the receiving address with In-Reply-To and References set.' },
 ];
-// Guides beyond the first five minutes, for /docs.md and /llms.txt; the dashboard shows the same text as a Docs guide.
-// The inbound.new migration is a page of its own (the repository's docs/migrate-from-inbound.md, served as its Markdown twin): these point to it.
-const migrateFromInboundGuide = { id: 'migrate-from-inbound', title: 'Migrate from inbound.new', text: `Move domains, addresses, webhooks, forwards and IMAP mailboxes, with their mail, from inbound.new: the full guide is /docs/migrate-from-inbound.md. npx ${sdkPackage}@latest migrate-inbound (with INBOUND_API_KEY and ${apiKeyEnv} set) prints the plan and creates nothing; --apply creates it in ${productName}.` };
-const emailEventsGuide = { id: 'email-events', title: 'Email events and suppressions', text: `What each email webhook event carries (data.emailId is the id a send returned; no event carries a recipient address), and which addresses ${productName} stops sending to after a hard bounce, a complaint or an address-validation drop, transactional mail included: the full guide is /docs/email-events.md.` };
-export const guides: { id: string; title: string; text: string; code?: string; language?: string }[] = [agentSetupGuide, builtinDomainGuide, webhookSignatureGuide, emailEventsGuide, migrateFromInboundGuide];
 // Core sending and receiving first; campaigns and rules next; dashboard, self-hosted, webhooks and deprecated last.
 const CORE_TAGS = ['Emails', 'Domains', 'Agent inboxes', 'Inbound domains', 'Inbound threads', 'Inbound events', 'Inbound webhooks', 'Webhooks', 'Attachments', 'Metrics', 'ApiKeys', 'Settings'] as const;
 const ADVANCED_TAGS = ['Campaigns', 'Templates', 'Audience', 'Consent', 'Newsletters', 'Routing', 'Rules', 'Endpoints', 'Billing', 'Feedback'] as const;
@@ -186,7 +179,7 @@ function operationMarker(operation: Json): string {
 }
 
 export function createRegisteredDocument(app: App) {
-  const document = app.getOpenAPI31Document({ openapi: '3.1.0', info: { title: `${productName} API`, version: '0.1.0', description: 'Send, receive and reply to email on your own domains. 202 means queued, not delivered.' } }) as Json;
+  const document = normalizeNullableRefs(app.getOpenAPI31Document({ openapi: '3.1.0', info: { title: `${productName} API`, version: '0.1.0', description: 'Send, receive and reply to email on your own domains. 202 means queued, not delivered.' } }) as Json);
   document.info['x-quickstart'] = quickstart;
   const used = [...new Set(operationEntries(document).map(entry => entry.operation.tags?.[0] ?? 'API'))];
   document.tags = used.sort((a, b) => tagRank(a) - tagRank(b)).map(name => ({ name }));
@@ -325,11 +318,16 @@ function grouped(document: Json, entries: ReturnType<typeof operationEntries>) {
   const tags = [...new Set(entries.map(tagOf))].sort((a, b) => rank(a) - rank(b));
   return tags.map(tag => ({ tag, entries: entries.filter(entry => tagOf(entry) === tag) }));
 }
-function quickstartMarkdown() {
-  return `## Quickstart\n\n${quickstart.map((step, index) => `${index + 1}. **${step.title}.** ${step.text}${step.code ? `\n\n   \`\`\`sh\n${step.code.split('\n').map(line => `   ${line}`).join('\n')}\n   \`\`\`` : ''}`).join('\n')}\n\n${guidesMarkdown()}`;
+function quickstartMarkdown(linked: boolean) {
+  return `## Quickstart\n\n${quickstart.map((step, index) => `${index + 1}. **${step.title}.** ${step.text}${step.code ? `\n\n   \`\`\`sh\n${step.code.split('\n').map(line => `   ${line}`).join('\n')}\n   \`\`\`` : ''}`).join('\n')}\n\n${guidesMarkdown(linked)}`;
 }
-function guidesMarkdown() {
-  return guides.map(guide => `## ${guide.title}\n\n${guide.text}\n\n${guide.code ? `\`\`\`${guide.language ?? 'sh'}\n${guide.code}\n\`\`\`\n\n` : ''}`).join('');
+function guidesMarkdown(linked: boolean) {
+  const rows = GUIDE_INDEX.map(guide =>
+    linked
+      ? `- [${guide.title}](/docs/${guide.id}.md) — ${guide.summary}`
+      : `- ${guide.title}: /docs/${guide.id}.md — ${guide.summary}`,
+  );
+  return `## Guides\n\n${rows.join('\n')}\n\n`;
 }
 
 // /docs.md is the index (quickstart, guides, every operation by tag). Each tag's full reference lives at
@@ -369,7 +367,7 @@ export function createMarkdownDocs(document: Json, operationId?: string): string
   }
   const startHere = startHereMarkdown(entries, (id, method, path, role) => `- [${title(id)}](/docs/operations/${id}.md) — \`${method} ${path}\` — ${role}`);
   const index = tieredGroups(grouped(document, entries)).map(tier => `### ${tier.heading}\n\n${tier.note ? `${tier.note}\n\n` : ''}${tier.groups.map(({ tag, entries }) => `#### ${tag}\n\nFull reference: [${tag}](/docs/tags/${tagSlug(tag)}.md)\n\n${entries.map(entry => `- [${title(entry.operation.operationId)}](/docs/operations/${entry.operation.operationId}.md) — \`${entry.method.toUpperCase()} ${entry.path}\`${operationMarker(entry.operation)}`).join('\n')}`).join('\n\n')}`).join('\n\n');
-  return `${intro(document)}${quickstartMarkdown()}${startHere}## API reference by tag\n\nEach tag below links to its complete reference (every operation with parameters, request body, SDK and cURL examples, and responses). Each operation also has its own page. Operations marked \`[dashboard-only]\`, \`[SNS webhook]\`, \`[self-hosted]\` or \`[deprecated]\` are not needed for ordinary API-key integrations.\n\n${index}\n`;
+  return `${intro(document)}${quickstartMarkdown(true)}${startHere}## API reference by tag\n\nEach tag below links to its complete reference (every operation with parameters, request body, SDK and cURL examples, and responses). Each operation also has its own page. Operations marked \`[SNS webhook]\`, \`[self-hosted]\` or \`[deprecated]\` aren’t needed for ordinary API-key integrations.\n\n${index}\n`;
 }
 
 export function createTagMarkdownDocs(document: Json, slug: string): string | null {
@@ -384,5 +382,5 @@ export function createLlmsText(document: Json): string {
   const groups = grouped(document, entries);
   const startHere = startHereMarkdown(entries, (id, method, path, role) => `- ${title(id)} (${method} ${path}): /docs/operations/${id}.md — ${role}`);
   const byTier = tieredGroups(groups).map(tier => `### ${tier.heading}\n\n${tier.groups.map(({ tag }) => `- ${tag}: /docs/tags/${tagSlug(tag)}.md`).join('\n')}`).join('\n\n');
-  return `# ${productName}\n\n> ${productName} is an email API on Amazon SES: send, receive and reply on your own domains.\n\n${quickstartMarkdown()}${startHere}## Canonical documentation\n\n- Markdown API reference index: /docs.md\n- Interactive API reference: /docs\n- OpenAPI 3.1 definition: /openapi.json\n- TypeScript SDK: https://www.npmjs.com/package/${sdkPackage}\n- MCP endpoint: /mcp\n\n## Markdown API reference by tag\n\n${byTier}\n\n## Focused operation documentation\n\n${groups.flatMap(group => group.entries).map(entry => `- ${title(entry.operation.operationId)}${operationMarker(entry.operation)}: /docs/operations/${entry.operation.operationId}.md`).join('\n')}\n`;
+  return `# ${productName}\n\n> ${productName} is an email API on Amazon SES: send, receive and reply on your own domains.\n\n${quickstartMarkdown(false)}${startHere}## Canonical documentation\n\n- Markdown API reference index: /docs.md\n- Interactive API reference: /docs\n- OpenAPI 3.1 definition: /openapi.json\n- TypeScript SDK: https://www.npmjs.com/package/${sdkPackage}\n- MCP endpoint: /mcp\n\n## Markdown API reference by tag\n\n${byTier}\n\n## Focused operation documentation\n\n${groups.flatMap(group => group.entries).map(entry => `- ${title(entry.operation.operationId)}${operationMarker(entry.operation)}: /docs/operations/${entry.operation.operationId}.md`).join('\n')}\n`;
 }

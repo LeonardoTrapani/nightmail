@@ -52,7 +52,7 @@ export async function reconcilePayments(runtime: Runtime, budgetMs = RECONCILE_B
   const attempts = (await runtime.db.execute<{ id: string }>(sql`SELECT id FROM billing_payment_attempts
     WHERE status IN ('created','pending','requires_action') AND updated_at < now()-interval '5 minutes' ORDER BY updated_at LIMIT ${RECONCILE_BATCH}`)).rows;
   const refunds = (await runtime.db.execute<{ id: string }>(sql`SELECT id FROM billing_refunds
-    WHERE status IN ('held','pending') AND created_at < now()-interval '5 minutes' ORDER BY created_at LIMIT ${RECONCILE_BATCH}`)).rows;
+    WHERE status IN ('held','pending') AND updated_at < now()-interval '5 minutes' ORDER BY updated_at, id LIMIT ${RECONCILE_BATCH}`)).rows;
   let done = 0, failed = 0;
   for (const [kind, rows, work] of [['attempt', attempts, reconcileAttempt], ['refund', refunds, reconcileRefund]] as const) {
     for (const { id: rowId } of rows) {
@@ -63,6 +63,7 @@ export async function reconcilePayments(runtime: Runtime, budgetMs = RECONCILE_B
         log('warn', { code: 'BILLING_RECONCILE_FAILED', kind, id: rowId, ...stripeErrorFields(error) });
         // Move it behind the rest of the backlog so one stubborn row can't hold up the others.
         if (kind === 'attempt') await runtime.db.execute(sql`UPDATE billing_payment_attempts SET updated_at=now() WHERE id=${rowId} AND status IN ('created','pending','requires_action')`);
+        else await runtime.db.execute(sql`UPDATE billing_refunds SET updated_at=now() WHERE id=${rowId} AND status IN ('held','pending')`);
       }
     }
   }

@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useLocation, useNavigate } from 'react-router'
 import { ApiError, type Identity, type Api, type WorkspaceInvitationPreview, errorText, tooBroadCode } from './types'
 import { roleLabel, workspaceApi } from './workspaces'
-import { aborted, asksOnlyIfLikely, clearInterruptedWrites, createLiveApi, currentScope, isCurrentScope, rememberedWorkspace, rememberSession, request, selectAccount, selectedAccount, selectedWorkspace, selectWorkspace, sessionLikely, takeInterruptedWrite, type RequestScope } from './live'
+import { aborted, asksOnlyIfLikely, clearBootHints, clearEarlyRequests, clearInterruptedWrites, confirmEarlyIdentity, createLiveApi, currentScope, isCurrentScope, rememberBootHints, rememberedWorkspace, rememberSession, request, selectAccount, selectedAccount, selectedWorkspace, selectWorkspace, sessionLikely, takeInterruptedWrite, type RequestScope } from './live'
 import { accountApi, accountsKey, announce, expectAccount, onAccountEvent, POPUP_PATH, takeExpectedAccount, type AccountList } from './accounts'
 import { forgetInboxDrafts } from './support-inbox'
 import { regionCatalogKey } from './regions'
@@ -12,13 +12,15 @@ import { clearLandingFocus, noteLandingLocation, rememberLandingFocus } from './
 import { Alert, Button, Field, Icon, Input, PageHeader, ToastScope, useToast } from '../components/ui'
 import { LoaderCircle } from 'lucide-react'
 import { BootLoader } from '../components/BootLoader'
+import { ShellSkeleton } from '../components/ShellSkeleton'
 import { PrivateAddress } from '../components/PrivateAddress'
 import { chunk } from '../lib/preloadable'
 import { canonicalOrigin } from '../lib/public-origin'
 import { validEmail } from '../lib/domain'
+import { shortDateTimeZoned } from '../lib/format'
 import { countdown, keepWait, keptWait, useSecondsLeft, waitDeadline, waitLeft, waitSeconds, type Wait } from '../lib/countdown'
 import { queries, type QueryDef } from './queries'
-import { invalidateResources, resourceOf, staleAfterWrite, type InvalidationTarget } from './invalidation'
+import { invalidateResources, staleAfterWrite, type InvalidationTarget } from './invalidation'
 import { useGuardedMutation } from '../lib/single-flight'
 import { SignInConsent } from '../components/LegalLinks'
 import { addresses, hostedHosts, productName } from '../../../api/src/brand'
@@ -27,7 +29,7 @@ import type { WorkspaceFocus } from '../../../api/src/auth/workspace-focus'
 import { analytics } from '../lib/analytics'
 import { Analytics } from '../components/Analytics'
 import { NightmailWordmark } from '../components/NightmailLogo'
-import { isKnownPath } from '../lib/routes'
+import { routeHandle, isKnownPath } from '../lib/routes'
 import { DESIGN_SHEET_PATH, designSheetEnabled } from '../lib/design-sheet'
 
 // The tab's account and workspace. logout signs out of this tab's account only; another connected account takes its place.
@@ -135,12 +137,15 @@ async function loadIdentity(signal?: AbortSignal, override?: { account?: string 
   let result: Identity
   try { result = await read() }
   catch (error) {
+    if (!override && error instanceof ApiError && (error.status === 401 || error.code === 'WORKSPACE_ACCESS_DENIED')) { clearBootHints(); clearEarlyRequests() }
     if (!override && error instanceof ApiError && error.status === 401 && error.code === 'AUTH_REQUIRED') rememberSession(false)
     if (error instanceof ApiError && error.code === 'ACCOUNT_SIGNED_OUT' && account) { account = null; workspace = null; if (!override) selectAccount(null) }
     else if (error instanceof ApiError && error.code === 'WORKSPACE_ACCESS_DENIED' && workspace) { workspace = null; if (!override) selectWorkspace(null) }
     else throw error
     try { result = await read() }
     catch (retry) {
+      if (!override && retry instanceof ApiError && (retry.status === 401 || retry.code === 'WORKSPACE_ACCESS_DENIED')) { clearBootHints(); clearEarlyRequests() }
+      if (!override && retry instanceof ApiError && retry.status === 401 && retry.code === 'AUTH_REQUIRED') rememberSession(false)
       if (!(retry instanceof ApiError && retry.code === 'WORKSPACE_ACCESS_DENIED' && workspace)) throw retry
       workspace = null
       if (!override) selectWorkspace(null)
@@ -148,9 +153,12 @@ async function loadIdentity(signal?: AbortSignal, override?: { account?: string 
     }
   }
   if (!override) {
+    const nextWorkspace = result.multiTenant ? result.workspaceId : null
+    confirmEarlyIdentity(result)
     selectAccount(result.id)
-    selectWorkspace(result.multiTenant ? result.workspaceId : null)
+    selectWorkspace(nextWorkspace)
     rememberSession(true)
+    rememberBootHints(result)
   }
   return result
 }
@@ -161,7 +169,6 @@ function invitationError(error: unknown) {
   if (error instanceof ApiError && error.status === 404) return 'This invitation is invalid, expired or for another email address. Ask for a new one.'
   return `Couldn’t open the invitation. ${errorText(error, 'Try the link again.')}`
 }
-const expiry = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 // Shown before anything changes: the question, its facts and the two answers. The question is the product's own words;
 // the workspace's name comes as plain words (the API's shownName) and the inviter is their address, which also tells
 // apart two workspaces that share a name. The slug is not shown: it is made from the name the workspace began with. An account whose only way in is this invitation has no workspace yet (M9): cancelling signs it out
@@ -174,7 +181,7 @@ function InvitationReview({ invitation, email, firstWorkspace, joining, error, o
       <dt>Invited by</dt><dd><code><PrivateAddress value={invitation.inviterEmail} /></code></dd>
       {email ? <><dt>Invited as</dt><dd><bdi><PrivateAddress value={email} /></bdi></dd></> : null}
       <dt>Role</dt><dd>{roleLabel[invitation.role]}</dd>
-      <dt>Expires</dt><dd>{expiry.format(new Date(invitation.expiresAt))}</dd>
+      <dt>Expires</dt><dd>{shortDateTimeZoned(invitation.expiresAt)}</dd>
     </dl>
     {error ? <Alert tone="danger">{invitationError(error)}</Alert> : null}
     <div className="cluster"><Button variant="primary" loading={joining} onClick={onJoin}>Join workspace</Button><Button disabled={joining} onClick={onCancel}>{firstWorkspace ? 'Cancel and sign out' : 'Cancel'}</Button></div>
@@ -386,8 +393,11 @@ export function ApiProvider({ children }: { children: ReactNode }) {
   // every screen. Entering an account selects it and keeps the account list, now with it active.
   function commitIdentity(next: Identity, { path, entered = false }: { path?: string; entered?: boolean }) {
     const nextWorkspace = next.multiTenant ? next.workspaceId : null
+    clearEarlyRequests()
+    clearBootHints()
     if (entered) selectAccount(next.id)
     selectWorkspace(nextWorkspace)
+    rememberBootHints(next)
     void cache.cancelQueries()
     const accounts = entered ? cache.getQueryData<AccountList>(accountsKey) : undefined
     cache.clear()
@@ -400,6 +410,9 @@ export function ApiProvider({ children }: { children: ReactNode }) {
   // No account is left in this tab: drop its selection, abort and clear everything it read, remount, and read the
   // session again (the signed-out page).
   async function resetSignedOutScope() {
+    clearEarlyRequests()
+    clearBootHints()
+    rememberSession(false)
     selectAccount(null); selectWorkspace(null)
     void cache.cancelQueries()
     cache.clear()
@@ -408,6 +421,8 @@ export function ApiProvider({ children }: { children: ReactNode }) {
   }
   // The active account's session ended (signed out here): every tab's dashboard learns so, and the next load starts cold.
   function endActiveSession() {
+    clearEarlyRequests()
+    clearBootHints()
     window.dispatchEvent(new Event('nightmail:active-session-ended'))
     rememberDashboardReady(selectedWorkspace(), false)
     accountChanged(true)
@@ -489,6 +504,8 @@ export function ApiProvider({ children }: { children: ReactNode }) {
     // Another tab signed this tab's account out: leave it now rather than at its next request.
     const mine = selectedAccount()
     if (event.accounts === 'all' || (mine && event.accounts.includes(mine))) {
+      clearEarlyRequests()
+      clearBootHints()
       window.dispatchEvent(new Event('nightmail:active-session-ended'))
       void enter(null, { path: sectionPath() }).catch(() => {})
     }
@@ -499,6 +516,8 @@ export function ApiProvider({ children }: { children: ReactNode }) {
   const leaving = useRef(false)
   useEffect(() => {
     const gone = () => {
+      clearEarlyRequests()
+      clearBootHints()
       if (leaving.current) return
       leaving.current = true
       void enter(null, { path: sectionPath() }).then(() => toast('That account was signed out', 'info'), () => {}).finally(() => { leaving.current = false })
@@ -530,8 +549,16 @@ export function ApiProvider({ children }: { children: ReactNode }) {
       void cache.prefetchQuery({ queryKey: ['nightmail', ...settings.key], queryFn: ({ signal }) => settings.read(client, signal), staleTime: 30_000 })
     }
   }, [cache, client, identity.data])
+  // Drop any unclaimed early boot responses once the initial session check settles (immediately on error, or after
+  // initial route effects have mounted on success) so pre-boot promises never linger past first load.
+  useEffect(() => {
+    if (identity.isError) { clearEarlyRequests(); return }
+    if (!identity.data) return
+    const timer = window.setTimeout(() => clearEarlyRequests('unclaimed'), 1_500)
+    return () => window.clearTimeout(timer)
+  }, [identity.data, identity.isError])
   // Before a session is known, a 401 from the boot prefetch is answered by /v1/me itself.
-  useEffect(() => { const denied = () => { if (!isPublicPath(window.location.pathname) && cache.getQueryData(['identity']) === undefined) return; cache.clear(); void identity.refetch() }; window.addEventListener('nightmail:unauthorized', denied); return () => window.removeEventListener('nightmail:unauthorized', denied) }, [cache])
+  useEffect(() => { const denied = () => { clearEarlyRequests(); clearBootHints(); if (!isPublicPath(window.location.pathname) && cache.getQueryData(['identity']) === undefined) return; cache.clear(); void identity.refetch() }; window.addEventListener('nightmail:unauthorized', denied); return () => window.removeEventListener('nightmail:unauthorized', denied) }, [cache])
   async function logout() { setAuthError(null); try { await signOutAccount() } catch (error) { setAuthError(error) } }
   // Every sign-in request replaces the browser's single OAuth state cookie, so it starts on pointer down
   // (the click that follows is milliseconds away) rather than on hover or focus. The pending request is
@@ -621,7 +648,8 @@ export function ApiProvider({ children }: { children: ReactNode }) {
   function authGate(): ReactNode {
     if (reviewing) return review.data?.status === 'pending' ? <InvitationReview invitation={review.data} email={identity.data?.email ?? null} firstWorkspace={invitee} joining={join.isPending} error={join.error} onJoin={() => join.mutate(review.data!)} onCancel={invitee ? () => { clearInvitation(); void logout() } : clearInvitation} /> : <BootLoader />
     if (publicRoute || (identity.data && !identity.isError)) return <>{authError && <Alert tone="danger">{String(authError)}</Alert>}{children}</>
-    if (checkIdentity && identity.isPending) return <BootLoader />
+    // A browser that opened the dashboard last time gets its frame while the session is checked, not a spinner.
+    if (checkIdentity && identity.isPending) return pathname !== '/' && dashboardLikelyReady(selectedWorkspace()) && routeHandle(pathname).handle.skeleton !== undefined ? <ShellSkeleton /> : <BootLoader />
     if (authResult === 'waitlist' && window.location.pathname === '/') return <WaitlistPage busy={busy} error={authError} waitUntil={signInWait} onSwitch={() => void startLogin(true)} />
     if (home.isLoading) return <BootLoader />
     if (signedOut && home.data) return <Suspense fallback={null}><HomePage start={{ signedIn: false, onSignIn: login, onSignInIntent: prepareLogin, busy, waitUntil: signInWait }} notice={authNotice} /></Suspense>

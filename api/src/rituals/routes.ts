@@ -5,7 +5,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import { actor, receivingAdmin } from '../core/access.js';
 import { ApiError, denied, errors } from '../core/errors.js';
 import { json, response, security } from '../core/http.js';
-import type { App, Ctx, DbExecutor } from '../core/types.js';
+import type { App, Ctx, DbExecutor, Runtime } from '../core/types.js';
 import { recordAudit } from '../auth/audit.js';
 import { mailMessages, mailAttachments, retainedMail } from '../db/mailbox.js';
 import { lockMailboxLane } from '../mailbox/store.js';
@@ -35,6 +35,60 @@ import type { RoutingInput } from '../mailbox/routing-match.js';
 import { registerEndpoints } from '../webhooks/endpoints.js';
 import { registerRitualVersion } from './version.js';
 
+export const RULE_TEST_AI_PER_MINUTE = 20;
+export const RULE_TEST_AI_PER_DAY = 500;
+const RULE_TEST_AI_MIN_KEY = 'rule-test-ai:min';
+const RULE_TEST_AI_DAY_KEY = 'rule-test-ai:day';
+
+/** Atomically charges the workspace's daily (UTC) and per-minute live rule-test AI budgets outside any rolled-back tx. */
+async function chargeRuleTestAiBudget(db: Runtime['db'], workspaceId: string) {
+  await db.transaction(async (tx) => {
+    // Fixed lock order (day then min) prevents deadlocks; throwing rolls back both rows so neither cap wastes the other.
+    const day = (
+      await tx.execute<{ used: number; retry_after: number }>(sql`
+        INSERT INTO api_request_budgets(workspace_id, key_id, window_start, used)
+        VALUES (${workspaceId}, ${RULE_TEST_AI_DAY_KEY}, date_trunc('day', now(), 'UTC'), 1)
+        ON CONFLICT (workspace_id, key_id) DO UPDATE SET
+          used = CASE WHEN excluded.window_start > api_request_budgets.window_start THEN 1 ELSE least(api_request_budgets.used + 1, ${RULE_TEST_AI_PER_DAY + 1}) END,
+          window_start = greatest(api_request_budgets.window_start, excluded.window_start)
+        RETURNING used, greatest(1, ceil(extract(epoch FROM (window_start + interval '24 hours' - now()))))::int AS retry_after
+      `)
+    ).rows[0]!;
+    if (day.used > RULE_TEST_AI_PER_DAY) {
+      const err = new ApiError(
+        429,
+        'RULE_TEST_AI_RATE_LIMITED',
+        `This workspace allows ${RULE_TEST_AI_PER_DAY} live AI rule tests per UTC day (${RULE_TEST_AI_PER_DAY}/day). Retry after the window resets.`,
+        undefined,
+        true,
+      );
+      err.retryAfterSeconds = Math.max(1, Number(day.retry_after) || 60);
+      throw err;
+    }
+    const min = (
+      await tx.execute<{ used: number; retry_after: number }>(sql`
+        INSERT INTO api_request_budgets(workspace_id, key_id, window_start, used)
+        VALUES (${workspaceId}, ${RULE_TEST_AI_MIN_KEY}, date_trunc('minute', now()), 1)
+        ON CONFLICT (workspace_id, key_id) DO UPDATE SET
+          used = CASE WHEN excluded.window_start > api_request_budgets.window_start THEN 1 ELSE least(api_request_budgets.used + 1, ${RULE_TEST_AI_PER_MINUTE + 1}) END,
+          window_start = greatest(api_request_budgets.window_start, excluded.window_start)
+        RETURNING used, greatest(1, ceil(extract(epoch FROM (window_start + interval '1 minute' - now()))))::int AS retry_after
+      `)
+    ).rows[0]!;
+    if (min.used > RULE_TEST_AI_PER_MINUTE) {
+      const err = new ApiError(
+        429,
+        'RULE_TEST_AI_RATE_LIMITED',
+        `This workspace allows ${RULE_TEST_AI_PER_MINUTE} live AI rule tests per minute (${RULE_TEST_AI_PER_MINUTE}/min). Retry after the window resets.`,
+        undefined,
+        true,
+      );
+      err.retryAfterSeconds = Math.max(1, Number(min.retry_after) || 60);
+      throw err;
+    }
+  });
+}
+
 // The stored config keeps the names from before rituals were renamed rules (ritual-pipeline.ts); every operation here
 // answers under the current names.
 const path = '/v1/rules',
@@ -50,7 +104,7 @@ function rule(app: App, route: RouteConfig, handler: (c: Ctx) => Promise<Respons
 const Line = z.number().int().min(1);
 const timeline = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('condition'), line: Line, column: Line, endLine: Line, endColumn: Line, result: z.boolean().describe('What the condition evaluated to.') }),
-  z.object({ kind: z.literal('decisions'), line: Line, scores: z.record(z.string(), z.union([z.number(), z.boolean()])).describe('Decision name → the answer the rule read: the scores passed in, recorded answers or each decision’s onError value.') }),
+  z.object({ kind: z.literal('decisions'), line: Line, scores: z.record(z.string(), z.union([z.number(), z.boolean()])).describe('Decision name → the answer the rule read: the scores passed in, live or recorded answers, or each decision’s onError value.') }),
   z.object({ kind: z.literal('action'), line: Line, op: z.string().describe('label, junk, block, drop, allow, inbox.deliver or endpoint.'), ref: z.string().optional().describe('endpoint:<name> or inbox:<key>.'), value: z.string().optional() }),
   z.object({ kind: z.literal('return'), line: Line }),
 ]);
@@ -380,20 +434,40 @@ export function registerRituals(app: App) {
       mime: z.string().max(256 * 1024).optional(),
       to: z.array(z.email()).min(1).max(100).optional(),
       scores: z.record(z.string().max(500), z.number().min(0).max(1)).optional(),
+      evaluateDecisions: z
+        .boolean()
+        .optional()
+        .describe(
+          'Ask the configured AI classifier to evaluate the rule’s decisions(...) questions live (zero retention on the classifier, zero emails sent or stored, zero email bodies logged). Works for both messageId and pasted mime (up to 256 KiB). Capped at 20/min and 500/day per workspace. Cannot be combined with scores.',
+        ),
     })
     .strict();
-  const tested = z.object({ version: z.number(), recipients: z.array(z.record(z.string(), z.unknown())), trace: z.array(TraceRow), steps: z.number() });
+  const tested = z.object({
+    version: z.number(),
+    recipients: z.array(z.record(z.string(), z.unknown())),
+    trace: z.array(TraceRow),
+    steps: z.number(),
+    decisionScores: z
+      .record(z.string(), z.number().min(0).max(1))
+      .optional()
+      .describe('Raw 0–1 classifier scores returned when evaluateDecisions is true, keyed by decision question.'),
+  });
   rule(app, {
     ...meta, method: 'post', path: path + '/test', operationId: 'testRules',
     summary: 'Test rules on a message',
-    description: 'Trace saved or proposed rules on a stored message or pasted MIME; never asks the AI or delivers mail.',
+    description: 'Trace saved or proposed rules on a stored message or pasted MIME; never delivers or stores mail. Pass evaluateDecisions: true to ask the configured AI classifier live (20/min and 500/day per workspace).',
     request: { body: json(dry) },
     responses: { 200: response(tested), ...errors },
   }, async c => {
     const w = receivingAdmin(c).workspaceId, q = c.req.valid('json' as never) as z.infer<typeof dry>;
     if (!!q.messageId === !!q.mime) throw new ApiError(422, 'INVALID_TEST', 'Supply messageId or mime.');
+    const evaluateLive = q.evaluateDecisions === true;
+    if (evaluateLive && q.scores !== undefined)
+      throw new ApiError(422, 'INVALID_TEST', 'Supply either scores or evaluateDecisions, not both.');
+    if (evaluateLive) actor(c, 'manage');
     let email: ReturnType<typeof projectEmail>,
-      scores = q.scores;
+      scores = q.scores,
+      storedRecipients: Set<string> | null = null;
     if (q.messageId) {
       actor(c,'manage');
       const [m] = await c.env.db.select().from(mailMessages).where(and(eq(mailMessages.workspaceId, w), eq(mailMessages.id, q.messageId), eq(mailMessages.direction, 'inbound'), retainedMail()));
@@ -401,11 +475,13 @@ export function registerRituals(app: App) {
       const files = await c.env.db.select().from(mailAttachments).where(and(eq(mailAttachments.workspaceId, w), eq(mailAttachments.messageId, m.id)));
       const v = m.verdicts as typeof m.verdicts & { ritualVerified?: boolean; ritualScores?: Record<string, number> };
       email = projectEmail(m, files, v.ritualVerified === true);
-      scores ??= v.ritualScores;
+      if (!evaluateLive) scores ??= v.ritualScores;
+      storedRecipients = new Set((m.envelopeTo ?? []).map((a) => a.toLowerCase()));
     } else {
       const { parseInboundMime, flatten, headersOf } = await import('../mailbox/ingest/pipeline.js');
-      const bytes = Buffer.from(q.mime!),
-        m = await parseInboundMime(bytes);
+      const bytes = Buffer.from(q.mime!);
+      if (bytes.length > 256 * 1024) throw new ApiError(422, 'INVALID_MIME', 'Paste a MIME message of at most 256 KiB.');
+      const m = await parseInboundMime(bytes);
       if (!m) throw new ApiError(422, 'INVALID_MIME', 'Paste a MIME message within the parser limits.');
       const to = flatten(m.to),
         cc = flatten(m.cc);
@@ -442,10 +518,40 @@ export function registerRituals(app: App) {
     if (q.to) email.envelope.to = q.to;
     if (!email.envelope.to.length || email.envelope.to.length > 100)
       throw new ApiError(422, 'INVALID_TEST', 'Supply 1–100 envelope recipients.');
+    const draftConfig = q.config ? configFrom(q.config) : null;
     const { input, version } = await rolledBack(c.env.db, async (tx) => {
       await lockMailboxLane(tx, w, 'address');
       const s = await current(tx, w);
-      if (q.config) await save(tx, c, w, configFrom(q.config), s.version,true);
+      if (evaluateLive && q.messageId) {
+        const addedDomain = !!draftConfig && draftConfig.evaluateDomains.some((d) => !s.config.evaluateDomains.includes(d));
+        const addedRoute = !!draftConfig && draftConfig.evaluateRoutes.some((r) => !s.config.evaluateRoutes.includes(r));
+        const redirectedRecipient = !!q.to && q.to.some((a) => !storedRecipients?.has(a.toLowerCase()));
+        if (addedDomain || addedRoute || redirectedRecipient) {
+          receivingAdmin(c, 'evaluate AI decisions outside saved opt-ins');
+          await holdReceiving(tx, c);
+          const grant = c.get('actor').grantId;
+          if (grant && (addedDomain || addedRoute)) {
+            const prior = (
+              await tx.execute<{ config: Config; programs: Programs | null; owners: Record<string, string | null> }>(
+                sql`SELECT config,programs,owners FROM mail_ritual_configs WHERE workspace_id=${w}`,
+              )
+            ).rows[0];
+            if (prior) {
+              const protectedRules = [...new Set(prior.config.attachments.filter((b) => prior.owners['attachment:' + b.target + ':' + b.ritual] !== grant).map((b) => b.ritual))];
+              const compiled = prior.programs?.rituals ?? compileConfig(prior.config).rituals;
+              if (protectedRules.some((k) => Object.keys(compiled[k]?.omens ?? {}).length > 0)) {
+                throw new ApiError(
+                  403,
+                  'RULE_BINDING_NOT_OWNED',
+                  'This approval cannot change the decision opt-ins another owner’s attached rule reads.',
+                  addedDomain ? 'evaluateDomains' : 'evaluateRoutes',
+                );
+              }
+            }
+          }
+        }
+      }
+      if (draftConfig) await save(tx, c, w, draftConfig, s.version, true);
       const input = (
         await tx.execute<{ p: RoutingInput }>(
           sql`SELECT mail_route_input(${w},${JSON.stringify(email.envelope.to)}::jsonb,true,${receivingPolicy(c.env.config)}::jsonb) AS p`,
@@ -454,10 +560,32 @@ export function registerRituals(app: App) {
       input.programs ??= compileConfig(RitualConfig.parse({}));
       return { input, version: s.version };
     });
-    const { plan, trace, steps } = await ritualPipeline(c.env, w, input, email, scores, true);
+    const { plan, trace, steps, answers } = await ritualPipeline(
+      c.env,
+      w,
+      input,
+      email,
+      scores,
+      true,
+      undefined,
+      evaluateLive
+        ? {
+            evaluateLive: true,
+            beforeEvaluate: async () => {
+              if (!c.env.config.screen?.jevf) {
+                throw new ApiError(503, 'AI_DECISIONS_UNAVAILABLE', 'AI decisions are not configured on this server.');
+              }
+              await chargeRuleTestAiBudget(c.env.db, w);
+            },
+          }
+        : undefined,
+    );
+    const { warnForwardSenders } = await import('../webhooks/endpoints.js');
+    await warnForwardSenders(c.env, c.env.db, w, plan.recipients);
     // The rule operations name each endpoint call's stable action ID actionId, and each trace row's kind rule.
     const recipients = plan.recipients.map(r => 'actions' in r && r.actions ? { ...r, actions: Object.fromEntries(Object.entries(r.actions).map(([id, list]) => [id, list.map(({ ritualAction, ...a }) => ({ actionId: ritualAction, ...a }))])) } : r);
-    return c.json({ version, recipients, trace: trace.map(row => ({ ...row, kind: row.kind === 'ritual' ? 'rule' : row.kind })), steps }, 200);
+    const decisionScores = evaluateLive && Object.keys(answers).length ? { ...answers } : undefined;
+    return c.json({ version, recipients, trace: trace.map(row => ({ ...row, kind: row.kind === 'ritual' ? 'rule' : row.kind })), steps, ...(decisionScores ? { decisionScores } : {}) }, 200);
   });
 }
 

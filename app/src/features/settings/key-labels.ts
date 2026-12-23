@@ -1,6 +1,6 @@
 // Plain words for what a credential can do, shared by API keys, Create key, Settings → Account and the rules page.
-import type { Agent, AppPasswordProtocol, ApprovalTie, MailPermission } from '../../data/types'
-import { shortDateTime } from '../../lib/format'
+import type { Agent, ApiKey, AppPasswordProtocol, ApprovalTie, MailPermission } from '../../data/types'
+import { shortDateTimeZoned } from '../../lib/format'
 
 // No serial comma, like the rest of the dashboard: "Read, reply and organize".
 const list = new Intl.ListFormat('en-GB', { type: 'conjunction' })
@@ -18,6 +18,12 @@ export function accessLabel(permissions: string[], admin: boolean) {
   return capitalize(list.format(known.length ? known : permissions))
 }
 export const domainScope = (domains: string[]) => domains.length ? domains.join(', ') : 'All domains'
+/** Whether a key signs in to SMTP with the username apikey (an SMTP login), as api/src/protocol/relay.ts sendOnlyKey
+ *  decides: a workspace key that only sends, for any domains, and isn't a sender's; or a key for addresses that only
+ *  sends from them. Whether it still works (revoked, expired) is its state. */
+export const smtpLogin = (key: Pick<ApiKey, 'permissions' | 'senderId' | 'access'>) => key.access.type === 'workspace'
+  ? !key.senderId && key.permissions.includes('send') && !key.permissions.some(p => p === 'read' || p === 'manage')
+  : key.access.type === 'addresses' && key.access.mail.includes('send') && !key.access.mail.some(p => p !== 'send')
 const mailWords: Record<MailPermission, string> = { create: 'create inboxes', read: 'read', send: 'reply', modify: 'organize' }
 /** What a key limited to mail may do there: "Read", "Read and reply", "Read, reply and organize". */
 export const mailLabel = (mail: MailPermission[]) => capitalize(list.format((['create', 'read', 'send', 'modify'] as const).filter(p => mail.includes(p)).map(p => mailWords[p])))
@@ -45,6 +51,6 @@ export const connectionTitle = (agent: Pick<Agent, 'name' | 'clientId' | 'profil
 
 /** A key or webhook tied to MCP approvals: whether all of them are active, and until the earliest end. */
 export function approvalLabel(tie: ApprovalTie) {
-  if (tie.active) return `Active until ${shortDateTime(tie.endsAt)} UTC`
-  return Date.parse(tie.endsAt) <= Date.now() ? `Ended ${shortDateTime(tie.endsAt)} UTC` : 'Inactive'
+  if (tie.active) return `Active until ${shortDateTimeZoned(tie.endsAt)}`
+  return Date.parse(tie.endsAt) <= Date.now() ? `Ended ${shortDateTimeZoned(tie.endsAt)}` : 'Inactive'
 }

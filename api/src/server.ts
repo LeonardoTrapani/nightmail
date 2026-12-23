@@ -9,7 +9,7 @@ import { flushCounters } from './operator/health/counters.js';
 import { clientAddress, closeAfterRefusal, nodeLogFacetLane, nodeRuntime, trustedFront } from './adapters/node.js';
 import { sql } from 'drizzle-orm';
 import { dispatchWakeKey } from './sending/dispatcher.js';
-import { clientIpHeader, clientNetworkHeader, legacyClientIpHeaders } from './brand.js';
+import { clientIpHeader, clientNetworkHeader, legacyClientIpHeaders, publicOrigin } from './brand.js';
 import { oldDashboardReference } from './docs/dashboard-reference.js';
 import { isMissingComparePage, isMissingDocsPage, isMissingLegalPage, isPublicPage, movedPage, SITE_INDEX, withSiteIndex } from './docs/site-index.js';
 import { admissionDenied, admissionPeer, digest, guardPublicRequest, snsIngress } from './core/http.js';
@@ -30,9 +30,17 @@ async function dashboardFile(request: Request, path: string, response: Response)
   if (/^\/(?:openapi\.json|llms\.txt|docs\.md|docs\/(?:operations|tags)\/[^/]+)$/.test(path)) return encode(request, path, response, new Headers(response.headers), response.headers.get('content-length') ?? '');
   if (/^\/(?:health|v1|api|mcp|\.well-known|unsubscribe|i|docs\/(?:operations|tags))(?:\/|$)/.test(path)) return response;
   const html = response.headers.get('content-type')?.startsWith('text/html');
+  const md = path.endsWith('.md') && !html;
   const asset = path.startsWith('/assets/'), font = path.startsWith('/fonts/'); // A missing one is a 404 (the fallback below).
-  if (!html && !asset && !font) return response;
+  if (!html && !md && !asset && !font) return response;
   const headers = new Headers(response.headers);
+  if (md) {
+    headers.set('content-type', 'text/markdown; charset=utf-8');
+    headers.set('cache-control', 'no-cache');
+    // Its page is its canonical address, as app/public/_headers says on Cloudflare.
+    headers.set('link', `<${publicOrigin}${path === '/index.md' ? '/' : path.slice(0, -'.md'.length)}>; rel="canonical"`);
+    return encode(request, path, response, headers, '');
+  }
   // (HTML is never transformed on the way, as on Cloudflare: src/worker.ts, untransformed.)
   headers.set('cache-control', asset ? 'public, max-age=31536000, immutable' : font ? 'public, max-age=86400, stale-while-revalidate=604800' : 'no-cache, no-transform');
   // Fonts load cross-origin too: in webmail, from the account emails (src/auth/customer-notices.ts), as app/public/_headers serves them.

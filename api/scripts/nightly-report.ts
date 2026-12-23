@@ -61,7 +61,16 @@ const stages = [stage('production', 'wrangler.prod.jsonc'), stage('dev', 'wrangl
 
 const str = (value: unknown) => typeof value === 'string' && value ? value : undefined;
 const iso = (ms: number) => new Date(ms).toISOString();
-const p95 = (values: number[]) => { if (!values.length) return undefined; const sorted = [...values].sort((a, b) => a - b); return sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)]; };
+// Each kept line stands for 1/sampleRate requests, and a slow one is always kept (src/log.ts): weigh each by its count, or
+// a route's p95 is mostly its rare slow lines.
+type Sample = { ms: number; weight: number };
+const p95 = (values: Sample[]) => {
+  if (!values.length) return undefined;
+  const sorted = [...values].sort((a, b) => a.ms - b.ms), target = sorted.reduce((sum, item) => sum + item.weight, 0) * 0.95;
+  let seen = 0;
+  for (const item of sorted) { seen += item.weight; if (seen >= target) return item.ms; }
+  return sorted.at(-1)!.ms;
+};
 const round = (value: number) => Math.round(value);
 const pct = (part: number, whole: number) => whole ? `${(100 * part / whole).toFixed(part / whole < 0.01 ? 2 : 1)}%` : '–';
 const cell = (value: unknown) => String(value ?? '').replaceAll('|', '\\|').replaceAll('\n', ' ');
@@ -144,9 +153,19 @@ function category(line: Json): Background['category'] {
   if (/^(?:DISPATCH|SES_|RUNNER_)/.test(code) || line.shard !== undefined || /^dispatch/.test(operation)) return 'dispatch';
   return 'jobs';
 }
+// The edge's ORIGIN_ lines template a path by its shape alone, so a segment can still be a caller's word. Only the API's
+// published template for it is used.
+const publishedRoutes = Object.keys(JSON.parse(readFileSync(join(here, '../openapi.json'), 'utf8')).paths as Json)
+  .map(path => path.replace(/\{(\w+)\}/g, ':$1').split('/'));
+function publishedRoute(route?: string) {
+  const path = route?.split('/'), params = (template: string[]) => template.filter(segment => segment.startsWith(':')).length;
+  return path && publishedRoutes.filter(template => template.length === path.length && template.every((segment, i) => segment.startsWith(':') || segment === path[i]))
+    .sort((a, b) => params(a) - params(b))[0]?.join('/');
+}
 // Legacy lines (before the request line carried `route` and `code`) named the route `operation`; an auth failure
 // logged the middleware's `/v1/*`, and the error line the handler's template when it threw there.
 function routeOf(line: Json, error?: Json) {
+  if (line.event !== 'request' && str(line.code)?.startsWith('ORIGIN_')) return publishedRoute(str(line.route)) ?? 'unmatched';
   if (str(line.route)) return line.route as string;
   const named = [error?.operation, line.operation].find(value => typeof value === 'string' && !value.endsWith('*')) ?? str(line.operation) ?? 'unmatched';
   return named === '/*' ? 'unmatched' : named;
@@ -164,7 +183,7 @@ async function aggregate(target: Stage, from: number, to: number): Promise<Windo
   // A failed request's error line (its code, and for an unexpected failure the stack) joins its request line by ID.
   const errors = new Map<string, Json>();
   for (const { source } of problemLines) if (str(source.requestId) && !source.jobId && typeof source.status === 'number') errors.set(source.requestId, source);
-  const samples = new Map<string, number[]>(), workspaces = new Map<Failure, Set<string>>();
+  const samples = new Map<string, Sample[]>(), workspaces = new Map<Failure, Set<string>>();
   const note = (code: string, level: Code['level'], where: string, count: number) => {
     const entry = window.codes[code] ??= { count: 0, level, where: {} };
     entry.count += count; if (level === 'error') entry.level = 'error';
@@ -174,15 +193,15 @@ async function aggregate(target: Stage, from: number, to: number): Promise<Windo
     if (source.operation === 'worker-runtime' || typeof source.status !== 'number') continue;
     const status = source.status, error = errors.get(source.requestId);
     const weight = typeof source.sampleRate === 'number' && source.sampleRate > 0 ? 1 / source.sampleRate
-      : source.event === undefined && source.level === 'info' && (status === 200 || status === 202) ? 100 : 1; // Legacy lines sampled 200/202 at 1%.
+      : source.event === undefined && source.code !== 'ORIGIN_RESPONSE' && source.level === 'info' && (status === 200 || status === 202) ? 100 : 1; // Legacy lines sampled 200/202 at 1%.
     const method = str(source.method) ?? 'GET', route = routeOf(source, error), key = `${method} ${route}`;
     const entry = window.routes[key] ??= { method, route, total: 0, c4: 0, c5: 0, codes: {}, failures: {}, n: 0 };
     entry.total += weight; window.requests.total += weight;
     const deploy = str(source.deploy) ?? (version ? `version:${version}` : 'unknown');
     const release = window.deploys[deploy] ??= { total: 0, c5: 0 };
     release.total += weight;
-    if (status < 400) { const list = samples.get(key) ?? []; if (typeof source.durationMs === 'number') list.push(source.durationMs); samples.set(key, list); continue; }
-    const code = str(source.code) ?? str(error?.code) ?? `HTTP_${status}`;
+    if (status < 400) { const list = samples.get(key) ?? []; if (typeof source.durationMs === 'number') list.push({ ms: source.durationMs, weight }); samples.set(key, list); continue; }
+    const code = str(source.originCode) ?? str(source.code) ?? str(error?.code) ?? `HTTP_${status}`;
     entry.codes[code] = (entry.codes[code] ?? 0) + weight;
     note(code, status >= 500 ? 'error' : 'warn', key, weight);
     if (status >= 500) {
@@ -290,6 +309,15 @@ function publicIssueBody(problem: Problem, windowEnd: string) {
     + 'Nightly issues carry error codes, route templates and counts only; the request IDs and details are in the private report.';
 }
 
+// A route's usual p95: the median of its daily p95s. A p95 of a few requests is only the slowest of them, so a day with
+// fewer than MIN_SAMPLES, the least a route needs today to be compared at all, says nothing about what is usual.
+const MIN_SAMPLES = 5;
+function usualP95(baseline: Window[], key: string) {
+  const days = baseline.map(day => day.routes[key]).filter((item): item is Route => item?.p95 !== undefined && item.n >= MIN_SAMPLES);
+  return { days: days.length, samples: days.reduce((sum, item) => sum + item.n, 0),
+    p95: days.map(item => item.p95!).sort((a, b) => a - b)[Math.floor(days.length / 2)] };
+}
+
 // Per-request records, not errors: a classifier request that failed and an email the dispatcher deferred are logged at warn
 // on purpose (src/screening/classifier.ts, src/sending/dispatcher.ts). The report counts them like any code but never files them as new.
 const RECORD_CODES = ['CONTENT_SCREEN_CALL', 'DISPATCH_EMAIL'];
@@ -321,14 +349,12 @@ function problems(target: Stage, today: Window, baseline: Window[]): Problem[] {
   }
   for (const route of Object.values(today.routes)) {
     const raw = `${route.method} ${route.route}`, key = publicText.route(raw);
-    const history = baseline.map(day => day.routes[raw]).filter((item): item is Route => Boolean(item?.p95 !== undefined && item.n));
-    const n = history.reduce((sum, item) => sum + item.n, 0);
-    if (route.p95 === undefined || route.n < 20 || n < 20) continue;
-    const before = history.map(item => item.p95!).sort((a, b) => a - b)[Math.floor(history.length / 2)]!;
+    const { days, samples, p95: before } = usualP95(baseline, raw);
+    if (route.p95 === undefined || before === undefined || route.n < 20 || samples < 20) continue;
     if (route.p95 < Math.max(before * 1.5, before + 250)) continue;
     found.push({ fingerprint: `p95|${key}`, kind: 'p95', stages: [target.name], severity: (route.p95 - before) / 10 * (target.name === 'production' ? 10 : 1),
       title: `${key} p95 latency rose from ${publicText.count(before)} ms to ${publicText.count(route.p95)} ms`,
-      facts: [`${stageName}: successful \`${key}\` requests had a p95 of ${publicText.count(route.p95)} ms over ${route.n} sampled requests, against a median daily p95 of ${publicText.count(before)} ms over the previous ${history.length} day(s) (${n} samples).`] });
+      facts: [`${stageName}: successful \`${key}\` requests had a p95 of ${publicText.count(route.p95)} ms over ${route.n} sampled requests, against a median daily p95 of ${publicText.count(before)} ms over the previous ${days} day(s) with enough samples (${samples} samples).`] });
   }
   if (today.gateway && baseline.some(day => day.gateway)) {
     const days = baseline.filter(day => day.gateway);
@@ -351,9 +377,8 @@ function stageSection(target: Stage, today: Window, baseline: Window[], shas: Ma
   const known = new Set(baseline.flatMap(day => Object.keys(day.codes)));
   const fresh = Object.entries(today.codes).filter(([code]) => !known.has(code)).sort((a, b) => b[1].count - a[1].count);
   const topCodes = (codes: Record<string, number>) => Object.entries(codes).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([code, count]) => `${code} ×${round(count)}`).join(', ');
-  const latency = routes.filter(route => route.p95 !== undefined && route.n >= 5).map(route => {
-    const history = baseline.map(day => day.routes[`${route.method} ${route.route}`]).filter(item => item?.p95 !== undefined && item.n) as Route[];
-    const before = history.length ? history.map(item => item.p95!).sort((a, b) => a - b)[Math.floor(history.length / 2)] : undefined;
+  const latency = routes.filter(route => route.p95 !== undefined && route.n >= MIN_SAMPLES).map(route => {
+    const before = usualP95(baseline, `${route.method} ${route.route}`).p95;
     return { route, before, change: before ? route.p95! / before : undefined };
   }).filter(item => item.change !== undefined && item.change >= 1.25).sort((a, b) => b.change! - a.change!).slice(0, 10);
   const deploys = Object.entries(today.deploys).filter(([, value]) => value.c5).sort((a, b) => b[1].c5 - a[1].c5);
@@ -411,16 +436,20 @@ async function main() {
   }
   const ranked = [...merged.values()].sort((a, b) => b.severity - a.severity);
   const tracked = new Map<string, { number: number; state: string; url: string }>();
+  let dedupeOk = true;
   try {
     const issues = JSON.parse(gh(['issue', 'list', '--repo', repo, '--label', 'nightly', '--state', 'all', '--limit', '300', '--json', 'number,state,url,body'])) as Json[];
     for (const issue of issues) for (const match of String(issue.body).matchAll(/<!-- nightly-fingerprint: (.+?) -->/g)) if (!tracked.has(match[1]!) || issue.state === 'OPEN') tracked.set(match[1]!, issue as never);
-  } catch (error) { console.error(`listing nightly issues: ${(error as Error).message.split('\n')[0]}`); }
-  if (fileIssues) try { gh(['label', 'create', 'nightly', '--repo', repo, '--color', '5319e7', '--description', 'Opened by the nightly log report (docs/ci.md)', '--force']); } catch { /* Exists or no permission; filing reports it. */ }
+  } catch (error) {
+    dedupeOk = false;
+    console.error(`listing nightly issues: ${(error as Error).message.split('\n')[0]}; skipping issue filing because open issues could not be listed`);
+  }
+  if (fileIssues && dedupeOk) try { gh(['label', 'create', 'nightly', '--repo', repo, '--color', '5319e7', '--description', 'Opened by the nightly log report (docs/ci.md)', '--force']); } catch { /* Exists or no permission; filing reports it. */ }
   const filed: Json[] = [], open: Json[] = [], skipped: Problem[] = [];
   for (const problem of ranked) {
     const known = tracked.get(problem.fingerprint);
     if (known?.state === 'OPEN') { open.push({ ...problem, number: known.number, url: known.url }); continue; }
-    if (!fileIssues || filed.length >= maxIssues) { skipped.push(problem); continue; }
+    if (!fileIssues || !dedupeOk || filed.length >= maxIssues) { skipped.push(problem); continue; }
     const body = publicIssueBody(problem, iso(end)) + (known ? `\n\nRecurred after #${known.number} was closed.` : '');
     try {
       const url = gh(['issue', 'create', '--repo', repo, '--label', 'nightly', '--title', `Nightly: ${problem.title}${problem.stages.includes('production') ? '' : ' (dev)'}`, '--body-file', '-'], body).trim();
@@ -434,7 +463,7 @@ async function main() {
     '## Problems', '',
     `Filed now (${filed.length}):`, filed.length ? filed.map(issueLine).join('\n') : '- none', '',
     `Already tracked by an open issue (${open.length}):`, open.length ? open.map(issueLine).join('\n') : '- none', '',
-    `Not filed (${skipped.length})${fileIssues ? ` (cap of ${maxIssues} per night)` : ' (NIGHTLY_FILE_ISSUES is off)'}:`, skipped.length ? skipped.map(item => `- ${item.title} (${item.stages.join(', ')}; \`${item.fingerprint}\`)`).join('\n') : '- none', '',
+    `Not filed (${skipped.length})${!fileIssues ? ' (NIGHTLY_FILE_ISSUES is off)' : !dedupeOk ? ' (skipped: could not list open issues)' : ` (cap of ${maxIssues} per night)`}:`, skipped.length ? skipped.map(item => `- ${item.title} (${item.stages.join(', ')}; \`${item.fingerprint}\`)`).join('\n') : '- none', '',
     ...sections, '',
     '## Self-improve', '', '_The self-improve session appends its summary here._', '',
   ].join('\n');

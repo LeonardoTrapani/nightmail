@@ -2,7 +2,7 @@ import { sql } from 'drizzle-orm';
 import { ApiError } from '../core/errors.js';
 import type { DbExecutor, Runtime, ClaimedWebhook } from '../core/types.js';
 import { JobDeferred } from '../core/jobs.js';
-import { ActionRetry, endpointPolicy, replaySafe, retryAfterMs } from '../rituals/retry.js';
+import { ActionRetry, endpointPolicy, failedBeforeSending, ORIGIN_TLS_HOLD_MS, replaySafe, statusRetryAfterMs } from '../rituals/retry.js';
 import type { EndpointType } from '../ritual-schema.js';
 export { ActionRetry } from '../rituals/retry.js';
 
@@ -28,9 +28,18 @@ const gate = async (db: DbExecutor, w: string, h: ClaimedWebhook, claim?: Claim)
 /** Node's errors for a connection that never carried the request: refused, no route, a failed name lookup or TLS handshake.
  * Nothing left, so the outcome is known and a retry cannot duplicate. A reset or a timeout may follow a sent request and
  * stays unknown; a Worker's fetch reports none of these codes, and an unreachable origin answers it with a 52x instead. */
-const NOT_SENT = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT',
+const NOT_SENT_TLS = new Set(['CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT',
   'SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'ERR_TLS_CERT_ALTNAME_INVALID']);
-const notSent = (e: unknown) => e instanceof Error && NOT_SENT.has(String((e as { code?: unknown }).code));
+const NOT_SENT = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', ...NOT_SENT_TLS]);
+const errorCode = (e: unknown) => {
+  if (!(e instanceof Error)) return null;
+  const direct = (e as { code?: unknown }).code;
+  if (typeof direct === 'string') return direct;
+  const cause = (e as { cause?: { code?: unknown } }).cause?.code;
+  return typeof cause === 'string' ? cause : null;
+};
+const notSent = (e: unknown) => { const c = errorCode(e); return c !== null && NOT_SENT.has(c); };
+export const notSentTls = (e: unknown) => { const c = errorCode(e); return c !== null && NOT_SENT_TLS.has(c); };
 /** The HTTP status the endpoint answered, carried on its refusal or retry so the delivery records it (lastStatusCode). */
 const answered = <E extends ApiError>(e: E, status: number) => Object.assign(e, { endpointStatus: status });
 export const answeredStatus = (e: unknown) => e instanceof ApiError ? (e as { endpointStatus?: number }).endpointStatus ?? null : null;
@@ -92,7 +101,9 @@ export async function deliverEndpoint(runtime: Runtime, w: string, h: ClaimedWeb
     // The breaker deferred it: nothing left, so the fence's count of attempts goes back down.
     if (e instanceof JobDeferred) { await runtime.db.execute(sql`UPDATE mail_action_attempts SET state='retry',attempts=greatest(attempts-1,0) WHERE workspace_id=${w} AND delivery_id=${h.delivery_id}`); throw keepAttempts(e); }
     if (e instanceof ApiError) { await mark('retry'); throw e.retryable ? new ActionRetry(e.code) : e; }
-    if (notSent(e)) { await mark('retry'); throw new ActionRetry('DESTINATION_UNREACHABLE'); }
+    // Failed while reading what to send (beforeSending): it fails as the same error does for a plain subscription.
+    if (failedBeforeSending(e)) { await mark('retry'); throw e; }
+    if (notSent(e)) { await mark('retry'); throw new ActionRetry('DESTINATION_UNREACHABLE', notSentTls(e) ? ORIGIN_TLS_HOLD_MS : 0); }
     await mark('unknown');
     if (replaySafe(fence.policy)) throw new ActionRetry('ACTION_UNKNOWN');
     throw new ApiError(422, 'ACTION_UNKNOWN', 'No response; this endpoint does not replay unknown outcomes.');
@@ -100,6 +111,6 @@ export async function deliverEndpoint(runtime: Runtime, w: string, h: ClaimedWeb
   if (result.status >= 200 && result.status < 300) { await mark('delivered'); return result; }
   await mark('retry');
   if (result.status === 429 || result.status === 408 || result.status >= 500)
-    throw answered(new ActionRetry(result.status === 429 ? 'DESTINATION_THROTTLED' : 'DESTINATION_UNAVAILABLE', retryAfterMs(result.retryAfter)), result.status);
+    throw answered(new ActionRetry(result.status === 429 ? 'DESTINATION_THROTTLED' : 'DESTINATION_UNAVAILABLE', statusRetryAfterMs(result.status, result.retryAfter)), result.status);
   throw answered(new ApiError(422, 'DESTINATION_REFUSED', `Endpoint returned HTTP ${result.status}.`), result.status);
 }

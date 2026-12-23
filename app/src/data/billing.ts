@@ -1,4 +1,5 @@
 import { request } from './live'
+import { utcDate } from '../lib/format'
 
 // Billing (hosted only): a prepaid USD balance that usage comes off hourly, the free allowance, auto-recharge and the
 // saved card. Money crosses the API as integer micro-cents in strings (1¢ = 1,000,000 µ¢); inputs are whole cents.
@@ -38,7 +39,7 @@ export const billingApi = {
   ledger: (cursor: string | undefined, signal?: AbortSignal) => request<Page<LedgerEntry>>(`/v1/billing/ledger?limit=20${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { signal }),
   payments: (cursor: string | undefined, signal?: AbortSignal) => request<Page<Payment>>(`/v1/billing/payments?limit=20${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { signal }),
   payment: (id: string, signal?: AbortSignal) => request<Payment>(`/v1/billing/payments/${encodeURIComponent(id)}`, { signal }),
-  topUp: (input: { amountCents: number; method: 'checkout' | 'saved_card' }) => request<{ attemptId: string; status: PaymentStatus; checkoutUrl: string | null; expiresAt: string | null }>('/v1/billing/top-ups', { method: 'POST', body: input, idempotencyKey: crypto.randomUUID() }),
+  topUp: (input: { amountCents: number; method: 'checkout' | 'saved_card' }, idempotencyKey: string) => request<{ attemptId: string; status: PaymentStatus; checkoutUrl: string | null; expiresAt: string | null }>('/v1/billing/top-ups', { method: 'POST', body: input, idempotencyKey }),
   autoRecharge: (input: AutoRechargeInput) => request<BillingSummary>('/v1/billing/auto-recharge', { method: 'PUT', body: input }),
   setupCard: () => request<{ checkoutUrl: string; expiresAt: string }>('/v1/billing/payment-method', { method: 'POST' }),
   removeCard: () => request<BillingSummary>('/v1/billing/payment-method', { method: 'DELETE' }),
@@ -94,5 +95,5 @@ export function billingStatus(state: SessionBilling | null | undefined, summary:
   if (state.sending === 'low') return !summary ? null : nearlyUsed(summary.free.sent) || nearlyUsed(summary.free.received) ? { label: 'Low', tone: 'warning' } : { label: 'Free allowance', tone: 'neutral' }
   return { label: 'Funded', tone: 'success' }
 }
-export const monthDay = (iso: string) => new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
-export const fullDay = (iso: string) => new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
+export const monthDay = (iso: string) => utcDate(iso, { month: 'short', day: 'numeric' })
+export const fullDay = (iso: string) => utcDate(iso, { month: 'short', day: 'numeric', year: 'numeric' })

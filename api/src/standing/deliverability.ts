@@ -18,6 +18,8 @@ import { spfIncludesAmazonSes } from '../domains/record-check.js';
 //   sending_owner_sender_domain_page (workspace_id, reversed From domain, created_at DESC, id DESC): one From domain;
 //   sending_emails_pkey (id): an event's email;
 //   sending_email_events_retention (workspace_id, created_at): the window's events;
+//   sending_email_events_human_opens and sending_email_events_feedback (migration 635): the opens and the feedback
+//     events these reads count, whose predicates the queries below repeat word for word;
 //   hosted_screen_hourly, sender_score_daily and sender_standing by their primary keys;
 //   audience_contacts_page, audience_members_contact, the audience_list_members and audience_imports primary keys.
 // Nothing here returns a recipient address: recipients are counted by domain and provider only.
@@ -199,6 +201,7 @@ export async function deliveryMetrics(db: DbExecutor, wid: string, q: MetricsQue
   const key = q.groupBy === 'campaign' ? sql`coalesce(e.campaign_id, '')` : q.groupBy === 'from_domain' ? fromDomainOf : q.groupBy === 'provider' ? recipientDomain : sql`''`;
   const keyOf = q.groupBy === 'provider' ? sql`coalesce(nullif(${providerSql(sql`raw.key`)}, 'other'), raw.key)` : sql`raw.key`;
   // Opens that SES did not flag as a bot or a privacy proxy (isBotEvent true or Likely), once per email.
+  // The predicate is sending_email_events_human_opens' (migration 635), as written there: an index-only read.
   const human = sql`human AS MATERIALIZED (SELECT DISTINCT email_id FROM sending_email_events WHERE workspace_id = ${wid} AND created_at >= ${q.since}::timestamptz
     AND type = 'open' AND NOT simulated AND coalesce(data->>'isBotEvent', 'Unknown') NOT IN ('true', 'Likely'))`;
   const arm = (kind: 'transactional' | 'marketing' | null) => sql`SELECT ${bucketOf(q.granularity, sql`e.created_at`)} AS bucket, ${key} AS key, ${measures}
@@ -292,12 +295,14 @@ const enhanced = sql`coalesce(v.data->>'status', v.data #>> '{bounce,bouncedReci
 
 /** Feedback grouped provider → class → subtype → enhanced status → redacted diagnostic, and the first-send bounce rate. */
 export async function bounceReasons(db: DbExecutor, wid: string, q: BounceQuery) {
-  const types = q.type ? TYPES[q.type] : Object.values(TYPES).flat();
+  // Written into the statement (constants of TYPES, never input): a list in a parameter would hide from the planner that
+  // sending_email_events_feedback (migration 635) holds these types.
+  const types = sql.raw((q.type ? TYPES[q.type] : Object.values(TYPES).flat()).map(type => `'${type}'`).join(', '));
   const mail = sql`e.workspace_id = ${wid} ${q.campaignId ? sql`AND e.campaign_id = ${q.campaignId}` : sql``} ${q.fromDomain ? sql`AND ${fromDomainIs(q.fromDomain)}` : sql``}`;
   const provider = providerSql(recipientDomain);
   const { rows } = await db.execute<{ provider: Provider; domain: string | null; class: 'bounce' | 'soft_bounce' | 'deferral' | 'complaint'; subtype: string; status: string | null; diagnostic: string | null; count: number; first: string; last: string; campaigns: string[] | null; feedback: string | null }>(sql`WITH v AS (
       SELECT v.type, v.email_id, v.created_at, v.data FROM sending_email_events v WHERE v.workspace_id = ${wid} AND v.created_at >= ${q.since}::timestamptz
-        AND v.created_at < ${q.until}::timestamptz AND NOT v.simulated AND v.type = ANY(${texts(types)}) LIMIT 100000
+        AND v.created_at < ${q.until}::timestamptz AND NOT v.simulated AND v.type IN (${types}) LIMIT 100000
     ), f AS (
       SELECT ${provider} AS provider, ${recipientDomain} AS domain, ${EVENT_CLASS} AS class,
         CASE WHEN v.type IN ('complaint', 'complaint_feedback') THEN coalesce(v.data->>'complaintFeedbackType', 'unspecified')
@@ -316,9 +321,11 @@ export async function bounceReasons(db: DbExecutor, wid: string, q: BounceQuery)
     firstSeen: new Date(r.first).toISOString(), lastSeen: new Date(r.last).toISOString(), campaigns: [...new Set(r.campaigns ?? [])].slice(0, 3) }));
   const other = rest.length ? { groups: rest.length, count: rest.reduce((s, r) => s + r.count, 0) } : null;
   // First sends: campaign mail, the sender score's definition of mail to recipients not mailed before (hygiene factor).
+  // A campaign's mail is always marketing (campaigns/materialize.ts): saying so reads sending_emails_kind_created's
+  // marketing rows only, not the window's every email.
   const { rows: [first] } = await db.execute<{ sends: number; bounced: number }>(sql`SELECT count(*) FILTER (WHERE ${ACCEPTED})::int AS sends,
       count(*) FILTER (WHERE ${emailBounced()})::int AS bounced
-    FROM sending_emails e WHERE ${mail} AND e.created_at >= ${q.since}::timestamptz AND e.created_at < ${q.until}::timestamptz AND NOT e.simulated AND e.campaign_id IS NOT NULL`);
+    FROM sending_emails e WHERE ${mail} AND (e.snapshot->>'kind') = 'marketing' AND e.created_at >= ${q.since}::timestamptz AND e.created_at < ${q.until}::timestamptz AND NOT e.simulated AND e.campaign_id IS NOT NULL`);
   const firstSend = { basis: 'Campaign mail, which the sender score counts as first sends (recipients not mailed before).', ...rate(first?.bounced ?? 0, first?.sends ?? 0) };
   const complaints = Object.entries(groups.filter(g => g.class === 'complaint').reduce<Record<string, number>>((m, g) => ({ ...m, [g.subtype]: (m[g.subtype] ?? 0) + g.count }), {})).map(([feedbackType, count]) => ({ feedbackType, count }));
   // Deliveries per provider, the throttling finding's denominator: only when a group looks like throttling.

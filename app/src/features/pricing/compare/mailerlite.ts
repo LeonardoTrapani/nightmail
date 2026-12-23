@@ -1,9 +1,10 @@
-import { fact, formatCount, nightmail, readOn, tierSizes, type Entry, type Offer, type Tier } from '../prices.ts'
+import { AUTOMATION, MAX_CONTACTS, fact, formatCount, gap, nightmail, readOn, tierSizes, type Entry, type Offer, type Tier } from '../prices.ts'
 
 // Nightmail vs MailerLite (/compare/mailerlite): a comparison's whole entry (prices.ts, Entry). Every figure was read on
 // MailerLite's own pages on CHECKED: the monthly prices in pricing.md, which carries its pricing page's table.
-const CHECKED = '2026-11-25'
+const CHECKED = '2026-12-22'
 const read = readOn(CHECKED)
+const GAPS_READ = readOn('2026-12-22')
 
 const MAILERLITE = 'https://www.mailerlite.com/pricing'
 const MD = 'https://www.mailerlite.com/pricing.md'
@@ -90,15 +91,23 @@ export const mailerLite: Entry = {
   model: { per: 'contact', sendsPerContact: 4, seats: 1 },
   sizes,
   // MailerLite's Free plan holds 250 subscribers, so the fader starts at its next list size and runs through every one
-  // it prices, to 200,000.
-  steps: tierSizes(offer, 500, 200_000),
+  // it prices up to MAX_CONTACTS (its last here is 180,000).
+  steps: tierSizes(offer, 500, MAX_CONTACTS),
   lead: 'MailerLite prices by subscribers. Nightmail prices by email.',
-  assume: 'Four emails a month to each subscriber, 1 teammate, MailerLite’s cheapest plan that holds them. List prices before tax.',
+  assume: 'Four emails a month to each subscriber, 1 teammate, MailerLite’s cheapest plan that holds them. Its Free plan holds up to 250 subscribers and 2,500 emails a month. List prices before tax.',
   rows: [
     fact('Free every month', `${formatCount(nightmail.freeSent)} sent free every month.`, 'MailerLite Free is 2,500 emails a month, for up to 250 subscribers.', freePlan, { shared: 'free' }),
     fact('Teammates at no charge', 'No charge for teammates.', 'MailerLite Free includes 2 seats and Comfort 3.', read(MD, '| Seats | 2 | 3 | Unlimited |'), { shared: 'teammates' }),
   ],
   // A newsletter's readers first see the list, the contacts and what keeps it clean.
   panels: ['campaign', 'contacts', 'hygiene', 'ready', 'team', 'free', 'domain'],
-  without: ['signup forms', 'landing pages', 'a website', 'automations', 'paid subscriptions'],
+  // What it offers that Nightmail doesn't, read in pricing.md on GAPS_READ (prices.ts, Gap): Free, Comfort and Power, in
+  // the order of its table's columns.
+  gaps: [
+    gap('signup forms', 'MailerLite has signup forms: 3 active on Free, 10 on Comfort and unlimited on Power.', /\bforms?\b/i, GAPS_READ(MD, '| Active forms | 3 | 10 | Unlimited |')),
+    gap('landing pages', 'MailerLite has landing pages: 1 on Free, 10 on Comfort (websites included) and unlimited on Power.', /\blanding pages?\b/i, GAPS_READ(MD, '| Active websites and landing pages | 1 website and 1 landing page | 10 | Unlimited |')),
+    gap('a website builder', 'MailerLite is a website building platform too, with website templates and a blog section on every plan.', /\bwebsite build(?:er|ing)\b/i, GAPS_READ(MD, 'MailerLite is an email marketing and website building platform. … | Website templates | Yes | Yes | Yes | | Website blog section | Yes | Yes | Yes |')),
+    gap('automations', 'MailerLite has a visual automation builder, with 3 active automations on Free, 50 on Comfort and unlimited on Power.', AUTOMATION, GAPS_READ(MD, '| Visual automation builder | Yes | Yes | Yes | … | Active automations | 3 | 50 | Unlimited |')),
+    gap('paid subscriptions', 'MailerLite’s Comfort and Power plans can send paid newsletters and sell recurring subscriptions.', /\bpaid (?:newsletters?|subscriptions?)\b|\brecurring subscriptions?\b/i, GAPS_READ(MD, '| Send paid newsletters | No | Yes | Yes | | Sell recurring subscriptions | No | Yes | Yes |')),
+  ],
 }

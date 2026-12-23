@@ -16,7 +16,7 @@ import type { PageDoc } from './src/features/pricing/page/shape.ts'
 import { PANEL_IDS } from './src/features/pricing/panels.ts'
 import { entryProblems } from './src/features/pricing/prices.ts'
 import * as words from './src/features/home/tv/readable.ts'
-import { jsonLd, llmsSiteIndex, markdownPath } from './src/features/pricing/readable.ts'
+import { jsonLd, llmsSiteIndex, markdownPath, organization, site } from './src/features/pricing/readable.ts'
 
 // The public price pages and what's made with them (features/pricing):
 // - pricing.html (the calculator), compare.html (every comparison on one page: page/hub.ts), compare/<slug>.html, one
@@ -125,7 +125,7 @@ export function pricePages(): Plugin {
       for (const { file, source } of words.markdownFiles()) this.emitFile({ type: 'asset', fileName: file, source })
       this.emitFile({ type: 'asset', fileName: 'compare.md', source: hubMarkdown(hub) })
       this.emitFile({ type: 'asset', fileName: 'llms-site.txt', source: llmsSiteIndex([`- [Compare](${canonicalOrigin}/compare.md): ${hub.llms}`]) })
-      this.emitFile({ type: 'asset', fileName: 'llms-full.txt', source: words.llmsFull() })
+      this.emitFile({ type: 'asset', fileName: 'llms-full.txt', source: words.llmsFull([{ file: 'compare.md', source: hubMarkdown(hub) }]) })
       // The homepage's lastmod: the newest figure it quotes or links (every comparison's, which the price pages carry).
       const listed = [{ path: '/', modified: PRICE_PAGES.map(page => page.modified).sort().at(-1)! }, ...PRICE_PAGES_LIVE ? [...PRICE_PAGES, hubPage].map(page => ({ path: page.path, modified: page.modified })) : []]
       this.emitFile({ type: 'asset', fileName: 'robots.txt', source: `User-agent: *\nAllow: /\n${CRAWL_DISALLOW.map(path => `Disallow: ${path}\n`).join('')}\nSitemap: ${canonicalOrigin}/sitemap.xml\n` })
@@ -146,8 +146,10 @@ function withCrumbs(data: object, page: PricePage, doc: PageDoc) {
 function hubData(page: PricePage, doc: PageDoc) {
   const url = canonicalOrigin + page.path, rows = doc.sections.flatMap(section => section.blocks.flatMap(block => block.kind === 'table' ? block.rows.flatMap(row => row.cells[0]!.flatMap(part => typeof part === 'object' && 'href' in part ? [part] : [])) : []))
   return { '@context': 'https://schema.org', '@graph': [
-    { '@type': 'CollectionPage', '@id': url, url, name: page.searchTitle, description: page.description, inLanguage: 'en', dateModified: page.modified, mainEntity: { '@id': `${url}#list` }, breadcrumb: { '@id': `${url}#breadcrumb` } },
+    { '@type': 'CollectionPage', '@id': url, url, name: page.searchTitle, description: page.description, inLanguage: 'en', isPartOf: { '@id': site()['@id'] }, dateModified: page.modified, mainEntity: { '@id': `${url}#list` }, breadcrumb: { '@id': `${url}#breadcrumb` },
+      citation: [...new Set(ENTRIES.map(entry => entry.offer.pricing))] },
     { '@type': 'ItemList', '@id': `${url}#list`, numberOfItems: rows.length, itemListElement: rows.map((row, i) => ({ '@type': 'ListItem', position: i + 1, name: `${productName} vs ${row.text}`, url: canonicalOrigin + row.href })) },
     { '@type': 'BreadcrumbList', '@id': `${url}#breadcrumb`, itemListElement: [home, { '@type': 'ListItem', position: 2, name: 'Compare', item: url }] },
+    site(), organization(),
   ] }
 }

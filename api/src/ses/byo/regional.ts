@@ -2,13 +2,14 @@ import { sql } from 'drizzle-orm';
 import { z } from '@hono/zod-openapi';
 import { createHash } from 'node:crypto';
 import { ApiError, denied, lazyModule, ModuleLoadError, notFound } from '../../core/errors.js';
+import { abortingFetchHandler } from '../../core/ses.js';
 import { idempotencyKey } from '../../core/idempotency.js';
-import { id } from '../../core/http.js';
+import { chargeBudget, id } from '../../core/http.js';
 import { log } from '../../log.js';
 import type { Runtime, DbExecutor, JobHandler } from '../../core/types.js';
 import { productName } from '../../brand.js';
 import { assume, brokerRoleArn, loadStsSdk } from './credentials.js';
-import { BYO_TEMPLATE_VERSIONS, byoSessionPolicy, byoTemplateUrl, versionAtLeast, type ByoPurpose } from './permissions.js';
+import { BYO_TEMPLATE_VERSIONS, byoSessionPolicy, byoTemplateUrl, resolveByoTemplateUrl, versionAtLeast, type ByoPurpose } from './permissions.js';
 import { requirePlatformAccount } from '../../config.js';
 import { awsError, byoFeedbackUrl, loadSetupSdk, provisionJournaledFeedback, readSelectedDomains, removeByoFeedbackResource, scanRegionPage, setupResources, type Inventory, type CandidateIdentity, type JournalEntry, type ScanStage, byoStackName } from '../setup.js';
 import { JobDeferred, MAX_ATTEMPTS, retryDatabaseFailures } from '../../core/jobs.js';
@@ -64,8 +65,9 @@ const job=(db:DbExecutor,c:V5Connection,type:string,jobId:string,extra:Record<st
 
 // The role template (api/byo-templates/) takes every value as a plain parameter: quick-create links ignore NoEcho ones.
 export function v5Link(r:Runtime,c:{id:string;workspace_id:string;external_id:string|null;region:string;stack_name?:string|null}) {
-  if (!r.config.byoV5TemplateUrl) throw new ApiError(503,'BYO_NOT_CONFIGURED','The v5 role template URL is not configured.');
-  const params=new URLSearchParams({templateURL:r.config.byoV5TemplateUrl,stackName:c.stack_name ?? byoStackName('Nightmail',c.id),param_PlatformAccount:requirePlatformAccount(r.config.platformAccount),
+  const platform=requirePlatformAccount(r.config.platformAccount);
+  const templateURL=resolveByoTemplateUrl(platform,r.config.byoV5TemplateUrl);
+  const params=new URLSearchParams({templateURL,stackName:c.stack_name ?? byoStackName('Nightmail',c.id),param_PlatformAccount:platform,
     param_ExternalId:c.external_id!,param_ConnectionId:c.id,param_WorkspaceId:c.workspace_id,param_ResourcePrefix:setupResources(c.id,'byo').topicName.slice(0,-9),param_EventsHost:new URL(byoFeedbackUrl(r.config)).hostname});
   return `https://${c.region}.console.aws.amazon.com/cloudformation/home?region=${c.region}#/stacks/create/review?${params}`;
 }
@@ -553,7 +555,7 @@ export async function requestProductionAccess(r:Runtime,wid:string,region:string
   await Promise.all([loadStsSdk(),loadSetupSdk()]);
   const aws=await assume(r,region,c.role_arn!,c.external_id,false,byoSessionPolicy('account',{region,account:c.aws_account_id,connectionId:c.id}),{connectionId:c.id,purpose:'account'});
   const [{SESv2Client,GetAccountCommand,PutAccountDetailsCommand},{FetchHttpHandler}]=await Promise.all([import('@aws-sdk/client-sesv2'),import('@smithy/fetch-http-handler')]);
-  const client=new SESv2Client({region,credentials:aws,ignoreConfiguredEndpointUrls:true,maxAttempts:2,requestHandler:new FetchHttpHandler({requestTimeout:8000})});
+  const client=new SESv2Client({region,credentials:aws,ignoreConfiguredEndpointUrls:true,maxAttempts:2,requestHandler:abortingFetchHandler(FetchHttpHandler,8000)});
   const save=(production:boolean,review:{status:string;caseId:string|null}|null)=>r.db.execute(sql`UPDATE provider_connection_regions SET scan_facts=scan_facts||${JSON.stringify({production,review})}::jsonb WHERE connection_id=${c.id} AND region=${region}`);
   try {
     const now=await client.send(new GetAccountCommand({})),current=now.Details?.ReviewDetails;
@@ -595,6 +597,9 @@ export const StackRequest=z.object({
 type StackRequest=z.infer<typeof StackRequest>;
 // Per connection: requests in flight, and requests in the last hour.
 const STACK_IN_FLIGHT=3,STACK_PER_HOUR=20;
+// Per-minute CloudFormation SNS ingress budgets (api_request_budgets): unknown and mismatched-account
+// requests share a separate cap that drops silently with 202 so they can never 429 known connections.
+export const CFN_CONN_RATE_LIMIT=40,CFN_ACCOUNT_RATE_LIMIT=60,CFN_UNKNOWN_RATE_LIMIT=30;
 // The presigned S3 URL CloudFormation waits on in us-east-2 (the template asserts that region): nowhere else.
 function stackResponseUrl(value:string) {
   const u=new URL(value);
@@ -615,7 +620,7 @@ const nobody=(req:StackRequest)=>req.RequestType==='Create'?answerStack(req,'FAI
 // to go on. A refused Create is also shown in setup, so the reason isn't only in the AWS console.
 async function refusal(r:Runtime,c:V5Connection,req:StackRequest):Promise<(()=>Promise<void>)|null> {
   const [,account,name]=stackArn.exec(req.StackId)!,ours=c.stack_id===req.StackId;
-  const fail=(reason:string)=>async()=>{if (req.RequestType==='Create') await r.db.execute(sql`UPDATE provider_connections SET stack_error=${reason} WHERE id=${c.id} AND aws_account_id IS NULL`);await answerStack(req,'FAILED',reason);};
+  const fail=(reason:string)=>async()=>{if (req.RequestType==='Create' && (!c.requested_account || c.requested_account===account)) await r.db.execute(sql`UPDATE provider_connections SET stack_error=${reason} WHERE id=${c.id} AND aws_account_id IS NULL`);await answerStack(req,'FAILED',reason);};
   if (req.RequestType!=='Create') {
     // A rollback of an update that tried to move the stack names this connection again, and is answered as usual.
     if (!ours && req.RequestType==='Update' && req.OldResourceProperties?.ConnectionId && req.OldResourceProperties.ConnectionId!==req.ResourceProperties.ConnectionId) return fail(`A stack can't move to another ${productName} connection. Create a new stack from Connect AWS instead.`);
@@ -628,15 +633,42 @@ async function refusal(r:Runtime,c:V5Connection,req:StackRequest):Promise<(()=>P
   if (name!==c.stack_name) return fail(`Name the stack ${c.stack_name}, as the Connect AWS link does.`);
   if (c.state==='disconnecting') return fail(`This connection is being disconnected in ${productName}.`);
   if (c.aws_account_id && (c.aws_account_id!==account || (c.stack_id && !ours))) return fail(`This ${productName} connection already uses another stack. Start again from Connect AWS.`);
-  if (c.requested_account && c.requested_account!==account) return fail(`You chose AWS account ${c.requested_account} in ${productName}, but this stack is in ${account}. Sign in to ${c.requested_account}, or start again from Connect AWS.`);
+  if (c.requested_account && c.requested_account!==account) return ()=>answerStack(req,'FAILED','This stack does not match the requested AWS account.');
   return null;
 }
 /** One verified SNS notification from the setup topic: answers at once what needs no AWS call, else queues byo.stack. */
 export async function stackNotification(r:Runtime,message:string) {
   let req:StackRequest;
   try { req=StackRequest.parse(JSON.parse(message)); stackResponseUrl(req.ResponseURL); } catch { throw new ApiError(400,'STACK_REQUEST_INVALID','Expected a Nightmail stack request.'); }
+  // Defense-in-depth when BYO is turned off as a kill switch: only stack Delete callbacks are processed.
+  if (!r.config.byoV2 && req.RequestType!=='Delete') return false;
+  const stackAccount=stackArn.exec(req.StackId)![1]!;
   const c=(await r.db.execute<V5Connection>(sql`SELECT * FROM provider_connections WHERE id=${req.ResourceProperties.ConnectionId} AND kind='byo' AND template_version='v5'`)).rows[0];
-  if (!c) { await nobody(req);return false; }
+  if (!c) {
+    if (!await chargeBudget(r,'global','sns:cfn:unknown',CFN_UNKNOWN_RATE_LIMIT)) {
+      log('warn',{code:'CFN_SNS_UNKNOWN_RATE_LIMITED',requestType:req.RequestType});
+      return false;
+    }
+    try { await nobody(req); }
+    catch (e) { log('warn',{code:'BYO_STACK_RESPONSE_FAILED',requestType:req.RequestType,errorCode:e instanceof ApiError ? e.code : undefined}); }
+    return false;
+  }
+  const expectedAccount=c.aws_account_id ?? c.requested_account;
+  if (expectedAccount && stackAccount!==expectedAccount) {
+    if (!await chargeBudget(r,'global','sns:cfn:unknown',CFN_UNKNOWN_RATE_LIMIT)) {
+      log('warn',{code:'CFN_SNS_UNKNOWN_RATE_LIMITED',requestType:req.RequestType,connectionId:c.id});
+      return false;
+    }
+  } else {
+    if (!await chargeBudget(r,c.workspace_id,`sns:cfn:conn:${c.id}`,CFN_CONN_RATE_LIMIT)) {
+      log('warn',{code:'CFN_SNS_RATE_LIMITED',scope:'connection',connectionId:c.id});
+      throw new ApiError(429,'SNS_RATE_LIMITED','Too many stack notifications. Retry after one minute.',undefined,true);
+    }
+    if (!await chargeBudget(r,'global',`sns:cfn:acct:${stackAccount}`,CFN_ACCOUNT_RATE_LIMIT)) {
+      log('warn',{code:'CFN_SNS_RATE_LIMITED',scope:'account',connectionId:c.id});
+      throw new ApiError(429,'SNS_RATE_LIMITED','Too many stack notifications. Retry after one minute.',undefined,true);
+    }
+  }
   const answer=await refusal(r,c,req);
   if (answer) { await answer();return false; }
   // A role can take seconds to be usable everywhere; keep trying well inside the stack's 15-minute wait. The same request
@@ -656,7 +688,7 @@ async function readStack(r:Runtime,c:V5Connection,stackName:string,verify=false)
   let scope;
   try { scope=await scoped(r,c,'us-east-2','stack',verify); } catch(e) { if (e instanceof ModuleLoadError) throw e; if (awsError(e).code==='AWS_ACCESS_DENIED') return null; throw e; }
   const [{CloudFormationClient,DescribeStacksCommand,DescribeStackResourceCommand},{FetchHttpHandler}]=await loadCloudFormation();
-  const client=new CloudFormationClient({region:'us-east-2',credentials:scope.config.aws,ignoreConfiguredEndpointUrls:true,maxAttempts:2,requestHandler:new FetchHttpHandler({requestTimeout:5000})});
+  const client=new CloudFormationClient({region:'us-east-2',credentials:scope.config.aws,ignoreConfiguredEndpointUrls:true,maxAttempts:2,requestHandler:abortingFetchHandler(FetchHttpHandler,5000)});
   const unreadable=(e:unknown)=>(e as Error)?.name==='ValidationError' || awsError(e).code==='AWS_ACCESS_DENIED';
   try {
     const stack=(await client.send(new DescribeStacksCommand({StackName:stackName}))).Stacks?.[0];
@@ -675,7 +707,7 @@ async function answerDeletion(r:Runtime,req:StackRequest,connectionId:string,dea
   const c=(await r.db.execute<V5Connection>(sql`SELECT * FROM provider_connections WHERE id=${connectionId}`)).rows[0];
   const busy=c?(await r.db.execute<{n:number}>(sql`SELECT count(*)::int AS n FROM provider_connection_regions WHERE connection_id=${connectionId} AND
     (feedback_topic_arn IS NOT NULL OR EXISTS(SELECT FROM jsonb_array_elements(ownership_journal) e WHERE e->>'kind' IS DISTINCT FROM 'identity'))`)).rows[0]!.n:0;
-  if (busy && Date.now()<deadline) throw defer(5000);
+  if (busy && r.config.byoV2 && Date.now()<deadline) throw defer(5000);
   const left=c?.disconnect_summary?.leftBehind??[];
   return answerStack(req,'SUCCESS',busy?`${productName} stopped using this account but didn't finish removing what it created in ${busy} region${busy===1?'':'s'}. Delete the remaining nightmail- configuration sets and SNS topics in the AWS console.`
     :left.length?`${productName} stopped using this account. It couldn't remove: ${left.map(e=>e.resource).join(', ')}`
@@ -785,7 +817,7 @@ const healthJob=runV5(async(r,c)=>{
     try {
       const aws=await assume(r,region,c.role_arn!,c.external_id,false,byoSessionPolicy('quota',{region,account:c.aws_account_id,connectionId:c.id}),{connectionId:c.id,purpose:'quota'});
       const [{SESv2Client,GetAccountCommand},{FetchHttpHandler}]=await Promise.all([import('@aws-sdk/client-sesv2'),import('@smithy/fetch-http-handler')]);
-      const client=new SESv2Client({region,credentials:aws,ignoreConfiguredEndpointUrls:true,maxAttempts:2,requestHandler:new FetchHttpHandler({requestTimeout:8000})});
+      const client=new SESv2Client({region,credentials:aws,ignoreConfiguredEndpointUrls:true,maxAttempts:2,requestHandler:abortingFetchHandler(FetchHttpHandler,8000)});
       let a;try { a=await client.send(new GetAccountCommand({})); } finally { client.destroy(); }
       const review=a.Details?.ReviewDetails,q=a.SendQuota;
       await r.db.execute(sql`UPDATE provider_connection_regions SET scan_facts=scan_facts||${JSON.stringify({production:a.ProductionAccessEnabled,review:review?{status:review.Status??'UNKNOWN',caseId:review.CaseId??null}:null,enforcement:a.EnforcementStatus,sendingEnabled:a.SendingEnabled,
@@ -816,7 +848,7 @@ export async function prepareStackUpdate(r:Runtime,wid:string) {
   await Promise.all([loadStsSdk(),loadSetupSdk()]);
   const aws=await assume(r,'us-east-2',c.role_arn!,c.external_id,false,byoSessionPolicy('update',{region:'us-east-2',account:c.aws_account_id,connectionId:c.id,stack:c.stack_name,templateUrl,changeSet}),{connectionId:c.id,purpose:'update'});
   const [{CloudFormationClient,DescribeStacksCommand,CreateChangeSetCommand},{FetchHttpHandler}]=await loadCloudFormation();
-  const client=new CloudFormationClient({region:'us-east-2',credentials:aws,ignoreConfiguredEndpointUrls:true,maxAttempts:2,requestHandler:new FetchHttpHandler({requestTimeout:8000})});
+  const client=new CloudFormationClient({region:'us-east-2',credentials:aws,ignoreConfiguredEndpointUrls:true,maxAttempts:2,requestHandler:abortingFetchHandler(FetchHttpHandler,8000)});
   try {
     const stack=(await client.send(new DescribeStacksCommand({StackName:c.stack_id}))).Stacks?.[0];
     if (!stack || /^DELETE_/.test(stack.StackStatus ?? '')) throw conflict('STACK_UNKNOWN',`The ${productName} stack is gone. Disconnect, then connect again.`);

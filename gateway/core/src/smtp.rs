@@ -72,6 +72,8 @@ pub trait Submitter {
     fn data(&mut self, _chunk: &[u8]) -> bool {
         false
     }
+    /// DATA ended without calling `submit` (oversize, write failure, or refused headers).
+    fn abort(&mut self) {}
     fn submit(&mut self, input: Submission<'_>) -> Result<Sent, SubmitError>;
 }
 /// Never delivers. Counters belong to this synthetic inbox, not to the socket, login alias or protocol.
@@ -227,8 +229,10 @@ impl Smtp {
             Phase::Data(mut body) => {
                 if line == b"." {
                     let r = if body.failed {
+                        submit.abort();
                         Reply::one(&SubmitError::Unavailable.to_string())
                     } else if !owned_headers(&body.bytes, account) {
+                        submit.abort();
                         Reply::one("553 5.7.1 Header sender not owned")
                     } else {
                         let s = Submission {
@@ -250,11 +254,15 @@ impl Smtp {
                 }
                 let chunk = bytes.strip_prefix(b".").unwrap_or(bytes);
                 self.phase = if body.size + chunk.len() > MAX_SIZE {
+                    submit.abort();
                     Phase::Oversize
                 } else {
                     body.size += chunk.len();
                     if body.spooled {
-                        body.failed |= !submit.data(chunk);
+                        if !body.failed && !submit.data(chunk) {
+                            body.failed = true;
+                            submit.abort();
+                        }
                         let keep = HEAD.saturating_sub(body.bytes.len()).min(chunk.len());
                         body.bytes.extend_from_slice(&chunk[..keep]);
                     } else {

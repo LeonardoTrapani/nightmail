@@ -5,7 +5,9 @@ import { useSession } from '../../data/context'
 import { Button, ButtonLink, type ButtonProps, CopyButton, EmptyState, FacetRail, LoadingRegion, Meter, MetricRow, PageHeader, SearchField, SectionHeader, Select, Skeleton, Sparkline, SplitPane, TableSkeleton, Tabs, type FacetGroup, type SkeletonColumn, type Tone } from '../../components/ui'
 import type { AbuseBand, DeliverabilityWindow } from '../../data/operator'
 import { supportAgentPrompt } from '../../data/support-agents'
+import { GlassFrame, GlassHeaderActions, glassView, OperatorFrame, operatorTab, operatorTabPath, operatorView, useOperatorTabs, type GlassView } from './frame'
 import './operator.css'
+export { GlassHeaderActions, glassView, operatorTab, operatorTabPath, operatorView, useOperatorTabs, type GlassView }
 
 // Not an operator: no such page. An operator signed in with GitHub: staff tools need this account's Google sign-in
 // (api/src/auth/account-policy.ts), one button away.
@@ -92,11 +94,11 @@ export const signupColumnDefs: SkeletonColumn[] = [
   { key: 'sent', label: 'Sent', width: 104, align: 'right', card: 'inline' },
   { key: 'standing', label: 'Standing', width: 112, card: 'aside' },
 ]
-// Health (?view=health; the whole page on a self-hosted installation): six facts, then one table of what the minute
-// tick measured, alerts first. A phone's card shows what it is and its state, the area, then the figures.
-export const healthFacts = ['Measured', 'Open alerts', 'Feedback lag', 'Jobs due', 'Connections', 'Database'] as const
+// Health (?view=health; the whole page on a self-hosted installation): five facts, then one table of what the minute
+// tick measured, critical and warning rows first. A phone's card shows what it is and its state, the area, then the figures.
+export const healthFacts = ['Measured', 'Open alerts', 'Jobs due', 'Connections', 'Database'] as const
 export function HealthFacts({ values }: { values?: Record<(typeof healthFacts)[number], ReactNode> }) {
-  return <dl className="op-facts">{healthFacts.map(title => <div key={title}><dt>{title}</dt><dd>{values ? values[title] : <Skeleton width={72} height={14} />}</dd></div>)}</dl>
+  return <dl className="op-facts op-facts--five">{healthFacts.map(title => <div key={title}><dt>{title}</dt><dd>{values ? values[title] : <Skeleton width={72} height={14} />}</dd></div>)}</dl>
 }
 export const healthColumnDefs: SkeletonColumn[] = [
   { key: 'area', label: 'Area', width: 112, card: 'inline' },
@@ -112,8 +114,6 @@ export function SelfHostedHealthSkeleton() {
 }
 // The Sign-ups tab's header action, for the operator role: it opens the limit's dialog.
 export const SetLimitTrigger = (props: ButtonProps) => <Button {...props}>Set limit…</Button>
-/** Direct jump to the live Glass board, placed in Operator's header. */
-export const GlassLink = () => <ButtonLink variant="ghost" to="/glass">Glass <ArrowUpRight size={16} aria-hidden="true" /></ButtonLink>
 const signupSubItems = [{ value: 'signups', label: 'Workspaces' }, { value: 'waitlist', label: 'Waitlist' }]
 export function SignupSubTabs({ value, onChange, actions }: { value: 'signups' | 'waitlist'; onChange?: (next: 'signups' | 'waitlist') => void; actions?: ReactNode }) {
   return <div className="data-toolbar"><Tabs value={value} onValueChange={next => onChange?.(next as 'signups' | 'waitlist')} disabled={!onChange} items={signupSubItems} label="Sign-ups views" />{actions}</div>
@@ -140,18 +140,16 @@ export function NotesToolbar({ search = '', status = '', kind = '', onSearch, on
     <Select aria-label="Filter by type" value={kind} onValueChange={value => onKind?.(value)} disabled={disabled} options={noteKindOptions} />
   </div>{actions ?? <Button className="op-bulk" disabled>Select notes <ChevronDown size={14} aria-hidden="true" /></Button>}</div>
 }
-export function OperatorNotesSkeleton() {
-  return <>
-    <PageHeader title="Operator" actions={<div className="cluster"><Button disabled>Agent keys</Button><GlassLink /></div>} />
-    <LoadingRegion label="Loading UI notes"><div className="op-page">
-      <Tabs value="notes" onValueChange={() => {}} disabled items={notesTabs} label="Operator views" />
+export function OperatorNotesSkeleton({ canAct = true }: { canAct?: boolean } = {}) {
+  return <OperatorFrame current="notes" busy="Loading UI notes" actions={canAct ? <Button disabled>Agent keys</Button> : undefined}>
+    <div className="op-page">
       <NotesToolbar disabled />
       <TableSkeleton className="op-notes" columns={noteColumnDefs} rows={6} />
-    </div></LoadingRegion>
-  </>
+    </div>
+  </OperatorFrame>
 }
 
-// Abuse (?view=abuse): clusters of related accounts by risk, and the alert outbox (&show=alerts). A phone's card shows
+// Abuse (?view=abuse): clusters of related accounts by risk, the alert outbox (&show=alerts) and observed senders (&show=senders). A phone's card shows
 // the reasons, the risk beside them, then the counts and when it last changed.
 export const clusterColumnDefs: SkeletonColumn[] = [
   { key: 'risk', label: 'Risk', width: 132, card: 'aside' },
@@ -170,6 +168,17 @@ export const listColumnDefs: SkeletonColumn[] = [
   { key: 'blocklist', label: 'Blocklist', width: 84, align: 'right', card: 'inline' },
   { key: 'probe', label: 'Probe', width: 88, card: 'inline' },
   { key: 'launched', label: 'Launched', width: 148, card: 'line' },
+]
+// New senders whose first mail met a rule: what was counted then, and what a daily limit would have kept back since. Two-line
+// rows; a phone's card gives the second lines their own.
+export const senderColumnDefs: SkeletonColumn[] = [
+  { key: 'workspace', label: 'Workspace', card: 'title' },
+  { key: 'rule', label: 'Matched', card: 'line', table: false },
+  { key: 'mail', label: 'First mail', width: '38%', card: 'line' },
+  { key: 'shares', label: 'Shares', card: 'line', table: false },
+  { key: 'later', label: 'Sent later', width: 92, align: 'right', card: 'line' },
+  { key: 'over', label: 'Over limit', width: 92, align: 'right', card: 'inline' },
+  { key: 'met', label: 'When', width: 148, card: 'aside' },
 ]
 export const alertColumnDefs: SkeletonColumn[] = [
   { key: 'alert', label: 'Alert', card: 'title' },
@@ -195,27 +204,29 @@ export const clusterAccountColumnDefs: SkeletonColumn[] = [
 export const bandLabel: Record<AbuseBand, string> = { high: 'High', review: 'Review', watch: 'Watch', low: 'Low' }
 export const bandTone: Record<AbuseBand, Tone> = { high: 'danger', review: 'warning', watch: 'info', low: 'neutral' }
 export const abuseBands: AbuseBand[] = ['high', 'review', 'watch', 'low']
-/** What the Abuse tab shows: ?band=high narrows clusters; ?show=alerts is the alert outbox; ?view=lists or ?show=lists is campaign list risk. */
+/** What the Abuse tab shows: ?band=high narrows clusters; ?show=alerts is the alert outbox; ?show=senders is observed senders; ?view=lists or ?show=lists is campaign list risk. */
 export const abuseView = (search: string) => {
   const params = new URLSearchParams(search), band = params.get('band'), lists = params.get('view') === 'lists' || params.get('show') === 'lists'
-  const alerts = !lists && params.get('show') === 'alerts'
-  return { alerts, lists, band: !alerts && !lists && abuseBands.includes(band as AbuseBand) ? band as AbuseBand : null }
+  const alerts = !lists && params.get('show') === 'alerts', senders = !lists && params.get('show') === 'senders'
+  return { alerts, senders, lists, band: !alerts && !senders && !lists && abuseBands.includes(band as AbuseBand) ? band as AbuseBand : null }
 }
-// The rail beside the list: risk levels with their counts, the alert outbox, and campaign list risk.
-export function abuseFacets({ band, alerts, lists, counts, outbox, onBand, onAlerts, onLists }: { band: AbuseBand | null; alerts: boolean; lists: boolean; counts?: Record<AbuseBand, number>; outbox?: number; onBand?: (band: AbuseBand | null) => void; onAlerts?: () => void; onLists?: () => void }): FacetGroup[] {
+// The rail beside the list: risk levels with their counts, the alert outbox, observed senders, and campaign list risk.
+export function abuseFacets({ band, alerts, senders, lists, counts, outbox, onBand, onAlerts, onSenders, onLists }: { band: AbuseBand | null; alerts: boolean; senders: boolean; lists: boolean; counts?: Record<AbuseBand, number>; outbox?: number; onBand?: (band: AbuseBand | null) => void; onAlerts?: () => void; onSenders?: () => void; onLists?: () => void }): FacetGroup[] {
+  const clusters = !alerts && !senders && !lists
   const pick = (value: AbuseBand | null) => onBand ? () => onBand(value) : undefined
   return [
-    { key: 'risk', title: 'Risk', items: [{ key: 'all', label: 'All', count: counts ? abuseBands.reduce((sum, key) => sum + counts[key], 0) : null, selected: !alerts && !lists && band === null, onSelect: pick(null) },
-      ...abuseBands.map(key => ({ key, label: bandLabel[key], tone: bandTone[key], count: counts ? counts[key] : null, selected: !alerts && !lists && band === key, onSelect: pick(key) }))] },
+    { key: 'risk', title: 'Risk', items: [{ key: 'all', label: 'All', count: counts ? abuseBands.reduce((sum, key) => sum + counts[key], 0) : null, selected: clusters && band === null, onSelect: pick(null) },
+      ...abuseBands.map(key => ({ key, label: bandLabel[key], tone: bandTone[key], count: counts ? counts[key] : null, selected: clusters && band === key, onSelect: pick(key) }))] },
     { key: 'more', title: 'More', items: [
       { key: 'alerts', label: 'Alerts', count: outbox ?? null, selected: alerts, onSelect: onAlerts },
+      { key: 'senders', label: 'Senders', dot: false, count: false, selected: senders, onSelect: onSenders },
       { key: 'lists', label: 'Lists', dot: false, count: false, selected: lists, onSelect: onLists },
     ] },
   ]
 }
 export function AbuseSkeleton({ search }: { search: string }) {
   const view = abuseView(search)
-  return <SplitPane className="op-abuse" collapse="row" rail={<FacetRail label="Abuse views" groups={abuseFacets(view)} />}><TableSkeleton columns={view.lists ? listColumnDefs : view.alerts ? alertColumnDefs : clusterColumnDefs} rows={6} /></SplitPane>
+  return <SplitPane className="op-abuse" collapse="row" rail={<FacetRail label="Abuse views" groups={abuseFacets(view)} />}><TableSkeleton className={view.senders ? 'ui-table--two-line' : undefined} columns={view.lists ? listColumnDefs : view.alerts ? alertColumnDefs : view.senders ? senderColumnDefs : clusterColumnDefs} rows={6} /></SplitPane>
 }
 export const dailyLimitError = 'A whole number from 1 to 10,000,000.'
 export const clusterFacts = ['Risk', 'Score', 'Accounts', 'Workspaces', 'First seen', 'Changed', 'Alert', 'Review'] as const
@@ -238,18 +249,6 @@ export function OperatorClusterSkeleton({ actions }: { actions: boolean }) {
     <LoadingRegion label="Loading the cluster"><SplitPane className="op-cluster" rail={<ClusterRailSkeleton />}><ClusterBodySkeleton /></SplitPane></LoadingRegion>
   </>
 }
-
-// Feedback is agent feedback (/operator/feedback, ../support-inbox): reports customers' agents filed, out of Support.
-const baseTabs = [{ value: 'queue', label: 'Review queue' }, { value: 'health', label: 'Health' }, { value: 'signups', label: 'Sign-ups' }, { value: 'abuse', label: 'Abuse' }, { value: 'actions', label: 'Actions' }, { value: 'feedback', label: 'Feedback' }]
-/** Where an Operator tab goes: a view of /operator, or a page of its own (Feedback, UI notes). */
-export const operatorTabPath = (value: string) => value === 'notes' ? '/operator/notes' : value === 'feedback' ? '/operator/feedback' : value === 'queue' ? '/operator' : `/operator?view=${encodeURIComponent(value)}`
-/** The view a /operator address opens (old ?view=waitlist and ?view=lists URLs stay valid and open inside Sign-ups and Abuse). */
-export const operatorView = (search: string) => { const view = new URLSearchParams(search).get('view'); return view === 'actions' || view === 'waitlist' || view === 'abuse' || view === 'lists' || view === 'signups' || view === 'health' ? view : 'queue' }
-/** The top-level tab active for a given operator view. */
-export const operatorTab = (view: ReturnType<typeof operatorView>) => view === 'waitlist' ? 'signups' : view === 'lists' ? 'abuse' : view
-const notesTabs = [...baseTabs, { value: 'notes', label: 'UI notes' }]
-/** UI notes has a tab only for the people the API allows (GET /v1/me uiNotes). */
-export const useOperatorTabs = () => useSession()?.identity?.uiNotes === true ? notesTabs : baseTabs
 
 // Your agents (/operator/agents, ./agents, reached from the support inbox's menu): your own agents approved for the
 // support inbox (api/src/support/agents.ts). A phone's card shows the agent, then when it was approved, when it expires
@@ -297,15 +296,14 @@ export function WaitlistToolbar({ search = '', onSearch, onExport, exporting = f
 }
 export function OperatorQueueSkeleton({ view = 'queue', search = '', canAct = false }: { view?: ReturnType<typeof operatorView>; search?: string; canAct?: boolean }) {
   const tab = operatorTab(view)
-  return <>
-    <PageHeader title="Operator" actions={<GlassLink />} />
-    <LoadingRegion label={view === 'waitlist' ? 'Loading the waitlist' : view === 'abuse' ? 'Loading related accounts' : view === 'lists' ? 'Loading lists' : view === 'signups' ? 'Loading sign-ups' : view === 'health' ? 'Loading health' : 'Loading the review queue'}><div className="op-page">
-      <Tabs value={tab} onValueChange={() => {}} disabled items={useOperatorTabs()} label="Operator views" />
+  const busy = view === 'waitlist' ? 'Loading the waitlist' : view === 'abuse' ? 'Loading related accounts' : view === 'lists' ? 'Loading lists' : view === 'signups' ? 'Loading sign-ups' : view === 'health' ? 'Loading health' : 'Loading the review queue'
+  return <OperatorFrame current={tab} busy={busy}>
+    <div className="op-page">
       {view === 'queue' && <QueueToolbar disabled />}
       {tab === 'signups' && <><SignupFacts /><SignupSubTabs value={view === 'waitlist' ? 'waitlist' : 'signups'} actions={canAct ? <SetLimitTrigger disabled /> : undefined} />{view === 'waitlist' ? <WaitlistToolbar disabled /> : <WorkspacesToolbar disabled />}</>}
       {tab === 'abuse' ? <AbuseSkeleton search={search} /> : view === 'health' ? <HealthSkeleton /> : <TableSkeleton columns={view === 'queue' ? queueColumnDefs : view === 'waitlist' ? waitlistColumnDefs : view === 'signups' ? signupColumnDefs : actionColumnDefs} rows={6} />}
-    </div></LoadingRegion>
-  </>
+    </div>
+  </OperatorFrame>
 }
 export function WorkspaceBodySkeleton() {
   return <div className="op-page" aria-hidden="true">
@@ -340,7 +338,7 @@ export type GlassTileFill = { value: ReactNode; hint?: ReactNode; tone?: Tone; d
 export type GlassRegionFill = { region: ReactNode; place: ReactNode; sending: ReactNode; receiving: ReactNode; rate: ReactNode; quota: ReactNode; share: ReactNode
   meter?: { value: number; max: number; tone?: Tone; label: string }; checked: ReactNode; empty?: boolean }
 export type GlassBoardFill = { tile: (key: string) => GlassTileFill; funnel: (key: string, period: GlassPeriod) => { value: ReactNode; note?: ReactNode; share?: ReactNode; meter: { value: number; max: number } }
-  regions: GlassRegionFill[]; total: GlassRegionFill; row: (group: string, row: string) => GlassFill }
+  regions: GlassRegionFill[]; total?: GlassRegionFill; row: (group: string, row: string) => GlassFill }
 // Eight health-first tiles (2×4 desktop, 4×2 phone): Health leads so an operator on a phone sees platform status at once.
 // span: what the label adds where it fits beside the change on one line (operator.css), and always to the tile's name.
 export const glassTiles: readonly (readonly [key: string, label: string, to?: string, span?: string])[] = [
@@ -381,7 +379,7 @@ function GlassTile({ label, to, span, fill }: { label: string; to?: string; span
       {to ? <ArrowUpRight size={14} className="glass-tile__arrow" aria-hidden="true" />
         : <span className="glass-delta">{fill?.delta && <span className={`ui-tone--${fill.delta.tone ?? 'neutral'}`} title={fill.delta.title}>{fill.delta.text}</span>}</span>}</span>
     <span className={fill?.tone && fill.tone !== 'neutral' ? `glass-tile__figure ui-tone--${fill.tone}` : 'glass-tile__figure'}>{fill ? fill.value : <Skeleton width={96} height={22} />}</span>
-    <span className="glass-tile__hint">{fill ? fill.hint : <Skeleton width={128} height={10} />}</span>
+    <span className="glass-tile__hint" title={typeof fill?.hint === 'string' ? fill.hint : undefined}>{fill ? fill.hint : <Skeleton width={128} height={10} />}</span>
     <span className="glass-tile__foot">{fill?.parts ? <span className="glass-parts" role="img" aria-label={fill.parts.map(p => `${p.label} ${p.value}`).join(', ')}>{fill.parts.map(p => <i key={p.label} className={`ui-tone--${p.tone}`} style={{ flexGrow: p.value }} />)}</span>
       : fill?.meter ? <Meter value={fill.meter.value} max={fill.meter.max} tone={fill.meter.tone} label={fill.meter.label} />
       : fill?.note ? <span className="glass-tile__note">{fill.note}</span>
@@ -395,13 +393,14 @@ function GlassTile({ label, to, span, fill }: { label: string; to?: string; span
 }
 const regionSkeleton: GlassRegionFill = { region: <Skeleton width={72} height={12} />, place: '', sending: <Skeleton width={56} height={12} />, receiving: <Skeleton width={56} height={12} />, rate: <Skeleton width={40} height={12} />,
   quota: <Skeleton width={96} height={12} />, share: '', checked: <Skeleton width={48} height={12} /> }
+const emptyRegion: GlassRegionFill = { region: '', place: '', sending: '', receiving: '', rate: '', quota: '', share: '', checked: '', empty: true }
 function GlassRegionRow({ row, total = false }: { row: GlassRegionFill; total?: boolean }) {
-  return <div className={total ? 'glass-region glass-region--total' : row.empty ? 'glass-region glass-empty' : 'glass-region'} role="row">
+  return <div className={row.empty ? 'glass-region glass-empty' : total ? 'glass-region glass-region--total' : 'glass-region'} role="row" aria-hidden={row.empty || undefined}>
     <span role="cell" className="glass-region__name"><span className="glass-region__code">{row.region}</span><span className="glass-region__place">{row.place}</span></span>
     <span role="cell" className="glass-region__sending">{row.sending}</span><span role="cell" className="glass-region__receiving">{row.receiving}</span>
     <span role="cell" className="glass-region__rate">{row.rate}</span>
     <span role="cell" className="glass-region__quota"><span className="glass-region__sent">{row.quota}</span><span className="glass-region__share">{row.share}</span>
-      <Meter value={row.meter?.value ?? 0} max={row.meter?.max ?? 1} tone={row.meter?.tone} label={row.meter?.label} /></span>
+      {!row.empty && <Meter value={row.meter?.value ?? 0} max={row.meter?.max ?? 1} tone={row.meter?.tone} label={row.meter?.label} />}</span>
     <span role="cell" className="glass-region__checked">{row.checked}</span>
   </div>
 }
@@ -426,7 +425,7 @@ function GlassGroupList({ groups, row: fillRow }: { groups: GlassGroupDef[]; row
 const groupLink = (to?: [string, string]) => to && <ButtonLink variant="ghost" size="sm" to={to[0]}>{to[1]} <ArrowUpRight size={16} aria-hidden="true" /></ButtonLink>
 /** The board, filled by `fill`; without it, every figure is a placeholder of its own size. `feed`: the activity column's rows. */
 export function GlassBoard({ fill, feed, live, period, onPeriod }: { fill?: GlassBoardFill; feed?: ReactNode; live?: ReactNode; period: GlassPeriod; onPeriod?: (period: GlassPeriod) => void }) {
-  const regions = fill ? [...fill.regions, ...Array.from({ length: Math.max(0, GLASS_REGION_SLOTS - fill.regions.length) }, (): GlassRegionFill => ({ region: '', place: '', sending: '', receiving: '', rate: '', quota: '', share: '', checked: '', empty: true }))]
+  const regions = fill ? [...fill.regions, ...Array.from({ length: Math.max(0, GLASS_REGION_SLOTS - fill.regions.length) }, () => emptyRegion)]
     : Array.from({ length: GLASS_REGION_SLOTS }, () => regionSkeleton)
   return <div className="glass-board">
     <div className="glass-main">
@@ -444,7 +443,7 @@ export function GlassBoard({ fill, feed, live, period, onPeriod }: { fill?: Glas
         <div className="glass-regions" role="table" aria-label="SES regions">
           <div className="glass-region glass-region--head" role="row">{['Region', 'Sending', 'Receiving', 'Max rate', 'Sent · 24 h of quota', 'Checked'].map(title => <span key={title} role="columnheader">{title}</span>)}</div>
           {regions.map((row, i) => <GlassRegionRow key={i} row={row} />)}
-          <GlassRegionRow total row={fill?.total ?? { ...regionSkeleton, region: 'Total' }} />
+          <GlassRegionRow total row={fill ? fill.total ?? emptyRegion : { ...regionSkeleton, region: 'Total' }} />
         </div>
       </section>
       <GlassGroupList groups={glassGroups} row={fill?.row} />
@@ -456,24 +455,16 @@ export function GlassBoard({ fill, feed, live, period, onPeriod }: { fill?: Glas
     </aside>
   </div>
 }
-/** A feed row's height: rows are placed by a transform, so a new one slides the others down without a layout shift. */
-export const GLASS_EVENT_HEIGHT = 52
+/** A feed row's height (the shared row, operator.css .glass-event): rows are placed by a transform, so a new one slides the others down without a layout shift. */
+export const GLASS_EVENT_HEIGHT = 48
 /** Whether the figures are live: a dot and the time they are from, in a box as wide as its placeholder. */
 export const GlassAsOf = ({ at, state = 'live' }: { at?: ReactNode; state?: 'live' | 'stalled' }) => <span className="glass-asof" data-state={at ? state : undefined}>
   <span className="glass-asof__dot" aria-hidden="true" />{at ?? <Skeleton width="12ch" height={14} />}</span>
-/** /glass shows the live board; /glass?view=deliverability the Deliverability board. */
-export type GlassView = 'live' | 'deliverability'
-export const glassView = (search: string): GlassView => new URLSearchParams(search).get('view') === 'deliverability' ? 'deliverability' : 'live'
-const glassViews = [{ value: 'live', label: 'Live' }, { value: 'deliverability', label: 'Deliverability' }]
-export const GlassTabs = ({ value, onValueChange }: { value: GlassView; onValueChange?: (view: GlassView) => void }) =>
-  <div className="glass-views"><Tabs value={value} onValueChange={view => onValueChange?.(view as GlassView)} items={glassViews} label="Glass views" disabled={!onValueChange} /></div>
-export function GlassHeaderActions({ asOf }: { asOf: ReactNode }) {
-  return <div className="cluster">{asOf}<ButtonLink variant="ghost" size="sm" to="/operator">Operator <ArrowUpRight size={16} aria-hidden="true" /></ButtonLink></div>
-}
 export function GlassSkeleton() {
   const { search } = useLocation(), view = glassView(search)
-  return <><PageHeader title="Glass" actions={<GlassHeaderActions asOf={<GlassAsOf />} />} /><GlassTabs value={view} />
-    <LoadingRegion label={view === 'live' ? 'Loading glass' : 'Loading deliverability'}>{view === 'live' ? <GlassBoard period={glassPeriod(search)} /> : <DeliverabilityBoard controls={<DeliverabilityControls {...deliverabilitySettings(search)} />} />}</LoadingRegion></>
+  return <GlassFrame view={view} asOf={<GlassAsOf />} busy={view === 'live' ? 'Loading glass' : 'Loading deliverability'}>
+    {view === 'live' ? <GlassBoard period={glassPeriod(search)} /> : <DeliverabilityBoard controls={<DeliverabilityControls {...deliverabilitySettings(search)} />} />}
+  </GlassFrame>
 }
 
 // The Deliverability board: a control strip (period, stream, region), eight tiles, the providers worst first, groups of
@@ -550,7 +541,7 @@ export function GlassRouteSkeleton() { return useSession()?.identity?.operator ?
 export function OperatorRouteSkeleton() {
   const { pathname, search } = useLocation(), identity = useSession()?.identity, operator = identity?.operator, uiNotes = identity?.uiNotes === true
   if (!operator) return identity && identity.multiTenant !== true && pathname === '/operator' ? <SelfHostedHealthSkeleton /> : null
-  if (pathname === '/operator/notes') return uiNotes ? <OperatorNotesSkeleton /> : null
+  if (pathname === '/operator/notes') return uiNotes ? <OperatorNotesSkeleton canAct={operator === 'operator'} /> : null
   if (pathname === '/operator/agents') return <OperatorAgentsSkeleton />
   if (pathname.startsWith('/operator/abuse/')) return <OperatorClusterSkeleton actions={operator === 'operator'} />
   return pathname.startsWith('/operator/workspaces/') ? <OperatorWorkspaceSkeleton actions={operator === 'operator'} /> : <OperatorQueueSkeleton view={operatorView(search)} search={search} canAct={operator === 'operator'} />

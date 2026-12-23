@@ -2,7 +2,7 @@ import { useState, type ReactNode } from 'react'
 import { keepPreviousData, useInfiniteQuery } from '@tanstack/react-query'
 import { Button, CopyButton, DataTable, Dialog, EmptyState, ErrorState, Select, StatusBadge } from '../../components/ui'
 import { actionLabel, activityApi, activityAreas, type AuditEntry } from '../../data/activity'
-import { ago, shortDateTime } from '../../lib/format'
+import { ago, shortDateTimeZoned } from '../../lib/format'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { AddressText } from '../../components/AddressText'
 import { usd } from '../../data/billing'
@@ -119,7 +119,7 @@ const strings = (value: unknown): value is string[] => Array.isArray(value) && v
 function words(key: string, value: unknown): string {
   if (value === null || value === undefined || value === '') return '—'
   if (/Uc$/.test(key) && (typeof value === 'string' || typeof value === 'number') && /^-?\d+$/.test(String(value))) return usd(String(value))
-  if (/At$/.test(key) && typeof value === 'string' && !Number.isNaN(Date.parse(value))) return `${shortDateTime(value)} UTC`
+  if (/At$/.test(key) && typeof value === 'string' && !Number.isNaN(Date.parse(value))) return shortDateTimeZoned(value)
   if (key === 'permissions' && strings(value)) return accessLabel(value, false)
   if (key === 'domains' && strings(value)) return domainScope(value)
   if (key === 'mail' && strings(value)) return mailLabel(value as MailPermission[])
@@ -155,7 +155,7 @@ function ActivityDetails({ entry, onClose }: { entry: AuditEntry | null; onClose
   return <Dialog open={entry !== null} onOpenChange={open => { if (!open) onClose() }} title={entry ? actionLabel(entry.action) : ''}>
     {entry && <div className="stack">
       <dl className="settings-facts activity-facts">
-        <div><dt>When</dt><dd>{shortDateTime(entry.at)} UTC</dd></div>
+        <div><dt>When</dt><dd>{shortDateTimeZoned(entry.at)}</dd></div>
         <div><dt>Who</dt><dd><Who actor={entry.actor} /></dd></div>
         <div><dt>Target</dt><dd>{entry.target ? <><Target entry={entry} />{entry.action !== 'support.view' && targetName(entry) !== entry.target.id && entry.target.id && <span className="muted"> · <code>{entry.target.id}</code></span>}</> : '—'}</dd></div>
         <div><dt>From</dt><dd>{[fromText(entry), entry.client ? `via ${channel[entry.via] ?? entry.via}` : null].filter(Boolean).join(' · ')}</dd></div>

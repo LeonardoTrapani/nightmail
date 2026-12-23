@@ -6,7 +6,7 @@ import { Sender } from '../../components/PrivateAddress'
 import { useWorkspaceAccess } from '../../data/context'
 import { queries } from '../../data/queries'
 import { usePrefetchQueries } from '../../data/prefetch'
-import { date, label } from '../../lib/format'
+import { compactWhen, dateTimeZoned, label } from '../../lib/format'
 import { isReceivedId } from './rows'
 
 // An email's conversation, from its detail read (thread in getEmailDetail and getInboundMessage). Beside the preview it
@@ -38,9 +38,10 @@ export function useThreadPrefetch(items: ThreadItem[]) {
   return (item: ThreadItem) => { if (!item.focused) read([item]) }
 }
 
-const when = (at: string) => date(at, at.slice(0, 10) === new Date().toISOString().slice(0, 10) ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' } : { month: 'short', day: 'numeric', timeZone: 'UTC' })
 const Who = ({ item }: { item: ThreadItem }) => <bdi className="thread__who"><Sender name={item.from.name} address={item.from.address} nameOnly /></bdi>
-const Time = ({ at }: { at: string }) => <time className="thread__time" dateTime={at} title={`${date(at)} UTC`}>{when(at)}</time>
+function Time({ at }: { at: string }) {
+  return <time className="thread__time" dateTime={at} title={dateTimeZoned(at)}>{compactWhen(at)}</time>
+}
 const Clip = ({ count }: { count: number }) => count > 0 ? <Paperclip className="thread__clip" size={12} aria-label={`${count} attachment${count === 1 ? '' : 's'}`} /> : null
 type Open = { warm: (item: ThreadItem) => void; onNavigate?: () => void }
 // The message on screen is not a link: it is the page.

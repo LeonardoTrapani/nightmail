@@ -28,6 +28,8 @@ export interface Env {
   IMAGES?: ImagesBinding;
   /** Tests only: where model requests go instead of the network (a fake gateway). Never set in a deployed config. */
   MODEL_FAKE?: Fetcher;
+  /** Tests only: where GitHub API requests go instead of api.github.com. Never set in a deployed config. */
+  GITHUB_FAKE?: Fetcher;
 
   STAGE: 'dev' | 'production';
   /** https://support.nightmail.dev: links in emails (confirm, continue in Nightmail). */
@@ -45,7 +47,7 @@ export interface Env {
   INTAKE_ADDRESSES: string;
   /** Where tickets are emailed. */
   TICKET_TO: string;
-  /** Console's inference gateway, Anthropic Messages API base (https://opencode.ai/inference/anthropic/v1). The model is pinned in code (agent/opencode.ts). */
+  /** Console's inference gateway, OpenAI-compatible Chat Completions base (https://opencode.ai/inference/v1). The model is pinned in code (agent/opencode.ts). */
   GATEWAY_URL: string;
 
   // Secrets (wrangler secret put). The Worker fails closed with a clear error when one is missing.
@@ -56,4 +58,6 @@ export interface Env {
   /** The intake addresses' webhook secret and API key (read and send on those three addresses only). */
   BANE_INTAKE_WEBHOOK_SECRET?: string;
   BANE_INTAKE_INBOX_KEY?: string;
+  /** Optional: GitHub token scoped to Issues (read/write) on anomalyco/nightmail for agent_feedback auto-triage. When unset, GitHub search/filing is skipped. */
+  GITHUB_ISSUES_TOKEN?: string;
 }

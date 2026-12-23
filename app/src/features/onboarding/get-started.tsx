@@ -71,7 +71,7 @@ export function GetStarted({ domainId, onFinish }: { domainId: string | null; on
   // Skip sits right under the setup and glides when the setup's height changes (a tab, Show prompt).
   const start = useRef<HTMLDivElement>(null), actions = useRef<HTMLDivElement>(null)
   useGlideAfter(start, actions)
-  useStepKeys({ enter: onFinish })
+  useStepKeys(acted ? { enter: onFinish } : { escape: onFinish })
 
   // Hosted sends from its built-in domain, which /v1/me describes before the domain itself is read.
   const onBuiltin = !domainId || builtin?.id === domainId
@@ -116,7 +116,7 @@ export function GetStarted({ domainId, onFinish }: { domainId: string | null; on
       {/* One panel at a time, each as tall as it is; Skip, right under them, glides to its new place (useGlideAfter). */}
       <div className="onb-panels">
         <section className="onb-panel onb-panel--agent" {...panel('agent')}>
-          <AgentPromptPanel value={copyPrompt} preview={preview} setup={setup} idle="Paste it into your coding agent." line="Paste it into your coding agent." variant={firstDone ? 'primary' : 'secondary'} collapsed />
+          <AgentPromptPanel value={copyPrompt} preview={preview} setup={setup} variant={firstDone ? 'primary' : 'secondary'} collapsed />
         </section>
         <section className="onb-panel" {...panel('hand')}>
           <ByHand from={name} lead={firstDone} onCreated={() => setActed(true)} />
@@ -125,7 +125,7 @@ export function GetStarted({ domainId, onFinish }: { domainId: string | null; on
     </div>
     <div ref={actions} className="onboarding-actions">
       <Button onClick={onFinish} data-analytics={acted ? 'onboarding/finish' : 'onboarding/skip'}>
-        <span className="onboarding-slot onb-finish-label"><span data-active={!acted || undefined} aria-hidden={acted || undefined}>Skip to dashboard</span><span data-active={acted || undefined} aria-hidden={!acted || undefined}>Go to dashboard</span></span><Kbd aria-hidden="true">↵</Kbd>
+        <span className="onboarding-slot onb-finish-label"><span data-active={!acted || undefined} aria-hidden={acted || undefined}>Skip to dashboard</span><span data-active={acted || undefined} aria-hidden={!acted || undefined}>Go to dashboard</span></span><Kbd aria-hidden="true"><span className="onboarding-slot onb-finish-label"><span data-active={!acted || undefined}>Esc</span><span data-active={acted || undefined}>↵</span></span></Kbd>
       </Button>
     </div>
   </div>

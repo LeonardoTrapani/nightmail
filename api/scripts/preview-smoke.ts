@@ -59,7 +59,7 @@ for (const [path, type, text] of [['/compare/resend.md', 'text/markdown', '# Nig
 }
 // Every address the sitemap lists is a page search engines may index: 200, its own og:url, and no noindex in an
 // X-Robots-Tag or a robots meta (a signed-in screen's header must never reach a public page); and the Markdown twin its
-// head names is Markdown (a price page's <path>.md, an operation's /docs/operations/<id>.md, a guide's /docs.md, a legal
+// head names is Markdown (a price page's <path>.md, an operation's /docs/operations/<id>.md, a guide's /docs/<id>.md, a legal
 // document's /legal/<slug>.md). The docs and legal pages are in it (app/site-pages.ts), so these are some 700 requests:
 // one the dev proxy drops is asked again, as above.
 const fetchKept = async (path: string) => {

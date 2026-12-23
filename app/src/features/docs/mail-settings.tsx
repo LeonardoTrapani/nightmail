@@ -23,5 +23,5 @@ export function MailSettings({ username, password = 'The secret above', imap = f
   return <KeyValues className="mail-settings" items={[...rows, ['Username', username], ['Password', password]]} />
 }
 
-/** The username an app signs in to SMTP with, beside any API key that can send (an SMTP login). */
+/** The username an app signs in to SMTP with, beside a send-only API key (an SMTP login). */
 export const SmtpUsername = () => <Identifier value="apikey" copyLabel="Copy username" />

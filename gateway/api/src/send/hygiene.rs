@@ -224,7 +224,7 @@ const ROLES: [&str; 18] = [
 ];
 
 /// What classifyAddress says of a valid address with no lists loaded: its risk and suggestion, or None.
-pub(super) fn classify(email: &str) -> Option<(&'static str, Option<String>)> {
+pub(crate) fn classify(email: &str) -> Option<(&'static str, Option<String>)> {
     let (local, domain) = email.rsplit_once('@')?;
     let domain = domain.to_ascii_lowercase();
     if let Some(fix) = typo_of(&domain) {

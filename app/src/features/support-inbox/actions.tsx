@@ -4,7 +4,7 @@ import { ConfirmDialog, Dialog, useToast, type MenuItem } from '../../components
 import { useSession } from '../../data/context'
 import { ApiError } from '../../data/types'
 import { inboxKeys, patchConversation, scopes, snapshotInbox, supportInboxApi, type Channel, type HeldReason, type InboxScope, type InboxView, type SupportAction, type SupportConversation, type SupportDetail, type SupportInboxPage, type SupportMessage } from '../../data/support-inbox'
-import { shortDateTime } from '../../lib/format'
+import { shortDateTimeZoned } from '../../lib/format'
 import { isTyping } from '../../lib/hotkeys'
 import { useShown } from '../operator/shared'
 
@@ -22,7 +22,7 @@ export const channelsOf = (list: Pick<ListMemory, 'scope' | 'channel'>) => list.
 export const listPath = (scope: InboxScope) => { const list = listOf(scope), params = new URLSearchParams(); if (list.view !== 'needs_you') params.set('view', list.view); if (list.q) params.set('q', list.q); if (list.channel) params.set('channel', list.channel); const query = params.toString(); return query ? `${scopes[scope].base}?${query}` : scopes[scope].base }
 export const useRole = () => useSession()?.identity?.operator ?? null
 export const titleOf = (c: SupportConversation) => c.subject ?? c.firstLine ?? 'No messages yet'
-export const when = (value: string | null | undefined) => value ? `${shortDateTime(value)} UTC` : '—'
+export const when = (value: string | null | undefined) => value ? shortDateTimeZoned(value) : '—'
 export const flatten = (pages: SupportInboxPage[] | undefined) => pages?.flatMap(page => page.data) ?? []
 export function cached(client: QueryClient, id: string) {
   for (const [, data] of client.getQueriesData<{ pages: SupportInboxPage[] }>({ queryKey: inboxKeys.lists })) { const found = flatten(data?.pages).find(c => c.id === id); if (found) return found }
@@ -146,7 +146,7 @@ export function useInboxActions() {
     // A held answer sent as a staff reply: the reply shows at once and the answer says who sent it.
     sendDraft: (c: SupportConversation, draftId: string, text: string | undefined, key: string) => {
       const held = client.getQueryData<SupportDetail>(inboxKeys.detail(c.id))?.messages.find(m => m.id === draftId)
-      const body = text ?? held?.text ?? '', fresh = Boolean(held?.heldReason && freshOnly[held.heldReason])
+      const body = text ?? held?.text ?? '', fresh = held?.heldReason !== 'gate' && held?.heldReason !== 'paused'
       const decided = (replyId: string | null) => ({ outcome: fresh ? 'replaced' as const : text === undefined || text === held?.text.trim() ? 'sent' as const : 'edited' as const, by: me, at: now(), replyId })
       const pending = pendingMessage(c, 'reply', body, key)
       return run(c, x => { updateMessages(c.id, list => [...list.map(m => m.id === draftId ? { ...m, draft: decided(null) } : m), pending]); return { ...x, agentState: 'paused', pausedBy: { kind: 'staff', userId: me.userId, name: me.name }, pausedAt: x.pausedAt ?? now(), lastAuthor: 'staff', lastMessageAt: now(), messageCount: x.messageCount + 1, queuedReplies: x.queuedReplies + 1, done: null, unread: false } },

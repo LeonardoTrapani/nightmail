@@ -10,7 +10,7 @@ import { productName } from '../../../../api/src/brand'
 import { useSession } from '../../data/context'
 import { ApiError } from '../../data/types'
 import { channelLabels, conversationPath, detailQuery, inboxDraft, inboxKeys, listQuery, prefetchConversation, scopeOf, scopes, subscribeInboxDrafts, supportInboxApi, updateInboxDraft, type Channel, type HeldReason, type InboxScope, type SupportBrief, type SupportConversation, type SupportDetail, type SupportEmail, type SupportEvent, type SupportMessage } from '../../data/support-inbox'
-import { ago, label, number, shortDateTime } from '../../lib/format'
+import { ago, clockTime, dayKey, dayLabel, label, number, shortDateTime, shortDateTimeZoned } from '../../lib/format'
 import { useTouch } from '../../lib/media'
 import { StaffOnly } from '../operator/skeletons'
 import { Markdown } from '../support/markdown'
@@ -19,7 +19,7 @@ import { ConversationHeader, ThreadSkeleton, triageOf, whoOf } from './skeletons
 import './conversation.css'
 
 // One support conversation (/support/:id), as a chat: one column, the newest message at the bottom and the reply box
-// docked under it, always in view (above the tab bar and the keyboard on a phone). The customer's words are bubbles;
+// docked under it, always in view (above the keyboard on a phone). The customer's words are bubbles;
 // ours (the agent's and staff's) are plain text under a small mark and name; a note or the agent's held answer is a card.
 // Events and the automatic emails the support platform sent are quiet centred lines, days are separated, and a message's
 // time sits beside its name. The customer's details and the agent's summary are behind Details (a panel from the right, a
@@ -139,14 +139,14 @@ function ApprovalPrompt({ conversationId, canAct }: { conversationId: string; ca
   }
   const waiting = a.state === 'proposed', by = a.decidedBy?.name ?? 'Staff', blocked = waiting ? a.preview?.blocked ?? null : null
   const status = a.state === 'expired' ? 'Expired. Act on it from the conversation if it still needs doing.'
-    : a.state === 'approved' ? `${by} approved it${a.decidedAt ? ` ${shortDateTime(a.decidedAt)}` : ''}.` : a.state === 'declined' ? `${by} declined it.` : a.state === 'failed' ? `${by} approved it, and it failed.` : null
+    : a.state === 'approved' ? `${by} approved it${a.decidedAt ? ` ${shortDateTimeZoned(a.decidedAt)}` : ''}.` : a.state === 'declined' ? `${by} declined it.` : a.state === 'failed' ? `${by} approved it, and it failed.` : null
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }} title={a.label} description={a.effect}
     footer={waiting && canAct ? <><Button variant="ghost" disabled={busy !== null} loading={busy === 'decline'} onClick={() => void decide('decline')}>Decline</Button>
       <Button disabled={busy !== null} onClick={close}>Not now</Button><Button variant="primary" disabled={busy !== null || blocked !== null} loading={busy === 'approve'} onClick={() => void decide('approve')}>Approve</Button></>
       : <Button onClick={close}>Close</Button>}>
     {/* Why: for a held answer, why it was held as stored now ("Held by the output check"), above what would go; the reason it was proposed with once it is gone. */}
     <KeyValues items={[...(a.summary ? [['What', a.summary]] as [string, string][] : []), ...(waiting && a.change ? [['Now', a.change.now], ['After', a.change.after]] as [string, string][] : []), ['Why', waiting && a.preview?.held ? a.preview.held : a.reason], ['Proposed by', a.proposedBy === 'agent' ? 'The support agent' : `${productName}, in the email to staff`],
-      [waiting ? 'Expires' : 'State', status ?? shortDateTime(a.expiresAt)], ...(!canAct && waiting ? [['Who can approve', 'Staff with the operator role']] as [string, string][] : [])]} />
+      [waiting ? 'Expires' : 'State', status ?? shortDateTimeZoned(a.expiresAt)], ...(!canAct && waiting ? [['Who can approve', 'Staff with the operator role']] as [string, string][] : [])]} />
     {waiting && a.preview?.text && <blockquote className="sinbox-approval__preview" aria-label="What would be sent">{a.preview.text}</blockquote>}
     {blocked && <p className="sinbox-approval__blocked" role="status">{blocked}</p>}
   </Dialog>
@@ -163,17 +163,10 @@ type ChatMessage = { type: 'message'; key: string; m: SupportMessage; role: Role
 /** A proposal waiting for approval, or an automatic email the support platform sent by itself: one quiet line each. */
 type ChatRow = { type: 'day'; key: string; label: string } | { type: 'proposal'; key: string; at: string; text: string } | { type: 'automatic'; key: string; at: string; text: string } | ChatMessage
 
-const day = (iso: string) => new Date(iso).toISOString().slice(0, 10)
-const dayFormat = new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' })
-const dayFormatYear = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
-function dayLabel(iso: string, now = Date.now()) {
-  const d = day(iso)
-  if (d === day(new Date(now).toISOString())) return 'Today'
-  if (d === day(new Date(now - 86_400_000).toISOString())) return 'Yesterday'
-  return (new Date(iso).getUTCFullYear() === new Date(now).getUTCFullYear() ? dayFormat : dayFormatYear).format(new Date(iso))
+const day = (iso: string) => dayKey(iso)
+function Time({ at }: { at: string }) {
+  return <time className="sinbox-chat__time" dateTime={at} title={when(at)}>{clockTime(at)}</time>
 }
-const clockFormat = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })
-const Time = ({ at }: { at: string }) => <time className="sinbox-chat__time" dateTime={at} title={when(at)}>{clockFormat.format(new Date(at))}</time>
 const initials = (name: string) => name.replace(/@.*/, '').split(/[\s._-]+/).filter(Boolean).slice(0, 2).map(part => part[0]!.toUpperCase()).join('') || '?'
 /** Our sender's mark: the agent's bot, a person's initials. */
 const Mark = ({ name, agent }: { name: string; agent: boolean }) => <span className="sinbox-mark" data-agent={agent || undefined} aria-hidden="true">{agent ? <Bot size={12} /> : initials(name)}</span>
@@ -344,10 +337,12 @@ function Body({ m, c }: { m: SupportMessage; c: SupportConversation }) {
 }
 /** A held answer's label: Draft, not sent, until someone decides, then who decided what. Why it was held is the
  *  card's tooltip; only a reason that leaves just a fresh reply is spelled out, since it takes Send away. */
-const DraftLabel = ({ m }: { m: SupportMessage }) => <p className="sinbox-draft__label" data-decided={m.draft ? '' : undefined} title={!m.draft && m.heldReason ? heldWhy[m.heldReason] : m.draft ? when(m.draft.at) : undefined}>
+const DraftLabel = ({ m }: { m: SupportMessage }) => <p className="sinbox-draft__label" data-decided={m.draft ? '' : undefined} title={!m.draft ? (m.heldReason ? heldWhy[m.heldReason] ?? 'Held: reason not recorded.' : 'Held: reason not recorded.') : when(m.draft.at)}>
   <span aria-hidden="true" />{m.draft ? `${decidedText[m.draft.outcome]} ${m.draft.by.name ?? 'staff'}` : 'Draft, not sent'}</p>
+const freshMessage = (reason: HeldReason | null) => reason === 'gate' || reason === 'paused' ? undefined
+  : (reason && freshOnly[reason]) || (reason === 'closed' ? 'The conversation ended before it went out, so it can’t be sent. Write a fresh reply.' : 'Why this answer was held isn’t known, so it can’t be sent. Write a fresh reply.')
 function DraftFoot({ m, c, canAct, actions, onEdit }: { m: SupportMessage; c: SupportConversation; canAct: boolean; actions: Actions; onEdit: (m: SupportMessage, fresh: boolean) => void }) {
-  const fresh = !m.draft && m.heldReason ? freshOnly[m.heldReason] : undefined
+  const fresh = !m.draft ? freshMessage(m.heldReason) : undefined
   return <>
     {fresh && <p className="sinbox-held">{fresh}</p>}
     {!m.draft && canAct && c.status !== 'closed' && !m.id.startsWith('pending:') && <DraftActions m={m} c={c} actions={actions} onEdit={onEdit} />}
@@ -365,7 +360,7 @@ const decidedText = { sent: 'Sent as written by', edited: 'Edited and sent by', 
  *  once more). One that can't be sent offers only a fresh reply, from an empty reply box, or discarding it. */
 function DraftActions({ m, c, actions, onEdit }: { m: SupportMessage; c: SupportConversation; actions: Actions; onEdit: (m: SupportMessage, fresh: boolean) => void }) {
   const [confirming, setConfirming] = useState(false)
-  const fresh = m.heldReason ? freshOnly[m.heldReason] : undefined
+  const fresh = freshMessage(m.heldReason)
   return <div className="sinbox-draft" onKeyDown={event => { if (event.key === 'Escape' && confirming) { event.stopPropagation(); setConfirming(false) } }} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setConfirming(false) }}>
     <span className="cluster sinbox-draft__actions">
       {fresh ? <Button size="sm" onClick={() => { setConfirming(false); onEdit(m, true) }}>Write a fresh reply</Button> : <>
@@ -508,7 +503,7 @@ const Composer = forwardRef<ComposerHandle, { detail: SupportDetail; actions: Ac
       <Button size="sm" variant="ghost" onClick={() => { updateInboxDraft(user, c.id, () => ({ mode: 'note', draftOf: null })); requestAnimationFrame(() => field.current?.focus()) }}>Keep as a note</Button></p>}
     <div className="sinbox-composer__box sinbox-raised">
       {draft?.failed && <p className="sinbox-composer__failed" role="alert">Not sent: {draft.failed}</p>}
-      {editing && <p className="sinbox-composer__editing">{editing.heldReason && freshOnly[editing.heldReason] ? 'A fresh reply in place of the AI’s draft' : 'Editing the AI’s draft'} · <button type="button" onClick={() => updateInboxDraft(user, c.id, () => ({ draftOf: null }))}>Keep it separate</button></p>}
+      {editing && <p className="sinbox-composer__editing">{freshMessage(editing.heldReason) ? 'A fresh reply in place of the AI’s draft' : 'Editing the AI’s draft'} · <button type="button" onClick={() => updateInboxDraft(user, c.id, () => ({ draftOf: null }))}>Keep it separate</button></p>}
       <Textarea ref={field} aria-label={note ? 'Internal note' : 'Reply'} placeholder={note ? (feedback ? 'Add a note about this report' : 'Add a note for staff') : `Reply to ${name}`} value={text} maxLength={8000} disabled={offline} rows={1}
         onChange={event => { const value = event.target.value; updateInboxDraft(user, c.id, () => ({ text: value, key: crypto.randomUUID(), mode })) }}
         onCompositionStart={() => { composing.current = true }} onCompositionEnd={() => { composing.current = false }}
@@ -571,7 +566,7 @@ function verifiedRow(c: SupportDetail['conversation'], hasUser: boolean): ReactN
   }
   return 'Workspace credential'
 }
-// The customer panel (Signal Log): each section a small caps label with its rule over muted keys and mono values, or a short list.
+// The customer panel (Signal Log): each section a small label over muted keys and their values, or a short list.
 const Label = ({ children }: { children: ReactNode }) => <h3 className="ui-label">{children}</h3>
 function CustomerPanel({ detail }: { detail: SupportDetail }) {
   const { conversation: c, customer } = detail, user = customer.user, evidence = c.evidence

@@ -6,19 +6,40 @@ publish = false
 
 [dependencies]
 axum = { version = "0.8", default-features = false }
+# Reuses workspace base64 0.22 (mailgw-core/mailgw) for RFC 6455 CDP WebSocket framing and PNG payloads.
+base64 = "0.22"
+# Already locked in gateway/Cargo.lock (via tokio-postgres); used by sends::hosted_direct for Numeric ToSql.
+bytes = "1"
 deadpool-postgres = "0.14"
+# WHATWG HTML5 parser matching parse5 (scripting_enabled: false) for previewEmail, checkEmail and testRules.
+html5ever = "0.40"
 hyper = { version = "1", features = ["http1", "server"] }
+# Already locked in gateway/Cargo.lock (via mailgw); reuses the shared ring + webpki-roots TLS_CONFIG for pooled SESv2/JevF HTTP/1.1 keep-alive.
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "server", "service", "tokio"] }
+# Reuses workspace regex 1.13 (linear-time finite automata with size_limit/dfa_size_limit) for rules and email checks.
+regex = "1"
+# Already compiled into this crate via tokio-rustls (ring 0.17 in gateway/Cargo.lock); used directly
+# for HKDF-SHA256 root-secret derivation, AES-256-GCM decryption, and RFC 6455 handshake SHA-1/CSPRNG.
+ring = { version = "0.17", default-features = false }
+# Bundled SQLite WAL queue for the local dispatcher (default-off). Statically links
+# sqlite3.c via cc for distroless cc-debian12:nonroot (no libsqlite3.so); omits ffi-sqlite-wasm-rs.
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache", "wal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
 # TLS to Postgres as gateway/mailgw has it: ring, no default features, the webpki roots only.
 tokio-postgres-rustls = "0.13"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+# Already locked in gateway/Cargo.lock; used by sends::jevf for NFKC normalization and Cf/Mn stripping.
+unicode-normalization = "0.1"
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+# WHATWG URL parser; 2.5.9 patches RUSTSEC-2026-0592 (nested blob: origin stack overflow) from workspace 2.5.8.
+url = "2.5.9"
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "1"
 

@@ -9,7 +9,8 @@ import { Link, useLocation, useNavigate, type LinkProps } from 'react-router';
 import { label as formatLabel } from '../../lib/format';
 import { ApiError, errorText, permissionCodes, tooBroadCode, tryAgain } from '../../data/types';
 import { PrivateAddress } from '../PrivateAddress';
-import { TOUCH, matches, usePhone, useTouch } from '../../lib/media';
+import { usePhone, useTouch } from '../../lib/media';
+import { Tooltip } from './tooltip';
 import { SkeletonText, PaginationSkeleton, ControlSkeleton } from './skeleton';
 import { Sheet, SheetOpenEffects, useSheetDrag } from './sheet';
 import { isDuplicateSubmission } from '../../lib/single-flight';
@@ -39,11 +40,19 @@ export function Kbd({ className, ...props }: HTMLAttributes<HTMLElement>) {
   return <kbd {...props} className={cx('ui-kbd', className)} />;
 }
 export const IconButton = forwardRef<HTMLButtonElement, ButtonProps & { label: string }>(function IconButton({ label, className, variant = 'ghost', loading, children, ...props }, ref) {
-  // A caller's title (for example why the action is unavailable) wins over the label.
-  return <Button data-component="IconButton" {...props} ref={ref} variant={variant} loading={loading} aria-label={label} title={props.title ?? label} className={cx('ui-icon-button', className)}>{loading ? null : children}</Button>;
+  // Its label shows as the dashboard's tooltip on hover and keyboard focus. A caller's title (for example why the action
+  // is unavailable) wins over the label and stays the browser's own, as does a disabled button's: a disabled button
+  // gets no pointer events, so only the browser can say what it is.
+  const native = props.title != null || props.disabled;
+  const button = <Button data-component="IconButton" {...props} ref={ref} variant={variant} loading={loading} aria-label={label} title={native ? props.title ?? label : undefined} className={cx('ui-icon-button', className)}>{loading ? null : children}</Button>;
+  return native ? button : <Tooltip content={label} describe={false}>{button}</Tooltip>;
 });
-export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement>>(function Input({ className, ...props }, ref) {
-  return <input data-component="Input" {...props} ref={ref} className={cx('ui-input', className)} />;
+// Inside a dialog on a touch screen a field never focuses itself (Dialog provides false): its autoFocus would raise the
+// keyboard over the sheet as it opens, which is what Dialog's own first focus avoids there (DIALOG_FIELD).
+const FieldAutoFocus = createContext(true);
+export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement>>(function Input({ className, autoFocus, ...props }, ref) {
+  const focusable = useContext(FieldAutoFocus);
+  return <input data-component="Input" {...props} autoFocus={autoFocus && focusable} ref={ref} className={cx('ui-input', className)} />;
 });
 // A field for a secret or a write-only capability (an endpoint URL with its token, a header value): marked so staff UI
 // notes refuse it and black it out (features/ui-notes), and kept out of autofill.
@@ -54,8 +63,9 @@ export const SecretInput = forwardRef<HTMLInputElement, InputHTMLAttributes<HTML
 export const SearchField = forwardRef<HTMLInputElement, Omit<InputHTMLAttributes<HTMLInputElement>, 'type'>>(function SearchField({ className, ...props }, ref) {
   return <div data-component="SearchField" className={cx('search-box', className)}><Icon icon={Search} size="md" /><Input {...props} ref={ref} type="search" /></div>;
 });
-export const Textarea = forwardRef<HTMLTextAreaElement, TextareaHTMLAttributes<HTMLTextAreaElement>>(function Textarea({ className, ...props }, ref) {
-  return <textarea data-component="Textarea" {...props} ref={ref} className={cx('ui-input', 'ui-textarea', className)} />;
+export const Textarea = forwardRef<HTMLTextAreaElement, TextareaHTMLAttributes<HTMLTextAreaElement>>(function Textarea({ className, autoFocus, ...props }, ref) {
+  const focusable = useContext(FieldAutoFocus);
+  return <textarea data-component="Textarea" {...props} autoFocus={autoFocus && focusable} ref={ref} className={cx('ui-input', 'ui-textarea', className)} />;
 });
 /** `errorCode`: which rule refused it, for analytics (a constant, never the value). `pulse`: bump it to flash the error again,
  *  as when a form is submitted unchanged and its error would otherwise just sit there. */
@@ -119,8 +129,10 @@ export function Switch({ checked, onCheckedChange, label, disabled, id: supplied
   </button>;
   return <div data-component="Switch" className={cx('ui-check-field', className)}><SwitchPrimitive.Root {...props} id={id} checked={checked} onCheckedChange={onCheckedChange} disabled={disabled} className="ui-switch"><SwitchPrimitive.Thumb className="ui-switch__thumb" /></SwitchPrimitive.Root><label htmlFor={id}>{label}</label></div>;
 }
-// A count of null is one still loading: its slot is drawn empty, so a page can reserve the count's width (min-width on
-// .ui-tab__count) and the tabs after it never move when it arrives.
+// A segmented control: a few views of one thing, or one list's filter, side by side on a track, the chosen one on a
+// pill (the Console's SegmentedControl). It is never navigation: what is nested under a page's tab is chosen in the
+// page's side selector (SubNav). A count of null is one still loading: its slot is drawn empty, so a page can reserve
+// the count's width (min-width on .ui-tab__count) and the segments after it never move when it arrives.
 export function Tabs({ value, onValueChange, items, label = 'Sections', disabled = false }: { value: string; onValueChange: (value: string) => void | boolean | Promise<void | boolean>; items: { value: string; label: string; count?: number | null }[]; label?: string; disabled?: boolean }) {
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
   const activating = useRef(false);
@@ -140,10 +152,9 @@ export function Tabs({ value, onValueChange, items, label = 'Sections', disabled
       setFocusTarget(accepted === false ? value : items[index].value);
     } finally { activating.current = false; }
   }
-  // One marker under the selected tab slides to the next one (200 ms); it lands without moving on first paint and when
-  // a tab's width changes (a count, the web font). At rest it is placed by layout (left, top, width), whose box the
-  // browser snaps to whole device pixels: placed by a transform it wasn't, and a 1 px line half a pixel off read as a
-  // grey 2 px smear on 1x screens (ultra-wide monitors). Only the slide is a transform, from where it was to its place.
+  // One pill behind the chosen segment slides to the next one (200 ms); it lands without moving on first paint and when
+  // a segment's width changes (a count, the web font). At rest it is placed by layout (left, top, width), whose box the
+  // browser snaps to whole device pixels. Only the slide is a transform, from where it was to its place.
   const marker = useRef<HTMLSpanElement>(null);
   const placed = useRef<{ left: number; top: number; width: number } | null>(null);
   const index = items.findIndex(item => item.value === value), order = items.map(item => item.value).join('\n');
@@ -152,7 +163,7 @@ export function Tabs({ value, onValueChange, items, label = 'Sections', disabled
       const bar = marker.current, tab = refs.current[index];
       if (!bar) return;
       // Layout offsets inside the list (which scrolls with them), untouched by any scale on an ancestor (a dialog opening).
-      const at = tab ? { left: tab.offsetLeft, top: tab.offsetTop + tab.offsetHeight - 1, width: tab.offsetWidth } : null;
+      const at = tab ? { left: tab.offsetLeft, top: tab.offsetTop, width: tab.offsetWidth } : null;
       const was = placed.current;
       if (at && was && at.left === was.left && at.top === was.top && at.width === was.width) return;
       // Mid-slide, it carries on from where it is now, not from where it was going.
@@ -160,6 +171,8 @@ export function Tabs({ value, onValueChange, items, label = 'Sections', disabled
       bar.getAnimations().forEach(running => running.cancel());
       placed.current = at;
       bar.style.opacity = at ? '1' : '0';
+      // Until the pill is placed (a prerendered page before it hydrates) the chosen segment draws its own (ui.css).
+      bar.parentElement!.toggleAttribute('data-ready', Boolean(at));
       if (!at) return;
       Object.assign(bar.style, { left: `${at.left}px`, top: `${at.top}px`, width: `${at.width}px` });
       if (from && at.width > 0 && !matchMedia('(prefers-reduced-motion: reduce)').matches)
@@ -168,7 +181,7 @@ export function Tabs({ value, onValueChange, items, label = 'Sections', disabled
     place(true);
     // A row too long for its width scrolls sideways: the selected tab comes fully into view (moved to with the keyboard,
     // or first shown past the row's right edge). Only the row scrolls, never the page; the last pixel a whole-pixel
-    // marker can stick out by isn't a long row.
+    // pill can stick out by isn't a long row.
     const list = marker.current?.parentElement, tab = refs.current[index];
     if (list && tab && list.scrollWidth - list.clientWidth > 1) {
       const inset = parseFloat(getComputedStyle(list).paddingInlineStart) || 0;
@@ -198,10 +211,10 @@ export function Dialog({ open, onOpenChange, title, description, children, foote
   const returnFocus = useRef<HTMLElement | null>(null);
   const descriptionId = useId();
   // On a phone the dialog is a bottom sheet: in thumb reach, above the keyboard, swiped down to close.
-  const sheet = usePhone();
+  const sheet = usePhone(), touch = useTouch();
   const drag = useSheetDrag(() => onOpenChange(false), sheet && dismissible);
   // Native input autofocus can precede Radix's callback; retain the external opener, not the mounted input.
-  return <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}><DialogPrimitive.Portal><DialogPrimitive.Overlay className="ui-dialog-overlay" /><DialogPrimitive.Content data-component="Dialog" data-sensitive={sensitive || undefined} {...drag} onEscapeKeyDown={dismissible ? undefined : event => event.preventDefault()} onInteractOutside={dismissible ? undefined : event => event.preventDefault()} className={cx('ui-dialog', size === 'lg' && 'ui-dialog--lg', sheet && 'ui-dialog--sheet', className)} aria-describedby={description ? descriptionId : undefined} onFocusCapture={event => { const previous = event.relatedTarget; if (previous instanceof HTMLElement && previous !== document.body && !event.currentTarget.contains(previous)) returnFocus.current = previous; }} onOpenAutoFocus={event => { const focused = document.activeElement; const dialog = event.target; if (focused instanceof HTMLElement && (!(dialog instanceof HTMLElement) || !dialog.contains(focused))) returnFocus.current = focused; if (dialog instanceof HTMLElement && !dialog.contains(focused)) { event.preventDefault(); (matches(TOUCH) ? null : dialog.querySelector<HTMLElement>(DIALOG_FIELD))?.focus(); if (!dialog.contains(document.activeElement)) dialog.focus(); } }} onCloseAutoFocus={event => { const target = returnTo?.current?.isConnected ? returnTo.current : returnFocus.current; if (target?.isConnected) { event.preventDefault(); target.focus(); } }}>{sheet && <><SheetOpenEffects /><div className="ui-sheet__grab" aria-hidden="true"><span /></div></>}<div className="ui-dialog__header"><div className="ui-dialog__heading">{status}<DialogPrimitive.Title className="ui-dialog__title">{title}</DialogPrimitive.Title></div>{actions && <div className="ui-dialog__actions">{actions}</div>}<DialogPrimitive.Close asChild><IconButton label="Close dialog"><Icon icon={X} size="md" /></IconButton></DialogPrimitive.Close></div>{description && <DialogPrimitive.Description id={descriptionId} className="ui-dialog__description">{description}</DialogPrimitive.Description>}<div className="ui-dialog__body">{children}</div>{footer && <div className="ui-dialog__footer">{footer}</div>}</DialogPrimitive.Content></DialogPrimitive.Portal></DialogPrimitive.Root>;
+  return <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}><DialogPrimitive.Portal><DialogPrimitive.Overlay className="ui-dialog-overlay" /><DialogPrimitive.Content data-component="Dialog" data-sensitive={sensitive || undefined} {...drag} onEscapeKeyDown={dismissible ? undefined : event => event.preventDefault()} onInteractOutside={dismissible ? undefined : event => event.preventDefault()} className={cx('ui-dialog', size === 'lg' && 'ui-dialog--lg', sheet && 'ui-dialog--sheet', className)} aria-describedby={description ? descriptionId : undefined} onFocusCapture={event => { const previous = event.relatedTarget; if (previous instanceof HTMLElement && previous !== document.body && !event.currentTarget.contains(previous)) returnFocus.current = previous; }} onOpenAutoFocus={event => { const focused = document.activeElement; const dialog = event.target; if (focused instanceof HTMLElement && (!(dialog instanceof HTMLElement) || !dialog.contains(focused))) returnFocus.current = focused; if (dialog instanceof HTMLElement && !dialog.contains(focused)) { event.preventDefault(); (touch ? null : dialog.querySelector<HTMLElement>(DIALOG_FIELD))?.focus(); if (!dialog.contains(document.activeElement)) dialog.focus(); } }} onCloseAutoFocus={event => { const target = returnTo?.current?.isConnected ? returnTo.current : returnFocus.current; if (target?.isConnected) { event.preventDefault(); target.focus(); } }}>{sheet && <><SheetOpenEffects /><div className="ui-sheet__grab" aria-hidden="true"><span /></div></>}<div className="ui-dialog__header"><div className="ui-dialog__heading">{status}<DialogPrimitive.Title className="ui-dialog__title">{title}</DialogPrimitive.Title></div>{actions && <div className="ui-dialog__actions">{actions}</div>}<DialogPrimitive.Close asChild><IconButton label="Close dialog"><Icon icon={X} size="md" /></IconButton></DialogPrimitive.Close></div>{description && <DialogPrimitive.Description id={descriptionId} className="ui-dialog__description">{description}</DialogPrimitive.Description>}<FieldAutoFocus.Provider value={!touch}><div className="ui-dialog__body">{children}</div>{footer && <div className="ui-dialog__footer">{footer}</div>}</FieldAutoFocus.Provider></DialogPrimitive.Content></DialogPrimitive.Portal></DialogPrimitive.Root>;
 }
 const actionFailed = 'Couldn’t complete the action. Try again.';
 export function ConfirmDialog({ open, onOpenChange, title, description, confirmLabel = 'Confirm', onConfirm, pending, danger = false, className, returnFocus }: { open: boolean; onOpenChange: (open: boolean) => void; title: string; description: ReactNode; confirmLabel?: string; onConfirm: () => void | Promise<unknown>; pending?: boolean; danger?: boolean; className?: string; returnFocus?: RefObject<HTMLElement | null> }) {
@@ -298,7 +311,7 @@ function Table<T>({ columns: all, rows, rowKey, onRowClick, onRowIntent, onRowFo
       <tbody>{loading ? Array.from({ length: skeletonRows }, (_, index) => <tr key={index} aria-hidden="true">{columns.map((column, columnIndex) => <td key={column.key} data-col={column.key} data-skeleton-align={column.align}>{column.skeleton ?? <SkeletonText width={columnIndex === 0 ? '72%' : '58%'} />}</td>)}</tr>) : rows.map(row => { const id = rowKey(row), href = rowHref?.(row) || undefined, clickable = Boolean(href || onRowClick); return <tr key={id} data-row-key={id} data-selected={selectedId === id || undefined} className={href ? 'ui-table__clickable ui-table__linked' : onRowClick ? 'ui-table__clickable' : undefined} tabIndex={!href && onRowClick ? 0 : undefined} onClick={event => { if (own(event)) return; if (href) follow(href, event); else onRowClick?.(row); }} onAuxClick={event => { if (href && event.button === 1 && !own(event)) follow(href, event); }} onKeyDown={event => { if (!href && onRowClick && event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); onRowClick(row); } }} onPointerEnter={onRowIntent && (() => rest(row))} onPointerLeave={onRowIntent && (() => window.clearTimeout(intent.current))} onPointerDown={onRowIntent && (() => { window.clearTimeout(intent.current); onRowIntent(row); })} onFocus={onRowIntent || onRowFocus ? () => { onRowIntent?.(row); onRowFocus?.(row); } : undefined} data-clickable={clickable || undefined}>{columns.map((column, index) => <td key={column.key} data-col={column.key} data-align={column.align} style={{ textAlign: column.align }}>{href && index === 0 ? <Link className="ui-row-link" to={href} aria-label={rowLabel?.(row)}>{column.render(row)}</Link> : column.render(row)}</td>)}</tr>; })}
         {!loading && rows.length > 0 && rows.length < minRows && <tr className="ui-table-spacer" aria-hidden="true"><td colSpan={columns.length} style={{ height: `calc(${minRows - rows.length} * var(--table-row-height))` }} /></tr>}
       </tbody></table>
-    {!loading && rows.length === 0 && <div className="ui-table-empty" style={{ minHeight: `calc(${minRows} * var(--table-row-height))` }}>{empty ?? <EmptyState title="No results" />}</div>}
+    {!loading && rows.length === 0 && <div className="ui-table-empty" style={minRows > 0 ? { minHeight: `calc(${minRows} * var(--table-row-height) + var(--table-head-height))` } : undefined}>{empty ?? <EmptyState title="No results" />}</div>}
   </div>;
 }
 // A card line is one line; a value cut by its ellipsis says the whole of it on hover (a touch screen has no hover: a linked card opens its page, which shows it in full).
@@ -334,8 +347,10 @@ function CardList<T>({ columns, rows, rowKey, onRowClick, onRowIntent, onRowFocu
     {!loading && rows.length === 0 && <div className="ui-table-empty" style={{ minHeight: minRows * height }}>{empty ?? <EmptyState title="No results" />}</div>}
   </div>;
 }
-export function TableSkeleton({ columns, rows = 5, pagination = false, className }: { columns: SkeletonColumn[]; rows?: number; pagination?: boolean; className?: string }) {
-  return <><DataTable className={className} columns={columns.map(column => ({ ...column, render: () => null }))} rows={[]} rowKey={() => ''} loading skeletonRows={rows} />{pagination && <PaginationSkeleton />}</>;
+// `tableRef`: a list that fits its page to the window (lib/pagination.ts, useAdaptivePageSize) measures its skeleton the
+// same way, so the skeleton has the rows the list will have.
+export function TableSkeleton({ columns, rows = 5, pagination = false, className, tableRef }: { columns: SkeletonColumn[]; rows?: number; pagination?: boolean; className?: string; tableRef?: DataTableProps<unknown>['tableRef'] }) {
+  return <><DataTable className={className} tableRef={tableRef} columns={columns.map(column => ({ ...column, render: () => null }))} rows={[]} rowKey={() => ''} loading skeletonRows={rows} />{pagination && <PaginationSkeleton />}</>;
 }
 // Cursor lists don't know their total: they show the page and its arrows.
 export function Pagination({ page, pageSize, total, nextCursor, onPageChange }: { page: number; pageSize: number; total?: number; nextCursor?: string | null; onPageChange: (page: number) => void; count?: number }) {
@@ -379,7 +394,7 @@ export function SectionHeader({ title, actions }: { title: ReactNode; actions?: 
 }
 export function statusTone(status: string): Tone {
   const value = status.trim().toLowerCase().replaceAll(' ', '_');
-  if (['delivered', 'sent', 'done', 'active', 'verified', 'enabled', 'subscribed', 'healthy', 'connected', 'completed', 'success', 'production'].includes(value)) return 'success';
+  if (['delivered', 'sent', 'done', 'active', 'verified', 'enabled', 'subscribed', 'published', 'healthy', 'connected', 'completed', 'success', 'production'].includes(value)) return 'success';
   if (['pending', 'preparing', 'scheduled', 'sending', 'paused', 'queued', 'warning', 'verifying', 'bounced', 'deferred', 'delayed', 'delivery_delayed', 'sandbox', 'probation', 'issue', 'attention'].includes(value)) return 'warning';
   if (['failed', 'complaint', 'complained', 'error', 'rejected', 'rendering_failed', 'suppressed', 'shutdown'].includes(value)) return 'danger';
   return 'neutral';
@@ -406,9 +421,9 @@ export function Alert({ tone = 'neutral', title, children, onDismiss, timer, ...
   const body = children !== null && children !== undefined && children !== false && children !== ''
   return <div data-component="Alert" {...rest} className={cx('ui-alert', `ui-tone--${tone}`)} role={tone === 'danger' ? 'alert' : 'status'}><div>{title && <div className="ui-alert__title">{title}</div>}{body && <div>{children}</div>}</div>{onDismiss && <IconButton label="Dismiss notification" onClick={onDismiss}><Icon icon={X} size="md" /></IconButton>}{timer && <span className="ui-alert__timer" aria-hidden="true" style={{ animationDuration: `${timer.duration}ms`, animationPlayState: timer.paused ? 'paused' : 'running' }} />}</div>;
 }
-/** `icon`: an optional static 32px mark over the title, muted. One action at most. */
+/** `icon`: an optional static 16px mark over the title, muted. One action at most. */
 export function EmptyState({ title, description, action, icon, headingAs: Heading = 'h3' }: { title: string; description?: string; action?: ReactNode; icon?: LucideIcon; headingAs?: 'h1' | 'h3' }) {
-  return <div data-component="EmptyState" className="ui-empty-state">{icon && <Icon icon={icon} size="xl" tone="muted" className="ui-empty-state__icon" />}<Heading>{title}</Heading>{description && <p className="muted">{description}</p>}{action && <div className="ui-empty-state__action">{action}</div>}</div>;
+  return <div data-component="EmptyState" className="ui-empty-state">{icon && <Icon icon={icon} size="md" tone="muted" className="ui-empty-state__icon" />}<Heading>{title}</Heading>{description && <p className="muted">{description}</p>}{action && <div className="ui-empty-state__action">{action}</div>}</div>;
 }
 // An API error's message is plain language; its `reference` (code and request ID) follows as secondary detail for support.
 export function ErrorText({ error, fallback = tryAgain }: { error: unknown; fallback?: string }) {

@@ -46,6 +46,7 @@ import { freeCrashedKey, readKey, requestHash } from '../core/idempotency.js';
 import { JobDeferred, retryDatabaseFailures } from '../core/jobs.js';
 import { utf8Bytes } from '../core/read-bounds.js';
 import { log } from '../log.js';
+import { resolveDomainSender } from '../senders/gate.js';
 import { admitEmails, type SendReceipt } from '../sending/front-door.js';
 import { approvedOriginUser } from '../sending/events.js';
 import { SendInput, type SendRequest } from '../sending/schemas.js';
@@ -399,6 +400,8 @@ export async function admitStep(runtime: Runtime, intent: Intent): Promise<Admis
   if (!flowsSend(runtime.config)) throw new Error('A flow email is admitted only while flows send.');
   const scope = stepScope(intent, intent.actorKeyId), actor: Actor = { workspaceId: intent.workspaceId, keyId: intent.actorKeyId, permissions: ['send'], domains: [] };
   try {
+    const senderId = await resolveDomainSender(runtime, runtime.db, actor, intent.request.from);
+    if (senderId) actor.senderId = senderId;
     const receipt = await admitEmails({ runtime, path: scope.path, key: scope.key }, actor, intent.request, undefined, false, undefined, { postalAddress: intent.postalAddress }) as SendReceipt;
     return { intent, actor, outcome: { emailId: receipt.id } };
   } catch (error) {

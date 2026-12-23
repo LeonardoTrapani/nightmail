@@ -24,6 +24,8 @@ export class ApiError extends Error {
   attachmentTypes?: AttachmentTypes;
   /** Which condition refused it, as a fixed code the request log may carry (builtin-domain.ts BuiltinReplyRefusal), never text. */
   logReason?: string;
+  /** Per-step wall times (integer ms), per-attempt timings, and active step label (`at`) logged on failure. */
+  logSteps?: Record<string, number | string | number[]>;
   constructor(public status: number, public code: string, message: string, public field?: string, public retryable = false, public resetAt?: string) { super(message); }
 }
 /** What a log line may say about an AWS refusal: the IAM action AWS's message names and AWS's request ID, never the
@@ -37,6 +39,9 @@ export function awsDenialFacts(failure: { message?: unknown; $metadata?: { reque
 export function describeApiFailure(error: unknown) {
   const known = error instanceof ApiError;
   const invalidJson = error instanceof SyntaxError || error instanceof HTTPException && error.status===400 && error.message==='Malformed JSON in request body';
+  // @hono/zod-openapi's mediaTypeGate refuses a body sent as anything but the route's declared type (every body route
+  // here takes JSON) with an HTTPException(415): the caller's mistake, not an internal error.
+  const unsupportedType = error instanceof HTTPException && error.status === 415;
   const database = ((error as { cause?: unknown }).cause ?? error) as { code?: string; constraint?: string };
   const keyTaken = database.code === '23505' && (database.constraint === 'mailboxes_key' || database.constraint === 'mailbox_webhooks_key');
   // A deadlock or serialization victim was rolled back whole: retryable, not a 500 that tells clients never to retry.
@@ -51,6 +56,7 @@ export function describeApiFailure(error: unknown) {
   const refused = known || invalidJson ? undefined : databaseCodeOf(error);
   const nul = refused === '22021' || refused === '22P05', badDate = refused === '22007' || refused === '22008' || refused === '22009';
   const responseError = known ? error : invalidJson ? new ApiError(400, 'INVALID_JSON', 'Request body is not valid JSON.')
+    : unsupportedType ? new ApiError(415, 'UNSUPPORTED_MEDIA_TYPE', 'Send the request body as JSON with Content-Type: application/json.')
     : transient ? databaseUnavailable()
     : nul ? new ApiError(422, 'VALIDATION_FAILED', 'Request fields are invalid: text cannot contain the NUL character (U+0000).')
     : badDate ? new ApiError(422, 'VALIDATION_FAILED', 'Request fields are invalid: a date is out of range. Use a year from 0001 to 9999 and an offset within ±15:59.')
@@ -260,6 +266,11 @@ export function transientDatabaseError(error: unknown) {
     });
   } catch { return false; } // A hostile proxy is not a database error.
 }
+/** How a connection was lost, for logs: the socket's code, or the driver's or Hyperdrive's fixed words, cut before any detail they quote. */
+export const transientReason = (error: unknown) => errorChain(error).map(e => {
+  const code = (e as { code?: unknown }).code;
+  return typeof code === 'string' && TRANSIENT_SOCKET_CODES.has(code) ? code : TRANSIENT_DRIVER_MESSAGE.exec(e.message)?.[0].split(':')[0];
+}).find(Boolean);
 /** A transaction Postgres rolled back to break a deadlock (40P01) or a serialization conflict (40001): nothing it wrote
  * was kept, so the same request or job can safely run again. */
 export const databaseConflict = (error: unknown) => !(error instanceof ApiError) && ['40P01', '40001'].includes(databaseCodeOf(error) ?? '');
@@ -280,7 +291,8 @@ export function logError(error: unknown, fields: Record<string, unknown> & { cod
     try { known = error instanceof ApiError; } catch { /* A proxy: treat as unexpected. */ }
     // `code` usually comes from an ApiError; it is logged only as an error-code-shaped string.
     // A schema refusal (our own parse of an answer or a stored value) says where and what kind, never the value (schemaIssues).
-    entry = { ...fields, code: errorCodeOf(fields.code), errorType: known ? undefined : errorTypeOf(error), databaseCode: databaseCodeOf(error), schema: known ? undefined : schemaIssues(error),
+    // A lost connection has no SQLSTATE; its reason is the driver's fixed words, never a detail they quote.
+    entry = { reason: known ? undefined : transientReason(error), ...fields, code: errorCodeOf(fields.code), errorType: known ? undefined : errorTypeOf(error), databaseCode: databaseCodeOf(error), schema: known ? undefined : schemaIssues(error),
       stack: known ? undefined : stackFrames(error) };
   } catch { return logFallback(); }
   log(level, entry);

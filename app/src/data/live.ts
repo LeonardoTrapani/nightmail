@@ -78,6 +78,7 @@ export function clearInterruptedWrites(account?: string | null) {
 }
 
 function bumpScope() {
+  clearEarlyRequests()
   for (const write of activeWrites) interruptedWrites.add(scopeId(write.account, write.workspace))
   selectionEpoch += 1
   scopeController.abort()
@@ -121,25 +122,83 @@ export function socketUrl(path: string, query: Record<string, string> = {}) {
   for (const [name, value] of Object.entries({ ...query, ...(accountSelection ? { account: accountSelection } : {}), ...(workspaceSelection ? { workspace: workspaceSelection } : {}) })) url.searchParams.set(name, value)
   return url.href
 }
-// Responses public/theme.js started before the app loaded. Each is used once, and only while fresh
-// and for the account and workspace the app would have asked about.
-type EarlyRequests = { account?: string | null; workspace: string | null; at: number; responses: Record<string, Promise<Response> | undefined> }
-// A request that is aborted before it reads the response (React StrictMode's first mount) puts it back for the next one.
-async function takeEarly(path: string, signal?: AbortSignal) {
-  const early = (window as { __nightmailEarly?: EarlyRequests }).__nightmailEarly
+// Responses public/theme.js started before the app loaded. Strictly one-shot for the first committed boot identity:
+// cleared on any scope/auth transition and after a short hard expiry, never restored on abort, and non-2xx or rejected
+// early fetches return null so callers fall back to a normal request and normal auth/error handling.
+type EarlyRequests = {
+  account: string | null; workspace: string | null; session: string | null; at: number
+  role?: Identity['role']; operator?: Identity['operator']; confirmed?: boolean
+  responses: Record<string, Promise<Response> | undefined>
+}
+const bootWindow = () => window as Window & { __nightmailEarly?: EarlyRequests }
+export function clearEarlyRequests(mode: 'all' | 'unclaimed' = 'all') {
+  if (typeof window === 'undefined') return
+  const early = bootWindow().__nightmailEarly
+  if (!early) return
+  // A claimed response still checks this object's identity after its body downloads.
+  if (mode === 'unclaimed') early.responses = {}
+  else delete bootWindow().__nightmailEarly
+}
+// Only the live identity may release speculative rows, never a tab's remembered role alone.
+export function confirmEarlyIdentity(identity: Identity) {
+  const early = bootWindow().__nightmailEarly
+  if (!early) return
+  if (!identity.multiTenant || early.account !== identity.id || early.workspace !== identity.workspaceId ||
+      (identity.role !== 'admin' && identity.role !== 'owner') || early.role !== identity.role ||
+      early.operator !== (identity.operator ?? null)) {
+    clearEarlyRequests()
+    return
+  }
+  early.confirmed = true
+}
+const bootHintKey = (account: string, workspace: string) => `nightmail.boot:${account}:${workspace}`
+export function rememberBootHints(identity: Identity) {
+  try {
+    if (!identity.multiTenant) return
+    const key = bootHintKey(identity.id, identity.workspaceId)
+    if (identity.role !== 'owner' && identity.role !== 'admin') { sessionStorage.removeItem(key); return }
+    sessionStorage.setItem(key, JSON.stringify({ role: identity.role, operator: identity.operator ?? null, at: Date.now() }))
+  } catch { /* Boot hints are optional. */ }
+}
+export function clearBootHints() {
+  try {
+    for (let i = sessionStorage.length - 1; i >= 0; i--) {
+      const key = sessionStorage.key(i)
+      if (key?.startsWith('nightmail.boot:')) sessionStorage.removeItem(key)
+    }
+  } catch { /* Boot hints are optional. */ }
+}
+async function consumeEarly(path: string, scoped: boolean, signal?: AbortSignal) {
+  const early = bootWindow().__nightmailEarly
   const pending = early?.responses[path]
   if (!early || !pending) return null
   delete early.responses[path]
-  if ((early.account ?? null) !== accountSelection || early.workspace !== workspaceSelection || Date.now() - early.at >= 10_000) return null
-  const restore = () => { early.responses[path] ??= pending }
-  if (signal?.aborted) { restore(); throw aborted() }
-  signal?.addEventListener('abort', restore, { once: true })
-  try {
-    const response = await pending
-    if (signal?.aborted) { restore(); throw aborted() }
-    return response
-  } finally { signal?.removeEventListener('abort', restore) }
+  const current = () => {
+    if (bootWindow().__nightmailEarly !== early || Date.now() - early.at >= 4_000) return false
+    if (!scoped) return true
+    if (early.account !== accountSelection || early.workspace !== workspaceSelection) return false
+    if (path !== '/v1/me' && !early.confirmed) return false
+    try { return early.session !== 'out' && localStorage.getItem(sessionHintKey) === early.session }
+    catch { return false }
+  }
+  if (signal?.aborted) throw aborted()
+  if (!current()) return null
+  // The fetch can resolve as soon as the headers arrive. Only hand off a complete JSON body,
+  // and recheck sign-out and scope after the download, including on a slow connection.
+  const read = pending.then(async response => {
+    if (!response.ok) return null
+    const data: unknown = await response.json()
+    return data === null ? null : { response, data }
+  }).catch(() => null)
+  const result = await new Promise<Awaited<typeof read>>((resolve, reject) => {
+    const onAbort = () => reject(aborted())
+    signal?.addEventListener('abort', onAbort, { once: true })
+    void read.then(value => { signal?.removeEventListener('abort', onAbort); resolve(value) })
+  })
+  if (signal?.aborted) throw aborted()
+  return current() ? result : null
 }
+export const takeEarlyPublic = (path: string, signal?: AbortSignal) => consumeEarly(path, false, signal)
 // The request IDs of the last few failed API calls, newest first: the support chat's handoff sends them so support can find
 // the errors. Only the API's own IDs: the handoff refuses anything else, and with it the chat.
 const failedRequests: string[] = []
@@ -169,16 +228,18 @@ export async function request<T = Json>(path: string, options: { method?: string
   let data: any
   try {
     try {
-      const early = !probe && options.method === undefined && options.body === undefined && !options.file ? takeEarly(path, signal) : null
-      response = (early && await early) ?? await fetch(path, { method, credentials: 'include', signal,
+      const early = !probe && method === 'GET' && options.body === undefined && !options.file && options.ifMatch === undefined && !options.idempotencyKey
+        ? await consumeEarly(path, scoped, signal) : null
+      if (!early && path === '/v1/me' && !probe) clearEarlyRequests()
+      response = early?.response ?? await fetch(path, { method, credentials: 'include', signal,
         headers: { Accept: 'application/json', ...(options.ifMatch===undefined?{}:{'If-Match':String(options.ifMatch)}), ...(options.body === undefined ? {} : { 'Content-Type': 'application/json' }), ...options.file?.headers, ...(options.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : {}), ...(account ? { [accountHeader]: account } : {}), ...(workspace ? { [workspaceHeader]: workspace } : {}) },
         body: options.file?.bytes ?? (options.body === undefined ? undefined : JSON.stringify(options.body)) })
+      data = early ? early.data : await response.json().catch(() => null)
     } catch (error) {
       if (isAbortError(error)) throw error
       analytics().apiError(method, path, undefined, 'NETWORK_UNAVAILABLE')
       throw new ApiError(`Cannot reach ${productName}. Check the API service and try again.`, 'NETWORK_UNAVAILABLE')
     }
-    data = await response.json().catch(() => null)
   } finally {
     if (trackedWrite) activeWrites.delete(trackedWrite)
     linked?.cleanup()
@@ -307,7 +368,7 @@ export function createLiveApi(scope?: RequestScope): Api {
     overview: { get: async (input, signal) => {
       // The window ends at the API's now, not this device's: a browser clock ahead of the server can't send a start after
       // the end, and the chart below is laid out from the from/to the API answers with.
-      const params = new URLSearchParams({ ...(input.regionId ? { region: input.regionId } : {}), from: new Date(Date.now() - ({ '24h': 1, '7d': 7, '30d': 30 }[input.range]) * 86400000).toISOString() })
+      const params = new URLSearchParams({ ...(input.regionId ? { region: input.regionId } : {}), from: new Date(Math.floor((Date.now() - ({ '24h': 1, '7d': 7, '30d': 30 }[input.range]) * 86400000) / 60_000) * 60_000).toISOString() })
       if (input.stream) params.set('stream', input.stream)
       // 24h uses 10-minute buckets (sending_metrics_ten_minute); 7d uses 1-hour and 30d folds 1-hour into 4-hour
       // buckets (sending_metrics_hourly), keeping every range around 144–180 points with zero raw table scans.

@@ -340,7 +340,7 @@ function ApiKeyForm({ open, onOpenChange, onPending, onCreated, initial, editing
   </label>
 
   return <>
-    <form id={formId} className="stack" onSubmit={submit} noValidate>
+    <form id={formId} className="stack keys-form" onSubmit={submit} noValidate>
       <MutationError error={write.error} />
       <Field label="Name" htmlFor="key-name" error={nameError} errorCode={nameCode} hint={`Up to ${NAME_MAX} characters.`}><Input id="key-name" value={name} maxLength={NAME_MAX} onChange={event => { setName(event.target.value); if (errors.name) setErrors(({ name: _, ...rest }) => rest) }} autoFocus={!editing} required disabled={pending} placeholder={placeholder} /></Field>
       {/* The grey example reads as filled in; an empty name offers it as the name. */}
@@ -423,7 +423,7 @@ function AppPasswordForm({ open, onOpenChange, onPending, onCreated }: FormProps
   }
   const protocolError = errors.protocols || fieldError(create.error, 'protocols')
   return <>
-    <form id="create-app-password" className="stack" onSubmit={submit} noValidate>
+    <form id="create-app-password" className="stack keys-form" onSubmit={submit} noValidate>
       <MutationError error={create.error} />
       {/* A mail app opens any permanent address (Mail routing, New address) or persistent inbox. */}
       <MailboxChoice name="app-password-inbox" options={mailboxes} value={chosen} onChange={setInboxId} disabled={pending} error={errors.inboxId} onLeave={() => onOpenChange(false)} />
@@ -471,7 +471,7 @@ function SmtpLoginForm({ open, onOpenChange, onPending, onCreated }: FormProps) 
       onCreated({ secret: result.secret, title: 'SMTP login created', mail: { username: <SmtpUsername />, imap: false, smtp: true } })
     } catch { /* Shown in the form. */ }
   }
-  return <form id="create-smtp-login" className="stack" onSubmit={submit} noValidate>
+  return <form id="create-smtp-login" className="stack keys-form" onSubmit={submit} noValidate>
     <MutationError error={create.error} />
     <Field label="Name" htmlFor="smtp-login-name" error={errors.name || fieldError(create.error, 'name')}><Input id="smtp-login-name" value={name} maxLength={100} onChange={event => setName(event.target.value)} autoFocus required disabled={pending} placeholder="Sign-in emails" autoComplete="off" /></Field>
     <fieldset className="keys-purpose" disabled={pending}>

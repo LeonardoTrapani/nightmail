@@ -33,11 +33,11 @@ if [[ -n $link_zone ]]; then
     { unset link_token; echo "::error::nightmail/${STAGE:-}/NIGHTMAIL_LINK_SAAS_TOKEN must be one line of 20 to 500 characters from [A-Za-z0-9._~+/=-]"; exit 1; }
   echo "::add-mask::$link_token"
 fi
-for name in BANE_ROOT_SECRET ACCOUNT_CLIENT_PRIVATE_KEY TYPESAFE_API_KEY; do
+for name in BANE_ROOT_SECRET ACCOUNT_CLIENT_PRIVATE_KEY; do
   [[ -n ${!name:-} ]] || { echo "::error::Missing required app secret: $name"; exit 1; }
 done
 # shellcheck disable=SC2016 # A jq program: $ENV is jq's, not the shell's.
-app_secrets='$ENV | {BANE_ROOT_SECRET, ACCOUNT_CLIENT_PRIVATE_KEY, TYPESAFE_API_KEY}'
+app_secrets='$ENV | {BANE_ROOT_SECRET, ACCOUNT_CLIENT_PRIVATE_KEY}'
 
 # The IMAP/SMTP gateway's shared key (gateway/PHASE2.md). The stage's committed
 # bane:mailGatewayEnabled is the only switch, so neither state can fail open:
@@ -125,34 +125,77 @@ fi
 unset hook
 if [[ $operator_hook == off || $operator_hook == 'not set' ]]; then obsolete+=(OPERATOR_SLACK_WEBHOOK_URL); fi
 echo "Operator alerts: nightmail/$STAGE/OPERATOR_SLACK_WEBHOOK_URL is $operator_hook."
-# The second classifier's key (api/src/screen-shadow.ts), optional: nightmail/<stage>/JEVF_API_KEY. As the operator
-# alerts' webhook above. Set and one line of printable characters, it is bound with the app secrets and the second
-# classifier runs in the content screen's shadow. Not set (or scheduled for deletion), the Worker keeps none: one left
-# from before is deleted here, and taking the secret out of Secrets Manager turns it off at the next deploy. Malformed,
-# it stays off. Any other read failure leaves the Worker as it is. None of these fails the deploy; the value never
-# reaches argv or the log.
+# The content screen's key (api/src/screening/classifier.ts): nightmail/<stage>/JEVF_API_KEY. Required whenever hosted
+# screening is enabled in the target stage config (NIGHTMAIL_HOSTED_SCREEN, defaulting to true when multi-tenant): a
+# missing, unreadable or malformed secret stops the deploy before uploading the Worker instead of deleting a live
+# binding. When hosted screening is off, the key is optional (still bound when valid for opted-in inbound decisions).
+# Validated against api/src/config.ts's exact charset (^[!-~]+$, length 8 to 512, single line) via a 0600 temp file so
+# the value never enters argv, the environment, or logs, and masked (with workflow-command escapes) before any warning
+# or error.
+hosted_screen=$(node - "$config" <<'JS'
+const ts = require('typescript');
+const { config, error } = ts.parseConfigFileTextToJson('w', require('fs').readFileSync(process.argv[2], 'utf8'));
+if (error) throw Error('Cannot parse Worker config');
+const vars = config?.vars ?? {};
+if ('JEVF_API_KEY' in vars) throw Error('JEVF_API_KEY must be a secret');
+const multi = vars.MULTI_TENANT === 'true';
+const raw = ['NIGHTMAIL_HOSTED_SCREEN', 'BANE_HOSTED_SCREEN', 'MX_HOSTED_SCREEN']
+  .map(name => vars[name]).find(value => value !== undefined && value !== null);
+const value = raw === undefined ? (multi ? 'true' : 'false') : raw;
+if (value !== 'true' && value !== 'false') throw Error('NIGHTMAIL_HOSTED_SCREEN must be true or false');
+process.stdout.write(multi && value === 'true' ? 'true' : 'false');
+JS
+)
+jevf_file="$tmp/jevf.key"
 jevf_err="$tmp/jevf.err"
 jevf_key=off
-if key=$(aws secretsmanager get-secret-value --secret-id "nightmail/$STAGE/JEVF_API_KEY" --query SecretString --output text 2>"$jevf_err"); then
-  # Check before masking: a workflow command masks one line and unescapes %XX.
-  if [[ $key =~ ^[A-Za-z0-9._~+/=:@-]{8,}$ && ${#key} -le 512 ]]; then
-    echo "::add-mask::$key"
-    # shellcheck disable=SC2016 # A jq program: $ENV is jq's, not the shell's.
-    with_key=$(JEVF_API_KEY=$key jq '. + ($ENV | {JEVF_API_KEY})' "$secrets_file") && printf '%s\n' "$with_key" > "$secrets_file"
-    unset with_key
+if aws secretsmanager get-secret-value --secret-id "nightmail/$STAGE/JEVF_API_KEY" --query SecretString --output text >"$jevf_file" 2>"$jevf_err"; then
+  jevf_rc=0
+  node - "$jevf_file" "$secrets_file" <<'JS' || jevf_rc=$?
+const fs = require('fs');
+const raw = fs.readFileSync(process.argv[2], 'utf8');
+// Strip only the single trailing newline emitted by `aws --output text`.
+const key = raw.endsWith('\n') ? raw.slice(0, -1) : raw;
+if (key.length > 0) {
+  const escape = s => s.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
+  for (const part of new Set([key, ...key.split(/\r?\n/)])) {
+    if (/\S/.test(part)) process.stdout.write(`::add-mask::${escape(part)}\n`);
+  }
+}
+if (!/^[!-~]{8,512}$/.test(key)) process.exit(2);
+const secretsPath = process.argv[3];
+const secrets = JSON.parse(fs.readFileSync(secretsPath, 'utf8'));
+secrets.JEVF_API_KEY = key;
+fs.writeFileSync(secretsPath, JSON.stringify(secrets) + '\n', { mode: 0o600 });
+JS
+  if (( jevf_rc == 0 )); then
     jevf_key=bound
+  elif (( jevf_rc != 2 )); then
+    echo "::error::Failed to prepare nightmail/$STAGE/JEVF_API_KEY for upload."
+    exit 1
+  elif [[ $hosted_screen == true ]]; then
+    echo "::error::$config enables NIGHTMAIL_HOSTED_SCREEN, but nightmail/$STAGE/JEVF_API_KEY must be one line of 8 to 512 characters from [!-~]."
+    exit 1
   else
-    echo "::warning::nightmail/$STAGE/JEVF_API_KEY is not one line of 8 to 512 characters from [A-Za-z0-9._~+/=:@-]: the second classifier is off."
+    echo "::warning::nightmail/$STAGE/JEVF_API_KEY is not one line of 8 to 512 characters from [!-~]: the content screen is off."
   fi
 elif grep -qE 'ResourceNotFoundException|marked for deletion' "$jevf_err"; then
+  if [[ $hosted_screen == true ]]; then
+    echo "::error::$config enables NIGHTMAIL_HOSTED_SCREEN, but nightmail/$STAGE/JEVF_API_KEY is not set."
+    exit 1
+  fi
   jevf_key='not set'
 else
+  if [[ $hosted_screen == true ]]; then
+    echo "::error::$config enables NIGHTMAIL_HOSTED_SCREEN, but nightmail/$STAGE/JEVF_API_KEY could not be read."
+    exit 1
+  fi
   jevf_key=unknown
-  echo "::warning::nightmail/$STAGE/JEVF_API_KEY could not be read; the Worker's second classifier is left as it was."
+  echo "::warning::nightmail/$STAGE/JEVF_API_KEY could not be read; the Worker's content screen is left as it was."
 fi
-unset key
-if [[ $jevf_key == off || $jevf_key == 'not set' ]]; then obsolete+=(JEVF_API_KEY); fi
-echo "Second classifier: nightmail/$STAGE/JEVF_API_KEY is $jevf_key."
+rm -f -- "$jevf_file"
+if [[ $hosted_screen != true && ( $jevf_key == off || $jevf_key == 'not set' ) ]]; then obsolete+=(JEVF_API_KEY); fi
+echo "Content screen: nightmail/$STAGE/JEVF_API_KEY is $jevf_key."
 # Glass's Gmail Postmaster Tools grant (api/src/glass-deliverability.ts), optional: nightmail/<stage>/NIGHTMAIL_POSTMASTER_CREDENTIALS,
 # the JSON api/scripts/postmaster-auth.ts writes. As the second classifier's key above. Set and a grant (clientId,
 # clientSecret and refreshToken, at most 4000 characters), it is bound with the app secrets as one line and Glass reads
@@ -162,8 +205,8 @@ echo "Second classifier: nightmail/$STAGE/JEVF_API_KEY is $jevf_key."
 postmaster_err="$tmp/postmaster.err"
 postmaster=off
 if grant=$(aws secretsmanager get-secret-value --secret-id "nightmail/$STAGE/NIGHTMAIL_POSTMASTER_CREDENTIALS" --query SecretString --output text 2>"$postmaster_err"); then
-  if grant=$(jq -ce 'select(type=="object" and ([.clientId, .clientSecret, .refreshToken] | all(type=="string" and length>0)))' <<<"$grant" 2>/dev/null) && (( ${#grant} <= 4000 )); then
-    # One line after jq -c; the secret parts are masked on their own too, in case a tool prints them alone.
+  if grant=$(jq -cse 'select(length==1) | .[0] | select(type=="object" and ([.clientId, .clientSecret, .refreshToken] | all(type=="string" and length>0)))' <<<"$grant" 2>/dev/null) && (( ${#grant} <= 4000 )); then
+    # Exactly one object, so one line after jq -c; the secret parts are masked on their own too, in case a tool prints them alone.
     echo "::add-mask::$grant"
     echo "::add-mask::$(jq -r .clientSecret <<<"$grant")"
     echo "::add-mask::$(jq -r .refreshToken <<<"$grant")"
@@ -183,24 +226,27 @@ fi
 unset grant
 if [[ $postmaster == off || $postmaster == 'not set' ]]; then obsolete+=(NIGHTMAIL_POSTMASTER_CREDENTIALS); fi
 echo "Gmail Postmaster: nightmail/$STAGE/NIGHTMAIL_POSTMASTER_CREDENTIALS is $postmaster."
-# Private lines (api/src/list-risk-lines.ts, api/src/ramp-lines.ts), optional: nightmail/<stage>/NIGHTMAIL_LIST_RISK and
-# nightmail/<stage>/NIGHTMAIL_RAMP, each a JSON object: the list-risk measure's band lines, and the send review's ramp
-# sizing and a campaign's send guards. As the Postmaster grant above: set and a JSON object of at most 4000 characters,
-# bound with the app secrets as one line; not set (or scheduled for deletion), the Worker keeps none and the code's
-# defaults apply (one left from before is deleted here); malformed, the binding is removed. Any other read failure
-# leaves the Worker as it is. None of these fails the deploy. Not credentials, but kept out of the repository and the log.
-for name in NIGHTMAIL_LIST_RISK NIGHTMAIL_RAMP; do
+# Private lines, optional: nightmail/<stage>/NIGHTMAIL_LIST_RISK (the list-risk measure's band lines,
+# api/src/audience/hygiene/risk-lines.ts), NIGHTMAIL_RAMP (the send review's ramp sizing and a campaign's send guards,
+# api/src/standing/ramp-lines.ts) and NIGHTMAIL_SENDER_OBSERVATIONS (what abuse monitoring observes new senders by). Each is
+# exactly one JSON object of at most 4000 characters, bound with the app secrets as one line: one line is all ::add-mask::
+# hides, so a value holding a second object is refused before anything prints it. Only that is checked here. An object of
+# the wrong shape is still bound; the Worker (api/src/config.ts) then logs OPTIONAL_FEATURE_DISABLED and turns that feature
+# off, as if the value were not set. Not set (or scheduled for deletion), or not one JSON object, the Worker keeps none: one
+# left from before is deleted here. Any other read failure leaves the Worker as it is. None of these fails the deploy. Not
+# credentials, but kept out of the repository and the log.
+for name in NIGHTMAIL_LIST_RISK NIGHTMAIL_RAMP NIGHTMAIL_SENDER_OBSERVATIONS; do
   lines_err="$tmp/$name.err"
   lines_state=off
   if value=$(aws secretsmanager get-secret-value --secret-id "nightmail/$STAGE/$name" --query SecretString --output text 2>"$lines_err"); then
-    if value=$(jq -ce 'select(type=="object")' <<<"$value" 2>/dev/null) && (( ${#value} <= 4000 )); then
+    if value=$(jq -cse 'select(length==1 and (.[0] | type=="object")) | .[0]' <<<"$value" 2>/dev/null) && (( ${#value} <= 4000 )); then
       echo "::add-mask::$value"
       # shellcheck disable=SC2016 # A jq program: $ENV is jq's, not the shell's.
       with_value=$(LINES_NAME=$name LINES_VALUE=$value jq '. + {($ENV.LINES_NAME): $ENV.LINES_VALUE}' "$secrets_file") && printf '%s\n' "$with_value" > "$secrets_file"
       unset with_value
       lines_state=bound
     else
-      echo "::warning::nightmail/$STAGE/$name is not a JSON object of at most 4000 characters: its defaults apply."
+      echo "::warning::nightmail/$STAGE/$name is not one JSON object of at most 4000 characters: the Worker runs without it."
     fi
   elif grep -qE 'ResourceNotFoundException|marked for deletion' "$lines_err"; then
     lines_state='not set'
@@ -219,6 +265,36 @@ if [[ -n ${link_token:-} ]]; then
   echo "Link hosts: zone $link_zone; binding nightmail/$STAGE/NIGHTMAIL_LINK_SAAS_TOKEN."
 else
   obsolete+=(NIGHTMAIL_LINK_SAAS_TOKEN)
+fi
+# The first read rollout uses the API Worker's own local path for unselected requests.
+# Never upload a partially configured canary or put the proof in a public variable.
+traffic=$(node - "$config" <<'JS'
+const ts = require('typescript');
+const {config, error} = ts.parseConfigFileTextToJson('w', require('fs').readFileSync(process.argv[2], 'utf8'));
+if (error) throw Error('Cannot parse Worker config');
+const vars = config.vars ?? {};
+const traffic = vars.NIGHTMAIL_ORIGIN_TRAFFIC ?? 'off';
+if ('NIGHTMAIL_ORIGIN_TOKEN' in vars) throw Error('Origin proof must be a secret');
+if (traffic !== 'off') {
+  const services = config.vpc_services?.filter(s => s.binding === 'NIGHTMAIL_ORIGIN_VPC');
+  if (traffic !== 'canary' || (vars.NIGHTMAIL_BACKGROUND_OWNER ?? 'worker') !== 'worker' ||
+      services?.length !== 1 || !services[0].service_id || !/^http:\/\/127\.0\.0\.1:(8789|8889)$/.test(vars.NIGHTMAIL_ORIGIN_URL))
+    throw Error('Expected a private blue or green read gate and Worker job ownership');
+}
+process.stdout.write(traffic);
+JS
+)
+if [[ $traffic == off ]]; then
+  obsolete+=(NIGHTMAIL_ORIGIN_TOKEN)
+else
+  origin_token=$(aws secretsmanager get-secret-value --secret-id "nightmail/$STAGE/NIGHTMAIL_ORIGIN_TOKEN" --query SecretString --output text) ||
+    { echo "::error::Cannot read the $STAGE origin proof"; exit 1; }
+  [[ $origin_token =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Invalid $STAGE origin proof"; exit 1; }
+  echo "::add-mask::$origin_token"
+  # shellcheck disable=SC2016 # $ENV is jq's, not the shell's.
+  NIGHTMAIL_ORIGIN_TOKEN=$origin_token jq '. + ($ENV | {NIGHTMAIL_ORIGIN_TOKEN})' "$secrets_file" >"$tmp/origin.json"
+  unset origin_token
+  mv "$tmp/origin.json" "$secrets_file"
 fi
 # Omitted secrets are inherited. Blank an obsolete binding in the incoming version only, so
 # it cannot authenticate or enable a feature during cleanup; the serving version still has its value.

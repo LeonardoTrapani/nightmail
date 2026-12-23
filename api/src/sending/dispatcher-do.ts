@@ -7,11 +7,11 @@ import { InboxWaiters, serveInboxWake } from '../mailbox/inboxes/wake.js';
 
 function initDeps() {
   return Promise.all([
-    import('pg'), import('drizzle-orm/node-postgres'), import('drizzle-orm/sql'),
+    import('pg'), import('../db/pooled.js'), import('drizzle-orm/sql'),
     import('../config.js'), import('../adapters/storage.js'), import('./quota.js'), import('./dispatcher.js'),
-    import('../core/errors.js'), import('../log.js'), import('../adapters/feedback-queue.js'), import('../operator/health/counters.js'), import('../screening/shadow.js'),
-  ]).then(([{ Pool }, { drizzle }, { sql }, { loadConfig }, { r2Storage }, { initialGate, shardLeaseSize }, { runDispatcher, dispatchWakeKey }, { ApiError, logError, platformMessage }, { log, setLogContext }, { feedbackSink, workWake }, { countersDue, flushCounters }, { enqueueShadow }]) => ({
-    Pool, drizzle, sql, loadConfig, r2Storage, initialGate, runDispatcher, dispatchWakeKey,shardLeaseSize, ApiError, log, logError, platformMessage, setLogContext, feedbackSink, workWake, countersDue, flushCounters, enqueueShadow,
+    import('../core/errors.js'), import('../log.js'), import('../adapters/feedback-queue.js'), import('../operator/health/counters.js'),
+  ]).then(([{ Pool }, { pooledDb }, { sql }, { loadConfig }, { r2Storage }, { initialGate, shardLeaseSize }, { runDispatcher, dispatchWakeKey }, { ApiError, logError, platformMessage }, { log, setLogContext }, { feedbackSink, workWake }, { countersDue, flushCounters }]) => ({
+    Pool, pooledDb, sql, loadConfig, r2Storage, initialGate, runDispatcher, dispatchWakeKey, shardLeaseSize, ApiError, log, logError, platformMessage, setLogContext, feedbackSink, workWake, countersDue, flushCounters,
   }));
 }
 let depsPromise: ReturnType<typeof initDeps> | undefined;
@@ -32,9 +32,10 @@ function loadDeps() {
 // never calls a classifier and visitor wakes never interrupt running alarms. A wake arms the alarm when idle and nudges
 // priorityWake when running; the platform runs one alarm() at a time, so runs never overlap.
 
-type Identity = { region: string; accountId?: string; shard: { index: number; count: number }; autoScale?: boolean };
+type Identity = { region: string; accountId?: string; kind?: 'shared' | 'byo'; shard: { index: number; count: number }; autoScale?: boolean };
 const RUN_MS = 45000;      // Re-arm well inside the alarm wall-clock and default CPU budgets.
 const RETRY_MS = 15000;    // Dependency failure (database, quota) backoff.
+const RUST_OWNER_RECHECK_MS = 60000; // Recheck interval while dispatch.owner is 'rust' so expiry/flip resumes promptly.
 const OVERDUE_MS = 3000;   // An alarm this far past due with no run in progress is waiting out a platform retry: arm it again.
 export function dispatcherName(identity: Identity) { return `dispatcher:${identity.accountId ? `${identity.accountId}:` : ''}${identity.region}:${identity.shard.index}/${identity.shard.count}`; }
 export function shardCount(value: unknown) { const n = Number(value); return Number.isInteger(n) && n >= 1 ? Math.min(n, 256) : 1; }
@@ -79,14 +80,18 @@ export class DispatcherShard extends DurableObject<Env> {
     const url = new URL(request.url);
     if (url.pathname.startsWith('/inbox/')) return serveInboxWake(this.inboxWaiters ??= new InboxWaiters(), request);
     if (url.pathname !== '/wake' || url.searchParams.has('environment')) return new Response('Not found', { status: 404 });
+    const kindParam = url.searchParams.get('kind');
+    const kind = kindParam === 'shared' || kindParam === 'byo' ? kindParam : undefined;
     const identity: Identity = {
       region: url.searchParams.get('region') ?? '',
       accountId: url.searchParams.get('account') ?? undefined,
+      ...(kind ? { kind } : {}),
       shard: { index: Number(url.searchParams.get('shard') ?? 0), count: Math.max(1, Number(url.searchParams.get('count') ?? 1)) },
       ...(url.searchParams.get('auto') === '1' ? { autoScale: true } : {}),
     };
     if (!identity.region) return new Response('region required', { status: 400 });
-    if (!this.identity || dispatcherName(this.identity) !== dispatcherName(identity)) {
+    if (!identity.kind && this.identity?.kind && dispatcherName(this.identity) === dispatcherName(identity)) identity.kind = this.identity.kind;
+    if (!this.identity || dispatcherName(this.identity) !== dispatcherName(identity) || this.identity.kind !== identity.kind) {
       await this.ctx.storage.put('identity', identity);
       this.identity = identity;
     }
@@ -152,6 +157,8 @@ export class DispatcherShard extends DurableObject<Env> {
       const runtime = await this.runtime();
       // An alarm persisted by an older MX deployment must not drain an unpartitioned region.
       if (runtime.config.multiTenant && !identity.accountId) return;
+      // Always invoke runDispatcher even when Rust owns the partition so it drains residual rows
+      // (mcp_, attachments, raw, deferredCampaign, v5, mismatched feedback topics) while leaving standard rows to Rust.
       // Throttle and guard gate persistence: a transient DO storage error must never crash a healthy run into a 15 s retry.
       const GATE_PERSIST_MS = 2000;
       let lastPersistAt = 0, lastPersistKey = '';
@@ -167,20 +174,23 @@ export class DispatcherShard extends DurableObject<Env> {
       // retire this old count's alarm, so the two generations never send together (up to twice the account's rate). A
       // fresh sample that already asks for another count skips the run; one that changes during it stops leasing.
       const gate = this.gate;
+      const initialGateKey = gateKey(gate), initialCursor = gate.ownerCursor;
       const desired = () => (identity.autoScale || Boolean(this.env?.DISPATCHER)) && gate.quota?.maxSendRate && Date.now() < (gate.refreshAt ?? 0)
         ? shardsForRate(gate.quota.maxSendRate, identity.shard.count) : identity.shard.count;
       const resized = desired() !== identity.shard.count;
       const report = resized ? undefined : await runDispatcher(runtime, {
         ...identity, gate, priorityWake: this.priorityWake,
-        until: started + RUN_MS, lanes: 2, batchSize: deps.shardLeaseSize(gate.quota?.maxSendRate,identity.shard.count,runtime.config.dispatch.bulk), sendConcurrency: 6, wakeMs,
+        until: started + RUN_MS, lanes: 2, batchSize: deps.shardLeaseSize(gate.quota?.maxSendRate,identity.shard.count,runtime.config.dispatch.bulk), // Keep pool max (2) + sendConcurrency (4) within the 6-socket Worker/DO ceiling (still well above TARGET_SHARD_RATE).
+        sendConcurrency: 4, wakeMs,
         onGate: state => persistGate(state), stop: () => desired() !== identity.shard.count,
       });
-      await persistGate(gate, true);
+      const idleRust = report?.owner === 'rust' && report.claimed === 0 && gateKey(gate) === initialGateKey && gate.ownerCursor === initialCursor;
+      if (!idleRust) await persistGate(gate, true);
       // Error lines from a run that succeeded (SES paused or refusing credentials, acceptance unknown) reach the health
       // tick too, not only a failed run's (src/operator/health/counters.ts). Counts flush at most every 20 s, on the run's pool, and
       // after every idle run: the object may be evicted before the next one. With nothing counted the flush is no query.
       if (report?.idle !== false || deps.countersDue()) this.ctx.waitUntil(deps.flushCounters(runtime.db));
-      if (!this.placementLogged) { this.placementLogged = true; this.ctx.waitUntil(this.logPlacement(identity, runtime)); }
+      if (!this.placementLogged && !idleRust) { this.placementLogged = true; this.ctx.waitUntil(this.logPlacement(identity, runtime)); }
       const count = desired();
       if (count !== identity.shard.count) {
         // This shard is retired: a retry a wake displaced must not bring it back.
@@ -189,19 +199,30 @@ export class DispatcherShard extends DurableObject<Env> {
         // a wake that reached just this shard is not lost and a resize is not a fan-out from every old shard.
         if (!report?.idle && this.env?.DISPATCHER) {
           const targets = identity.shard.index === 0 ? Array.from({ length: count }, (_, i) => i) : [identity.shard.index % count];
-          this.ctx.waitUntil(Promise.allSettled(targets.map(i => {
-            const target: Identity = { accountId: identity.accountId, region: identity.region, shard: { index: i, count }, autoScale: true };
-            const stub = this.env.DISPATCHER.get(this.env.DISPATCHER.idFromName(dispatcherName(target)), { locationHint: 'enam' });
-            return stub.fetch(`https://dispatcher/wake?region=${encodeURIComponent(identity.region)}&shard=${i}&count=${count}${identity.accountId ? `&account=${encodeURIComponent(identity.accountId)}` : ''}${priority || this.priorityPending ? '&priority=1' : ''}&auto=1`);
-          })));
+          this.ctx.waitUntil((async () => {
+            for (let start = 0; start < targets.length; start += 4) {
+              await Promise.allSettled(targets.slice(start, start + 4).map(async i => {
+                const target: Identity = { accountId: identity.accountId, region: identity.region, ...(identity.kind ? { kind: identity.kind } : {}), shard: { index: i, count }, autoScale: true };
+                const stub = this.env.DISPATCHER.get(this.env.DISPATCHER.idFromName(dispatcherName(target)), { locationHint: 'enam' });
+                const res = await stub.fetch(`https://dispatcher/wake?region=${encodeURIComponent(identity.region)}&shard=${i}&count=${count}${identity.accountId ? `&account=${encodeURIComponent(identity.accountId)}` : ''}${identity.kind ? `&kind=${identity.kind}` : ''}${priority || this.priorityPending ? '&priority=1' : ''}&auto=1`);
+                await res.body?.cancel();
+              }));
+            }
+          })());
         }
         next = undefined;
       } else if (report) {
-        // Work remained when the run budget ended: continue immediately. Otherwise sleep until the next wake (an API nudge or
-        // the scheduler's minute ping) or the run's own retry. A wake only arms this alarm, so every run, and all queued mail,
-        // now depends on the alarm firing; armNow re-arms one left overdue by a platform retry wait.
         const retry = Math.min(report.quotaRetryAt ?? Infinity, report.paceRetryAt ?? Infinity);
-        next = !report.idle ? Date.now() : retry === Infinity ? undefined : retry;
+        if (report.owner === 'rust') {
+          // Continue immediately or at the next backoff retry when residual rows remain; otherwise recheck within 60 s
+          // so expiring or reverted Rust ownership resumes full dispatch promptly.
+          next = !report.idle ? Date.now() : Math.min(Date.now() + RUST_OWNER_RECHECK_MS, retry);
+        } else {
+          // Work remained when the run budget ended: continue immediately. Otherwise sleep until the next wake (an API nudge or
+          // the scheduler's minute ping) or the run's own retry. A wake only arms this alarm, so every run, and all queued mail,
+          // now depends on the alarm firing; armNow re-arms one left overdue by a platform retry wait.
+          next = !report.idle ? Date.now() : retry === Infinity ? undefined : retry;
+        }
       }
     } catch (error) {
       // Module loading itself can fail; still log, close and retry so the shard never wedges.
@@ -224,17 +245,14 @@ export class DispatcherShard extends DurableObject<Env> {
   }
 
   private async runtime(): Promise<Runtime> {
-    const { Pool, drizzle, loadConfig, r2Storage, feedbackSink, workWake, enqueueShadow } = await loadDeps();
+    const { Pool, pooledDb, loadConfig, r2Storage, feedbackSink, workWake } = await loadDeps();
     const config = loadConfig({ ...this.env });
-    // Shadow comparisons go to their own queue. Only failover gate calls share the object's SES connections (at most two).
-    const shadowQueue = this.env.JEVF_QUEUE;
-    if (!shadowQueue) config.shadow = undefined;
     // A small persistent pool: claims are sequential per lane and provider calls do not hold connections.
     if (!this.pool) {
       this.pool = new Pool({ connectionString: this.env.HYPERDRIVE.connectionString, connectionTimeoutMillis: 10000, max: 2, idleTimeoutMillis: 30000 });
       this.pool.on('error', () => { /* Idle client errors surface on the next query; the run loop then recreates the pool. */ });
     }
-    return { db: drizzle(this.pool), shadow: shadowQueue && (items => { this.ctx.waitUntil(enqueueShadow(shadowQueue, items)); }), storage: r2Storage(this.env.ATTACHMENTS), config, feedback: feedbackSink(this.env.FEEDBACK_QUEUE, config.authSecret, this.env.FEEDBACK_PRIORITY_QUEUE), wake: (count,kind)=>workWake(kind==='webhook' && this.env.WEBHOOK_QUEUE ? this.env.WEBHOOK_QUEUE : this.env.WAKE_QUEUE,6)(count) };
+    return { db: pooledDb(this.pool), jwksCacheScope: this.env.HYPERDRIVE, storage: r2Storage(this.env.ATTACHMENTS), config, feedback: feedbackSink(this.env.FEEDBACK_QUEUE, config.authSecret, this.env.FEEDBACK_PRIORITY_QUEUE), wake: (count,kind)=>workWake(kind==='webhook' && this.env.WEBHOOK_QUEUE ? this.env.WEBHOOK_QUEUE : this.env.WAKE_QUEUE,6)(count) };
   }
 
   // One short-lived connection, bounded by flushCounters' own timeouts. It never throws or rejects, whatever is missing.
@@ -243,7 +261,7 @@ export class DispatcherShard extends DurableObject<Env> {
     try {
       pool = new deps.Pool({ connectionString: this.env.HYPERDRIVE.connectionString, connectionTimeoutMillis: 5000, max: 1 });
       pool.on('error', () => { /* Dropped with the sample. */ });
-      await deps.flushCounters(deps.drizzle(pool));
+      await deps.flushCounters(deps.pooledDb(pool));
     } catch { /* Counted again with the next failure. */ } finally { await pool?.end().catch(() => {}); }
   }
 

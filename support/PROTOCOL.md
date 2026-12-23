@@ -57,7 +57,7 @@ server → tool.start / tool.end …    (zero or more)
 server → consent.request            (optional)
 server → action.request             (optional)
 server → ticket.filed               (optional)
-server → text.delta                 (once: the whole answer, after the output gate)
+server → text.delta                 (repeated: the answer as it is written, through the output gate)
 server → message.end
 ```
 
@@ -94,13 +94,13 @@ Every server message has `v: 1`, a `type` and a `seq`: a per-conversation counte
 
 ```jsonc
 { "v": 1, "type": "message.start", "seq": 2, "messageId": "msg_…", "kind": "first" }  // "first" | "reply" | "notice" | "staff"
-{ "v": 1, "type": "text.delta",    "seq": 7, "messageId": "msg_…", "delta": "Hi Ada, I see you sent …" }  // the whole checked answer, once
+{ "v": 1, "type": "text.delta",    "seq": 7, "messageId": "msg_…", "delta": "Hi Ada, I see you sent …" }  // the next words of the answer
 { "v": 1, "type": "message.end",   "seq": 8, "messageId": "msg_…",
   "text": "Hi Ada, I see you sent …",  // the final text: replace any text shown with this
   "redacted": false }                  // true when the output gate replaced it (§6)
 ```
 
-The server holds an answer until its turn ends and the output gate has checked it (§6), then sends it as one `text.delta` just before `message.end`; the panel reveals it from there. An older server sent several deltas as the model wrote them: append them as they arrive.
+The server sends the answer as the model writes it, a word behind, in `text.delta` messages: append them as they arrive. Each has passed the output gate (§6) before it is sent. `message.end` carries the whole checked answer: when it differs from what the deltas made (the gate held the rest, the model declined, the turn was stopped), it replaces them.
 
 - The server writes no greeting: the panel opens every conversation with its own fixed line, "Hey, what's up? How can we help?", and the customer writes first. Nothing else arrives unasked: a renewal (`/chat/resume`) adds no message, only allowing content access does ("Content access allowed for this conversation."). `kind: "first"` appears only in the history of conversations opened before Nov 16, 2026, when the agent wrote a greeting.
 - `kind: "notice"` is a short line from the harness, not the model (for example "Account access renewed"). Render it smaller.
@@ -177,7 +177,7 @@ The agent ends its answer with the proposal and carries on once it is decided: o
 | `BAD_MESSAGE` | A bug in the panel: log it. |
 | `BUDGET_EXHAUSTED` | The conversation holds its maximum of messages: that one went to the team with its ticket, not into the transcript (20 such messages at most; past them, the message is refused and `message` says it wasn't sent). Disable the input. (A conversation past its turn or token limit stays open and passes each message to the team, as above.) |
 
-`closed` means the conversation ended (30 days idle, its access changed, or the person ended it). Disable the input and offer "Start a new conversation".
+`closed` means the conversation ended (24 hours idle, its access changed, or the person ended it). Disable the input and offer "Start a new conversation".
 
 ## 5. Panel → server
 
@@ -229,7 +229,7 @@ X-Filename: <URI-encoded file name, optional>
 ## 6. What the panel can rely on
 
 - It never receives credentials, tool arguments, raw tool results, internal IDs other than the ones above, or other customers' data.
-- Every assistant text it receives has passed the output gate. The server holds an answer until its turn ends, checks it, and only then sends it (one `text.delta`, then `message.end`). When the gate trips, that text is the replacement, with `redacted: true`: no part of the held answer is ever sent on the socket.
+- Every assistant text it receives has passed the output gate. The server checks an answer as it is written and sends only whole words the gate has passed (`text.delta`), then the whole checked answer (`message.end`). When the gate trips, nothing more is sent and `message.end` carries the replacement, with `redacted: true`, in place of what was shown: the words before the blocked text may have reached the panel, the blocked text (a credential, harness markup, a confirm link) never does.
 - One conversation, one person: a chat token for one conversation is refused on another.
 
 ## 7. Testing without a model

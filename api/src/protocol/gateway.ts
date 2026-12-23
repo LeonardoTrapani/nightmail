@@ -215,41 +215,28 @@ export function registerMailGateway(app: App) {
     // IMAP search: bound to the folder's inbox_entries (held messages are never filed in inbox_entries)
     // and enforce a 5-second statement timeout returning 413 SEARCH_LIMIT (which mailgw maps to IMAP
     // NO [LIMIT], never an empty SEARCH and never a raw-header fallback over object storage).
-    const searchBudget = { seconds: 5, refusal: () => new ApiError(413, 'SEARCH_LIMIT', 'Search timed out; narrow the search.') };
-    if (p.op === 'search') {
+    if (p.op === 'search' || p.op === 'subject') {
+      // Approval-backed passwords check mail_management_grant FOR SHARE so revocation and search stay ordered.
+      const searchBudget = { seconds: 5, locksRows: true, refusal: () => new ApiError(413, 'SEARCH_LIMIT', 'Search timed out; narrow the search.') };
+      const field = p.op === 'subject' ? 'subject' : p.field;
       const term = sql`lower(${p.term})`, has = (text: SQL) => sql`strpos(lower(${text}),${term})>0`;
-      const match = p.field === 'subject' ? has(sql`m.subject`) : p.field === 'from' ? has(sql`coalesce(m.from_name,'')||' '||m.from_address`)
-        : sql`EXISTS(SELECT FROM jsonb_array_elements(m.${sql.identifier(p.field)}) x WHERE ${has(sql`coalesce(x->>'name','')||' '||coalesce(x->>'address','')`)})`;
-      const unkept = sql`EXISTS(SELECT FROM mail_messages m JOIN inbox_entries e ON e.message_id=m.id WHERE m.workspace_id=a.w AND m.verdicts->>'origin'='client-append' AND NOT (m.verdicts ? 'fields') AND e.inbox_id=a.b AND e.role=${p.folder})`;
+      const match = field === 'subject' ? has(sql`m.subject`) : field === 'from' ? has(sql`coalesce(m.from_name,'')||' '||m.from_address`)
+        : sql`EXISTS(SELECT FROM jsonb_array_elements(m.${sql.identifier(field)}) x WHERE ${has(sql`coalesce(x->>'name','')||' '||coalesce(x->>'address','')`)})`;
+      // Legacy subject callers expect an array. Only field search can request a raw-header fallback with null.
+      const unkept = p.op === 'subject' ? sql`false` : sql`EXISTS(SELECT FROM mail_messages m JOIN inbox_entries e ON e.message_id=m.id WHERE m.workspace_id=a.w AND m.verdicts->>'origin'='client-append' AND NOT (m.verdicts ? 'fields') AND e.inbox_id=a.b AND e.role=${p.folder})`;
       const row = (
-        await budgetedRead(runtime.db, db => db.execute<{ uids: number[]; unkept: boolean }>(
-          sql`WITH a AS MATERIALIZED (${auth}), u AS MATERIALIZED (SELECT a.*, ${unkept} AS unkept FROM a)
-              SELECT u.unkept, CASE WHEN u.unkept THEN '{}'::float8[] ELSE ARRAY(
-                SELECT e.uid::float8 FROM inbox_entries e
-                WHERE e.inbox_id=u.b AND e.role=${p.folder}
-                  AND EXISTS(SELECT 1 FROM mail_messages m WHERE m.id=e.message_id AND m.workspace_id=u.w AND ${match})
-                ORDER BY e.uid LIMIT 100001
-              ) END AS uids FROM u`,
-        ), searchBudget)
-      ).rows[0];
-      if (!row) throw bad();
-      if (row.uids.length > 100000) throw new ApiError(413, 'SEARCH_LIMIT', 'Narrow the search.');
-      return c.json(row.unkept ? null : row.uids);
-    }
-    if (p.op === 'subject') {
-      const row = (
-        await budgetedRead(runtime.db, db => db.execute<{ uids: number[] }>(
+        await budgetedRead(runtime.db, db => db.execute<{ uids: number[] | null }>(
           sql`WITH a AS MATERIALIZED (${auth})
-              SELECT ARRAY(
+              SELECT CASE WHEN ${unkept} THEN NULL ELSE ARRAY(
                 SELECT e.uid::float8 FROM inbox_entries e
                 WHERE e.inbox_id=a.b AND e.role=${p.folder}
-                  AND EXISTS(SELECT 1 FROM mail_messages m WHERE m.id=e.message_id AND m.workspace_id=a.w AND strpos(lower(m.subject),lower(${p.term}))>0)
+                  AND EXISTS(SELECT 1 FROM mail_messages m WHERE m.id=e.message_id AND m.workspace_id=a.w AND ${match})
                 ORDER BY e.uid LIMIT 100001
-              ) AS uids FROM a`,
+              ) END AS uids FROM a`,
         ), searchBudget)
       ).rows[0];
       if (!row) throw bad();
-      if (row.uids.length > 100000) throw new ApiError(413, 'SEARCH_LIMIT', 'Narrow the search.');
+      if (row.uids && row.uids.length > 100000) throw new ApiError(413, 'SEARCH_LIMIT', 'Narrow the search.');
       return c.json(row.uids);
     }
     if (p.op === 'quota') {

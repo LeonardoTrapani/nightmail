@@ -43,8 +43,8 @@ const useDocsOrigin = () => useContext(DocsOrigin)
 /** Shown instead of any example when the docs are open somewhere other than the installation's own address. */
 function ForeignHost({ origin }: { origin: string }) {
   const page = window.location.host, canonical = new URL(origin).host
-  return <article className="docs-operation docs-foreign"><Alert tone="danger" title={`This isn’t this ${productName} installation’s address`}>
-    These docs are open at <strong>{page}</strong>, but this installation is at <strong>{canonical}</strong>. Examples, keys and agent setup are only shown at its own address, so nothing you copy sends a key somewhere else. <a href={`${origin}${window.location.pathname}${window.location.hash}`}>Open the docs at {canonical}</a>.
+  return <article className="docs-operation docs-foreign"><Alert tone="danger" title="Wrong installation address">
+    This installation lives at <strong>{canonical}</strong>, not <strong>{page}</strong>. Examples and keys stay hidden here so copied commands can’t leak your key. <a href={`${origin}${window.location.pathname}${window.location.hash}`}>Open at {canonical}</a>.
   </Alert></article>
 }
 
@@ -143,13 +143,20 @@ export function legacyPath(hash: string, all: Operation[]): string | null {
 function GuidePage({ guide }: { guide: Guide }) {
   const index = guides.indexOf(guide), next = guides[index + 1]
   return <article className="docs-operation docs-guide">
-    <header className="docs-operation-header"><span className="docs-eyebrow">Guide</span><h1>{guide.title}</h1><p>{guide.summary}</p></header>
+    <header className="docs-operation-header">
+      <div className="docs-guide-bar">
+        <span className="docs-eyebrow">Guide</span>
+        <a className="docs-md-link" href={`/docs/${guide.id}.md`}>Full reference (.md)</a>
+      </div>
+      <h1>{guide.title}</h1>
+      <p>{guide.summary}</p>
+    </header>
     {guide.body()}
-    <nav className="docs-section docs-guide-next" aria-label="More guides">{next ? <Link to={`/docs/${next.id}`}>Next: {next.title}</Link> : <Link to="/docs">Back to the overview</Link>}</nav>
+    <nav className="docs-section docs-guide-next" aria-label="More guides">{next ? <Link to={`/docs/${next.id}`}>Next: {next.title}</Link> : <Link to="/docs">Back to overview</Link>}</nav>
   </article>
 }
 function MissingPage() {
-  return <article className="docs-operation"><EmptyState headingAs="h1" title="Page not found" description="This page isn’t in the docs. It may have moved." action={<Link to="/docs">Open the overview</Link>} /></article>
+  return <article className="docs-operation"><EmptyState headingAs="h1" title="Page not found" description="This page isn’t in the docs." action={<Link to="/docs">Overview</Link>} /></article>
 }
 
 // Workspace admins get a prompt with this workspace's domain; null while it loads.
@@ -194,12 +201,12 @@ function DocsAgentPrompt() {
   return <section id="agent-prompt" className="docs-agent" aria-labelledby="docs-agent-prompt" aria-busy={pending || undefined} data-open={open || undefined} style={open && full ? { '--docs-prompt-full': `${full}px` } as CSSProperties : undefined}>
     <div className="docs-agent__head">
       <h2 id="docs-agent-prompt">Set up with your agent</h2>
-      <AgentSetupStatus setup={setup} idle={setup ? 'Paste into your coding agent. Each copy adds a one-time setup token.' : 'Paste into your coding agent. An owner or admin approves its key.'} />
+      <AgentSetupStatus setup={setup} idle={setup ? 'Paste into your agent. Includes a one-time setup token.' : 'Paste into your agent. An owner or admin approves its key.'} />
     </div>
     <div className="docs-agent__window"><pre id="agent-prompt-text" className="docs-agent__prompt" ref={box} tabIndex={open ? 0 : undefined} aria-label="Agent prompt"><code><MaskedText text={prompt ?? ''} /></code></pre></div>
     <div className="docs-agent__row" data-pending={pending || undefined} inert={pending}>
       <Button variant="ghost" size="sm" className="docs-agent__more" aria-expanded={open} aria-controls="agent-prompt-text" onClick={() => setOpen(!open)}>
-        {open ? 'Collapse' : 'Show the whole prompt'}<Icon icon={ChevronDown} size="sm" className="docs-chevron" />
+        {open ? 'Hide prompt' : 'Show prompt'}<Icon icon={ChevronDown} size="sm" className="docs-chevron" />
       </Button>
       <CopyButton value={setup && copy ? copy : prompt ?? ''} label="Copy agent prompt" look="button" text="Copy agent prompt" variant="primary" />
     </div>
@@ -208,7 +215,8 @@ function DocsAgentPrompt() {
 
 // The docs as a program reads them: the Markdown reference, the API definition and the SDK's package.
 const machineReadable = [
-  { icon: FileText, file: 'docs.md', name: 'Markdown', href: '/docs.md' },
+  { icon: FileText, file: 'docs.md', name: 'API index', href: '/docs.md' },
+  { icon: FileText, file: 'llms.txt', name: 'Agent index', href: '/llms.txt' },
   { icon: Braces, file: 'openapi.json', name: 'OpenAPI', href: '/openapi.json' },
   { icon: Package, file: sdkPackage, name: 'TypeScript SDK', href: `https://www.npmjs.com/package/${sdkPackage}` },
 ]
@@ -233,13 +241,8 @@ function DocsOverview({ document, all }: {document: Document; all: Operation[]})
       <section id="guides" className="docs-section" aria-labelledby="docs-guides"><h2 id="docs-guides">Guides</h2><div className="docs-resource-list">
         {guides.map(guide => <Link key={guide.id} to={`/docs/${guide.id}`}><strong>{guide.title}</strong><span>{guide.summary}</span></Link>)}
       </div></section>
-      <section id="sdk" className="docs-section"><h2>TypeScript SDK</h2><p className="muted">Generated client and types, <a href={`https://www.npmjs.com/package/${sdkPackage}`}>published on npm</a>. Call it from a trusted server with an API key.</p><div className="docs-install"><code>{install}</code><CopyButton value={install} label="Copy install command" look="compact" variant="ghost" size="sm" className="developer-copy-icon" /></div></section>
-      <section id="formats" className="docs-section"><h2>Documentation formats</h2><div className="docs-resource-list">
-        <a href="/docs.md"><strong>Markdown reference</strong><span>API index for agents and text tools, with a complete reference per tag.</span></a>
-        <a href="/llms.txt"><strong>Agent index</strong><span>Canonical links to every focused operation page.</span></a>
-        <a href="/openapi.json"><strong>OpenAPI 3.1</strong><span>Machine-readable schemas and generated code examples.</span></a>
-      </div></section>
-      <section id="sending-limits" className="docs-section" aria-labelledby="sending-limits-title"><h2 id="sending-limits-title">How sending limits work</h2><SendingLimitsGuide /></section>
+      <section id="sdk" className="docs-section"><h2>TypeScript SDK</h2><p className="muted">Server-side client and types on <a href={`https://www.npmjs.com/package/${sdkPackage}`}>npm</a>.</p><div className="docs-install"><code>{install}</code><CopyButton value={install} label="Copy install command" look="compact" variant="ghost" size="sm" className="developer-copy-icon" /></div></section>
+      <section id="sending-limits" className="docs-section" aria-labelledby="sending-limits-title"><h2 id="sending-limits-title">Sending limits</h2><SendingLimitsGuide /></section>
       <section id="operations" className="docs-section"><h2 className="docs-section-heading">API operations<span>{all.length}</span></h2>
         <div className="docs-overview-groups">{groups.map(group => <section key={group}><h3>{tagTitle(group)}<span>{all.filter(operation => operation.tag === group).length}</span></h3><div>{all.filter(operation => operation.tag === group).map(operation => <Link key={operation.id} to={operationPath(operation.id)}><MethodBadge method={operation.method} /><span>{operation.summary}</span><code>{operation.path}</code></Link>)}</div></section>)}</div>
       </section>
@@ -328,11 +331,11 @@ export function DocsView({ spec, all, page, missing, title, site, inShell, pendi
   }, [active, all.length])
   // The contents list what the search matches; the phone's picker always lists every page.
   const item = (to: string, label: string, method?: string) => ({ to, label, current: active === to, ...method && { lead: <MethodBadge method={method} />, text: `${method.toUpperCase()} ${label}` } })
-  const guideItems = (list: Guide[], overview: boolean) => [...overview ? [item('/docs', 'Overview and quickstart')] : [], ...list.map(guide => item(`/docs/${guide.id}`, guide.title))]
+  const guideItems = (list: Guide[], overview: boolean) => [...overview ? [item('/docs', 'Overview')] : [], ...list.map(guide => item(`/docs/${guide.id}`, guide.title))]
   const operationGroups = (list: Operation[]) => [...new Set(list.map(operation => operation.tag))].map(group => ({ title: tagTitle(group), items: list.filter(operation => operation.tag === group).map(operation => item(operationPath(operation.id), operation.summary, operation.method)) }))
   const shownGroups = [...shownGuides.length ? [{ title: 'Guides', items: guideItems(shownGuides, !q) }] : [], ...pending ? [] : operationGroups(filtered)]
   return <SubNav className="docs-frame" title="Docs" titleAs="div" label="Guides and API operations" main={inShell ? 'div' : 'main'} scrollRef={contents} fallback={title}
-    top={<Input type="search" aria-label="Search the documentation" placeholder="Search guides and API" value={search} onChange={event => setSearch(event.target.value)} />}
+    top={<Input type="search" aria-label="Search docs" placeholder="Search guides and API" value={search} onChange={event => setSearch(event.target.value)} />}
     groups={shownGroups} pickerGroups={[{ title: 'Guides', items: guideItems(guides, true) }, ...operationGroups(all)]}
     after={pending ? <div className="stack docs-nav-loading"><SkeletonText /><SkeletonText /><SkeletonText /></div> : !groups.length && q && !shownGuides.length ? <p className="muted docs-nav-empty">Nothing matches.</p> : null}>
     {site.foreign && site.origin ? <ForeignHost origin={site.origin} /> : !site.origin ? (site.error ? <ErrorState error={site.error} onRetry={site.retry} /> : <DocsArticleSkeleton />) : <DocsOrigin.Provider value={site.origin}>{missing ? <MissingPage /> : page.kind === 'guide' ? <GuidePage guide={page.guide} /> : error ? <ErrorState error={error} onRetry={retry} /> : !spec ? <DocsArticleSkeleton /> : current ? <OperationPage document={spec} operation={current} /> : <DocsOverview document={spec} all={all} />}</DocsOrigin.Provider>}

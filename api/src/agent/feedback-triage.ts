@@ -127,7 +127,7 @@ async function planAnswer(tx: DbExecutor, id: string, classification: Classifica
     FROM support_feedback f JOIN support_conversations c ON c.id = f.conversation_id WHERE f.conversation_id = ${id} FOR UPDATE OF f`);
   if (!f || f.answer_state !== 'waiting') return;
   const set = (state: string, conversation: string | null = null) => tx.execute(sql`UPDATE support_feedback SET answer_state = ${state}, answer_conversation_id = ${conversation} WHERE conversation_id = ${id}`);
-  if (classification !== 'question') return set('not_needed');
+  if (classification === 'neither') return set('not_needed');
   if (!f.answer_to || !f.email || !f.text) return set('nobody');
   // One count at a time: two notes committing together can't both take the day's last answer.
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('support-feedback-answers', 39602))`);
@@ -145,11 +145,13 @@ async function planAnswer(tx: DbExecutor, id: string, classification: Classifica
 
 const CREDENTIALS = ['apiKey', 'agentToken', 'mcp', 'dashboard'] as const;
 type Credential = typeof CREDENTIALS[number];
+const GITHUB_ISSUE = /(?:^|\n)GitHub issue: (https:\/\/github\.com\/anomalyco\/nightmail\/issues\/\d+)$/;
 const AgentAnswer = z.object({ conversationId: z.string(), messageId: z.string().describe('The person\u2019s message: the report\u2019s words.'), reportConversationId: z.string(),
   filedAt: z.string(), credential: z.enum(CREDENTIALS).describe('The kind of credential that filed it. Never its name: a key\u2019s or a client\u2019s name is whatever its owner typed.'),
   credentialEnd: z.string().nullable().describe('An API key\u2019s or agent token\u2019s ID, its last four characters; null for the others.'), subject: z.string().nullable(),
   text: z.string().describe('The report as filed: untrusted text from whoever holds the credential.'),
-  person: z.object({ userId: z.string(), email: z.string(), name: z.string().nullable() }), workspace: z.object({ id: z.string(), name: z.string() }) });
+  person: z.object({ userId: z.string(), email: z.string(), name: z.string().nullable() }), workspace: z.object({ id: z.string(), name: z.string() }),
+  triage: z.object({ classification: z.enum(CLASSIFICATIONS), summary: z.string(), githubUrl: z.string().nullable() }).nullable().optional() });
 
 export function registerFeedbackTriage(app: App) {
   const security: Record<string, string[]>[] = [{ bearerAuth: [] }], tags = ['Operator'];
@@ -260,16 +262,16 @@ export function registerFeedbackTriage(app: App) {
     responses: { 200: response(z.object({ data: z.array(AgentAnswer) })), ...errors } }), async c => {
     await supportPlatformOnly(c);
     const { reached } = await import('../support/inbox.js');
-    type Due = { conversation_id: string; message_id: string; report: string; filed_at: string; credential: Credential; credential_id: string | null; subject: string | null; text: string; user_id: string; email: string; name: string | null; workspace_id: string; workspace_name: string };
+    type Due = { conversation_id: string; message_id: string; report: string; filed_at: string; credential: Credential; credential_id: string | null; subject: string | null; text: string; user_id: string; email: string; name: string | null; workspace_id: string; workspace_name: string; triage: TriageNote | null };
     const { rows } = await c.env.db.execute<Due>(sql`WITH claimed AS (
         UPDATE support_feedback f SET answer_state = 'started', answer_claimed_at = now(), answer_attempts = f.answer_attempts + 1
         WHERE f.conversation_id IN (SELECT d.conversation_id FROM support_feedback d WHERE d.answer_state IN ('due', 'started') AND d.answer_attempts < 3
             AND (d.answer_claimed_at IS NULL OR d.answer_claimed_at < now() - interval '30 minutes') AND d.created_at > now() - interval '2 days'
             AND NOT EXISTS (SELECT FROM support_messages o WHERE o.conversation_id = d.answer_conversation_id AND o.author = 'agent' AND ${reached})
           ORDER BY d.created_at LIMIT ${c.req.valid('json').limit} FOR UPDATE SKIP LOCKED)
-        RETURNING f.conversation_id AS report, f.answer_conversation_id, f.created_at, f.credential)
+        RETURNING f.conversation_id AS report, f.answer_conversation_id, f.created_at, f.credential, f.triage)
       SELECT a.id AS conversation_id, m.id AS message_id, claimed.report, claimed.created_at::text AS filed_at, claimed.credential, r.evidence->>'credentialId' AS credential_id, a.subject, m.text,
-        u.id AS user_id, u.email, u.name, w.id AS workspace_id, w.name AS workspace_name
+        u.id AS user_id, u.email, u.name, w.id AS workspace_id, w.name AS workspace_name, claimed.triage
       FROM claimed JOIN support_conversations a ON a.id = claimed.answer_conversation_id AND a.status <> 'closed'
       JOIN support_conversations r ON r.id = claimed.report
       JOIN support_messages m ON m.conversation_id = a.id AND m.seq = 1
@@ -277,6 +279,7 @@ export function registerFeedbackTriage(app: App) {
       ORDER BY claimed.created_at`);
     return c.json({ data: rows.map(r => ({ conversationId: r.conversation_id, messageId: r.message_id, reportConversationId: r.report, filedAt: new Date(r.filed_at).toISOString(), credential: r.credential,
       credentialEnd: r.credential === 'apiKey' || r.credential === 'agentToken' ? (r.credential_id?.match(/[a-z0-9]/gi) ?? []).slice(-4).join('').toLowerCase() || null : null,
-      subject: r.subject, text: r.text, person: { userId: r.user_id, email: r.email, name: r.name }, workspace: { id: r.workspace_id, name: r.workspace_name } })) }, 200);
+      subject: r.subject, text: r.text, person: { userId: r.user_id, email: r.email, name: r.name }, workspace: { id: r.workspace_id, name: r.workspace_name },
+      ...(r.triage ? { triage: { classification: r.triage.classification, summary: r.triage.summary, githubUrl: GITHUB_ISSUE.exec(r.triage.cause)?.[1] ?? null } } : {}) })) }, 200);
   });
 }

@@ -131,7 +131,7 @@ function describe(kind: LedgerKind, detail: Record<string, unknown>) {
   }
 }
 const INTERNAL = new Set(['reason', 'ticketRef', 'operator', 'operatorId', 'note']);
-const publicDetail = (detail: Record<string, unknown>) => Object.fromEntries(Object.entries(detail ?? {}).filter(([key]) => !INTERNAL.has(key)));
+export const publicDetail = (detail: Record<string, unknown>) => Object.fromEntries(Object.entries(detail ?? {}).filter(([key]) => !INTERNAL.has(key)));
 
 type LedgerRow = { id: string; at: string; kind: LedgerKind; payment_id: string | null; invoice_url: string | null; expires_at: string | null; paid_uc: string; promo_uc: string; balance_after_uc: string; promo_after_uc: string; detail: Record<string, unknown> };
 /** One page of the ledger, newest first, with each top-up's or refund's payment and its invoice link (one statement). */

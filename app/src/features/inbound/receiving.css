@@ -1,18 +1,15 @@
 /* Mail routing: Addresses, Rules and Destinations, and an address's page. Nightmail tokens only; addresses and code in OpenTUI Mono. */
 .rcv-icon { flex: none; color: var(--color-faint); }
-.rcv-page { display: flex; flex-direction: column; gap: var(--space-16); min-width: 0; }
-/* Counts hold their width ("0" to "99"), so the tabs after them stay put while a search changes them. */
-.rcv-page > .ui-tabs .ui-tab__count { display: inline-block; min-width: 2ch; }
 .rcv-tab { gap: var(--space-12); }
 .rcv-cell { display: flex; align-items: center; gap: var(--space-8); min-width: 0; }
 /* On a two-line cell the icon sits on the first line: a box of its line's height, the glyph drawn centred in it. */
 .rcv-cell > .rcv-icon { align-self: flex-start; height: 1lh; }
-/* Counts and times in mono. */
-.rcv-table td:is([data-col='unread'], [data-col='last']) { font-family: var(--font-mono); font-size: var(--text-xs); }
-.rcv-table td[data-col='unread'] strong { display: inline-flex; align-items: center; gap: var(--space-6); vertical-align: top; color: var(--color-text); font-weight: 400; }
+/* Counts and times a size down. */
+.rcv-table td:is([data-col='unread'], [data-col='last']) { font-size: var(--text-xs); }
+.rcv-table td[data-col='unread'] strong { display: inline-flex; align-items: center; gap: var(--space-6); vertical-align: top; color: var(--color-text); font-weight: var(--font-weight-regular); }
 /* Unread is a fact, not a second accent: a dot in the text's own colour. */
 .rcv-table td[data-col='unread'] strong::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--color-text); }
-.rcv-match { display: inline-flex; min-width: 0; max-width: 100%; font-family: var(--font-mono); font-size: var(--text-sm); letter-spacing: -.01em; }
+.rcv-match { display: inline-flex; min-width: 0; max-width: 100%; font-family: var(--font-code); font-size: var(--text-sm); letter-spacing: -.01em; }
 .rcv-match__local { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rcv-match__host { flex: none; color: var(--color-faint); }
 /* Its own font must not make its line taller than the lines without one. */
@@ -21,24 +18,25 @@
 .rcv-target { display: inline-flex; align-items: center; gap: var(--space-6); white-space: nowrap; }
 .rcv-target[data-muted] { color: var(--color-muted); }
 .rcv-via { margin-left: var(--space-6); color: var(--color-faint); font-size: var(--text-xs); }
-.rcv-cell code, .rcv-step code, .addr-path code { font-family: var(--font-mono); font-size: var(--text-sm); }
+.rcv-cell code, .rcv-step code, .addr-path code { font-family: var(--font-code); font-size: var(--text-sm); }
 /* An empty cell's way to fill it reads as a link: the text's colour, underlined. */
 .rcv-add { color: var(--color-text); text-decoration: underline; text-decoration-color: var(--color-faint); text-underline-offset: 3px; white-space: nowrap; transition: text-decoration-color var(--motion-duration); }
 .rcv-add:is(:hover, :focus-visible) { text-decoration-color: currentColor; }
 
-.rcv-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); min-height: var(--control-height); }
-.rcv-toolbar__end { display: flex; align-items: center; gap: var(--space-8); flex: none; }
+.rcv-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-12); min-height: var(--control-height); }
+.rcv-toolbar__end { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-8); min-width: 0; }
 .rcv-domain { width: 200px; }
+.rcv-kind-filter { width: 160px; }
 /* A tab's own actions, on the right above its table. */
 .rcv-kindline { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-16); min-height: var(--control-height); }
-.rcv-foot { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-16); min-height: var(--control-height); font-family: var(--font-mono); font-size: var(--text-sm); transition: opacity 160ms ease-out; }
+.rcv-foot { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-16); min-height: var(--control-height); font-size: var(--text-sm); transition: opacity 160ms ease-out; }
 .rcv-foot[data-busy] { opacity: .6; }
 .rcv-foot .ui-pagination { margin: 0; }
 
 /* A new account's three steps: columns on the canvas, set apart by 24px alone (their buttons are the only fills). */
 .rcv-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-24); margin: 0; padding: 0; list-style: none; }
 .rcv-step { display: flex; gap: var(--space-12); }
-.rcv-step__n { display: inline-grid; place-items: center; flex: none; width: 22px; height: 22px; border-radius: 50%; background: var(--color-layer-1); color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
+.rcv-step__n { display: inline-grid; place-items: center; flex: none; width: 22px; height: 22px; border-radius: 50%; background: var(--color-layer-1); color: var(--color-muted); font-size: var(--text-xs); }
 .rcv-step[data-done] .rcv-step__n { color: var(--color-success); }
 .rcv-step__body { display: grid; align-content: start; justify-items: start; gap: var(--space-8); min-width: 0; }
 .rcv-step__body h3 { margin: 0; font-size: var(--text-md); line-height: 22px; font-weight: var(--font-weight-bold); }
@@ -49,7 +47,7 @@
    between them: no boxes. */
 .addr-path { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr); }
 .addr-step { display: grid; grid-template-rows: auto 1fr auto; align-content: start; gap: var(--space-8); min-width: 0; scroll-margin-top: var(--space-24); }
-.addr-arrow { display: grid; place-items: center; width: 24px; color: var(--color-faint); font-family: var(--font-mono); }
+.addr-arrow { display: grid; place-items: center; width: 24px; color: var(--color-faint); }
 .addr-step h2 { margin: 0; font-size: var(--text-md); line-height: 22px; font-weight: var(--font-weight-bold); }
 .addr-step > p { margin: 0; color: var(--color-muted); font-size: var(--text-sm); line-height: var(--leading-sm); }
 .addr-step ul { display: grid; align-content: start; gap: var(--space-6); margin: 0; padding: 0; list-style: none; }
@@ -66,13 +64,12 @@
 .addr-patterns li { display: flex; align-items: center; gap: var(--space-8); min-height: 40px; }
 .addr-patterns li > .rcv-match { flex: 1; }
 .addr-patterns__add { display: flex; gap: var(--space-8); }
-.addr-patterns__add .ui-input { flex: 1; font-family: var(--font-mono); }
+.addr-patterns__add .ui-input { flex: 1; font-family: var(--font-code); }
 
 @media (max-width: 900px) {
   .rcv-steps, .addr-path { grid-template-columns: minmax(0, 1fr); }
   .addr-path { row-gap: var(--space-24); }
   .addr-arrow { display: none; }
-  .rcv-toolbar { flex-wrap: wrap; }
 }
 .addr-grow { flex: 1; }
 .addr-then { color: var(--color-faint); font-size: var(--text-xs); }
@@ -82,9 +79,8 @@
 .addr-skeleton > span:nth-child(2) { height: 200px; }
 .addr-skeleton > span:nth-child(3) { height: 240px; }
 /* A chip with its remove button: the button inset by as much at the end as above and below it, so its corners nest. */
-.rcv-filter-chip { display: inline-flex; align-items: center; gap: var(--space-4); min-width: 0; max-width: 100%; height: var(--control-height); padding: 0 calc((var(--control-height) - var(--control-height-sm)) / 2) 0 var(--space-8); border-radius: var(--radius-sm); background: var(--color-chip); font-family: var(--font-mono); font-size: var(--text-sm); }
-/* Phone: the kind filters scroll sideways in one row, the domain picker and search take full rows, and a route's card
-   shows its rules then where its mail goes. */
+.rcv-filter-chip { display: inline-flex; align-items: center; gap: var(--space-4); min-width: 0; max-width: 100%; height: var(--control-height); padding: 0 calc((var(--control-height) - var(--control-height-sm)) / 2) 0 var(--space-8); border-radius: var(--radius-sm); background: var(--color-chip); font-family: var(--font-code); font-size: var(--text-sm); }
+/* Phone: the domain picker and search take full rows, and a route's card shows its rules then where its mail goes. */
 @media (max-width: 640px) {
   .rcv-toolbar { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: var(--space-8); }
   .rcv-toolbar__end { flex-direction: column; align-items: stretch; }
@@ -107,14 +103,16 @@
 /* A long address or name clips inside its cell, column or heading instead of running into its neighbour; the whole value
    is one click away on its page, and a masked address is revealed by hover or focus as everywhere else. */
 .rcv-cell > .settings-cell-stack { min-width: 0; max-width: 100%; }
-:is(.rcv-match, .routing-choices .private-address, .addr-page dd .private-address, .inbound-stack .ui-page-header h1 .private-address) > .private-address__value { flex: 0 1 auto; min-width: 0; overflow: hidden; }
+:is(.rcv-match, .routing-choices .private-address, .addr-page dd .private-address, :is(.inbound-stack, .addr-root) .ui-page-header h1 .private-address) > .private-address__value { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .rcv-match[data-revealed] > .private-address__value { text-overflow: ellipsis; white-space: nowrap; }
 .addr-page dd .private-address[data-revealed] > .private-address__value { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
-.inbound-stack .ui-page-header h1 .private-address[data-revealed] > .private-address__value { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+:is(.inbound-stack, .addr-root) .ui-page-header h1 .private-address[data-revealed] > .private-address__value { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .routing-choices .settings-cell-stack { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .routing-choices .settings-cell-stack > * { min-width: 0; max-width: 100%; }
 .routing-choices .ui-check-field { min-width: 0; max-width: 100%; }
 .routing-choices .ui-check-field > label { flex: 1 1 0; min-width: 0; }
+/* The line under a destination's name ends in an ellipsis inside its column instead of being cut mid-letter. */
+.routing-choices .ui-field__hint { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 /* Destinations wrap between destinations to at most two lines, at a line height that keeps the two-line row's 52 px. */
 .rcv-to { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; min-width: 0; overflow: hidden; white-space: normal; line-height: 18px; }
 .rcv-to > .rcv-targets, .rcv-card-to .rcv-targets { display: inline; }
@@ -123,7 +121,7 @@
 /* A rule in plain words on one line, and how many more. */
 .rcv-rules { display: flex; align-items: baseline; gap: var(--space-6); min-width: 0; }
 .rcv-rules__first { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rcv-rules > .muted { flex: none; font-family: var(--font-mono); font-size: var(--text-xs); }
+.rcv-rules > .muted { flex: none; font-size: var(--text-xs); }
 .rcv-rules .recipe-blank { padding: 0; background: none; }
 .addr-rule { min-width: 0; overflow: hidden; color: var(--color-text); text-overflow: ellipsis; white-space: nowrap; }
 .addr-step li > .rcv-match { flex: 0 1 auto; }
@@ -136,43 +134,41 @@
 }
 .rcv-kindline > .cluster { flex: none; flex-wrap: nowrap; }
 .rcv-kindline > .rcv-filter-chip { margin-right: auto; }
-.rcv-toolbar__end > .cluster { flex: none; flex-wrap: nowrap; }
+.rcv-toolbar > .cluster { flex: none; }
 /* A ghost button that starts the row sits on the column's edge. */
 .rcv-steps__aside > .ui-button--ghost:first-child { margin-inline-start: calc(-1 * var(--button-pad-x, 11px)); }
 
-/* An address's page: Mail, Where mail goes and Settings. The Mail tab's reader fills the page below the tabs. */
+/* An address's page: Mail, Where mail goes and Settings. The Mail reader fills the page below the header. */
 .page-surface > .addr-root[data-tab='mail'] { min-height: 0; }
 .addr-root[data-tab='mail'] > .mailbox-page { flex: 1; min-height: 0; }
-.addr-root > .ui-tabs + .mailbox-page .mailbox-toolbar { padding-top: 0; }
+.addr-root .ui-subnav-main { gap: var(--page-gap); }
+.addr-root .ui-subnav-main > .mailbox-page .mailbox-toolbar { padding-top: 0; }
 .addr-danger { padding-top: var(--space-24); }
 
-/* Kinds: one line at every width, whole labels with their counts; the row scrolls sideways when they don't fit. */
-.rcv-kinds { display: flex; flex: 1 1 auto; gap: var(--space-4); min-width: 0; margin-left: calc(-1 * var(--space-8)); padding: var(--focus-reach, 3px) var(--focus-reach, 3px) var(--focus-reach, 3px) var(--space-8); overflow-x: auto; scrollbar-width: none; }
-.rcv-kinds::-webkit-scrollbar { display: none; }
+/* Toggle buttons used by the address builder's One destination / Split with a rule choices. */
 .rcv-kind { display: inline-flex; flex: none; align-items: center; gap: var(--space-6); height: var(--control-height); padding: 0 var(--space-8); border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--color-muted); font: inherit; font-size: var(--text-sm); white-space: nowrap; cursor: pointer; transition: background var(--motion-duration), color var(--motion-duration); }
 @media (hover: hover) and (pointer: fine) { .rcv-kind:hover { background: var(--color-hover); color: var(--color-text); } }
 .rcv-kind[aria-pressed='true'] { background: var(--color-active-bg); color: var(--color-text); }
 .rcv-kind:focus-visible:not([aria-pressed='true']) { background: var(--color-hover); color: var(--color-text); }
 .rcv-kind[aria-pressed='true']:focus-visible { background: var(--color-control-pressed); }
-.rcv-kind__count { color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
-.rcv-toolbar > .rcv-kinds + .rcv-toolbar__end { margin-left: auto; }
-.rcv-last { display: inline-flex; align-items: baseline; justify-content: flex-end; gap: var(--space-8); font-family: var(--font-mono); font-size: var(--text-xs); white-space: nowrap; }
-.rcv-last .rcv-unread { font-family: var(--font-body); font-size: var(--text-xs); }
+.rcv-last { display: inline-flex; align-items: baseline; justify-content: flex-end; gap: var(--space-8); font-size: var(--text-xs); white-space: nowrap; }
 
 /* The list and, beside it from 1180 px, the chosen address's flow (under the list when it doesn't fit beside it): the
    flow sits on the canvas, 24px from the list, its boxes the only step. */
 .rcv-browse { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-24); align-items: start; }
-.rcv-browse[data-docked] { grid-template-columns: minmax(0, 1fr) 360px; }
+.rcv-browse[data-docked] { grid-template-columns: minmax(0, 1fr) 320px; }
 .rcv-browse__list { display: flex; flex-direction: column; gap: var(--space-12); min-width: 0; }
 .rcv-browse__list > .flow-panel { margin-top: var(--space-12); }
 .rcv-browse > .flow-panel { position: sticky; top: 0; }
 .rcv-table tr[data-selected] > td { background-color: var(--color-active-bg); }
 
-/* The flow: Receive, Process, Deliver, each a flat solid box one step off the canvas, joined by a short stem with an
-   arrowhead. Neutral; a test ticks what the email took, fills the boxes it went through a step stronger and quiets the
+/* The flow: Receive, Process, Deliver, each a card on the canvas and 24px from the next, joined by a short stem with an
+   arrowhead. Neutral; a test ticks what the email took, fills the cards it went through a step stronger and quiets the
    rest. */
 .flow { display: grid; margin: 0; padding: 0; list-style: none; }
-.flow-stage { position: relative; display: grid; gap: var(--space-4); padding: var(--space-8) var(--space-12); border-radius: var(--radius-md); background: var(--color-layer-1); transition: background 160ms ease-out; }
+.flow-stage { position: relative; display: grid; gap: var(--space-4); padding: var(--space-8) var(--space-12); border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-card); transition: background 160ms ease-out; }
+.flow-stage:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.flow-stage:where(:focus-visible) { border-color: var(--color-border-muted); }
 .flow-stage + .flow-stage { margin-top: var(--space-24); }
 .flow-stage + .flow-stage::before, .flow-fork__way::before { content: ''; position: absolute; left: calc(50% - 1px); top: -24px; width: 2px; height: 17px; background: var(--color-series); }
 .flow-stage + .flow-stage::after, .flow-fork__way::after { content: ''; position: absolute; left: calc(50% - 4px); top: -7px; width: 8px; height: 5px; background: var(--color-series); clip-path: polygon(0 0, 100% 0, 50% 100%); }
@@ -199,11 +195,9 @@
 .flow-sample__subject { color: var(--color-text); }
 .flow-sample__fields { padding-top: var(--space-12); }
 .flow-skeleton { display: grid; gap: var(--space-24); }
-/* As tall as a box with one item: 8 + 20 + 4 + 40 + 8. */
-.flow-skeleton > span { display: block; height: 80px; border-radius: var(--radius-md); background: var(--color-layer-1); animation: ui-pulse 1.2s ease-in-out infinite alternate; }
+/* As tall as a card with one item: 8 + 20 + 4 + 40 + 8 and its 1px edges. */
+.flow-skeleton > span { display: block; height: 82px; border-radius: var(--radius-md); background: var(--color-layer-1); animation: ui-pulse 1.2s ease-in-out infinite alternate; }
 @media (max-width: 640px) {
-  .rcv-kinds { flex: none; margin-inline: calc(-1 * var(--bleed, 0px)); padding-inline: var(--bleed, 0px); }
-  .rcv-toolbar > .rcv-kinds + .rcv-toolbar__end { margin-left: 0; }
   .rcv-kind { height: 36px; }
 }
 

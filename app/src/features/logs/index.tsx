@@ -6,7 +6,7 @@ import { queries } from '../../data/queries'
 import { usePrefetchQueries } from '../../data/prefetch'
 import type { LogDirection, LogEntry, TimeRange } from '../../data/types'
 import { Button, DataTable, EmptyState, ErrorState, Icon, Input, PaginationSkeleton, Pagination, Select } from '../../components/ui'
-import { date, label, time } from '../../lib/format'
+import { date, label, time, zoneName } from '../../lib/format'
 import { downloadCsv } from '../../lib/download'
 import { isReceivedId, logsViewColumns, logCsvRows, logHref, logRowLabel, useLogRowIntent } from './rows'
 import { useAdaptivePageSize, useSearchDraft } from '../../lib/pagination'
@@ -15,6 +15,7 @@ import { ReceivedEmailDetailPage } from './received-detail'
 import { useScheduledActions } from './scheduled'
 import { useMediaQuery } from '../../lib/media'
 import { LogsBody, logStatuses, pickerStatuses, receivedStatuses, withStream, type LogFilters } from './facets'
+import { LOGS_RAIL_QUERY } from './rail'
 import { keptRangeStart, logRange, touchRangeStart } from './range'
 import { LogsDirection, LogsHeader } from './skeletons'
 import { useLogFacets } from './facet-query'
@@ -95,7 +96,7 @@ function Logs({ regionId, campaignId }: { regionId: string; campaignId?: string 
   const setStatus = (value: string) => update({ status: value, ...receivedStatuses.includes(value) ? { stream: null } : {} })
   // No mail at all yet: the first-run message alone, without a rail of zeros (its place stays, so nothing moves).
   const blank = Boolean(query.data && !query.isPlaceholderData && !query.data.items.length && !filtered && page === 1)
-  const railed = useMediaQuery('(min-width: 1440px)')
+  const railed = useMediaQuery(LOGS_RAIL_QUERY)
   const rowsReady = measured && Boolean(query.data) && !query.isPlaceholderData && !query.isError && !(campaignOnly && campaign.isPending)
   const { cut, authorizationLost, view } = useLogFacets({
     filters: filtersForRows,
@@ -118,7 +119,7 @@ function Logs({ regionId, campaignId }: { regionId: string; campaignId?: string 
       <DataTable<LogEntry> className="logs-table" tableRef={tableRef} loading={authorizationLost || query.isPending || (campaignOnly && campaign.isPending)} skeletonRows={pageSize} minRows={pageSize} rows={authorizationLost ? [] : query.data?.items ?? []} rowKey={row => `${query.isPlaceholderData ? 'previous:' : ''}${row.direction}:${row.id}`} rowHref={logHref} rowLabel={logRowLabel} onRowIntent={rowIntent} columns={scheduled.columns(logsViewColumns(direction))}
         empty={campaignOnly && campaign.isError && !campaign.data ? <ErrorState error={campaign.error} onRetry={() => campaign.refetch()} />
           // A campaign that hasn't sent says when it will, in its heading.
-          : campaignId && campaignOnly && campaign.data && !campaign.data.counts?.total ? <EmptyState title={campaign.data.scheduledAt && Date.parse(campaign.data.scheduledAt) > Date.now() ? `Scheduled for ${date(campaign.data.scheduledAt)} at ${time(campaign.data.scheduledAt)} UTC` : 'Nothing sent from this campaign yet'} action={<Link className="ui-button ui-button--secondary ui-button--md" to={`/campaigns/${encodeURIComponent(campaignId)}/review`}>Back to campaign</Link>} />
+          : campaignId && campaignOnly && campaign.data && !campaign.data.counts?.total ? <EmptyState title={campaign.data.scheduledAt && Date.parse(campaign.data.scheduledAt) > Date.now() ? `Scheduled for ${date(campaign.data.scheduledAt)} at ${time(campaign.data.scheduledAt)} ${zoneName(campaign.data.scheduledAt)}` : 'Nothing sent from this campaign yet'} action={<Link className="ui-button ui-button--secondary ui-button--md" to={`/campaigns/${encodeURIComponent(campaignId)}/review`}>Back to campaign</Link>} />
           : filtered ? <EmptyState title="No matching mail" action={<Button onClick={() => update({ q: null, status: null, stream: null, campaign: null, range: null, ...direction !== 'all' && !campaignId ? { view: null } : {} })}>Clear filters</Button>} />
           : <EmptyState title={direction === 'received' ? 'No mail received yet' : direction === 'sent' ? 'No mail sent yet' : 'No mail yet'} action={direction === 'received' ? <Link className="ui-button ui-button--primary ui-button--md" to="/receiving">Set up receiving</Link> : <Link className="ui-button ui-button--primary ui-button--md" to="/docs#quickstart">Send your first email</Link>} />} />
       {scheduled.dialogs}

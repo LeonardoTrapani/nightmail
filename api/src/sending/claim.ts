@@ -7,7 +7,8 @@ import { log } from '../log.js';
 import type { Runtime, DbExecutor } from '../core/types.js';
 import { type EmailSnapshot, type CampaignDraft, type ReviewedRecipient, attachments, type EmailStatus } from '../db/sending.js';
 import { checkedDispatchAttachments, originAllowed, approvedOriginUser, statusForEvent, rank, publicEventType, queueSimulatedFeedback } from './events.js';
-import { resolveHostedContentPolicy, sharedFormatRefusal, verifiedAttachment, sizeCheck, inlineMessage } from './mime.js';
+import { resolveHostedContentPolicy, sharedFormatRefusal, isAuditedSkipVerdict, hasUsableScreenVerdict, screenSourceOf, verifiedAttachment, sizeCheck, inlineMessage } from './mime.js';
+import { loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
 import { materializeCampaignEmail } from '../campaigns/materialize.js';
 import { recipientIneligibleReasonSql } from './front-door.js';
 import { type TenantState, pauseCampaign, terminalColumns, terminalEvents, finishCampaigns, reopenQueuedCampaigns, operationWebhookFanoutCtes, simulatedFeedbackCtes } from '../core/states.js';
@@ -21,6 +22,7 @@ import { claimsOnly } from './scope.js';
 import { heldStream, probationReason } from './hosted-sending.js';
 import { credentialFingerprint, discoveryTarget } from '../ses/region-state.js';
 import { setupResources, POOL_INSTALLATION, mxResourceName } from '../ses/setup.js';
+import { TAG_PREFIX } from '../core/resource-tags.js';
 import { type ReadyConnection, forDelivery } from '../ses/byo/credentials.js';
 import { wakeWebhooks } from '../core/jobs.js';
 import type { CampaignScreen } from '../screening/classifier.js';
@@ -35,12 +37,38 @@ export type DeferredStream = { workspace_id: string; stream: EmailSnapshot['kind
 // workspace's marketing, under the customer share as well.
 export type Allowance = { transactional: number; marketing: number; customer: number };
 export const MAX_ENVELOPE = 50;
-export async function leaseDue(runtime: Runtime, transport: DispatchTransport, region: string, limit: number, gate:GateState, deferred: DeferredStream[], runClients: Map<string, SESv2Client>, accountId?: string, priorityOnly = false, readQuota = false, allowance?: Allowance): Promise<Leased[]> {
+const SQL_ALIAS = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const sqlAlias = (alias: string) => {
+  if (!SQL_ALIAS.test(alias)) throw new Error(`Invalid SQL alias: ${alias}`);
+  return alias;
+};
+const jsonbFalsySql = (expr: string) =>
+  `(${expr} IS NULL OR ${expr} IN ('null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb))`;
+const rustRowSupportedSql = (alias: string) => {
+  const a = sqlAlias(alias);
+  return `(NOT coalesce(${a}.simulated, true) AND NOT starts_with(coalesce(${a}.actor_key_id, ''), 'mcp_') AND ${jsonbFalsySql(`${a}.snapshot->'deferredCampaign'`)} AND CASE WHEN jsonb_typeof(${a}.snapshot->'attachments') = 'array' THEN jsonb_array_length(${a}.snapshot->'attachments') = 0 ELSE true END AND ${jsonbFalsySql(`${a}.snapshot->'mime'`)} AND ${jsonbFalsySql(`${a}.snapshot->'raw'`)})`;
+};
+const rustConnectionSupportedSql = (connAlias: string, tagPrefix: string): SQL => {
+  const pc = sql.raw(sqlAlias(connAlias));
+  return sql`(${pc}.template_version IS DISTINCT FROM 'v5' AND ${pc}.feedback_topic_arn = 'arn:aws:sns:' || ${pc}.region || ':' || ${pc}.aws_account_id || ':' || ${tagPrefix} || CASE WHEN ${pc}.legacy_names = false AND coalesce(${pc}.pool_tier, '') <> '' THEN '-' || ${pc}.pool_tier ELSE '' END || '-feedback')`;
+};
+/** Exact SQL complement of `gateway/api/src/dispatch/puller.rs` (`supported_sql` + `connection_supported_sql`),
+ *  wrapped in `NOT coalesce((...), false)` so any SQL NULL fails safe to the Worker and never strands a row. */
+export function rustDispatchResidualSql(emailAlias = 'e', connAlias = 'pc', tagPrefix: string = TAG_PREFIX): SQL {
+  return sql`NOT coalesce((${sql.raw(rustRowSupportedSql(emailAlias))} AND ${rustConnectionSupportedSql(connAlias, tagPrefix)}), false)`;
+}
+export async function leaseDue(runtime: Runtime, transport: DispatchTransport | (() => Promise<DispatchTransport>), region: string, limit: number, gate:GateState, deferred: DeferredStream[], runClients: Map<string, SESv2Client>, accountId?: string, priorityOnly = false, readQuota = false, allowance?: Allowance, residualOnly = false): Promise<Leased[]> {
   const queued = sql`region = ${region} AND status = 'queued' AND screened`;
   const available = sql`(lease_until IS NULL OR lease_until < statement_timestamp())`;
   const transactional = sql`(e.snapshot->>'kind' = 'transactional')`;
   const priority = sql`ORDER BY ${transactional} DESC, created_at, id`;
   const mx=runtime.config.multiTenant, liveMx=mx && !isSimulatedSes(runtime);
+  const filterResidual = residualOnly && liveMx;
+  const residualRow = filterResidual ? sql`NOT coalesce(${sql.raw(rustRowSupportedSql('sending_emails'))}, false)` : sql``;
+  const rustUnsupportedWsCte = filterResidual
+    ? sql`rust_unsupported_ws AS MATERIALIZED (SELECT DISTINCT pc.workspace_id FROM ${sendingConnections(runtime)} pc WHERE pc.region = ${region} AND pc.aws_account_id = ${accountId} AND pc.paused_at IS NULL AND NOT coalesce(${rustConnectionSupportedSql('pc', TAG_PREFIX)}, false)), `
+    : sql``;
+  const residualExists = filterResidual ? sql`(${residualRow} OR sending_emails.workspace_id IN (SELECT workspace_id FROM rust_unsupported_ws))` : sql``;
   const cost=sql`jsonb_array_length(e.to_addresses||e.cc_addresses||e.bcc_addresses)`;
   const domain=sql`lower(split_part(e.from_address,'@',2))`;
   const tick=sql`date_trunc('minute',statement_timestamp())`;
@@ -52,7 +80,8 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport, r
     ${allowance && Object.values(allowance).some(n => n < MAX_ENVELOPE) ? sql`AND ${cost} <= CASE WHEN ${transactional} THEN ${allowance.transactional}::int WHEN o.customer THEN ${allowance.customer}::int ELSE ${allowance.marketing}::int END` : sql``}
     ${deferred.length ? sql`AND ${transactional} BETWEEN (o.workspace_id=ANY(${sql.param(deferred.filter(d=>d.stream==='marketing').map(d=>d.workspace_id))}::text[])) AND NOT (o.workspace_id=ANY(${sql.param(deferred.filter(d=>d.stream==='transactional').map(d=>d.workspace_id))}::text[]))` : sql``}
     -- A paused child sender's queued mail waits for it to be resumed: never a candidate here, so never locked.
-    AND ${senderSends(sql`e`)}`;
+    AND ${senderSends(sql`e`)}
+    ${filterResidual ? sql`AND NOT coalesce((${sql.raw(rustRowSupportedSql('e'))} AND o.rust_conn_supported), false)` : sql``}`;
   // Look up each due stream separately: the immediate ordered index contains no future mail,
   // and the scheduled index can stop at this statement's cutoff. Merge only bounded pages.
   const page = (size: SQL, lock = false, exclude = sql``) => {
@@ -72,11 +101,13 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport, r
       -- This window is the region's oldest transactional rows, so a paused sender's backlog at its
       -- head would hide every other workspace's transactional mail from a priority-only run.
       AND ${senderSends(sql`sending_emails`)}
+      ${filterResidual ? sql`AND ${residualExists}` : sql`` }
     ORDER BY created_at, id LIMIT ${limit}
   ) t`;
+  const seekResidual = filterResidual ? sql`AND ${available} AND ${residualExists}` : sql``;
   const seek=(after:SQL)=>sql`SELECT workspace_id FROM (
-    (SELECT workspace_id FROM sending_emails WHERE ${queued} AND scheduled_at IS NULL AND workspace_id>${after} ORDER BY workspace_id LIMIT 1) UNION ALL
-    (SELECT workspace_id FROM sending_emails WHERE ${queued} AND scheduled_at<=statement_timestamp() AND workspace_id>${after} ORDER BY workspace_id LIMIT 1)
+    (SELECT workspace_id FROM sending_emails WHERE ${queued} AND scheduled_at IS NULL AND workspace_id>${after} ${seekResidual} ORDER BY workspace_id LIMIT 1) UNION ALL
+    (SELECT workspace_id FROM sending_emails WHERE ${queued} AND scheduled_at<=statement_timestamp() AND workspace_id>${after} ${seekResidual} ORDER BY workspace_id LIMIT 1)
     ) heads ORDER BY workspace_id LIMIT 1`;
   const queuedOwners = priorityOnly ? sql`SELECT NULL::text AS workspace_id, 0 AS step WHERE false` : sql`SELECT n.workspace_id,1 FROM (${seek(sql`${gate.ownerCursor??''}`)}) n
       UNION ALL SELECT n.workspace_id,o.step+1 FROM queued_owners o CROSS JOIN LATERAL (${seek(sql`o.workspace_id`)}) n WHERE o.step<${limit}`;
@@ -85,7 +116,7 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport, r
   // Transactional has buckets of its own only where marketing paces at the full pool rate (owners.split_tx, migration 457).
   const split = sql`(o.split_tx AND ${txUnheld})`;
   const ownersSql = mx ? sql`SELECT q.workspace_id,hosted_marketing_held(q.workspace_id) AS marketing_held,${liveMx?sql`(pc.kind='shared' AND NOT w.exempt_hosted_quotas)`:sql`false`} AS customer ${liveMx?sql`,p.cap,p.tx_cap,coalesce(p.pool_paced AND g.key IS NULL,false) AS split_tx,p.cap-coalesce(bm.used,0) AS mkt_remaining,p.tx_cap-coalesce(bt.used,0) AS tx_remaining,g.cap-g.used AS growth_left,pc.kind='shared' AS required_screen,
-    (${!!runtime.config.trustedPool} AND pc.pool_tier='trusted' AND NOT pc.legacy_names) AS trusted`:sql``}
+    (${!!runtime.config.trustedPool} AND pc.pool_tier='trusted' AND NOT pc.legacy_names) AS trusted${filterResidual ? sql`,${rustConnectionSupportedSql('pc', TAG_PREFIX)} AS rust_conn_supported` : sql``}`:sql``}
     FROM all_owners q JOIN ${sendingConnections(runtime)} pc USING(workspace_id)
     ${liveMx?sql`LEFT JOIN workspaces w ON w.id=q.workspace_id
       LEFT JOIN hosted_burst_windows bm ON bm.workspace_id=q.workspace_id AND bm.scope='' AND bm.minute=${tick}
@@ -97,7 +128,7 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport, r
       LEFT JOIN LATERAL hosted_growth(q.workspace_id) g ON pc.kind='shared'`:sql``}
     WHERE pc.region=${region} AND pc.aws_account_id=${accountId} AND pc.paused_at IS NULL AND hosted_sponsor_hold(q.workspace_id) IS DISTINCT FROM 'pause'
       ${liveMx?sql`AND (p.cap IS NULL OR p.cap-coalesce(bm.used,0)>0 OR (p.pool_paced AND g.key IS NULL AND p.tx_cap-coalesce(bt.used,0)>0)) AND (g.key IS NULL OR g.cap-g.used>0)`:sql``}` : sql`SELECT workspace_id,false AS marketing_held,false AS customer FROM all_owners`;
-  const result = await runtime.db.execute<Record<string, unknown>>(sql`WITH RECURSIVE queued_owners(workspace_id,step) AS (${queuedOwners}), tx_owners AS (${txOwners}), all_owners AS (${allOwners}), owners AS MATERIALIZED (${ownersSql}), candidates AS (
+  const result = await runtime.db.execute<Record<string, unknown>>(sql`WITH RECURSIVE ${rustUnsupportedWsCte}queued_owners(workspace_id,step) AS (${queuedOwners}), tx_owners AS (${txOwners}), all_owners AS (${allOwners}), owners AS MATERIALIZED (${ownersSql}), candidates AS (
       SELECT o.workspace_id, row_number() OVER (ORDER BY q.transactional DESC, q.turn, q.created_at, q.id) AS place FROM owners o CROSS JOIN LATERAL (
         SELECT p.*,row_number() OVER (ORDER BY transactional DESC,created_at,id) AS turn FROM (${page(sql`${limit}`)}) p
       ) q
@@ -176,6 +207,7 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport, r
   gate.ownerCursor=result.rows[0]?.cursor as string || undefined;
   for(const d of (result.rows[0]?.blocked_streams??[]) as DeferredStream[]) deferBurst(deferred,d.workspace_id,d.stream);
   if (!result.rows[0]?.id) return [];
+  const resolvedTransport = typeof transport === 'function' ? await transport() : transport;
   const owners = new Map<string, Owner>();
   const reviews = new Map<string, Pick<Review, 'version' | 'draft' | 'rendered' | 'assets' | 'screen' | 'reviewHash'>>();
   const reviewKey = (row: Record<string, unknown>) => JSON.stringify([row.workspaceId, row.campaignId, row.reviewId]);
@@ -202,8 +234,8 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport, r
       const namespace=pc?.legacy_names===false ? pc.kind==='shared' ? pc.pool_tier : 'byo' : undefined;
       const { transactional, marketing } = setupResources(pc?.kind === 'shared' ? POOL_INSTALLATION : pc?.id ?? installation_id as string,namespace);
       const scoped = { ...runtime, config: { ...runtime.config, workspaceId, regions: [default_region as string, ...(enabled_regions as string[]).filter(r => r !== default_region),...(pc?[region]:[])], configurationSets: { transactional, marketing } } };
-      owner = { runtime: scoped, poolTier: pc?.pool_tier, legacyNames: pc?.legacy_names, probation:on_probation===true, customer:outside===true, a: { workspaceId, keyId: 'worker', domains: [], permissions: ['manage'] }, transport, ses: transport.clientFor(scoped, region, forDelivery(pc,{purpose:'quota'}), runClients),
-        sendClient:pc?.template_version==='v5'?domainId=>transport.clientFor(scoped,region,forDelivery(pc,{purpose:'send',domainId}),runClients):undefined,
+      owner = { runtime: scoped, poolTier: pc?.pool_tier, legacyNames: pc?.legacy_names, probation:on_probation===true, customer:outside===true, a: { workspaceId, keyId: 'worker', domains: [], permissions: ['manage'] }, transport: resolvedTransport, ses: resolvedTransport.clientFor(scoped, region, forDelivery(pc,{purpose:'quota'}), runClients),
+        sendClient:pc?.template_version==='v5'?domainId=>resolvedTransport.clientFor(scoped,region,forDelivery(pc,{purpose:'send',domainId}),runClients):undefined,
         tenantName: pc?.kind === 'shared' ? pc.pool_tenant_name ?? (pc.managed_tenant ? mxResourceName(workspaceId) : `bane-${workspaceId}`) : undefined, feedbackTopic: pc?.feedback_topic_arn,
         bulk: runtime.config.dispatch.bulk === true && pc?.kind !== 'byo' };
       owners.set(workspaceId, owner);
@@ -238,10 +270,11 @@ export async function prepareMail(leased: Leased & { owner: Owner }, loadAttachm
   const { runtime, a } = leased.owner;
   let mail = leased.mail;
   if (mail.simulated && !isSimulatedSes(runtime)) throw new ApiError(409, 'SES_MODE_CHANGED', 'This message was queued for simulated delivery. Submit it again to send through SES.');
+  if (!isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime);
   const policy = resolveHostedContentPolicy(runtime.config, {
     shared: !!leased.owner.tenantName, poolTier: leased.owner.poolTier, legacyNames: leased.owner.legacyNames,
     from: mail.from, probation: !!leased.owner.probation, simulated: isSimulatedSes(runtime), kind: mail.snapshot.kind, screen: mail.snapshot.screen,
-  });
+  }, screenPolicyOverrides(runtime, mail.workspaceId, mail.campaignId ? 'campaign' : screenSourceOf(mail.actorKeyId, mail.snapshot)));
   // Mail queued before screen-at-accept (migration 459), or by an older isolate during the rollout, has no verdict. It never
   // goes out unscreened: it leaves the mail room's queue (screened = false) for the screen sweep.
   if (policy.screened) {
@@ -254,15 +287,15 @@ export async function prepareMail(leased: Leased & { owner: Owner }, loadAttachm
       const judged = verified?.probation === probation && template?.threshold !== undefined && template.spam < template.threshold &&
         progress && progress.contentHash === review?.reviewHash && mail.reviewOrdinal !== null &&
         mail.reviewOrdinal > verified.after && mail.reviewOrdinal <= progress.screenedThrough;
-      if (!judged && !(verdict?.status === 'passed' && verdict.campaignCopy && (verdict.rules === 'probation') === probation)) throw new HeldForScreen();
-    } else if (verdict?.status !== 'passed' && verdict?.status !== 'platform') throw new HeldForScreen();
+      if (!judged && !isAuditedSkipVerdict(verdict) && !(verdict?.status === 'passed' && verdict.campaignCopy && (verdict.rules === 'probation') === probation)) throw new HeldForScreen();
+    } else if (!hasUsableScreenVerdict(verdict)) throw new HeldForScreen();
   }
   let rows: AttachmentRow[] | undefined;
   let unsubscribe: Prepared['unsubscribe'];
   let stored: Prepared['stored'];
   if (mail.snapshot.deferredCampaign) {
     const materialized = await materializeCampaignEmail(runtime, a, mail, leased.review, await loadAttachments(mail));
-    stored = mail.snapshot.screenVerdict?.campaignCopy ? { ...materialized.stored, screenVerdict: mail.snapshot.screenVerdict } : materialized.stored;
+    stored = mail.snapshot.screenVerdict?.campaignCopy || isAuditedSkipVerdict(mail.snapshot.screenVerdict) ? { ...materialized.stored, screenVerdict: mail.snapshot.screenVerdict } : materialized.stored;
     mail = materialized.mail; rows = materialized.rows; unsubscribe = materialized.unsubscribe;
   }
   let s = mail.snapshot;
@@ -447,8 +480,22 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
     ), ` : sql``}pinned_routes AS MATERIALIZED (
       ${runtime.config.multiTenant ? sql`SELECT keys.*,r.* FROM (SELECT DISTINCT workspace_id,split_part(sender,'@',2) AS host FROM input WHERE binding IS NOT NULL) keys
         CROSS JOIN LATERAL ${regionalSender(runtime,claimsOnly,sql`keys.workspace_id`,sql`keys.host`)} r` : sql`SELECT 1`}
+    ), claim_hosts AS MATERIALIZED (
+      SELECT DISTINCT x.workspace_id, split_part(x.sender, '@', 2) AS host,
+        ARRAY(SELECT array_to_string(a[i:cardinality(a)], '.') FROM generate_subscripts(a, 1) i) AS names
+      FROM input x, LATERAL string_to_array(split_part(x.sender, '@', 2), '.') a
+    ), claim_rows AS MATERIALIZED (
+      -- Share-locked so a domain reassignment that committed first is seen and one starting after waits for this claim;
+      -- SKIP LOCKED defers rows whose claim is locked for update (for binding IS NOT NULL, pinned_routes already share-locks the closest claim).
+      SELECT dc.workspace_id, dc.name, dc.sender_id FROM domain_claims dc
+      WHERE (dc.workspace_id, dc.name) IN (SELECT ch.workspace_id, u FROM claim_hosts ch, unnest(ch.names) u)
+      ORDER BY dc.workspace_id, dc.name FOR SHARE SKIP LOCKED
+    ), claim_busy AS MATERIALIZED (
+      SELECT DISTINCT ch.workspace_id, ch.host FROM claim_hosts ch, unnest(ch.names) u
+      WHERE NOT EXISTS (SELECT FROM claim_rows cr WHERE cr.workspace_id = ch.workspace_id AND cr.name = u)
+        AND EXISTS (SELECT FROM domain_claims dc WHERE dc.workspace_id = ch.workspace_id AND dc.name = u)
     ), eligibility AS MATERIALIZED (
-      SELECT x.id, x.id IN (SELECT email_id FROM busy) AS busy,
+      SELECT x.id, (x.id IN (SELECT email_id FROM busy) OR (x.workspace_id, ch.host) IN (SELECT workspace_id, host FROM claim_busy)) AS busy,
         CASE WHEN starts_with(x.actor_key_id, 'mcp_') THEN x.mcp_allowed
           WHEN starts_with(x.actor_key_id,'forward:') THEN ${forwardStillAllowed(runtime, sql`x`)}
           -- Reply through forwards (mailbox/relay/). A relayed reply goes out only while the workspace's switch and the
@@ -469,8 +516,10 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
           WHEN starts_with(x.actor_key_id, 'notice:') THEN x.campaign_id IS NULL AND x.workspace_id=${runtime.config.platformDomainWorkspace ?? null}::text
             AND EXISTS (SELECT FROM account_notices n WHERE n.id=substr(x.actor_key_id,8))
           WHEN starts_with(x.actor_key_id, 'user_') THEN EXISTS (${approvedOriginUser(runtime, sql`x.workspace_id`, sql`substr(x.actor_key_id, 6)`, sql`x.campaign_id IS NULL`)})
+          -- Only the mailbox's key is locked: a mail app's next submission holds that row FOR NO KEY UPDATE. Ending the
+          -- inbox revokes its passwords in the same transaction (protocol_stop_on_end); deleting an address takes FOR UPDATE.
           WHEN starts_with(x.actor_key_id, 'app_') THEN EXISTS (
-            SELECT FROM (${principal(runtime, 'smtp', sql`p.id=x.actor_key_id AND b.workspace_id=x.workspace_id`)} FOR SHARE OF p,b) a
+            SELECT FROM (${principal(runtime, 'smtp', sql`p.id=x.actor_key_id AND b.workspace_id=x.workspace_id`)} FOR SHARE OF p FOR KEY SHARE OF b) a
             JOIN mailbox_addresses addr ON addr.workspace_id=a.w AND addr.mailbox_id=a.b AND addr.address=x.sender FOR SHARE OF addr)
           WHEN starts_with(x.actor_key_id, 'mbk_') THEN EXISTS (
             SELECT 1 FROM mailbox_keys k JOIN mailbox_addresses b ON b.workspace_id = k.workspace_id AND b.address = x.sender
@@ -486,24 +535,27 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
           SELECT 1 FROM pinned_routes r WHERE r.workspace_id=x.workspace_id AND r.host=split_part(x.sender,'@',2) AND r.region=${region} AND r.verified AND r.binding=x.binding
             AND r.connection IS NOT NULL AND r.connection->>'paused_at' IS NULL AND (r.connection->>'kind'='byo' OR ${isSimulatedSes(runtime)} OR r.connection->>'tenant_state'='ready')
             AND r.connection->>'feedback_topic_arn' IS NOT DISTINCT FROM x.feedback_topic) END` : sql`true`} AS binding_ok,
+        -- Domain ownership stays bound to the sender recorded on the queued email, even across NIGHTMAIL_SENDERS toggles.
+        ((SELECT cr.sender_id FROM claim_rows cr WHERE cr.workspace_id = x.workspace_id AND cr.name = ANY(ch.names) ORDER BY length(cr.name) DESC LIMIT 1)
+          IS NOT DISTINCT FROM (SELECT se.sender_id FROM sending_emails se WHERE se.workspace_id = x.workspace_id AND se.id = x.id)) AS sender_domain_ok,
         (x.campaign_id IS NULL OR EXISTS (SELECT 1 FROM campaign_state c WHERE c.workspace_id = x.workspace_id AND c.id = x.campaign_id AND c.state <> 'canceled')) AS campaign_allowed,
          -- A required notice (src/sending/front-door.ts requiredNotice) skips only the marketing consent checks: it still never goes
          -- to a suppressed address or a deleted contact.
          (SELECT cause.reason FROM dest d LEFT JOIN consent c USING (workspace_id,email)
           CROSS JOIN LATERAL (SELECT ${recipientIneligibleReasonSql({ marketing: sql`x.marketing`, replyAuthors: sql`x.reply_authors`, topic: sql`x.topic_id`, notice: sql`x.notice`, risk: false })} AS reason) cause
           WHERE d.email_id=x.id AND cause.reason IS NOT NULL ORDER BY d.n LIMIT 1) AS suppression_reason
-      FROM input x
-    ), budget AS MATERIALIZED (SELECT x.id,${runtime.config.multiTenant && !isSimulatedSes(runtime) ? sql`CASE WHEN x.hosted AND NOT el.busy AND el.origin_ok AND el.binding_ok AND el.campaign_allowed AND el.suppression_reason IS NULL
+      FROM input x JOIN claim_hosts ch ON ch.workspace_id = x.workspace_id AND ch.host = split_part(x.sender, '@', 2)
+    ), budget AS MATERIALIZED (SELECT x.id,${runtime.config.multiTenant && !isSimulatedSes(runtime) ? sql`CASE WHEN x.hosted AND NOT el.busy AND el.origin_ok AND el.binding_ok AND el.sender_domain_ok AND el.campaign_allowed AND el.suppression_reason IS NULL
         -- A paused sender's mail spends no allowance here; the election below still decides, under the sender's lock.
         AND (SELECT ${senderSends(sql`se`)} FROM sending_emails se WHERE se.workspace_id=x.workspace_id AND se.id=x.id)
         THEN hosted_burst_ok(x.workspace_id,split_part(x.sender,'@',2),jsonb_array_length(x.destinations),NOT x.held_stream) ELSE true END` : sql`true`} AS allowed
       FROM input x JOIN eligibility el USING(id) ORDER BY x.workspace_id,x.sender,x.id), claimed AS (
       UPDATE sending_emails e SET simulated = ${isSimulatedSes(runtime)},
-        status = CASE WHEN el.busy OR NOT b.allowed THEN 'queued' WHEN NOT el.origin_ok OR NOT el.binding_ok OR NOT el.campaign_allowed THEN 'canceled' WHEN el.suppression_reason IS NULL THEN 'attempting' ELSE 'suppressed' END,
+        status = CASE WHEN el.busy OR NOT b.allowed THEN 'queued' WHEN NOT el.origin_ok OR NOT el.binding_ok OR NOT el.sender_domain_ok OR NOT el.campaign_allowed THEN 'canceled' WHEN el.suppression_reason IS NULL THEN 'attempting' ELSE 'suppressed' END,
         scheduled_at=CASE WHEN el.busy THEN clock_timestamp()+${CLAIM_BUSY_MS}::int*interval '1 millisecond' WHEN NOT b.allowed THEN date_trunc('minute',statement_timestamp())+interval '1 minute' ELSE e.scheduled_at END,
-        attempt_started_at = CASE WHEN NOT el.busy AND b.allowed AND el.origin_ok AND el.binding_ok AND el.campaign_allowed AND el.suppression_reason IS NULL THEN clock_timestamp() ELSE e.attempt_started_at END,
-        error_code = CASE WHEN el.busy THEN 'RECIPIENT_BUSY' WHEN NOT b.allowed THEN 'HOSTED_BURST_LIMIT' WHEN NOT el.binding_ok AND x.binding IS NOT NULL THEN 'SENDER_BINDING_CHANGED' WHEN NOT el.origin_ok OR NOT el.binding_ok THEN 'ORIGIN_KEY_REVOKED' WHEN NOT el.campaign_allowed THEN 'CAMPAIGN_CANCELED' WHEN el.suppression_reason IS NULL THEN CASE WHEN e.error_code IN ('HOSTED_BURST_LIMIT','RECIPIENT_BUSY') THEN NULL ELSE e.error_code END ELSE 'RECIPIENT_INELIGIBLE' END,
-        suppression_reason = CASE WHEN el.busy THEN e.suppression_reason WHEN el.origin_ok AND el.binding_ok AND el.campaign_allowed THEN el.suppression_reason END,
+        attempt_started_at = CASE WHEN NOT el.busy AND b.allowed AND el.origin_ok AND el.binding_ok AND el.sender_domain_ok AND el.campaign_allowed AND el.suppression_reason IS NULL THEN clock_timestamp() ELSE e.attempt_started_at END,
+        error_code = CASE WHEN el.busy THEN 'RECIPIENT_BUSY' WHEN NOT b.allowed THEN 'HOSTED_BURST_LIMIT' WHEN NOT el.binding_ok AND x.binding IS NOT NULL THEN 'SENDER_BINDING_CHANGED' WHEN NOT el.origin_ok OR NOT el.binding_ok THEN 'ORIGIN_KEY_REVOKED' WHEN NOT el.sender_domain_ok THEN 'SENDER_DOMAIN_NOT_ASSIGNED' WHEN NOT el.campaign_allowed THEN 'CAMPAIGN_CANCELED' WHEN el.suppression_reason IS NULL THEN CASE WHEN e.error_code IN ('HOSTED_BURST_LIMIT','RECIPIENT_BUSY') THEN NULL ELSE e.error_code END ELSE 'RECIPIENT_INELIGIBLE' END,
+        suppression_reason = CASE WHEN el.busy THEN e.suppression_reason WHEN el.origin_ok AND el.binding_ok AND el.sender_domain_ok AND el.campaign_allowed THEN el.suppression_reason END,
         ${runtime.config.multiTenant && !isSimulatedSes(runtime) ? sql`feedback_topic_arn=x.feedback_topic,` : sql``} snapshot = CASE WHEN b.allowed AND NOT el.busy THEN coalesce(x.snapshot, e.snapshot) ELSE e.snapshot END, lease_until = NULL, updated_at = clock_timestamp()
       FROM input x JOIN eligibility el ON el.id = x.id JOIN budget b ON b.id=x.id
       -- e.status is compared with x.status ('queued' in every input row), never a literal, so sending_emails has no condition
@@ -512,7 +564,7 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
       -- nothing was queued it did: every queued row for each batch, the hold check for each pair (20,000 rows, 5 seconds).
       WHERE e.workspace_id = x.workspace_id AND e.id = x.id AND e.status = x.status AND e.dispatch_version = x.dispatch_version
         ${runtime.config.multiTenant ? sql`AND EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id=x.workspace_id AND pc.paused_at IS NULL
-          AND NOT (x.held_stream AND hosted_marketing_held(x.workspace_id)) FOR SHARE)
+          AND NOT (x.held_stream AND hosted_marketing_held(x.workspace_id)) FOR SHARE SKIP LOCKED)
           AND NOT EXISTS (SELECT 1 FROM sponsor_state ss WHERE ss.workspace_id=x.workspace_id AND ss.paused)` : sql``}
         -- A sender paused since this row was leased leaves it queued, as a paused connection does: not updated,
         -- so not returned, and its lease runs out.

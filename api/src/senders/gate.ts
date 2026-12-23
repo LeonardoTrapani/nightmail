@@ -1,6 +1,6 @@
 import { sql, type SQL } from 'drizzle-orm';
 import { ApiError } from '../core/errors.js';
-import type { Actor, Ctx, DbExecutor } from '../core/types.js';
+import type { Actor, Ctx, DbExecutor, Runtime } from '../core/types.js';
 
 export { sendersRoute } from './paths.js';
 
@@ -58,10 +58,24 @@ export async function campaignThrough(c: Ctx, db: DbExecutor, a: Actor, from: st
     if (row.child) a.senderId = senderId;
     return;
   }
-  const host = from.slice(from.lastIndexOf('@') + 1).toLowerCase();
+  const resolved = await resolveDomainSender(c.env, db, a, from);
+  if (resolved) a.senderId = resolved;
+}
+
+/**
+ * The child sender owning `from`'s most specific domain claim in `a.workspaceId`, when senders are on and `a` is a
+ * workspace-level actor without an explicit `senderId`. Never overrides an existing `a.senderId`, so a credential bound
+ * to one child sender cannot escape to another.
+ */
+export async function resolveDomainSender(runtime: Pick<Runtime, 'config'>, db: DbExecutor, a: Actor, from: string): Promise<string | undefined> {
+  if (!runtime.config.senders || a.senderId) return a.senderId;
+  const host = from.slice(from.lastIndexOf('@') + 1).trim().toLowerCase();
+  if (!host) return undefined;
+  const parts = host.split('.');
+  const names = parts.map((_, i) => parts.slice(i).join('.')).filter(Boolean);
   const { rows: [row] } = await db.execute<{ sender_id: string | null }>(sql`SELECT dc.sender_id FROM domain_claims dc WHERE dc.workspace_id = ${a.workspaceId}
-    AND (dc.name = ${host} OR right(${host}, length(dc.name) + 1) = '.' || dc.name) ORDER BY length(dc.name) DESC LIMIT 1`);
-  if (row?.sender_id) a.senderId = row.sender_id;
+    AND dc.name = ANY(${sql.param(names)}::text[]) ORDER BY length(dc.name) DESC LIMIT 1`);
+  return row?.sender_id ?? undefined;
 }
 
 /**

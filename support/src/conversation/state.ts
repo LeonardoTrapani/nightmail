@@ -13,11 +13,9 @@ import { hostedDomain, productName } from '../../../api/src/brand.js';
 import { TOOLS } from '../agent/tools.js';
 
 export const TURNS_PER_CONVERSATION = 60;
-/** Per conversation, in uncached-equivalent tokens: input + output + a tenth of cache reads (they cost a tenth). */
-export const TOKEN_BUDGET = 500_000;
 /** How long a turn's account summary (<account>) is reused, so quick follow-up turns keep the same, cached prompt. */
 export const CONTEXT_MS = 5 * 60_000;
-export const CHAT_IDLE_MS = 30 * 86_400_000, EMAIL_IDLE_MS = 7 * 86_400_000, KEEP_AFTER_CLOSE_MS = 7 * 86_400_000;
+export const CHAT_IDLE_MS = 86_400_000, EMAIL_IDLE_MS = 7 * 86_400_000, KEEP_AFTER_CLOSE_MS = 7 * 86_400_000;
 export const EMAIL_BURST = 5, EMAIL_BURST_MS = 10 * 60_000;
 export const MAX_FRAME = 16_384, MAX_TEXT = 8000;
 export const MAX_PENDING_TURNS = 5, MAX_PENDING_BYTES = 32_768, CHAT_BURST = 10, CHAT_BURST_MS = 60_000, MAX_TRANSCRIPT_MESSAGES = 200;
@@ -56,6 +54,8 @@ export const ACCESS_CHANGED = 'This conversation ended because your access to a 
 export const LEGACY_ENDED = 'This conversation has ended. Open Help to start a new one.';
 /** How long a chat's opening record waits for registration's answer before the alarm treats the opening as interrupted. */
 export const OPENING_MS = 2 * 60_000;
+/** How long one chat or email agent turn may run (matches triage.ts TURN_MS). */
+export const TURN_MS = 4 * 60_000;
 export const HELD = `Thanks for writing. I’ve passed this to the ${productName} team to check, and someone will reply here, usually within one business day.\n\n${productName} support (AI)`;
 /** An email turn that ended without calling reply gets this once, as a hidden follow-up in the same session. */
 export const NUDGE = '[You ended your turn without calling reply, so the customer has no answer yet. Nothing you write as text is sent. Call reply now with your whole answer to their email.]';
@@ -79,7 +79,7 @@ export const CHAT_FULL_REFUSED = 'This conversation is full and can’t take mor
 /** A chat turn's input: the customer's words (or a harness note, hidden), their screenshots, and `full` past the transcript's bound. */
 export type ChatInput = { text?: string; hidden?: boolean; attachments?: string[]; full?: boolean };
 /** Why a chat message gets no answer from the agent: a daily cap, the conversation's own limits, or the model failing. */
-export type Unanswered = 'person' | 'workspace' | 'global' | 'turns' | 'budget' | 'messages' | 'failed' | 'setup';
+export type Unanswered = 'person' | 'workspace' | 'global' | 'turns' | 'messages' | 'failed' | 'setup';
 /** The fixed replies, as the staff inbox shows them. */
 export const FIXED_LABEL: Record<string, string> = { help: 'Sent the sign-in-and-Help reply', signin: 'Sent the sign-in reply', access: 'Sent the access-changed reply', busy: 'Sent the busy reply', decline: 'Sent the decline reply',
   unanswered: 'No general answer: over the answering limits. It waits for them to confirm it signed in.' };
@@ -237,7 +237,7 @@ export type Answer = { messageId: string; threadId: string; sender: string; dmar
   /** An agent's report Nightmail opened this conversation for (startAgentAnswer): no email came in; the answer starts a thread. */
   agent?: AgentReport };
 /** The report an agent filed, as the answer to it quotes it: its words are the agent's, untrusted. */
-export type AgentReport = { report: string; credential: AgentAnswer['credential']; credentialEnd: string | null; filedAt: string; subject: string | null; text: string };
+export type AgentReport = { report: string; credential: AgentAnswer['credential']; credentialEnd: string | null; filedAt: string; subject: string | null; text: string; triage?: AgentAnswer['triage'] };
 /** An answer imported from the earlier inbox: its sender and route are settled when it first runs. */
 export type Imported = { messageId: string; threadId: string; legacy: 1 };
 /**
@@ -429,13 +429,27 @@ export function agentSnapshot(answer: Answer): Snapshot {
  * the answer, which passed the output gate, restates the question in its own words.
  */
 export const AGENT_SUBJECT = `${productName} support answered your agent's question`;
+export const AGENT_FEEDBACK_SUBJECT = `${productName} support received your agent's feedback`;
 /** The credential that asked, by its kind and its ID's last characters: never its name, which its owner typed. */
 export const credentialOf = (a: Pick<AgentReport, 'credential' | 'credentialEnd'>) => a.credential === 'apiKey' ? `an API key${a.credentialEnd ? ` ending ${a.credentialEnd}` : ''}`
   : a.credential === 'agentToken' ? `an agent token${a.credentialEnd ? ` ending ${a.credentialEnd}` : ''}` : a.credential === 'mcp' ? 'your MCP sign-in' : 'your dashboard session';
 /** The answer as the person reads it: who asked and when (ours), the answer (gated), and one line saying a reply continues it. */
 export function agentEmail(a: AgentReport, answer: string) {
   const when = new Date(a.filedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
-  return [`Your agent asked ${productName} support a question for you on ${when}, through ${credentialOf(a)}.`, '', answer, '', '—', 'Reply to this email to continue.'].join('\n');
+  const lead = a.triage && (a.triage.classification === 'bug' || a.triage.classification === 'docs_gap')
+    ? `Your agent sent ${productName} feedback on ${when}, through ${credentialOf(a)}.`
+    : `Your agent asked ${productName} support a question for you on ${when}, through ${credentialOf(a)}.`;
+  return [lead, '', answer, '', '—', 'Reply to this email to continue.'].join('\n');
+}
+/** Immediate plain-text reply for a triaged bug or docs_gap feedback report (includes the verified GitHub issue link when filed/updated). */
+export function agentTriageReply(triage: NonNullable<AgentAnswer['triage']>) {
+  const kind = triage.classification === 'bug' ? 'a bug report' : 'a documentation gap';
+  const lines = ['Hi,', '', `We reviewed your agent's report and logged it as ${kind}: ${triage.summary}`];
+  if (triage.githubUrl && /^https:\/\/github\.com\/anomalyco\/nightmail\/issues\/\d+$/.test(triage.githubUrl)) {
+    lines.push('', `Tracked on GitHub: ${triage.githubUrl}`);
+  }
+  lines.push('', 'Our team has the full report and will follow up if anything else is needed.', '', `${productName} support (AI)`);
+  return lines.join('\n');
 }
 
 export function snapshotOf(m: InboundMessage): Snapshot {

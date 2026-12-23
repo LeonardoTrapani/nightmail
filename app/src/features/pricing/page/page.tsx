@@ -63,17 +63,21 @@ export const TRADEMARKS = 'Product names belong to their owners and only identif
 
 /** The heading: each line its own, the first of several in the screen's periwinkle (a verdict leads with Nightmail's),
  *  set as large as its longest line fits the column (--chars, page.css). */
-function Heading({ doc, id }: { doc: PageDoc; id?: string }) {
-  const lines = linesOf(doc.h1), chars = Math.max(...lines.map(line => plain(line).length))
-  return <h1 id={id} className="pp-verdict" style={{ '--chars': chars } as CSSProperties}>{lines.map((line, i) => <span key={i} className="pp-line" data-lead={lines.length > 1 && i === 0 ? '' : undefined}>{i > 0 && ' '}<Run text={line} /></span>)}</h1>
+function Heading({ doc }: { doc: PageDoc }) {
+  const lines = linesOf(doc.h1), chars = Math.max(...lines.map(line => plain(line).length)), topic = namedByCrumb(doc)
+  const verdict = { className: 'pp-verdict', style: { '--chars': chars } as CSSProperties, children: lines.map((line, i) => <span key={i} className="pp-line" data-lead={lines.length > 1 && i === 0 ? '' : undefined}>{i > 0 && ' '}<Run text={line} /></span>) }
+  return topic ? <p {...verdict} /> : <h1 id="pp-h1" {...verdict} />
 }
+/** Whether the page's one h1 is its own crumb ("Resend alternatives", "SendGrid pricing"): on a page about a search, whose
+ *  verdict names two prices and not the subject. A comparison's verdict names both services, so it is the h1 itself. */
+const namedByCrumb = (doc: PageDoc) => !/^\/compare(?:\/|$)/.test(doc.path)
 
 /** Where the page sits, the line over the verdict: each crumb after home (the bar's wordmark is the way there); a crumb
  *  carries the slash before it, so a line never ends on one. */
 function Crumbs({ doc }: { doc: PageDoc }) {
   const crumbs = doc.crumbs.slice(1)
   return <nav className="pp-top" aria-label="Breadcrumb"><ol className="pp-crumbs">{crumbs.map((crumb, i) => <li key={crumb.path}>
-    {i === crumbs.length - 1 ? <span aria-current="page">{crumb.name}</span> : <a href={crumb.path}>{crumb.name}</a>}
+    {i === crumbs.length - 1 ? namedByCrumb(doc) ? <h1 id="pp-h1" aria-current="page">{crumb.name}</h1> : <span aria-current="page">{crumb.name}</span> : <a href={crumb.path}>{crumb.name}</a>}
   </li>)}</ol></nav>
 }
 
@@ -92,7 +96,10 @@ function TableBlock({ table, sources = [] }: { table: Table; sources?: Source[] 
   </table>
   {/* The whole note, closed: everything that makes the figures honest, in the page's HTML, out of a reader's way. */}
   {table.method && <details className="pp-qa pp-method"><summary><span className="pp-qa-q">How we compared</span></summary>
-    <p><Run text={table.method} /></p>{sources.length > 0 && <Checked sources={sources} />}<p>{TRADEMARKS}</p>
+    <p><Run text={table.method} /></p>
+    {table.more?.questions?.map(item => <div key={item.id}><h3>{item.question}</h3><p><Answer item={item} /></p></div>)}
+    {table.more?.sections.map(section => <div key={section.id} id={section.id}><h3>{section.title}</h3>{section.blocks.map((block, i) => <BlockView key={i} block={block} />)}</div>)}
+    {sources.length > 0 && <Checked sources={sources} />}<p>{TRADEMARKS}</p>
   </details>}</>
 }
 function BlockView({ block, sources }: { block: Block; sources?: Source[] }) {
@@ -115,15 +122,18 @@ export const SITE_LINKS = [{ title: 'Pricing', path: '/pricing' }, { title: 'Com
 
 export function PricePageView({ doc, set, start, header }: { doc: PageDoc; set?: ReactNode; start?: Start; header?: ReactNode }) {
   const method = doc.sections.flatMap(section => section.blocks).find(block => block.kind === 'table' && block.method), folded = method !== undefined
-  // At most six, the page's own related pages first; /compare keeps all of its own (the index of the vendor and use pages).
-  const links = [...doc.related, ...SITE_LINKS].filter((link, i, all) => link.path !== doc.path && all.findIndex(other => other.path === link.path) === i).slice(0, doc.path === '/compare' ? undefined : 6)
+  // Short doc pages (/pricing/*, /alternatives/*, use-case pages) keep only their own related links. A comparison's own
+  // six fill its row (page/comparison.ts); /compare, the index of the vendor and use pages, keeps all of its own and then
+  // the site's.
+  const pool = doc.path === '/compare' ? [...doc.related, ...SITE_LINKS] : doc.related
+  const links = pool.filter((link, i, all) => link.path !== doc.path && all.findIndex(other => other.path === link.path) === i).slice(0, doc.path === '/compare' ? undefined : 6)
   return <div className="pp" data-set={set ? '' : undefined}>
     {header}
     <Crumbs doc={doc} />
     {set}
     <main className="pp-col">
       <section className="pp-hero" aria-labelledby="pp-h1">
-        <Heading doc={doc} id="pp-h1" />
+        <Heading doc={doc} />
         {(doc.caption ? [doc.caption] : doc.answer).map((text, i) => <p key={i} className="pp-caption"><Caption text={text} /></p>)}
         <Way start={start} />
       </section>

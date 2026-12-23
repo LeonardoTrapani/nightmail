@@ -243,7 +243,7 @@ const WorkspaceSummary = z.object({
   id: z.string(), name: z.string(), role: z.enum(['owner', 'admin', 'member']).describe('The customer’s role in this workspace.'), createdAt: z.string(),
   sending: z.object({ kind: z.string().describe(`shared (${productName} Hosted) or byo (their own AWS).`), region: z.string(), state: z.string().nullable(), paused: z.boolean(), pauseReason: z.string().nullable(),
     dailyLimitOverride: z.number().nullable() }).nullable().describe('The sending connection, or null when none is set up.'),
-  counts: z.record(z.string(), z.number()).describe('How many of each resource the workspace has: domains, apiKeys, webhooks, inboxes, addresses, routes, endpoints, campaigns, templates, contacts (counted up to 100,000).'),
+  counts: z.record(z.string(), z.number()).describe('How many of each resource the workspace has: domains, apiKeys, webhooks, inboxes, addresses, routes, endpoints, campaigns, templates, contacts (counted up to 1,000: 1001 means more; the audience health read has the sizes).'),
 }).openapi('SupportWorkspace');
 const DomainSummary = z.object({
   workspaceId: z.string(), id: z.string(), name: z.string(), region: z.string().nullable(), createdAt: z.string().nullable(),
@@ -275,7 +275,7 @@ async function workspaceSummaries(db: DbExecutor, list: SupportScope['workspaces
         'inboxes', (SELECT count(*) FROM mailboxes WHERE workspace_id = w.id AND kind = 'inbox'), 'addresses', (SELECT count(*) FROM mailboxes WHERE workspace_id = w.id AND kind = 'address'),
         'routes', (SELECT count(*) FROM mail_routes WHERE workspace_id = w.id), 'endpoints', (SELECT count(*) FROM mailbox_webhooks WHERE workspace_id = w.id AND type <> 'webhook'),
         'campaigns', (SELECT count(*) FROM sending_campaigns WHERE workspace_id = w.id), 'templates', (SELECT count(*) FROM campaign_templates WHERE workspace_id = w.id),
-        'contacts', (SELECT count(*) FROM (SELECT FROM audience_contacts WHERE workspace_id = w.id LIMIT 100000) x)) AS counts
+        'contacts', (SELECT count(*) FROM (SELECT FROM audience_contacts WHERE workspace_id = w.id LIMIT 1001) x)) AS counts
     FROM workspaces w WHERE w.id = ANY(${ids(list.map(w => w.id))})`);
   const counts = (all: Record<string, number> | undefined) => { if (!all || !email) return all ?? {}; const { apiKeys: _keys, ...rest } = all; return rest; };
   return list.map(w => { const r = rows.find(x => x.id === w.id); return { ...w, createdAt: r ? new Date(r.created_at).toISOString() : '', sending: r?.sending ?? null, counts: counts(r?.counts) }; });
@@ -559,14 +559,30 @@ export function registerSupport(app: App) {
     ledger: z.array(z.record(z.string(), z.unknown())).describe('The latest 50 ledger entries: top-ups, usage, refunds, disputes, credits.') })) }).openapi('SupportBilling');
   app.openapi(createRoute({ ...meta('getSupportBilling', 'Balance, payments and the billing ledger of the workspaces the customer owns or administers.'), path: '/v1/support/billing', request: { query: WorkspaceFilter }, responses: { 200: response(Billing), ...errors } }), async c => {
     const list = scoped(c, ['owner', 'admin']).ids, db = c.env.db;
-    // The billing tables (migrations 291–302), read through to_jsonb; Stripe's customer and card IDs stay out.
+    // Explicit customer-safe allowlists on the billing tables (migrations 291–315): Stripe IDs, card fingerprints,
+    // operator exemption notes/IDs (free_reason, free_by), and ledger operator actors/source keys stay out.
     const { rows: [tables] } = await db.execute<{ accounts: boolean; ledger: boolean }>(sql`SELECT to_regclass('billing_accounts') IS NOT NULL AS accounts, to_regclass('billing_ledger') IS NOT NULL AS ledger`);
     if (!tables?.ledger || !list.length) return c.json({ available: !!tables?.ledger, data: [] }, 200);
     const { rows } = await db.execute<{ workspaceId: string; account: Record<string, unknown> | null; ledger: Record<string, unknown>[] }>(sql`SELECT w.id AS "workspaceId",
-      ${tables.accounts ? sql`(SELECT to_jsonb(a) - 'stripe_customer' - 'stripe_payment_method' - 'card_fingerprint' FROM billing_accounts a WHERE a.workspace_id = w.id)` : sql`NULL::jsonb`} AS account,
-      coalesce((SELECT jsonb_agg(to_jsonb(b) - 'workspace_id') FROM (SELECT * FROM billing_ledger b WHERE b.workspace_id = w.id ORDER BY b.id DESC LIMIT 50) b), '[]') AS ledger
+      ${tables.accounts ? sql`(SELECT to_jsonb(a) FROM (SELECT a.workspace_id, a.mode, a.balance_uc, a.promo_uc, a.promo_spent_uc,
+        a.free_month, a.free_sent_used, a.free_received_used, a.free_at, a.free_until, a.free_via,
+        a.month_spend_uc, a.unpaid_since, a.low_since, a.empty_since, a.low_balance_uc,
+        a.recharge_enabled, a.recharge_threshold_uc, a.recharge_amount_uc, a.recharge_month_cap_uc,
+        a.recharge_month, a.recharge_month_total_uc, a.recharge_pending_attempt, a.recharge_disabled_reason, a.recharge_disabled_at,
+        a.card_brand, a.card_last4, a.card_exp_month, a.card_exp_year, a.created_at, a.updated_at
+        FROM billing_accounts a WHERE a.workspace_id = w.id) a)` : sql`NULL::jsonb`} AS account,
+      coalesce((SELECT jsonb_agg(to_jsonb(b)) FROM (SELECT b.id, b.kind, b.paid_uc, b.promo_uc, b.balance_after_uc, b.promo_after_uc, b.detail, b.created_at
+        FROM billing_ledger b WHERE b.workspace_id = w.id ORDER BY b.id DESC LIMIT 50) b), '[]') AS ledger
       FROM workspaces w WHERE w.id = ANY(${ids(list)})`);
-    return c.json({ available: true, data: rows }, 200);
+    const { publicDetail } = await import('../billing/routes.js');
+    return c.json({ available: true, data: rows.map(row => ({
+      ...row,
+      ledger: row.ledger.map(entry => ({
+        ...entry,
+        detail: entry.detail && typeof entry.detail === 'object' && !Array.isArray(entry.detail)
+          ? publicDetail(entry.detail as Record<string, unknown>) : {},
+      })),
+    })) }, 200);
   });
   app.openapi(createRoute({ ...meta('listSupportAudit', 'The audit trail the customer sees in Settings → Activity (who changed what, when, from where), for the workspaces they own or administer. Filter by time, action or actor; newest first.'), path: '/v1/support/audit', request: { query: WorkspaceFilter.extend(AuditFilters.shape) }, responses: { 200: response(z.object({ data: z.array(AuditEntry), nextCursor: z.string().nullable() })), ...errors } }), async c => {
     const { workspaceId: _w, ...filters } = c.req.valid('query');

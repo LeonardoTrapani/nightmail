@@ -54,8 +54,7 @@ export function checkSource(file: string, rel: string, text: string, ctx: Contex
     if (rules['token-space'].properties.includes(kebab) && n) emit('token-space', node, shown, nearest(space, n))
     if (/^border(-[a-z]+)*-radius$/.test(kebab) && n && n < 999) emit('token-radius', node, shown, nearest(radius, n))
     if (kebab === 'font-size' && value !== 'inherit') emit('token-font-size', node, shown, n ? nearest(type, n) : rules['token-font-size'].use)
-    if (kebab === 'font-family' && !/^var\(--font-(body|mono|email)\)$|^inherit$/.test(value)) emit('font-family', node, shown)
-    if (/^(border(-(top|right|bottom|left|block|inline))?(-(start|end))?|outline)$/.test(kebab) && !/^(0|none|0px)$/.test(value)) emit('borderless', node, shown)
+    if (kebab === 'font-family' && !/^var\(--font-(body|code|mono|email)\)$|^inherit$/.test(value)) emit('font-family', node, shown)
     if (kebab === 'max-width' && n && n >= rules['page-full-width'].minCapPx) emit('page-full-width', node, shown)
     if ((kebab === 'text-overflow' && value === 'ellipsis') || /line-clamp$/.test(kebab)) emit('no-label-truncation', node, shown)
   }

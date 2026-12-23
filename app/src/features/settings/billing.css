@@ -1,11 +1,11 @@
-/* Settings → Billing, read top down at the settings width (hosted.css): the summary (the page's one surface),
-   auto-recharge, this month's usage and the history. Every block has a fixed height, so values arriving never move what
-   is below them. */
+/* Settings → Billing, read top down at the settings width (hosted.css): the summary, auto-recharge, this month's usage
+   and the history. Each is a settings card (Panel settings), and every value has a fixed box, so one arriving never moves
+   what is below it. */
 .billing { display: flex; flex-direction: column; gap: var(--space-24); }
 
 /* The summary: the plan and its state, one sentence, then three facts in columns: a muted label, the value one line
-   tall (figures in mono), a muted note. Add credit is its only filled control. */
-.billing-summary { display: flex; flex-direction: column; gap: var(--space-4); padding: var(--space-20) var(--space-24); border-radius: var(--radius-lg); background: var(--color-card); }
+   tall, a muted note. Add credit is its only filled control. */
+.billing-summary { display: flex; flex-direction: column; gap: var(--space-4); }
 .billing-summary__head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-16); min-height: var(--control-height); }
 .billing-summary__plan { display: flex; align-items: center; gap: var(--space-12); min-width: 0; font-size: var(--text-lg); line-height: var(--leading-lg); font-weight: var(--font-weight-semibold); }
 .billing-summary__plan > span:first-child { white-space: nowrap; }
@@ -16,7 +16,7 @@
 .billing-summary__facts dt { color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
 .billing-summary__facts dd { margin: 0; min-width: 0; }
 .billing-summary__facts .billing-summary__value { display: flex; align-items: center; height: max(var(--leading-xl), var(--control-height-sm)); margin-block: var(--space-4); font-size: var(--text-lg); line-height: var(--leading-xl); white-space: nowrap; }
-.billing-summary__value[data-money] { font-family: var(--font-mono); font-size: var(--text-xl); font-weight: var(--font-weight-semibold); font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+.billing-summary__value[data-money] { font-size: var(--text-xl); font-weight: var(--font-weight-semibold); font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
 .billing-summary__note { height: var(--leading-xs); overflow: hidden; color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); text-overflow: ellipsis; white-space: nowrap; }
 /* The balance is a button that opens its parts, with a chevron that nudges on hover. */
 .billing-summary__balance { position: relative; display: inline-flex; align-items: center; gap: var(--space-4); padding: 0; border: 0; background: none; color: var(--color-text); font: inherit; letter-spacing: inherit; cursor: pointer; }
@@ -31,31 +31,34 @@
 .billing-summary__card-digits { flex: none; }
 .billing-summary__add-card.ui-button { margin-inline-start: calc(-1 * var(--button-pad-x)); }
 
-/* This month's usage: one row per meter, the label and its price in the settings rows' 200px label column, the count
-   and how it stands against the allowance over the bar beside it, the cost on the right; the total under them. Without charging the costs are
-   muted: they are what the usage would cost. */
+/* This month's usage, in one card: one row per meter with the label on the left and the cost on the right, and, between
+   them, the count and how it stands against the allowance, the bar under it, then its price under the bar. The price has
+   the width of that column, so it stays on one line and every row keeps its height. Without charging the costs are muted:
+   they are what the usage would cost. */
 .billing-usage { display: flex; flex-direction: column; }
-.billing-meter { display: grid; grid-template-columns: 200px minmax(0, 1fr) 96px; grid-template-areas: "label figures cost" "terms bar cost"; grid-template-rows: minmax(var(--leading-md), auto) minmax(var(--leading-xs), auto); align-items: center; gap: var(--space-6) var(--space-16); padding-block: var(--space-12); }
+.billing-meter { display: grid; grid-template-columns: 200px minmax(0, 1fr) 96px; grid-template-areas: "label figures cost" "label bar cost" "label terms cost"; grid-template-rows: minmax(var(--leading-md), auto) 4px minmax(var(--leading-xs), auto); align-items: center; gap: var(--space-6) var(--space-16); padding-block: var(--space-12); }
 .billing-meter__label { grid-area: label; min-width: 0; overflow-wrap: anywhere; }
 .billing-meter__terms { grid-area: terms; min-width: 0; color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); overflow-wrap: anywhere; }
 /* The count and the cost are one line tall whether they hold a skeleton or a figure, so the figure arriving moves nothing. */
 .billing-meter__figures { grid-area: figures; display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); height: var(--leading-md); min-width: 0; font-size: var(--text-xs); white-space: nowrap; }
 /* The figure's detail ("of 3,000 included") gives way to the figure on its one line; the meter under it shows the share. */
 .billing-meter__detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.billing-meter__figures b { font-family: var(--font-mono); font-size: var(--text-md); font-weight: var(--font-weight-medium); font-variant-numeric: tabular-nums; }
+.billing-meter__figures b { font-size: var(--text-md); font-weight: var(--font-weight-medium); font-variant-numeric: tabular-nums; }
 .billing-meter__bar.ui-meter { grid-area: bar; height: 4px; border-radius: var(--radius-2xs); }
 .billing-meter__bar.ui-meter > i { border-radius: inherit; }
 .billing-meter__bar.ui-meter > b { top: -2px; }
 /* A cost fills its column, right-aligned, so a figure narrower than its skeleton keeps its box. */
-.billing-meter__cost, .billing-usage__cost { grid-area: cost; display: flex; align-items: center; justify-content: flex-end; width: 96px; height: var(--leading-md); font-family: var(--font-mono); font-size: var(--text-md); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.billing-meter__cost, .billing-usage__cost { grid-area: cost; display: flex; align-items: center; justify-content: flex-end; width: 96px; height: var(--leading-md); font-size: var(--text-md); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .billing-usage:not([data-charged]) :is(.billing-meter__cost, .billing-usage__cost) { color: var(--color-muted); }
 .billing-usage__total { display: flex; align-items: center; justify-content: space-between; gap: var(--space-16); height: var(--row-height); }
 .billing-usage__total > :first-child { font-weight: var(--font-weight-medium); }
-/* The free allowance's meters, and the daily limit's row while there is one: it opens its steps, a short numbered ladder. */
-.usage-meter { display: inline-flex; align-items: center; gap: var(--space-12); }
-.usage-meter__count { min-width: 13ch; text-align: right; }
-.usage-meter__track { position: relative; display: block; width: 96px; height: 4px; overflow: hidden; border-radius: var(--radius-2xs); background: var(--color-layer-2); }
-.usage-meter__track > i { position: absolute; inset: 0; border-radius: inherit; background: var(--color-contrast); transform-origin: left; transition: transform 240ms var(--ease-out-strong); }
+/* The free allowance's meters, and the daily limit's row while there is one: it opens its steps, a short numbered ladder.
+   The count starts right after the track in every state (its skeleton is the box's width), and the bar is the shared
+   meter's ink, the same in both themes. */
+.usage-meter { display: inline-flex; align-items: center; gap: var(--space-12); width: 200px; }
+.usage-meter__count { flex: 1; min-width: 0; white-space: nowrap; }
+.usage-meter__track { position: relative; display: block; flex: none; width: 96px; height: 4px; overflow: hidden; border-radius: var(--radius-2xs); background: var(--color-layer-2); }
+.usage-meter__track > i { position: absolute; inset: 0; border-radius: inherit; background: var(--color-accent-data); transform-origin: left; transition: transform 240ms var(--ease-out-strong); }
 .usage-meter__track[data-full] > i { background: var(--color-warning-marker); }
 .usage-limit > summary { list-style: none; cursor: pointer; }
 .usage-limit > summary::-webkit-details-marker { display: none; }
@@ -66,11 +69,11 @@
 .usage-limit > summary:focus-visible .usage-limit__title > svg { color: var(--color-text); }
 .usage-steps-section { display: flex; flex-direction: column; gap: var(--space-12); padding-top: var(--space-12); }
 .usage-limit__title .ui-status { margin-left: var(--space-4); }
-/* The ladder: its steps on the page's surface, parted by their rhythm; each mark a solid disc, the current one the text
-   colour. */
+/* The ladder: its steps on the card, parted by their rhythm; each mark a solid disc one step in from the card, the
+   current one the text colour. */
 .usage-steps { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
 .usage-steps > li { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: var(--space-12); align-items: start; min-height: 80px; padding: var(--space-12) 0; }
-.usage-steps__mark { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 50%; background: var(--color-layer-1); color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.usage-steps__mark { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 50%; background: var(--color-layer-2); color: var(--color-muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .usage-steps > li[data-current] .usage-steps__mark { background: var(--color-contrast); color: var(--color-on-contrast); }
 .usage-steps > li[data-done] .usage-steps__mark { color: var(--color-text); }
 .usage-steps__body { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; font-size: var(--text-sm); line-height: var(--leading-sm); }
@@ -88,6 +91,8 @@
 /* Two tabs never scroll, so the focus ring isn't clipped by the tab list's overflow. */
 .billing-section .ui-tabs { overflow: visible; }
 .billing-recharge { justify-content: flex-end; gap: var(--space-12); }
+/* A billing row's control keeps the control's height, so the skeleton and the value it becomes share one box. */
+.billing .ui-setting-row { min-height: var(--control-height); }
 .billing-recharge__amounts { font-variant-numeric: tabular-nums; }
 
 /* Balance details and auto-recharge open as dialogs: the balance's parts as label and value lines, the amounts as rows. */
@@ -96,16 +101,16 @@
 .billing-facts { display: flex; flex-direction: column; gap: 0; margin: 0; }
 .billing-facts > div { display: flex; justify-content: space-between; gap: var(--space-12); }
 .billing-facts dt { color: var(--color-muted); font-size: var(--text-xs); }
-.billing-facts dd { margin: 0; font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.billing-facts dd { margin: 0; font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .billing-facts > div { align-items: baseline; padding-block: var(--space-6); }
 .billing-recharge-dialog .settings-row { grid-template-columns: minmax(0, 1fr) auto; }
 
-.billing-amount { font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.billing-amount { font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .billing-amount[data-sign='in'] { color: var(--color-success); }
 .billing-link { position: relative; display: inline-flex; align-items: center; gap: var(--space-4); color: var(--color-muted); text-decoration: none; font-size: var(--text-xs); white-space: nowrap; }
 @media (hover: hover) and (pointer: fine) { .billing-link:hover { color: var(--color-text); } }
 .billing-link:focus-visible { color: var(--color-text); }
-@media (pointer: coarse), (max-width: 899px) { .billing-link::after { content: ''; position: absolute; inset: -14px -8px; } }
+@media (pointer: coarse), (max-width: 640px) { .billing-link::after { content: ''; position: absolute; inset: -14px -8px; } }
 .billing-links { justify-content: flex-start; gap: var(--space-12); flex-wrap: nowrap; }
 .billing-table td[data-col='amount'], .billing-table td[data-col='after'] { font-variant-numeric: tabular-nums; }
 /* A description takes the room the table has and wraps to a second line (a row fits two) before it is cut; the full text is in its title. */
@@ -119,14 +124,15 @@
 /* Add credit: amounts as one row of choices, then how to pay. */
 .billing-add .ui-dialog__body { display: flex; flex-direction: column; gap: var(--space-12); }
 .billing-choice { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--space-6); }
-/* Each choice is a solid control fill; the picked one is the text colour as a fill, like a ticked box. */
-.billing-choice__item, .billing-method { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-8); height: 36px; padding: 0 var(--space-8); border: 0; border-radius: var(--radius-sm); background: var(--color-control); color: var(--color-text); font: inherit; font-variant-numeric: tabular-nums; cursor: pointer; transition: color var(--motion-duration), background var(--motion-duration), transform 160ms var(--ease-out-strong); }
-.billing-choice__item[aria-checked='true'], .billing-method[aria-checked='true'] { background: var(--color-contrast); color: var(--color-on-contrast); font-weight: var(--font-weight-bold); }
-:is(.billing-choice__item, .billing-method)[aria-checked='true']:focus-visible { background: var(--color-contrast-hover); }
+/* Each choice is a bordered row; the picked one wears the stronger border and its check, never a fill. The check sits
+   at the row's end, so choosing never moves the label. */
+.billing-choice__item, .billing-method { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: var(--space-8); height: 36px; padding: 0 var(--space-8); border: 1px solid var(--color-border); border-radius: var(--radius-sm); background: var(--color-transparent); color: var(--color-text); font: inherit; font-variant-numeric: tabular-nums; cursor: pointer; transition: border-color var(--motion-duration), background-color var(--motion-duration), transform 160ms var(--ease-out-strong); }
+.billing-choice__item[aria-checked='true'], .billing-method[aria-checked='true'] { border-color: var(--color-border-strong); font-weight: var(--font-weight-medium); }
+.billing-choice__check { position: absolute; inset-inline-end: var(--space-6); }
 .billing-choice__item:active:not(:disabled), .billing-method:active:not(:disabled) { transform: scale(.98); }
 .billing-choice__item:disabled, .billing-method:disabled { cursor: not-allowed; opacity: .6; }
-@media (hover: hover) and (pointer: fine) { .billing-choice__item:hover:not(:disabled, [aria-checked='true']), .billing-method:hover:not(:disabled, [aria-checked='true']) { background: var(--color-control-hover); } }
-:is(.billing-choice__item, .billing-method):focus-visible:not([aria-checked='true']) { background: var(--color-control-focus); }
+@media (hover: hover) and (pointer: fine) { .billing-choice__item:hover:not(:disabled, [aria-checked='true']), .billing-method:hover:not(:disabled, [aria-checked='true']) { background: var(--color-hover); } }
+:is(.billing-choice__item, .billing-method):focus-visible { border-color: var(--color-focus); }
 .billing-methods { display: flex; flex-direction: column; gap: var(--space-6); }
 .billing-method { justify-content: flex-start; height: 44px; padding-inline: var(--space-12); }
 .billing-method:not([aria-checked='true']) svg { color: var(--color-muted); }
@@ -146,13 +152,12 @@
   .billing-recharge { gap: var(--space-8); }
   .billing-rows .settings-row__label > span { overflow: visible; white-space: normal; text-wrap: pretty; }
   .billing-rows .settings-row__control { justify-self: stretch; height: var(--control-height); }
-  /* The summary's facts two to a row (an odd last one takes the row); a meter's label and cost share a line over its
-     count, its bar and its price. */
-  .billing-summary { padding: var(--space-16); }
   /* The state has a line of its own under the plan, kept while it waits on the summary (a low balance), so the word
      arriving never rewraps the heading beside Add credit. */
   .billing-summary__plan { flex-direction: column; align-items: flex-start; gap: 0; }
   .billing-summary__state { min-height: 20px; } /* a status badge's height (ui.css .ui-status) */
+  /* The summary's facts two to a row (an odd last one takes the row); a meter's label and cost share a line over its
+     count, its bar and its price. */
   .billing-summary__facts { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-16); }
   .billing-summary__facts > div:last-child:nth-child(odd) { grid-column: 1 / -1; }
   .billing-meter { grid-template-columns: minmax(0, 1fr) 96px; grid-template-areas: "label cost" "figures figures" "bar bar" "terms terms"; grid-template-rows: minmax(var(--leading-md), auto) var(--leading-md) 8px minmax(var(--leading-xs), auto); column-gap: var(--space-12); }
@@ -160,4 +165,4 @@
   .billing-choice { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (prefers-reduced-motion: reduce) { .billing-choice__item, .billing-method, .billing-summary__balance > svg, .usage-limit__title > svg { transition: none; } }
-@media (pointer: coarse), (max-width: 899px) { .billing-summary__balance::after { content: ''; position: absolute; inset: -8px -8px; } }
+@media (pointer: coarse), (max-width: 640px) { .billing-summary__balance::after { content: ''; position: absolute; inset: -8px -8px; } }

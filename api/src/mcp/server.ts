@@ -1,6 +1,7 @@
 import { createMcpHandler, Server, type CallToolResult, type Tool } from '@modelcontextprotocol/server';
 import { CfWorkerJsonSchemaValidator } from '@modelcontextprotocol/server/validators/cf-worker';
-import { bearerActor, dispatchAsActor, dispatchAsMailboxAccess, workspaceBearer } from '../auth/keys.js';
+import { bearerActor, dispatchAsActor, dispatchAsBearer, dispatchAsMailboxAccess, workspaceBearer } from '../auth/keys.js';
+import { log } from '../log.js';
 import { agentSetupRefusal, agentTokenMintRefusal, keyAdminRefusal, lastingRefusal, memberAdminManage, memberAdminRefusal, receivingAdminRefusal, workspaceMailAccess } from '../core/access.js';
 import { denied, requiredFor, type Required, ModuleLoadError } from '../core/errors.js';
 import { requestOrigin, withOuterRequest, type Actor, type MailboxAccess, type App, type Ctx, type Runtime } from '../core/types.js';
@@ -12,7 +13,7 @@ import { describeAction, describeTool, listedTool, resourceActions, resourceTool
 import { inboxKeyBearer, mcpServerName, productName } from '../brand.js';
 import { setResponseByteLimit, withMemory } from '../core/isolate-memory.js';
 import { EVENTS_EXTENSION, EventsError, MESSAGE_RECEIVED, serveEvents, type EventsCredential } from './events.js';
-import { callSupportTool, SUPPORT_INSTRUCTIONS, SUPPORT_TOOL_NAMES, supportTools } from './support.js';
+import { callSupportTool, PAUSE_TOOL, SUPPORT_INSTRUCTIONS, supportTools } from './support.js';
 import { senderKeyRefusal } from '../senders/gate.js';
 
 /** A key bound to a child sender only sends over REST (senders/gate.ts): MCP refuses it before listing anything. */
@@ -238,12 +239,12 @@ function listing(cache: Listings, shape: string, tools: () => Tool[]) {
 // Only the listing policy's inputs, never an ID, bearer, workspace name or domain. This
 // distinguishes newly granted tools from newly published tools. Identical listings always
 // remain compatible even if two roles or scopes produce them.
-function listingAccess(principal: Principal) {
+function listingAccess(principal: Principal, pause: boolean) {
   if ('inbox' in principal) return fingerprintTag(JSON.stringify(['inbox', [...principal.inbox.permissions].sort()]));
   const actor = 'connection' in principal ? principal.connection.listing : principal.key;
   return fingerprintTag(JSON.stringify([actor.credential, [...actor.permissions].sort(), actor.role,
     !!actor.domains.length, !!actor.grantId, !!actor.receivingConsent, !!actor.agentSetup,
-    'connection' in principal && principal.connection.operator === true]));
+    'connection' in principal && principal.connection.operator === true, ...pause ? ['pause'] : []]));
 }
 
 async function serve(app: App, c: Ctx, principal: Principal, catalog: ReadonlyMap<string, McpOperation>, listings: Listings): Promise<Response> {
@@ -275,18 +276,22 @@ async function serve(app: App, c: Ctx, principal: Principal, catalog: ReadonlyMa
   // A staff member's own sign-in also lists the support inbox tools (mcp-support.ts), whatever the toolsets; each call is
   // checked again by the inbox's routes. Nobody else's listing changes.
   const support = connection?.operator === true;
+  const pin = runtime.config.operatorPause?.approval;
+  const pause = support && !!pin && connection.permissions.includes('manage') &&
+    !!await (await import('../support/agents.js')).pauseApproval(runtime.db, pin, connection);
+  const staffTools = support ? supportTools.filter(t => t.name !== PAUSE_TOOL || pause) : [];
   function listTools() {
     // A key or an inbox key acts in its own workspace: its tools take no workspace.
     const tools = !connection ? codeMode ? [...visible.values()].map(op => op.tool) : resourceTools(visible)
       : codeMode ? [...workspaceTools, ...[...visible.values()].map(op => withWorkspace(op.tool))]
       : [workspaceResource, ...resourceTools(visible).map(tool => tool.name === describeTool.name ? tool : withWorkspace(tool, { type: 'string' }))];
     // Every listing, plain and Code Mode, leaves out the hints that equal the spec's defaults (listedTool).
-    return [...tools, ...support ? supportTools : []].map(listedTool);
+    return [...tools, ...staffTools].map(listedTool);
   }
   // The senders switch is part of the key: the same tools list senderId only while it is on.
-  const catalogListing = listing(listings, `${connection ? 'connection' : 'key'}|${codeMode}|${[...visible.keys()].join(',')}${support ? '|support' : ''}${runtime.config.senders === true ? '|senders' : ''}`, listTools);
+  const catalogListing = listing(listings, `${connection ? 'connection' : 'key'}|${codeMode}|${[...visible.keys()].join(',')}${support ? '|support' : ''}${pause ? '|pause' : ''}${runtime.config.senders === true ? '|senders' : ''}`, listTools);
   if (session !== null) {
-    const reason = staleLegacySession(session, listingAccess(principal), catalogListing.snapshot());
+    const reason = staleLegacySession(session, listingAccess(principal, pause), catalogListing.snapshot());
     if (reason) {
       const key = fingerprintTag(session);
       if (!listings.reported.has(key)) {
@@ -402,18 +407,17 @@ async function serve(app: App, c: Ctx, principal: Principal, catalog: ReadonlyMa
       }
       // The trusted in-process dispatch still traverses API validation, permissions,
       // region/domain rules, rate limits and durable jobs, inside the /mcp request: it keeps that request's ID, client
-      // network and user agent (origin), for the audit trail. An approval's or inbox key's identity rides on the runtime
-      // and no credential is forwarded; an API key or agent token is the call's own bearer, so REST authenticates and
-      // authorizes it as over HTTP.
+      // network and user agent (origin), for the audit trail. Every principal rides on the runtime via its private
+      // symbol and no bearer is forwarded: API keys and agent tokens were already authenticated and charged once at
+      // /mcp ingress (eventsCredential.get still forwards the bearer so long-lived event streams re-check revocation).
       const headers = new Headers({ Accept: 'application/json' });
       if (args.body !== undefined) headers.set('Content-Type', 'application/json');
       if (typeof args.idempotencyKey === 'string') headers.set('Idempotency-Key', args.idempotencyKey);
       if (typeof args.ifMatch === 'string') headers.set('If-Match', /^".*"$/.test(args.ifMatch) ? args.ifMatch : `"${args.ifMatch}"`);
-      if (key) headers.set('Authorization', `Bearer ${key.bearer}`);
       const mutating = isMutatingOp(op);
       const internal = new Request(url, { method: op.method.toUpperCase(), headers, redirect: 'manual', ...(args.body !== undefined ? { body: JSON.stringify(args.body) } : {}) });
       if (!mutating) setResponseByteLimit(internal, MCP_REST_RESPONSE_LIMIT);
-      const response = key ? await app.fetch(internal, withOuterRequest(runtime, origin)) : 'admin' in actor ? await dispatchAsMailboxAccess(app, internal, runtime, actor, origin) : await dispatchAsActor(app, internal, runtime, actor, origin);
+      const response = key ? await dispatchAsBearer(app, internal, runtime, actor as Actor, origin) : 'admin' in actor ? await dispatchAsMailboxAccess(app, internal, runtime, actor, origin) : await dispatchAsActor(app, internal, runtime, actor, origin);
       const status = response.status;
       let apiRequestId = response.headers.get('x-request-id');
       let text: string;
@@ -511,7 +515,7 @@ async function serve(app: App, c: Ctx, principal: Principal, catalog: ReadonlyMa
         }
         return result(workspaceList(), false, undefined, 200);
       }
-      if (support && SUPPORT_TOOL_NAMES.has(name)) {
+      if (staffTools.some(t => t.name === name)) {
         const done = await callSupportTool(name, args, supportApi, fail);
         status = done.status; apiRequestId = done.requestId;
         const output = result(done.payload, false, undefined, status, apiRequestId);
@@ -564,8 +568,12 @@ async function serve(app: App, c: Ctx, principal: Principal, catalog: ReadonlyMa
             throw err;
           }
         }
-        if (!(object(output.structuredContent) && output.structuredContent.responseTruncated === true) && !op.validateOutput(status, output.structuredContent)) {
-          fail('INVALID_API_RESPONSE', 'API response does not match the tool output schema. The operation may already have completed; reconcile before retrying.');
+        if (!(object(output.structuredContent) && output.structuredContent.responseTruncated === true)) {
+          const checked = op.checkOutput(status, output.structuredContent);
+          if (!checked.valid) {
+            log('warn', { code: 'MCP_OUTPUT_SCHEMA_MISMATCH', tool: id, status, apiRequestId, issues: checked.issues });
+            fail('INVALID_API_RESPONSE', 'API response does not match the tool output schema. The operation may already have completed; reconcile before retrying.');
+          }
         }
       }
       const notice = op.untrustedContent && object(output.structuredContent) && untrustedNotice(output.structuredContent);
@@ -605,7 +613,7 @@ async function serve(app: App, c: Ctx, principal: Principal, catalog: ReadonlyMa
     const initializing = session === null && object(parsedBody) && parsedBody.method === 'initialize' && response.ok;
     const finish = (body: string, message?: unknown) => {
       if (initializing && object(message) && Object.hasOwn(message, 'result')) {
-        const id = issueLegacySession(listingAccess(principal), catalogListing.snapshot());
+        const id = issueLegacySession(listingAccess(principal, pause), catalogListing.snapshot());
         if (id === null) {
           c.set('failure', { code: 'MCP_SESSION_ID_TOO_LARGE' });
           return rpcError(500, -32603, `Cannot initialize: the tool listing exceeds the ${MAX_LEGACY_SESSION_CHARS}-character legacy session ID budget.`, requestId);
@@ -664,8 +672,8 @@ export function registerMcp(app: App): void {
       return serve(app, c, principal, catalog, listings);
     };
     // Three kinds of bearer: a key limited to addresses or an inbox, a workspace API key or agent token (authenticated
-    // exactly as REST authenticates it: the /mcp request counts against its minute budget, and so does each tool call,
-    // a REST request made with it), else an account-service access token.
+    // and charged once at /mcp ingress via bearerActor, then dispatched in-process via dispatchAsBearer; events/stream
+    // re-authenticates on each read), else an account-service access token.
     const bearer = c.req.header('authorization')?.match(/^Bearer (\S+)$/i)?.[1];
     const inboxKey = bearer && inboxKeyBearer.test(bearer) ? bearer : undefined;
     const response = preflight ? new Response(null, { status: 204 })

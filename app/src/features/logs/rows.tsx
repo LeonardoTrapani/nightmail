@@ -5,25 +5,28 @@ import type { LogDirection, LogEntry } from '../../data/types'
 import { useWorkspaceAccess } from '../../data/context'
 import { queries } from '../../data/queries'
 import { preloadRouteChunk, usePrefetchQueries } from '../../data/prefetch'
-import { date, label } from '../../lib/format'
+import { compactWhen, date, label, time, zoneName } from '../../lib/format'
+import { ZoneHeader } from '../../components/TimeZoneToggle'
 import { receivedTo } from '../../lib/private-address'
 
 // One log row, shared by Logs and Overview's latest emails: the same columns, masking and click-through in both, for sent
 // and received mail alike. On a phone each row is a card: the subject (the link) and the time, then direction, status and
 // the other party (LogParty).
 export const logColumnDefs: SkeletonColumn[] = [
-  { key: 'time', label: 'Time · UTC', width: 148, card: 'aside' }, { key: 'direction', label: <span className="sr-only">Direction</span>, width: 48, card: 'line' },
-  { key: 'status', label: 'Status', width: 124, card: 'inline' }, { key: 'from', label: 'From', width: '14%', card: 'inline' }, { key: 'to', label: 'To', width: '14%', card: 'hide' },
+  { key: 'time', label: <ZoneHeader prefix="Time" />, width: 156, card: 'aside' }, { key: 'direction', label: <span className="sr-only">Direction</span>, width: 48, card: 'line' },
+  { key: 'status', label: 'Status', width: 172, card: 'inline' }, { key: 'from', label: 'From', width: '14%', card: 'inline' }, { key: 'to', label: 'To', width: '14%', card: 'hide' },
   { key: 'subject', label: 'Subject', card: 'title' }, { key: 'stream', label: 'Stream', width: 116, card: 'hide' }, { key: 'open', label: '', width: 28, card: 'hide' },
 ]
 
-export const logTimestamp = (value: string) => date(value, { month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })
-// A stream's time: the date muted, the time bright (both UTC).
-const LogTime = ({ at }: { at: string }) => <span className="log-time" title={at}><span className="log-time__date">{date(at, { month: 'short', day: '2-digit', timeZone: 'UTC' })}</span> {date(at, { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })}</span>
-// A card's time: the hour today, the date before that (UTC, like the table).
-const cardTime = (value: string) => date(value, value.slice(0, 10) === new Date().toISOString().slice(0, 10) ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' } : { month: 'short', day: 'numeric', timeZone: 'UTC' })
+export const logTimestamp = (value: string) => date(value, { month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
+// A stream's time: the date muted, the time bright, in the viewer's chosen time zone.
+function LogTime({ at }: { at: string }) {
+  return <span className="log-time" title={`${logTimestamp(at)} ${zoneName(at)}`}><span className="log-time__date">{date(at, { month: 'short', day: '2-digit' })}</span> {time(at)}</span>
+}
+// A card's time: the hour today, the date before that, in the viewer's chosen time zone.
+const cardTime = (value: string) => compactWhen(value)
 // The row link's name (its visible text is only the time): which way, how it went, the subject and when.
-export const logRowLabel = (row: LogEntry) => `${row.direction === 'sent' ? 'Sent' : 'Received'}, ${row.direction === 'sent' ? label(row.status) : row.status === 'spam' ? 'Spam' : 'Received'}: ${row.subject || '(no subject)'}, ${logTimestamp(row.at)} UTC`
+export const logRowLabel = (row: LogEntry) => `${row.direction === 'sent' ? 'Sent' : 'Received'}, ${row.direction === 'sent' ? label(row.status) : row.status === 'spam' ? 'Spam' : 'Received'}: ${row.subject || '(no subject)'}, ${logTimestamp(row.at)} ${zoneName(row.at)}`
 // Sent and received mail open at /logs/:id; received message IDs start with msg_.
 export const logHref = (row: Pick<LogEntry, 'id'>) => `/logs/${encodeURIComponent(row.id)}`
 export const isReceivedId = (id: string) => id.startsWith('msg_')
@@ -58,7 +61,7 @@ export function LogParty({ row }: { row: LogEntry }) {
 }
 
 export const logColumns: Column<LogEntry>[] = [
-  { ...logColumnDefs[0]!, render: row => <LogTime at={row.at} />, cardRender: row => <time dateTime={row.at} title={`${logTimestamp(row.at)} UTC`}>{cardTime(row.at)}</time> },
+  { ...logColumnDefs[0]!, render: row => <LogTime at={row.at} />, cardRender: row => <time dateTime={row.at} title={`${logTimestamp(row.at)} ${zoneName(row.at)}`}>{cardTime(row.at)}</time> },
   { ...logColumnDefs[1]!, render: row => <span className="log-direction" data-direction={row.direction} title={row.direction === 'sent' ? 'Sent' : 'Received'}>{row.direction === 'sent' ? 'Out' : 'In'}</span> },
   { ...logColumnDefs[2]!, render: row => row.direction === 'sent' ? <StatusBadge status={row.status} /> : row.status === 'spam' ? <StatusBadge status="Spam" tone="danger" /> : <StatusBadge status="Received" tone="success" /> },
   { ...logColumnDefs[3]!, render: row => <From row={row} />, cardRender: row => <LogParty row={row} /> },
@@ -69,10 +72,11 @@ export const logColumns: Column<LogEntry>[] = [
   { ...logColumnDefs[7]!, render: () => <ChevronRight size={14} aria-hidden /> },
 ]
 
-// The Logs page gives Status the room its longest label needs ("Acceptance unknown", in mono); Overview keeps the compact column.
+// Status is 172px everywhere these columns are used (Logs, Overview's latest emails, their skeletons): the room its
+// longest mark needs (a dot and "Acceptance unknown" at 13px, 146px, inside the cell's 12px each side).
 // Its last column also holds a scheduled email's menu (features/logs/scheduled.tsx), at the end of its card on a phone.
 // The subject keeps the room: the addresses take less, and the stream shows only on a wide window (logs.css).
-const wide = <T extends { key: string; width?: number | string; card?: SkeletonColumn['card'] }>(columns: T[]): T[] => columns.map(column => column.key === 'status' ? { ...column, width: 164 } : column.key === 'open' ? { ...column, width: 40, card: 'end' } : column.key === 'from' || column.key === 'to' ? { ...column, width: '12%' } : column.key === 'stream' ? { ...column, width: 124 } : column)
+const wide = <T extends { key: string; width?: number | string; card?: SkeletonColumn['card'] }>(columns: T[]): T[] => columns.map(column => column.key === 'open' ? { ...column, width: 40, card: 'end' } : column.key === 'from' || column.key === 'to' ? { ...column, width: '12%' } : column.key === 'stream' ? { ...column, width: 124 } : column)
 const logsPageColumns = wide(logColumns)
 const logsPageColumnDefs = wide(logColumnDefs)
 // Sent and Received are the same list in the same columns, each row's status included (Received or Spam for received

@@ -85,7 +85,7 @@ fn every_vector_is_owned_exactly_when_typescript_answers_it_on_the_common_path()
             "{name}: response body"
         );
     }
-    assert_eq!(owned_vectors, 95, "owned vectors");
+    assert_eq!(owned_vectors, 105, "owned vectors");
 }
 
 #[test]
@@ -605,5 +605,153 @@ fn hostile_batches_cost_one_pass() {
         started.elapsed() < std::time::Duration::from_secs(2),
         "{:?}",
         started.elapsed()
+    );
+}
+
+#[test]
+fn declined_names_schema_members_and_nothing_the_caller_wrote() {
+    let mail = |extra: &str| {
+        format!(
+            r#"{{"from":"sender@example.com","to":"reader@example.net","subject":"Hello","text":"Hi there"{extra}}}"#
+        )
+    };
+    let single = |extra: &str, expected: &str| {
+        let body = mail(extra);
+        assert!(owned_hosted(body.as_bytes(), None).is_none(), "{extra}");
+        assert_eq!(declined(body.as_bytes(), None, false), expected, "{extra}");
+    };
+    single(r#","kind":"marketing","topicId":"t""#, "kind,topicId");
+    single(
+        r#","attachments":[{"filename":"private.pdf","size":1}]"#,
+        "attachments",
+    );
+    single(
+        r#","screen":true,"scheduledAt":"2030-01-01T00:00:00Z""#,
+        "scheduledAt,screen",
+    );
+    single(r#","private name":1"#, "unknown");
+    single(r#","cc":null"#, "cc");
+    single(r#","cc":["not an address"]"#, "cc");
+    single(
+        r#","headers":[{"name":"two words","value":"1"}]"#,
+        "headers",
+    );
+    single(r#","headers":["x"]"#, "shape");
+    single(r#","text":"twice""#, "strict");
+    assert_eq!(declined(b"{", None, false), "json");
+    assert_eq!(declined(b"{}", None, false), "shape");
+    assert_eq!(
+        declined(BODY.as_bytes(), Some("a b"), false),
+        "idempotencyKey"
+    );
+
+    let batch = |body: String, expected: &str| {
+        assert!(
+            owned_batch_hosted(body.as_bytes(), None).is_none(),
+            "{body}"
+        );
+        assert_eq!(declined(body.as_bytes(), None, true), expected, "{body}");
+    };
+    batch(
+        format!(
+            r#"{{"emails":[{},{}]}}"#,
+            mail(""),
+            mail(r#","template":{}"#)
+        ),
+        "template",
+    );
+    batch(
+        format!(r#"{{"senderId":"s","emails":[{}]}}"#, mail("")),
+        "senderId",
+    );
+    batch(r#"{"emails":[]}"#.to_owned(), "shape");
+    batch(
+        format!(
+            r#"{{"emails":[{},{}]}}"#,
+            mail(""),
+            mail(r#","region":"nowhere""#)
+        ),
+        "region",
+    );
+
+    // Unowned single senders report "from"; conflicting fromName reports "fromName";
+    // any named sender in a batch reports "from".
+    let from_mail = |from: &str, extra: &str| {
+        format!(
+            r#"{{"from":{from},"to":"reader@example.net","subject":"Hello","text":"Hi there"{extra}}}"#
+        )
+    };
+    for bad_from in [
+        r#""<sender@example.com>""#,
+        r#""Élodie <sender@example.com>""#,
+        r#""=?utf-8?q?Acme?= <sender@example.com>""#,
+        r#""Acme\t<sender@example.com>""#,
+        r#""a@b <sender@example.com>""#,
+    ] {
+        let body = from_mail(bad_from, "");
+        assert!(owned_hosted(body.as_bytes(), None).is_none(), "{bad_from}");
+        assert_eq!(declined(body.as_bytes(), None, false), "from", "{bad_from}");
+    }
+    let conflict = from_mail(r#""Acme <sender@example.com>""#, r#","fromName":"Other""#);
+    assert!(owned_hosted(conflict.as_bytes(), None).is_none());
+    assert_eq!(declined(conflict.as_bytes(), None, false), "fromName");
+    batch(
+        format!(
+            r#"{{"emails":[{},{}]}}"#,
+            mail(""),
+            from_mail(r#""Acme <sender@example.com>""#, "")
+        ),
+        "from",
+    );
+}
+
+#[test]
+fn hosted_named_single_sends_normalise_and_batches_stay_unowned() {
+    let html_named = serde_json::json!({
+        "from": "\"Acme \\\"Billing\\\" \\\\ Co\" <  sender@example.com  >",
+        "to": "reader@example.net",
+        "subject": "Hello",
+        "html": "<p>Hi</p>",
+    })
+    .to_string();
+    let html_bare = serde_json::json!({
+        "from": "sender@example.com",
+        "fromName": "Acme \"Billing\" \\ Co",
+        "to": "reader@example.net",
+        "subject": "Hello",
+        "html": "<p>Hi</p>",
+    })
+    .to_string();
+    assert!(owned(html_named.as_bytes(), Some("k")).is_none());
+    let named = owned_hosted(html_named.as_bytes(), Some("k")).unwrap();
+    let bare = owned_hosted(html_bare.as_bytes(), Some("k")).unwrap();
+    assert_eq!(named.canonical(), bare.canonical());
+    assert_eq!(named.hash(), bare.hash());
+    assert_eq!(named.rows(ID), bare.rows(ID));
+    assert_eq!(named.policy_mails(), bare.policy_mails());
+    assert_eq!(named.response(ID), bare.response(ID));
+    assert_eq!(
+        owned_hosted(html_named.as_bytes(), None).unwrap().hash(),
+        bare.hash()
+    );
+    assert!(
+        crate::sends::hosted_direct::prepare(
+            crate::sends::hosted_direct::SendKind::Single,
+            html_named.as_bytes(),
+            Some("k"),
+        )
+        .is_some()
+    );
+
+    let batch_named = format!(r#"{{"emails":[{html_named}]}}"#);
+    assert!(owned_batch(batch_named.as_bytes(), Some("k")).is_none());
+    assert!(owned_batch_hosted(batch_named.as_bytes(), Some("k")).is_none());
+    assert!(
+        crate::sends::hosted_direct::prepare(
+            crate::sends::hosted_direct::SendKind::Batch,
+            batch_named.as_bytes(),
+            Some("k"),
+        )
+        .is_none()
     );
 }

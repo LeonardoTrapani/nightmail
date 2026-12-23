@@ -78,34 +78,19 @@ export function cssPlugins(ctx: Context) {
     return stylelint.createPlugin(ruleName, rule)
   }
   const shown = (decl: Decl) => `${decl.prop}: ${decl.value}`
-  const cutout = (value: string) => vars(value).some(v => rules.borderless.cutoutColors.includes(v))
-  const invisible = (value: string) => /^(0|0px|none|hidden|transparent|initial|unset|inherit|0 none|none 0)$/i.test(plain(value)) || /^0(px)? (solid|none)/.test(plain(value)) || /var\(--color-transparent\)$/.test(plain(value))
-  const borderProp = /^border(-(top|right|bottom|left|block|inline))?(-(start|end))?(-(width|style|color|image))?$/
-  const outlineProp = /^outline(-(width|style|color))?$/
   const tokenNames = new Set([...ctx.tokens.light.keys(), ...ctx.tokens.dark.keys()])
 
   return [
-    plugin('borderless', (decl, selector, emit) => {
-      if (focus.test(selector)) return
-      if ((borderProp.test(decl.prop) || outlineProp.test(decl.prop)) && !invisible(decl.value) && !cutout(decl.value)) emit(shown(decl))
-      if (decl.prop === 'box-shadow' && shadows(decl.value).some(s => isLine(s) && !cutout(s.text))) emit(shown(decl), 'Remove the ring: a picked or selected state is a solid fill (var(--color-active-bg), or var(--color-contrast) on a picked control), never a line drawn by a shadow.')
+    plugin('flat', (decl, _selector, emit) => {
+      if (/^(background|background-image|border-image)$/.test(decl.prop) && /gradient\(/.test(bare(decl.value))) emit(shown(decl))
+      if (decl.prop === 'box-shadow' && !/^(none|inherit|initial|unset|var\(--shadow-(popover|dialog|raised|button|panel)\))$/.test(plain(primary(decl.value))) && shadows(decl.value).some(s => !s.clear && !isLine(s))) emit(shown(decl))
+      if (decl.prop === 'text-shadow' && !/^(none|inherit|initial|unset)$/.test(plain(decl.value))) emit(shown(decl))
     }),
-    plugin('no-focus-ring', (decl, selector, emit) => {
-      if (!focus.test(selector)) return
-      const field = /input|textarea|select|field|search/i.test(selector), link = /(^|[\s>(,])a(?![\w-])|link/.test(selector)
-      const use = field ? "background: var(--color-control-focus) (a field's focus step, as .ui-input:focus in ui.css)."
-        : link ? "color: var(--color-text); text-decoration: underline (a link's focus cue)."
-        : 'background: var(--color-hover) on a row, menu item or ghost button; var(--color-control-focus) on a control.'
-      if ((outlineProp.test(decl.prop) || borderProp.test(decl.prop)) && !invisible(decl.value)) emit(shown(decl), use)
-      if (decl.prop === 'box-shadow' && shadows(decl.value).some(s => isRing(s) || isLine(s))) emit(shown(decl), use)
+    plugin('sentence-case', (decl, _selector, emit) => {
+      if (decl.prop === 'text-transform' && plain(decl.value) === 'uppercase') emit(shown(decl))
     }),
-    plugin('one-surface-step', (decl, selector, emit) => {
-      if (decl.prop !== 'background' && decl.prop !== 'background-color') return
-      const conf = rules['one-surface-step'], deeper = vars(decl.value).find(v => conf.deeperTokens.includes(v))
-      if (!deeper) return
-      emit(shown(decl), /border|edge/.test(deeper) ? `${deeper} is a line's colour, not a fill. ${conf.use}`
-        : state.test(selector) ? `A state takes the scope's var(--color-hover), var(--color-active-bg) or var(--color-pressed) (or the control's var(--color-control-hover)), which follow the surface it is on; ${deeper} is a second step everywhere.`
-        : `${deeper} is a second step off the canvas. ${conf.use}`, deeper)
+    plugin('no-mono-alias', (decl, _selector, emit) => {
+      if (/var\(\s*--font-mono\b/.test(decl.value)) emit(shown(decl))
     }),
     plugin('token-color', (decl, selector, emit) => {
       // A scope may set a token again (the composer's email sheet keeps the light theme's values in either theme).
@@ -132,8 +117,8 @@ export function cssPlugins(ctx: Context) {
     plugin('font-family', (decl, _selector, emit) => {
       if (decl.prop !== 'font-family') return
       const v = plain(decl.value)
-      if (/^(inherit|initial|unset)$/.test(v) || /^var\(--font-(body|mono|email)\)$/.test(v)) return
-      emit(shown(decl), /OpenTUI|mono/i.test(v) ? 'var(--font-mono)' : /Inter/.test(v) ? 'var(--font-body)' : rules['font-family'].use)
+      if (/^(inherit|initial|unset)$/.test(v) || /^var\(--font-(body|code|mono|email)\)$/.test(v)) return
+      emit(shown(decl), /OpenTUI|mono/i.test(v) ? 'var(--font-code)' : /Inter/.test(v) ? 'var(--font-body)' : rules['font-family'].use)
     }),
     plugin('lucide-icons', (decl, _selector, emit) => {
       if (/url\(\s*["']?data:image\/svg\+xml/i.test(decl.value)) emit(`${decl.prop}: url("data:image/svg+xml,…")`, 'Render the glyph as an element: <Icon icon={ChevronDown} size="sm" /> from lucide-react (components/ui/icon.tsx), not an SVG drawn in CSS.')

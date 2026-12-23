@@ -1,8 +1,8 @@
 import { useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
+import { Link, useParams, useSearchParams } from 'react-router'
 import { Plus } from 'lucide-react'
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Button, Checkbox, ControlSkeleton, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, Field, Input, PageHeader, SectionHeader, Select, SkeletonText, StatusBadge, Switch, Tabs, Textarea, useToast, type Column, type MenuItem, type Tone, MutationError } from '../../components/ui'
+import { Button, Checkbox, ControlSkeleton, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, Field, Input, PageHeader, SectionHeader, Select, SkeletonText, StatusBadge, Switch, Textarea, useToast, type Column, type MenuItem, type Tone, MutationError } from '../../components/ui'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { useSession } from '../../data/context'
 import { ApiError, type SenderScoreFactor, type StandingReason, type StandingStep } from '../../data/types'
@@ -11,7 +11,8 @@ import { label, number } from '../../lib/format'
 import { downloadCsvChunks, formatCsvRow } from '../../lib/download'
 import { errorText } from '../../data/types'
 import { factorFormats } from '../score'
-import { actionColumnDefs, ActionsTrigger, dailyLimitError, campaignColumnDefs, domainColumnDefs, factorColumnDefs, facts, GlassLink, memberColumnDefs, operatorTab, operatorTabPath, operatorView, useOperatorTabs, OperatorWorkspaceSkeleton, StaffOnly, QueueToolbar, queueColumnDefs, SetLimitTrigger, SignupFacts, SignupSubTabs, signupColumnDefs, timelineColumnDefs, waitlistColumnDefs, WaitlistToolbar, WorkspacesToolbar } from './skeletons'
+import { actionColumnDefs, ActionsTrigger, dailyLimitError, campaignColumnDefs, domainColumnDefs, factorColumnDefs, facts, memberColumnDefs, operatorTab, operatorView, OperatorWorkspaceSkeleton, StaffOnly, QueueToolbar, queueColumnDefs, SetLimitTrigger, SignupFacts, SignupSubTabs, signupColumnDefs, timelineColumnDefs, waitlistColumnDefs, WaitlistToolbar, WorkspacesToolbar } from './skeletons'
+import { OperatorFrame } from './frame'
 import { useDebounced } from '../../lib/pagination'
 import { AbuseView } from './abuse'
 import { HealthView } from './health'
@@ -33,19 +34,16 @@ const NotFound = StaffOnly
 export function OperatorPage() {
   const role = useOperatorRole()
   const [params, setParams] = useSearchParams()
-  const view = operatorView(params.toString()), tab = operatorTab(view)
-  const navigate = useNavigate(), tabs = useOperatorTabs(), identity = useSession()?.identity
+  const view = operatorView(params.toString()), tab = operatorTab(view), identity = useSession()?.identity
   // A self-hosted installation has no operator area: this address is its Health page, for anyone signed in.
   if (!role && identity && identity.multiTenant !== true) return <><PageHeader title="Health" /><div className="op-page"><HealthView /></div></>
   if (!role) return <NotFound />
   const setView = (value: string) => setParams(previous => { const next = new URLSearchParams(previous); next.delete('band'); next.delete('show'); if (value === 'queue') next.delete('view'); else next.set('view', value); return next }, { replace: true })
-  return <>
-    <PageHeader title="Operator" actions={<GlassLink />} />
+  return <OperatorFrame current={tab}>
     <div className="op-page">
-      <Tabs value={tab} label="Operator views" items={tabs} onValueChange={value => value === 'notes' || value === 'feedback' ? navigate(operatorTabPath(value)) : setView(value)} />
       {tab === 'queue' ? <Queue /> : tab === 'health' ? <HealthView /> : tab === 'signups' ? <Signups sub={view === 'waitlist' ? 'waitlist' : 'signups'} onSub={setView} canAct={role === 'operator'} /> : tab === 'abuse' ? <AbuseView /> : <Actions />}
     </div>
-  </>
+  </OperatorFrame>
 }
 
 // Sign-ups: how many accounts may sign up on their own (api/src/auth/signups.ts), what fills that, and every workspace with

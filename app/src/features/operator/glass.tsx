@@ -1,19 +1,20 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useLocation, useNavigate } from 'react-router'
 import { ArrowUpRight, BadgeCheck, Bot, CirclePause, Globe, Link2, Megaphone, Send, ShieldAlert, ShieldCheck, TriangleAlert, UserPlus, ZapOff, type LucideIcon } from 'lucide-react'
-import { ButtonLink, Dialog, Dot, ErrorState, PageHeader, Tooltip, type Tone } from '../../components/ui'
+import { ButtonLink, Dialog, Dot, ErrorState, Tooltip, type Tone } from '../../components/ui'
 import { useTween } from '../../components/motion'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { useSession } from '../../data/context'
 import { ApiError } from '../../data/types'
 import { usd } from '../../data/billing'
 import { conversationPath, type Channel } from '../../data/support-inbox'
-import { operatorApi, type Glass, type GlassCount, type GlassEvent, type GlassGrade, type GlassRegion, type AlertWords } from '../../data/operator'
-import { ago, date, number, percent, time } from '../../lib/format'
+import { operatorApi, type Glass, type GlassActivity, type GlassCount, type GlassEvent, type GlassGrade, type GlassRegion, type AlertWords } from '../../data/operator'
+import { ago, number, percent, time, utcDate, utcTime, zoneName } from '../../lib/format'
 import { DeliverabilityView, useDeliverability } from './deliverability'
 import { funnelStep, visitorsToday } from './funnel'
-import { GLASS_EVENT_HEIGHT, GlassAsOf, GlassBoard, GlassHeaderActions, GlassTabs, glassPeriod, glassView, StaffOnly, type GlassBoardFill, type GlassFill, type GlassRegionFill, type GlassTileFill } from './skeletons'
+import { GLASS_EVENT_HEIGHT, GlassAsOf, GlassBoard, glassPeriod, glassView, StaffOnly, type GlassBoardFill, type GlassFill, type GlassRegionFill, type GlassTileFill } from './skeletons'
+import { GlassFrame } from './frame'
 
 // Glass (/glass): a live board of everything going on in Nightmail, for operators only (anyone else gets the app's "Page
 // not found", and the API the refusal of an operator path that doesn't exist). The figures are one read
@@ -58,6 +59,7 @@ export function delta(last: number, previous: number, good: 'up' | 'down' | null
 export function points(last: number, previous: number, good: 'up' | 'down', what: string, hadMail: boolean, periods: Periods = DAY): GlassTileFill['delta'] {
   if (!hadMail) return undefined
   const change = (last - previous) * 100, flat = Math.abs(change) < 0.005
+  if (flat && last === 0) return undefined
   return { text: flat ? '±0 pt' : `${change > 0 ? '+' : '−'}${Math.abs(change).toFixed(Math.abs(change) < 1 ? 2 : 1)} pt`, title: `${what}: ${rateText(last)} ${periods[0]}, ${rateText(previous)} ${periods[1]}`,
     tone: flat ? 'neutral' : (change > 0) === (good === 'up') ? 'success' : 'danger' }
 }
@@ -162,7 +164,7 @@ function board(g: Glass, open: OpenAlerts): GlassBoardFill {
       usage: { value: usd(money.usageMonth) },
     },
     visitors: {
-      views: { hint: [today && `${number(visitors.views)} views`, visitors.through && `through ${time(visitors.through).slice(0, 5)} UTC`].filter(Boolean).join(' · '), spark: visitors.hourly,
+      views: { hint: [today && `${number(visitors.views)} views`, visitors.through && `through ${utcTime(visitors.through).slice(0, 5)} UTC`].filter(Boolean).join(' · '), spark: visitors.hourly,
         value: !today ? '—' : today.atLeast ? count(today, 'told apart among the first 50,000 visitor codes') : number(today.n) },
       ...Object.fromEntries([0, 1, 2].map(i => { const r = visitors.referrers[i]; return [`referrer:${i}`, r ? { label: r.host, value: number(r.views) } : empty(i === 0, 'No referrers yet')] })),
     },
@@ -174,13 +176,19 @@ function board(g: Glass, open: OpenAlerts): GlassBoardFill {
       if (!step) return { value: '—', meter: { value: 0, max: 1 } }
       const { count: c, since } = step
       return { value: c.atLeast ? count(c, 'told apart among the first 50,000 visitor codes of a day') : <Tick value={c.n} />,
-        note: since && `since ${date(since, { month: 'short', day: 'numeric', timeZone: 'UTC' })}`,
+        note: since && `since ${utcDate(since, { month: 'short', day: 'numeric' })}`,
         share: step.share === null ? undefined : percent(step.share, 0), meter: { value: key === 'visited' ? Math.min(1, c.n) : step.share ?? 0, max: 1 } }
     },
     regions: ses.regions.map(regionFill),
-    total: { region: 'Total', place: plural(ses.regions.filter(r => r.sending).length, 'sending region'), sending: '', receiving: '', rate: `${number(ses.total.maxSendRate)}/s`,
-      quota: `${compact(ses.total.sentLast24Hours)} of ${compact(ses.total.max24HourSend)}`, share: ses.total.max24HourSend ? percent(used, used && used < 0.01 ? 2 : 0) : '',
-      meter: { value: ses.total.sentLast24Hours, max: Math.max(1, ses.total.max24HourSend), tone: used >= 0.8 ? 'danger' : used >= 0.5 ? 'warning' : 'neutral', label: 'All regions: sent in 24 hours of the quota' }, checked: '' },
+    total: ses.regions.length <= 1 ? undefined : (() => {
+      const sampledRate = ses.regions.some(r => r.maxSendRate !== null)
+      const sampledQuota = ses.regions.some(r => r.max24HourSend !== null)
+      return { region: 'Total', place: plural(ses.regions.filter(r => r.sending).length, 'sending region'), sending: '', receiving: '',
+        rate: sampledRate ? `${number(ses.total.maxSendRate)}/s` : '—',
+        quota: sampledQuota ? `${compact(ses.total.sentLast24Hours)} of ${compact(ses.total.max24HourSend)}` : 'Not sampled yet',
+        share: sampledQuota && ses.total.max24HourSend ? percent(used, used && used < 0.01 ? 2 : 0) : '',
+        meter: { value: sampledQuota ? ses.total.sentLast24Hours : 0, max: sampledQuota ? Math.max(1, ses.total.max24HourSend) : 1, tone: used >= 0.8 ? 'danger' : used >= 0.5 ? 'warning' : 'neutral', label: 'All regions: sent in 24 hours of the quota' }, checked: '' }
+    })(),
     row: (group, row) => rows[group]?.[row] ?? { value: '—' },
   }
 }
@@ -213,10 +221,27 @@ function eventText(e: GlassEvent): [ReactNode, ReactNode] {
 }
 const order = (a: GlassEvent, b: GlassEvent) => a.at < b.at ? 1 : a.at > b.at ? -1 : a.id < b.id ? 1 : a.id > b.id ? -1 : 0
 function useActivity(enabled: boolean) {
-  const [state, setState] = useState<{ events: GlassEvent[]; fresh: Set<string> }>()
-  const newest = useRef<string>(undefined)
-  const query = useQuery({ queryKey: ['operator', 'glass', 'activity'], queryFn: ({ signal }) => operatorApi.glassActivity(newest.current, signal), staleTime: 0, gcTime: 0, enabled,
-    refetchInterval: current => refused(current.state.error) ? false : POLL_MS, refetchIntervalInBackground: false })
+  const client = useQueryClient()
+  const cached = client.getQueryData<GlassActivity>(['operator', 'glass', 'activity'])
+  const [state, setState] = useState<{ events: GlassEvent[]; fresh: Set<string> } | undefined>(() =>
+    cached ? { events: cached.events, fresh: new Set() } : undefined)
+  const newest = useRef<string | undefined>(cached?.events[0]?.at)
+  const query = useQuery({
+    queryKey: ['operator', 'glass', 'activity'],
+    queryFn: async ({ signal }) => {
+      const next = await operatorApi.glassActivity(newest.current, signal)
+      const previous = client.getQueryData<GlassActivity>(['operator', 'glass', 'activity'])
+      if (!previous || !newest.current) return next
+      const known = new Map(previous.events.map(e => [e.id, e]))
+      const added = next.events.filter(e => !known.has(e.id))
+      if (!added.length) return { ...previous, generatedAt: next.generatedAt }
+      return { events: [...added, ...previous.events].sort(order).slice(0, FEED), generatedAt: next.generatedAt }
+    },
+    staleTime: POLL_MS - 1_000,
+    enabled,
+    refetchInterval: current => refused(current.state.error) ? false : POLL_MS,
+    refetchIntervalInBackground: false,
+  })
   useEffect(() => {
     if (!query.data) return
     setState(previous => {
@@ -236,7 +261,7 @@ function Feed({ events, fresh, open }: { events: GlassEvent[]; fresh: Set<string
     const Icon = e.kind === 'standing' && e.tone === 'success' ? ShieldCheck : icons[e.kind], [title, detail] = eventText(e), when = ago(e.at)
     const body = <><span className={`glass-event__icon ui-tone--${e.tone}`}><Icon size={14} aria-hidden="true" /></span>
       <span className="glass-event__text"><span className="glass-event__title">{title}</span><span className="glass-event__detail">{detail}</span></span>
-      <time className="glass-event__time" dateTime={e.at} title={`${time(e.at)} UTC`}>{when === '0m' ? 'now' : when}</time></>
+      <time className="glass-event__time" dateTime={e.at} title={`${time(e.at)} ${zoneName(e.at)}`}>{when === '0m' ? 'now' : when}</time></>
     return <li key={e.id} className="glass-event" data-fresh={fresh.has(e.id) || undefined} style={{ transform: `translateY(${i * GLASS_EVENT_HEIGHT}px)` }}>
       {/* An alert opens its details; anything else about a workspace opens the workspace. */}
       {e.kind === 'alert' ? <button type="button" className="glass-event__link" aria-haspopup="dialog" onClick={event => open({ event: e, opener: event.currentTarget })}>{body}</button>
@@ -306,15 +331,15 @@ function GlassView() {
   const [alerts, setAlerts] = useState<AlertsOpened | null>(null)
   const deliverability = useDeliverability(view === 'deliverability'), dlv = deliverability.data
   const stalled = query.isError || Boolean(activity.error)
-  const asOf = view === 'live' ? <GlassAsOf at={glass && <span title={stalled ? 'The last refresh failed: trying again' : 'Refreshed every 5 seconds'}>{time(glass.generatedAt)} UTC</span>} state={stalled ? 'stalled' : 'live'} />
-    : <GlassAsOf at={dlv && <span title="Refreshed every minute">{time(dlv.generatedAt)} UTC</span>} state={deliverability.isError ? 'stalled' : 'live'} />
+  const asOf = view === 'live' ? <GlassAsOf at={glass && <span title={stalled ? 'The last refresh failed: trying again' : 'Refreshed every 5 seconds'}>{time(glass.generatedAt)} {zoneName(glass.generatedAt)}</span>} state={stalled ? 'stalled' : 'live'} />
+    : <GlassAsOf at={dlv && <span title="Refreshed every minute">{time(dlv.generatedAt)} {zoneName(dlv.generatedAt)}</span>} state={deliverability.isError ? 'stalled' : 'live'} />
   return <>
-    <PageHeader title="Glass" actions={<GlassHeaderActions asOf={asOf} />} />
-    <GlassTabs value={view} onValueChange={next => navigate(next === 'live' ? '/glass' : '/glass?view=deliverability')} />
-    {view === 'deliverability' ? <DeliverabilityView />
-      : query.isError && !glass ? <ErrorState error={query.error} onRetry={() => void query.refetch()} />
-      : <GlassBoard fill={glass && board(glass, setAlerts)} feed={activity.events && <Feed events={activity.events} fresh={activity.fresh} open={setAlerts} />} period={glassPeriod(search)}
-          onPeriod={next => navigate(next === 'week' ? '/glass' : `/glass?funnel=${next}`, { replace: true })} />}
+    <GlassFrame view={view} asOf={asOf}>
+      {view === 'deliverability' ? <DeliverabilityView />
+        : query.isError && !glass ? <ErrorState error={query.error} onRetry={() => void query.refetch()} />
+        : <GlassBoard fill={glass && board(glass, setAlerts)} feed={activity.events && <Feed events={activity.events} fresh={activity.fresh} open={setAlerts} />} period={glassPeriod(search)}
+            onPeriod={next => navigate(next === 'week' ? '/glass' : `/glass?funnel=${next}`, { replace: true })} />}
+    </GlassFrame>
     <AlertsDialog opened={view === 'live' ? alerts : null} glass={glass} onClose={() => setAlerts(null)} />
   </>
 }

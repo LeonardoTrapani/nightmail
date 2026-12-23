@@ -14,8 +14,10 @@ import { senderColumns, sendersTableClass } from './skeletons'
 // made for one only sends as that sender. Where senders are off (GET /v1/me senders) the page is an unknown address, as
 // /smtp-imap is without a mail gateway.
 const notFound = <EmptyState headingAs="h1" title="Page not found" action={<Link to="/overview">Return to overview</Link>} />
-/** The day's recipients as the row and the details dialog say them; a limit the API leaves out counts as none. */
+/** The day's recipients as phone cards and the details dialog say them; a limit the API leaves out counts as none. */
 const dailyLimit = (sender: Sender) => `${number(sender.dailyLimit ?? 0)} recipients a day`
+/** Desktop table cells sit under the "Daily limit" heading, so they omit the repeated "a day" suffix. */
+const dailyLimitCell = (sender: Sender) => `${number(sender.dailyLimit ?? 0)} recipients`
 /** A row's domains in one line: the first, then how many others there are. */
 const domainsText = (domains: string[]) => domains.length > 1 ? `${domains[0]} +${domains.length - 1}` : domains[0]
 /** A sender in full, as its details dialog lists it: what identifies it, what it may reach, and when it changed. */
@@ -81,7 +83,7 @@ function SendersList() {
         columns={[
           { ...nameColumn, render: sender => <span className="ui-clip" title={sender.name}>{sender.name}</span> },
           { ...statusColumn, render: sender => <StatusBadge status={sender.status} /> },
-          { ...limitColumn, render: dailyLimit },
+          { ...limitColumn, render: dailyLimitCell, cardRender: dailyLimit },
           { ...domainsColumn, render: sender => sender.domains.length ? <span className="ui-clip">{domainsText(sender.domains)}</span> : <span className="muted">No domains</span> },
           { ...actionsColumn, render: sender => <DropdownMenu label={`Actions for ${sender.name}`} title={sender.name} items={actions(sender)} /> },
         ]} />

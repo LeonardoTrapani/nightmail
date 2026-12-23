@@ -227,6 +227,19 @@ export const DATABASE = {
  */
 export const SUPPORT_AI = { dailyLineUsd: 50, remindMinutes: 24 * 60 } as const;
 /**
+ * Content classifier availability (content_screen_calls, migration 397). Critical when a rolling two-minute window has
+ * at least `failures` upstream outage outcomes, zero `ok`, across at least `workspaces` distinct workspaces, or when
+ * `config.screenSettingIssues` is non-empty.
+ */
+export const SCREEN = {
+  windowMinutes: 2,
+  failures: 5,
+  workspaces: 2,
+  outageOutcomes: ['http_502', 'http_503', 'http_504', 'timeout', 'network', 'invalid'] as readonly string[],
+  remindMinutes: 15,
+} as const;
+export const OVERRIDES = { remindMinutes: 60 } as const;
+/**
  * Abuse monitoring (src/operator/abuse/monitor.ts, src/operator/abuse/alerts.ts). An alert is late when it is still unposted an hour after it was
  * stored: its job posts it within minutes, or waits for its level's hourly limit (a burst), so an hour means the channel
  * is behind or refusing; a late high alert is critical. So is one Slack has answered with rateLimitedMost 429s in a row

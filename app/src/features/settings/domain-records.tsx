@@ -166,6 +166,8 @@ export function DnsRecordTable({ domain, rows }: { domain: string; rows: RecordR
   ]
   // A row says its status only while it isn't done; once every row is, the Status column goes (the header says Verified).
   const done = rows.every(row => row.status.tone === 'success')
+  // On desktop, omit the trailing actions column when no row has actions; phone cards still keep their copy sheet.
+  const hasActions = rows.some(row => Boolean(row.actions?.length))
   const menu = (row: RecordRow, items: MenuItem[]) => <DropdownMenu label={`Actions for ${row.purpose} ${row.record.type} record`} title={`${row.record.type} ${relativeHost(row.record.name, domain)}`} items={items} />
   return <DataTable className="domain-records ui-table--two-line" rows={rows} rowKey={row => row.record.id} columns={[
     { ...purpose, render: row => row.purpose, cardRender: row => <>{titles.get(row)} <span className="domain-record-type">{row.record.type}</span></> },
@@ -173,7 +175,7 @@ export function DnsRecordTable({ domain, rows }: { domain: string; rows: RecordR
     { ...name, render: ({ record }) => <div className="settings-copy-cell"><code title={record.name}>{breakable(relativeHost(record.name, domain))}</code><CopyButton value={record.name} label={`Copy full ${record.type} name`} /></div>, cardRender: ({ record }) => <code>{breakable(relativeHost(record.name, domain))}</code> },
     { ...value, render: ({ record }) => record.value ? <div className="settings-copy-cell"><code title={record.value}>{breakable(record.value)}</code><CopyButton value={record.value} label={`Copy ${record.type} value`} /></div> : '—', cardRender: ({ record }) => record.value ? <code>{breakable(record.value)}</code> : '—' },
     ...done ? [] : [{ ...status, render: (row: RecordRow) => row.status.tone === 'success' ? null : <span className="domain-record-status" title={row.status.detail}><StatusBadge status={row.status.label} tone={row.status.tone} /></span> }],
-    { ...actions, render: row => row.actions?.length ? menu(row, row.actions) : null, cardRender: row => menu(row, [...copyItems(row), ...row.actions ?? []]) },
+    { ...actions, ...(hasActions ? {} : { table: false as const }), render: row => row.actions?.length ? menu(row, row.actions) : null, cardRender: row => menu(row, [...copyItems(row), ...row.actions ?? []]) },
   ]} />
 }
 
@@ -237,9 +239,12 @@ const hoursLeft = (at: string) => Math.max(0, Math.ceil((Date.parse(at) - Date.n
 // says that Nightmail is still checking.
 export function DnsWaitNote({ domain }: { domain: Domain }) {
   if (domain.status === 'verified' || (domain.sending ?? 'pending') === 'verified') return null
+  const hostName = domain.dnsHost?.name.toLowerCase()
+  const shown = hostName ? guides.filter(([name]) => name.toLowerCase() === hostName) : guides
+  if (!domain.releasesAt && shown.length === 0) return null
   return <div className="dns-wait">
     {domain.releasesAt && <p>Add these records at your DNS provider within {hoursLeft(domain.releasesAt)} h.</p>}
-    <p className="dns-guides">Guides: {guides.map(([name, url], index) => <span key={name}>{index > 0 && <span className="dns-guides-dot" aria-hidden="true"> · </span>}<a href={url} target="_blank" rel="noreferrer">{name}</a></span>)}</p>
+    {shown.length > 0 && <p className="dns-guides">{shown.length === 1 ? 'Guide' : 'Guides'}: {shown.map(([name, url], index) => <span key={name}>{index > 0 && <span className="dns-guides-dot" aria-hidden="true"> · </span>}<a href={url} target="_blank" rel="noreferrer">{name}</a></span>)}</p>}
   </div>
 }
 
@@ -280,7 +285,7 @@ export function ReceivingIssueAlert({ issue }: { issue: ReceivingIssue }) {
 
 const NO_RECORDS = 'DNS records are not available yet.'
 // Onboarding: sending and receiving records in guided groups. The domain page: every record in one table, custom MAIL FROM last.
-export function DomainRecords({ domain, actions, guided = false, setup = null, receivingView, mailFrom, checks }: { domain: Domain; actions?: ReactNode; guided?: boolean; setup?: DnsSetup | null; receivingView?: ReceivingView; mailFrom?: MailFromView; checks?: DnsChecks }) {
+export function DomainRecords({ domain, actions, guided = false, setup = null, receivingView, mailFrom, checks, hideSummary = false }: { domain: Domain; actions?: ReactNode; guided?: boolean; setup?: DnsSetup | null; receivingView?: ReceivingView; mailFrom?: MailFromView; checks?: DnsChecks; hideSummary?: boolean }) {
   // An own link record (links.<domain>, when own link hosts are on) is one of the sending records.
   const sending = [...recordsFor(domain, 'sending'), ...recordsFor(domain, 'links')], receiving = recordsFor(domain, 'receiving'), issue = domain.receivingIssue ?? null
   const alert = issue && <ReceivingIssueAlert issue={issue} />
@@ -313,7 +318,7 @@ export function DomainRecords({ domain, actions, guided = false, setup = null, r
   const rows = [...sending.map(checked), ...dmarc ? [dmarc] : [], ...receivingRows, ...mailFromRecords.map(record => ({ ...checked(record), actions: change }))]
   // While sending records are pending, one line leads the records: what Check now does, then what it found to fix. Its
   // space is there from the first frame (clamped, the full text on hover), so the answer never moves the table.
-  const summary = checks && domain.records.some(required) ? checkSummary(domain, checks) ?? { text: '', tone: 'neutral' as const } : null
+  const summary = !hideSummary && checks && domain.records.some(required) ? checkSummary(domain, checks) ?? { text: '', tone: 'neutral' as const } : null
   // Copy all: every record the table lists, but not a DMARC policy that is already published.
   const all = rows.flatMap(row => row.record.id === 'dmarc-policy' ? [] : [row.record])
   const copyAll = () => copy(`${zoneLines(all)}\n`, `Copied ${all.length} records`)
@@ -323,10 +328,11 @@ export function DomainRecords({ domain, actions, guided = false, setup = null, r
   // toggle exposed. A domain that isn't verified or loses verification renders them open at every width.
   const foldRecords = domain.status === 'verified' && !domain.records.some(required)
   const content = <>
-    {(summary || actions || all.length > 0) && <div className="domain-records-actions">
+    <div className="ui-section-header domain-records-head">
+      <h2>DNS records</h2>
       {summary && <p className="domain-check-summary" data-tone={summary.tone} title={summary.text || undefined} role="status">{summary.text}</p>}
-      {actions}{all.length > 0 && <Button onClick={() => void copyAll()}><Copy size={14} aria-hidden />Copy all</Button>}
-    </div>}
+      {(actions || all.length > 0) && <div className="domain-records-actions">{actions}{all.length > 0 && <Button onClick={() => void copyAll()}><Copy size={14} aria-hidden />Copy all</Button>}</div>}
+    </div>
     {connect}
     {domain.dnsStatus === 'unavailable' && <p className="muted">{domain.dnsUnavailableReason || NO_RECORDS}</p>}
     {rows.length > 0 && <div className="domain-records-list">

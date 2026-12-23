@@ -78,7 +78,7 @@ type CreatedReceiving = { domainId: string; host: string; turnedOn: boolean; sta
 /** Where creating an address left its host: the MX record, and whether it receives yet (read again every 15 seconds). */
 function useReceivingSetup(setup: CreatedReceiving | null) {
   const hosts = useReceivingHosts(setup?.domainId ?? '', !!setup, 15_000)
-  const domain = useApiQuery(['nightmail', 'domain', setup?.domainId ?? ''], (api, signal) => api.domains.get(setup!.domainId, signal), { interval: current => current && (current.status === 'verified' || current.sending === 'verified') ? false : 15_000, enabled: !!setup && setup.verified === false })
+  const domain = useApiQuery(['domain', setup?.domainId ?? ''], (api, signal) => api.domains.get(setup!.domainId, signal), { interval: current => current && (current.status === 'verified' || current.sending === 'verified') ? false : 15_000, enabled: !!setup && setup.verified === false })
   const host = setup ? hosts.data?.find(item => item.name === setup.host) : undefined
   const verified = !setup || setup.verified !== false || domain.data?.status === 'verified' || domain.data?.sending === 'verified'
   const receiving = host?.status === 'active' && verified

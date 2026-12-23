@@ -30,7 +30,7 @@ export function FlowPanel({ entry, lookup, overview, onEdit, onCreate, mailLink 
     ...(entry?.to ?? []).map(t => t.id),
     ...(outcome?.recipient?.inboxes ?? []),
   ].filter((id): id is string => Boolean(id && id.startsWith('mbx_')))
-  const resolved = useResolvedAddresses(referencedIds, addresses.items)
+  const resolved = useResolvedAddresses(referencedIds, addresses.items, !addresses.isPending)
   const knownAddresses = mergeAddresses(resolved.items, addresses.items)
   // The questions its rules ask the AI: a test can assume their answer, keyed by question as the rules read it.
   const decisions = [...new Set((entry?.rules ?? []).flatMap(key => overview.rules.find(r => r.key === key)?.questions ?? []))]

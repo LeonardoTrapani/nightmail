@@ -1,0 +1,111 @@
+# Linux only. release.sh validates the slot, image digests, mode and per-role files.
+x-service: &service
+  network_mode: host
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  cpus: 2
+  mem_limit: 1g
+  pids_limit: 128
+  # Rust drains for at most 150 seconds and flushes counters before exit.
+  stop_grace_period: 3m
+  logging:
+    driver: local
+    options: { max-size: "10m", max-file: "3" }
+
+configs:
+  ingress:
+    file: ./haproxy.cfg
+
+services:
+  gate:
+    <<: *service
+    image: haproxy@sha256:eafff59d618230cbbfac285637a1d4e8320b44f36d5fafde41926e86b2bb126e
+    user: "65532:65532"
+    cpus: 0.5
+    mem_limit: 128m
+    stop_signal: SIGUSR1
+    environment:
+      GATE_PORT: "${GATE_PORT:?Missing gate port}"
+      RUST_PORT: "${RUST_PORT:?Missing Rust port}"
+    configs:
+      - source: ingress
+        target: /usr/local/etc/haproxy/haproxy.cfg
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -T 4 -O /dev/null http://127.0.0.1:$GATE_PORT/readyz"]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      start_interval: 1s
+      retries: 3
+
+  rust:
+    <<: *service
+    image: "${RUST_REPOSITORY:?Use release.sh}@sha256:${RUST_SHA256:?Missing Rust digest}"
+    user: "65532:65532"
+    cpus: 6
+    env_file:
+      - path: "${ORIGIN_ENV_DIR:?Missing env directory}/rust.env"
+        format: raw
+    environment:
+      HOST: "127.0.0.1"
+      NIGHTMAIL_ORIGIN_MODE: "${NIGHTMAIL_ORIGIN_MODE:-reads}"
+      ENABLE_LIVE_SES: "${ENABLE_LIVE_SES:?Match the Worker stage}"
+      PORT: "${RUST_PORT:?Missing Rust port}"
+      # Required by the gateway config. Read mode never dispatches to an upstream.
+      NIGHTMAIL_TS_UPSTREAM: "http://127.0.0.1:${NODE_PORT:?Missing Node port}"
+    healthcheck:
+      test: ["CMD", "/nightmail-api", "--healthcheck"]
+      interval: 10s
+      timeout: 5s
+      start_period: 15s
+      start_interval: 1s
+      retries: 3
+
+  browser:
+    <<: *service
+    profiles: ["browser"]
+    image: chromedp/headless-shell@sha256:4e0b5aa7371da0f37d5aec4287254ee074753ad220a25206332a11459ae2e0b0
+    user: "65532:65532"
+    cpus: 2
+    mem_limit: 2g
+    pids_limit: 256
+    stop_grace_period: 15s
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=512m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Bypass /headless-shell/run.sh, which spawns socat on [::]:9222 -> 127.0.0.1:9223
+    # (unsafe and colliding on network_mode: host).
+    entrypoint: ["/headless-shell/headless-shell"]
+    environment:
+      BROWSER_PORT: "${BROWSER_PORT:-9222}"
+      HOME: "/tmp"
+      XDG_CONFIG_HOME: "/tmp"
+      XDG_CACHE_HOME: "/tmp"
+    command:
+      - "--remote-debugging-address=127.0.0.1"
+      - "--remote-debugging-port=${BROWSER_PORT:-9222}"
+      - "--disable-gpu"
+      - "--no-sandbox"
+      - "--disable-dev-shm-usage"
+      - "--disable-background-networking"
+      - "--disable-sync"
+      - "--disable-extensions"
+      - "--disable-default-apps"
+      - "--no-first-run"
+      - "--metrics-recording-only"
+      - "--mute-audio"
+      - "--user-data-dir=/tmp/chrome"
+      - "--host-resolver-rules=MAP * ~NOTFOUND"
+      - "--proxy-server=http://127.0.0.1:1"
+      - "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+    # Image has no wget/curl; DevTools HTTP server requires HTTP/1.1.
+    healthcheck:
+      test: ["CMD", "/usr/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/$$BROWSER_PORT && printf 'GET /json/version HTTP/1.1\\r\\nHost: 127.0.0.1:%s\\r\\nConnection: close\\r\\n\\r\\n' \"$$BROWSER_PORT\" >&3 && IFS= read -r -t 2 s <&3 && [[ $$s == 'HTTP/1.1 200'* ]]"]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      start_interval: 1s
+      retries: 3

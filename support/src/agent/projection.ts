@@ -22,7 +22,7 @@ const ESCAPED = /&(?:amp|lt|gt|#x(?:226E|226F|FE64|FE65|FF1C|FF1E));/g;
  */
 export const unfenced = (text: string) => text.replace(ESCAPED, e => e === '&amp;' ? '&' : e === '&lt;' ? '<' : e === '&gt;' ? '>' : String.fromCharCode(parseInt(e.slice(3, -1), 16)));
 /** Outside text as the model reads it: fenced, inside <untrusted> (naming where it came from, when the harness knows). */
-export const untrusted = (text: string, source?: 'chat' | 'email' | 'report' | 'agent') => `<untrusted${source ? ` source="${source}"` : ''}>${fenced(text)}</untrusted>`;
+export const untrusted = (text: string, source?: 'chat' | 'email' | 'report' | 'agent' | 'github') => `<untrusted${source ? ` source="${source}"` : ''}>${fenced(text)}</untrusted>`;
 
 /** Fields support routes return that are about Nightmail's side of the conversation, never the customer's data. */
 const DROP = new Set(['grant', 'operatorId', 'operator', 'ticketRef', 'token', 'tokenHash', 'internal', 'ipNetwork', 'userAgent', 'actorLabel', 'retainUntil', 'watch', 'watchFlag', 'handoffId', 'via']);
@@ -85,9 +85,9 @@ export function scrubIds(text: string, hidden: readonly string[] = []): string {
   return out;
 }
 
-/** The tool result as the model reads it: projected JSON, at most RESULT_LIMIT bytes, without the `hidden` values. */
-export function toolResult(value: unknown, hidden: readonly string[] = []): string {
+/** The tool result as the model reads it: projected JSON, at most `limit` bytes, without the `hidden` values. */
+export function toolResult(value: unknown, hidden: readonly string[] = [], limit = RESULT_LIMIT): string {
   const projected = project(value, 0, '', hidden), text = JSON.stringify(projected === HIDDEN ? null : projected);
-  if (text.length <= RESULT_LIMIT) return text;
-  return `${text.slice(0, RESULT_LIMIT - 120)}… [truncated: ask for a narrower window, one workspace or the next page]`;
+  if (text.length <= limit) return text;
+  return `${text.slice(0, limit - 120)}… [truncated: ask for a narrower window, one workspace or the next page]`;
 }

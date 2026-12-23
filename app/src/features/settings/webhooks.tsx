@@ -6,10 +6,11 @@ import { invalidate } from '../../data/invalidation'
 import { queries } from '../../data/queries'
 import type { RegionCatalogEntry, Webhook, WebhookDelivery, WebhookEvent, WebhookInput } from '../../data/types'
 import { useRegionCatalog } from '../../data/regions'
-import { date, label, number, shortDateTime, time } from '../../lib/format'
+import { date, label, number, shortDateTimeZoned, time, zoneName } from '../../lib/format'
 import { useCursorPagination } from '../../lib/pagination'
 import { columnDef } from '../../lib/columns'
 import { AdminOnlyPage } from './admin-only'
+import { SettingsSubPage } from './sections'
 import { deliveryColumns, SettingsRouteSkeleton, WebhookBodySkeleton, webhookColumns } from './skeletons'
 import { headerDraftErrors, HeaderNames, headerPayload, headersChanged, WebhookHeadersField, type HeaderDraft } from './webhook-headers'
 import { productName } from '../../../../api/src/brand'
@@ -202,7 +203,7 @@ function WebhookEditor({ webhook: read, regions, refreshError, onRefresh }: { we
     <section className="section stack settings-rule"><SectionHeader title="Delivery history" /><MutationError error={retry.error} />
       {refreshError ? <ErrorState error={refreshError} onRetry={onRefresh} /> : null}
       <DataTable className="ui-table--two-line" minRows={3} rows={rows} rowKey={delivery => delivery.id} empty={<EmptyState title="No deliveries yet" />} columns={[
-        { ...columnDef(deliveryColumnSet, 'time'), render: (delivery: WebhookDelivery) => <div>{time(delivery.at)}<div className="muted">{date(delivery.at)}</div></div>, cardRender: (delivery: WebhookDelivery) => `${date(delivery.at, { month: 'short', day: 'numeric', timeZone: 'UTC' })} · ${time(delivery.at)}` },
+        { ...columnDef(deliveryColumnSet, 'time'), render: (delivery: WebhookDelivery) => <div>{time(delivery.at)}<div className="muted">{date(delivery.at)}</div></div>, cardRender: (delivery: WebhookDelivery) => `${date(delivery.at, { month: 'short', day: 'numeric' })} · ${time(delivery.at)} ${zoneName(delivery.at)}` },
         ...multiTenant ? [] : [{ ...columnDef(deliveryColumnSet, 'region'), render: (delivery: WebhookDelivery) => delivery.regionId }],
         { ...columnDef(deliveryColumnSet, 'event'), // The event is its name (email.delivered), never a word that reads as the outcome; Status says how it went.
         render: (delivery: WebhookDelivery) => <span className="settings-cell-stack"><code title={eventLabel(delivery.event)}>{delivery.event}</code>{delivery.test && <span className="muted">Test event</span>}</span>, cardRender: (delivery: WebhookDelivery) => <><code>{delivery.event}</code>{delivery.test && <span className="muted"> · test</span>}<span className="muted"> · {responseText(delivery)}</span></> },
@@ -223,7 +224,7 @@ function WebhookEditor({ webhook: read, regions, refreshError, onRefresh }: { we
     <Dialog size="lg" open={inspected !== null} onOpenChange={open => { if (!open) setInspected(null) }} title={inspected?.test ? 'Test delivery payload' : 'Delivery payload'}
       status={inspected && <StatusBadge status={label(inspected.status)} />}>
       {inspected && <>
-        <KeyValues className="settings-delivery-facts" items={[['Event', <code>{inspected.event}</code>], ['Response', inspected.response ?? 'No response'], ['Attempts', number(inspected.attempts)], ['Created', `${shortDateTime(inspected.at)} UTC`], ...multiTenant ? [] : [['Region', inspected.regionId] as [string, ReactNode]], ['ID', <span className="ui-kv__id"><code>{inspected.id}</code><CopyButton value={inspected.id} label="Copy delivery ID" /></span>]]} />
+        <KeyValues className="settings-delivery-facts" items={[['Event', <code>{inspected.event}</code>], ['Response', inspected.response ?? 'No response'], ['Attempts', number(inspected.attempts)], ['Created', shortDateTimeZoned(inspected.at)], ...multiTenant ? [] : [['Region', inspected.regionId] as [string, ReactNode]], ['ID', <span className="ui-kv__id"><code>{inspected.id}</code><CopyButton value={inspected.id} label="Copy delivery ID" /></span>]]} />
         <div className="settings-payload-head"><h3 className="ui-label">Payload</h3><CopyButton value={JSON.stringify(inspected.payload ?? {}, null, 2)} label="Copy payload" /></div>
         <pre className="settings-payload">{JSON.stringify(inspected.payload ?? {}, null, 2)}</pre>
       </>}
@@ -234,7 +235,9 @@ function WebhookEditor({ webhook: read, regions, refreshError, onRefresh }: { we
 export function WebhookDetailPage() {
   const { id } = useParams()
   if (!useWorkspaceAccess().canAdminister) return <AdminOnlyPage title={!id || id === 'new' ? 'Add webhook' : 'Webhook'} backTo="/settings#webhooks" />
-  return !id || id === 'new' ? <NewWebhook /> : <ExistingWebhook key={id} id={id} />
+  // A new webhook is a short form, so it sits in Settings' list and column; a saved one keeps the width its delivery
+  // history needs (its five columns leave the event no room in 640px).
+  return !id || id === 'new' ? <SettingsSubPage section="webhooks"><NewWebhook /></SettingsSubPage> : <ExistingWebhook key={id} id={id} />
 }
 
 // How to verify a signature with the secret (the Webhook-Signature header), wherever the secret is shown: the docs' guide.

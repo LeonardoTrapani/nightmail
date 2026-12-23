@@ -328,6 +328,9 @@ export async function planStaffMail(db: Database, config: Pick<Config, 'publicUr
         EXISTS (SELECT FROM support_staff_emails e WHERE e.thread_key = t.key AND e.sent_at IS NULL AND e.failed_at IS NULL) AS pending
       FROM support_staff_threads t WHERE t.key = ANY(${sql.param(keys)}::text[])`) : { rows: [] as Thread[] };
     const byKey = new Map(threads.map(t => [t.key, t]));
+    const pendingEmails: { key: string; threadKey: string; seq: number; subject: string; text: string; html: string }[] = [];
+    const pendingSubjects: { key: string; subject: string }[] = [];
+    const pendingConversations: { id: string; maxSeq: number; reasons: string[] }[] = [];
     for (const key of keys) {
       const thread = byKey.get(key);
       if (!thread || thread.pending || budget <= 0) continue;
@@ -357,10 +360,41 @@ export async function planStaffMail(db: Database, config: Pick<Config, 'publicUr
         mail = conversationEmail(origin, row, reasons, first, now, approval && label ? { label, url: approvalLink(config, approval) } : null, first ? subjectOf(need, row, whoOf(row).short) : thread.subject);
       }
       const seq = thread.emails + 1;
-      await tx.execute(sql`INSERT INTO support_staff_emails(key, thread_key, seq, subject, text, html) VALUES (${emailKey(key, seq)}, ${key}, ${seq}, ${mail.subject}, ${mail.text}, ${mail.html})`);
-      if (first) await tx.execute(sql`UPDATE support_staff_threads SET subject = ${mail.subject} WHERE key = ${key}`);
-      for (const row of due) await tx.execute(sql`UPDATE support_conversations SET staff_seq = ${row.max_seq}, staff_reasons = ${sql.param(covered(row))}::text[] WHERE id = ${row.id}`);
+      pendingEmails.push({ key: emailKey(key, seq), threadKey: key, seq, subject: mail.subject, text: mail.text, html: mail.html });
+      if (first) pendingSubjects.push({ key, subject: mail.subject });
+      for (const row of due) pendingConversations.push({ id: row.id, maxSeq: row.max_seq, reasons: covered(row) });
       budget--; written++;
+    }
+    if (pendingEmails.length) {
+      await tx.execute(sql`WITH
+        ins_emails AS (
+          INSERT INTO support_staff_emails (key, thread_key, seq, subject, text, html)
+          SELECT * FROM unnest(
+            ${sql.param(pendingEmails.map(e => e.key))}::text[],
+            ${sql.param(pendingEmails.map(e => e.threadKey))}::text[],
+            ${sql.param(pendingEmails.map(e => e.seq))}::int[],
+            ${sql.param(pendingEmails.map(e => e.subject))}::text[],
+            ${sql.param(pendingEmails.map(e => e.text))}::text[],
+            ${sql.param(pendingEmails.map(e => e.html))}::text[]
+          )
+        ),
+        upd_threads AS (
+          UPDATE support_staff_threads AS t SET subject = u.subject
+          FROM unnest(
+            ${sql.param(pendingSubjects.map(s => s.key))}::text[],
+            ${sql.param(pendingSubjects.map(s => s.subject))}::text[]
+          ) AS u(key, subject)
+          WHERE t.key = u.key
+        )
+        UPDATE support_conversations AS c SET
+          staff_seq = u.max_seq,
+          staff_reasons = coalesce(ARRAY(SELECT jsonb_array_elements_text(u.reasons)), '{}'::text[])
+        FROM unnest(
+          ${sql.param(pendingConversations.map(c => c.id))}::text[],
+          ${sql.param(pendingConversations.map(c => c.maxSeq))}::int[],
+          ${sql.param(pendingConversations.map(c => JSON.stringify(c.reasons)))}::jsonb[]
+        ) AS u(id, max_seq, reasons)
+        WHERE c.id = u.id`);
     }
 
     // Mail to a support address that never became a conversation, and nobody answered.

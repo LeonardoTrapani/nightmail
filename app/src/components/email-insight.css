@@ -2,7 +2,7 @@
    one row, and the preview (.ev): a switcher, then a caption over each column and the columns of frames (.email-frame,
    EmailFrame.tsx). */
 .ei-retry { margin-top: var(--space-8); }
-:is(.ss, .ev) code { font-family: var(--font-mono); font-size: var(--text-sm); }
+:is(.ss, .ev) code { font-family: var(--font-code); font-size: var(--text-sm); }
 .ei-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--tone-marker); }
 .ei-clear { display: flex; align-items: center; gap: var(--space-8); color: var(--color-success); }
 
@@ -25,11 +25,11 @@ a.ss__fix:focus-visible > svg { color: var(--color-text); }
 .ss__scored { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-12); color: var(--color-muted); }
 .ss__score { display: inline-flex; align-items: baseline; gap: var(--space-4); border-radius: var(--radius-xs); color: var(--color-text); font-weight: var(--font-weight-bold); font-variant-numeric: tabular-nums; cursor: default; }
 .ss__dot { color: var(--color-faint); font-weight: var(--font-weight-regular); }
-.ss__grade { font-family: var(--font-mono); font-weight: 700; letter-spacing: .04em; }
+.ss__grade { font-weight: var(--font-weight-medium); }
 /* A phone's checks: a chip under the subject saying how many to fix. The chip and its placeholder hold one width, so
    the line beside it keeps its room when it arrives. */
 .ss-chip, .ss-chip-skeleton { --chip-width: 116px; }
-.ss-chip { position: relative; display: inline-flex; flex: none; align-items: center; justify-content: center; min-width: var(--chip-width); height: 28px; margin-left: auto; padding: 0 var(--space-12); border: 0; border-radius: var(--radius-sm); background: var(--color-layer-2); color: var(--color-text); font: inherit; font-variant-numeric: tabular-nums; white-space: nowrap; transition: transform 160ms var(--ease-out-strong); }
+.ss-chip { position: relative; display: inline-flex; flex: none; align-items: center; justify-content: center; min-width: var(--chip-width); height: 28px; margin-left: auto; padding: 0 var(--space-12); border: 1px solid var(--color-border); border-radius: var(--radius-sm); background: var(--color-layer-2); color: var(--color-text); font: inherit; font-variant-numeric: tabular-nums; white-space: nowrap; transition: transform 160ms var(--ease-out-strong); }
 .ss-chip::before { content: ''; position: absolute; inset: -8px -4px; }
 .ss-chip:active { transform: scale(.97); }
 .ss-chip-skeleton { flex: none; margin-left: auto; border-radius: var(--radius-sm); }
@@ -60,7 +60,7 @@ a.ss__fix:focus-visible > svg { color: var(--color-text); }
 .ei-evidence { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-4) var(--space-12); margin: 0; font-size: var(--text-xs); }
 .ei-evidence > div { display: contents; }
 .ei-evidence dt { color: var(--color-muted); }
-.ei-evidence dd { margin: 0; font-family: var(--font-mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.ei-evidence dd { margin: 0; font-family: var(--font-code); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .ei-finding__rule { color: var(--color-faint); font-size: var(--text-xs); }
 .ei-notes { display: flex; flex-direction: column; gap: var(--space-8); }
 .ei-notes .ei-finding__title { font-weight: var(--font-weight-regular); }
@@ -86,16 +86,16 @@ a.ss__fix:focus-visible > svg { color: var(--color-text); }
 .ev-views__loading { display: inline-flex; flex: none; align-items: center; height: var(--control-height); padding-left: var(--space-12); }
 /* A phone's or tablet's one row (compact): the view's name, opening a sheet of views; a client's issue count, opening
    its issues; then width (a tablet), light or dark, and More. */
-.ev-picker { display: inline-flex; flex: 0 1 auto; align-items: center; gap: var(--space-6); min-width: 0; height: var(--control-height); padding: 0 var(--space-12); border: 0; border-radius: var(--radius-sm); background: var(--color-control); color: var(--color-text); font: inherit; font-weight: var(--font-weight-bold); white-space: nowrap; transition: transform 160ms var(--ease-out-strong); }
+.ev-picker { display: inline-flex; flex: 0 1 auto; align-items: center; gap: var(--space-6); min-width: 0; height: var(--control-height); padding: 0 var(--space-12); border: 1px solid var(--color-field-border); border-radius: var(--radius-sm); background: var(--color-field); color: var(--color-text); font: inherit; font-weight: var(--font-weight-bold); white-space: nowrap; transition: transform 160ms var(--ease-out-strong); }
 .ev-picker:active { transform: scale(.97); }
 .ev-picker > svg { flex: none; width: 14px; height: 14px; color: var(--color-muted); }
-.ev-theme { display: grid; flex: none; place-items: center; width: var(--control-height); height: var(--control-height); padding: 0; border: 0; border-radius: var(--radius-sm); background: none; color: var(--color-muted); transition: background-color 100ms ease-out, color 100ms ease-out, transform 160ms var(--ease-out-strong); }
+.ev-theme { display: grid; flex: none; place-items: center; width: var(--control-height); height: var(--control-height); padding: 0; border: 1px solid var(--color-button-border); border-radius: var(--radius-sm); background: var(--color-button); color: var(--color-muted); transition: background-color 100ms ease-out, color 100ms ease-out, transform 160ms var(--ease-out-strong); }
 .ev-theme[aria-pressed='true'] { background: var(--color-active-bg); color: var(--color-text); }
 .ev-theme:active { transform: scale(.94); }
 @media (hover: hover) and (pointer: fine) { .ev-theme:hover { color: var(--color-text); } }
 .ev-theme:focus-visible { color: var(--color-text); }
 .ev-theme[aria-pressed='true']:focus-visible { background: var(--color-control-pressed); }
-.ev-issues-button { position: relative; display: inline-flex; flex: none; align-items: center; gap: var(--space-8); height: var(--control-height); padding: 0 var(--space-4); border: 0; border-radius: var(--radius-sm); background: none; color: var(--color-text); font: inherit; white-space: nowrap; }
+.ev-issues-button { position: relative; display: inline-flex; flex: none; align-items: center; gap: var(--space-8); height: var(--control-height); padding: 0 var(--space-8); border: 1px solid var(--color-button-border); border-radius: var(--radius-sm); background: var(--color-button); color: var(--color-text); font: inherit; white-space: nowrap; }
 .ev-issues-button > svg { width: 14px; height: 14px; color: var(--color-success); }
 .ev-picker-sheet .ui-action-sheet__label { flex: 1 1 auto; min-width: 0; }
 .ev-picker-sheet .ui-action-sheet__item > svg { flex: none; width: 14px; height: 14px; }
@@ -104,7 +104,7 @@ a.ss__fix:focus-visible > svg { color: var(--color-text); }
 .ev-issues-sheet .ui-sheet__body { display: flex; flex-direction: column; gap: var(--space-12); }
 /* The width toggle comes first, so it can leave (both widths shown) without moving anything after it. */
 .ev-toolbar__end { display: flex; flex: none; align-items: center; gap: var(--space-8); margin-left: auto; }
-:is(.ev-more, .ev-details) { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-8); min-width: var(--control-height); height: var(--control-height); padding: 0 var(--space-8); border: 0; border-radius: var(--radius-sm); background: none; color: var(--color-muted); font: inherit; font-weight: var(--font-weight-bold); white-space: nowrap; transition: background-color 100ms ease-out, color 100ms ease-out, transform 160ms var(--ease-out-strong); }
+:is(.ev-more, .ev-details) { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-8); min-width: var(--control-height); height: var(--control-height); padding: 0 var(--space-8); border: 1px solid var(--color-button-border); border-radius: var(--radius-sm); background: var(--color-button); color: var(--color-muted); font: inherit; font-weight: var(--font-weight-bold); white-space: nowrap; transition: background-color 100ms ease-out, color 100ms ease-out, transform 160ms var(--ease-out-strong); }
 :is(.ev-more[data-active], .ev-details[aria-expanded='true']) { background: var(--color-active-bg); color: var(--color-text); }
 @media (hover: hover) and (pointer: fine) { :is(.ev-more, .ev-details):hover { color: var(--color-text); transition-duration: 0ms, 0ms, 160ms; } }
 :is(.ev-more, .ev-details):focus-visible { color: var(--color-text); }

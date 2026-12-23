@@ -2,9 +2,9 @@ import { useState, type FormEvent, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router'
 import { useApiMutation, useWorkspaceAccess } from '../../data/context'
-import { campaignResumable, errorText, type Campaign, type CampaignPacingInput } from '../../data/types'
+import { campaignResumable, errorText, type Campaign, type CampaignLinkAllowance, type CampaignLinkDaily, type CampaignPacingInput } from '../../data/types'
 import { Button, Checkbox, Input } from '../../components/ui'
-import { approxRelativeTime, date, localTime, number, relativeTime, time } from '../../lib/format'
+import { approxRelativeTime, dateTimeZoned, localTime, number, relativeTime, utcDate } from '../../lib/format'
 import { isDuplicateSubmission } from '../../lib/single-flight'
 import { estimateFinish } from '../../../../api/src/standing-model'
 
@@ -24,9 +24,37 @@ const releasing = (campaign: Progress) => ['preparing', 'sending'].includes(camp
 // Paused or waiting for a pacing window / SES quota: nothing new is released for a while.
 export const sendingHeld = (campaign: Progress) => campaign.status === 'paused' || (releasing(campaign) && Boolean(campaign.delivery?.waiting))
 const waitingLabel = { pacing_window: 'Waiting for the next daily slice', ses_daily_quota: 'Holding for the SES daily quota', hosted_daily_quota: 'Waiting for Hosted sending capacity', list_probe: 'Waiting for test batch feedback', balance: 'Waiting for account credit', feedback_lag: 'Waiting for delivery reports to catch up', ramp: 'Ramping up', link_record: 'Waiting to resume' } as const
-const atUtc = (value: string) => `${date(value)} · ${time(value)} UTC`
+const atZoned = (value: string) => dateTimeZoned(value)
+const resetUtc = (value: string) => `${utcDate(value, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })} UTC`
 /** The ramp step a new sender's campaign is on (API sendEstimate.ramp), as the status line says it. */
 const rampLine = (ramp: NonNullable<NonNullable<Campaign['sendEstimate']>['ramp']>) => `Ramping up: step ${ramp.step} of ${ramp.steps}, up to ${number(ramp.ceilingPerHour)} an hour.`
+/** Plain status text while a campaign waits for the shared link domain's 00:00 UTC reset. */
+const linkHoldLine = (until: string, daily: CampaignLinkDaily | undefined, remaining: number) => {
+  const at = resetUtc(until)
+  if (!daily) return `Paused for today on the shared link allowance. Sending continues at ${at}.`
+  const why = daily.next > daily.today
+    ? 'Paused for today: campaign links share a domain that is still warming up.'
+    : 'Paused for today: campaign links reached today’s shared allowance.'
+  const next = remaining > daily.next
+    ? `About ${number(daily.next)} more go out at ${at}; the rest follow daily.`
+    : `The rest go out at ${at} (up to ${number(daily.next)} a day).`
+  return `${why} ${next}`
+}
+/** Plain pre-launch sentence when the shared link domain's daily allowance spreads this campaign past today. */
+export function linkAllowanceLine(link: CampaignLinkAllowance, recipients?: number | null) {
+  const days = `about ${number(link.days)} ${link.days === 1 ? 'day' : 'days'}`
+  const warming = link.next > link.today
+  const lead = warming
+    ? 'Campaign links share a domain that is still warming up'
+    : 'Campaign links share a daily allowance'
+  const atFirst = warming ? ' at first' : ''
+  if (link.left <= 0) {
+    if (recipients != null && recipients <= link.next) return `${lead}: today’s allowance is used up, so this goes out at 00:00 UTC.`
+    return `${lead}: today’s allowance is used up, then about ${number(link.next)} a day from 00:00 UTC, so this takes ${days}.`
+  }
+  if (link.left < link.today) return `${lead}: about ${number(link.today)} a day${atFirst} (${number(link.left)} left today), so this takes ${days}.`
+  return `${lead}: about ${number(link.today)} a day${atFirst}, so this takes ${days}.`
+}
 /** What people see as the state: a launch still checking messages for a future send is already "scheduled" to them. */
 export const campaignDisplayStatus = (campaign: Pick<Campaign, 'status' | 'scheduledAt' | 'archivedAt'>) => campaign.archivedAt ? 'archived' : campaign.status === 'preparing' && campaign.scheduledAt && Date.parse(campaign.scheduledAt) > Date.now() ? 'scheduled' : campaign.status
 
@@ -81,12 +109,12 @@ export function CampaignProgress({ campaign }: { campaign: Campaign }) {
   const ramp = campaign.sendEstimate?.ramp ?? null
   // The API estimates as of the campaign's last change; one already past says nothing more.
   const finishAt = activeStatus && Date.parse(campaign.sendEstimate?.finishAt ?? '') > Date.now() ? campaign.sendEstimate!.finishAt : null
-  const statusTitle = wait ? atUtc(wait.until) : undefined
+  const statusTitle = wait ? atZoned(wait.until) : undefined
   const statusText = wait
     ? wait.reason === 'feedback_lag'
       ? 'Waiting for delivery reports to catch up.'
       // No host for its unsubscribe link right now (the workspace's sending is paused): it continues by itself.
-      : wait.linkHold === 'daily_budget' ? 'The shared link domain reached its daily limit, so the remaining recipients will get this campaign on later days.'
+      : wait.linkHold === 'daily_budget' ? linkHoldLine(wait.until, wait.linkDaily, Math.max(0, total - expanded))
       : wait.linkHold === 'blocklist' ? 'Sending will continue once an operator clears this link domain for marketing.'
       : wait.reason === 'link_record'
         ? 'It continues by itself once this workspace’s sending resumes.'
@@ -106,8 +134,8 @@ export function CampaignProgress({ campaign }: { campaign: Campaign }) {
       <div className="campaign-summary-line"><strong>Send progress</strong><span>{number(processed)} / {number(total)} processed</span></div>
       {total > 0 ? <progress className="campaign-progress-bar" aria-label="Campaign send progress" aria-valuetext={`${number(processed)} of ${number(total)} emails processed`} value={processed} max={total} /> : <p className="muted">No email records available.</p>}
     </>}
-    {activeStatus && <p className="campaign-status-line muted" role="status" title={statusTitle}>{statusText}</p>}
-    {finishAt && <SummaryLine label="Estimated finish" figure={<span title={atUtc(finishAt)}>{approxRelativeTime(finishAt)}</span>} />}
+    {activeStatus && <p className={`campaign-status-line${wait?.linkHold === 'daily_budget' ? ' campaign-status-line--wrap' : ''} muted`} role="status" title={statusTitle}>{statusText}</p>}
+    {finishAt && <SummaryLine label="Estimated finish" figure={<span title={atZoned(finishAt)}>{approxRelativeTime(finishAt)}</span>} />}
     {!preparing && awaitingQueue > 0 && <div className="campaign-summary-line"><span>Awaiting queue</span><span>{number(awaitingQueue)}</span></div>}
     {queued > 0 && <div className="campaign-summary-line"><span>Queued</span><span>{number(queued)}</span></div>}
     {processing > 0 && <div className="campaign-summary-line"><span>Processing</span><span>{number(processing)}</span></div>}
@@ -117,19 +145,25 @@ export function CampaignProgress({ campaign }: { campaign: Campaign }) {
 
 /**
  * Review's estimate of how long sending takes with the pacing being chosen: the API's send estimate (the region's rate and
- * where the sender starts on the ramp) through the model the API estimates with. One line, its height held while the
- * audience is still being counted.
+ * where the sender starts on the ramp) through the model the API estimates with. Returns null when empty so review keeps no blank gap.
  */
 export function SendEstimateLine({ campaign, recipients, start, perDay, rateShare }: { campaign: Campaign; recipients: number | null; start: number; perDay: number | null; rateShare: number }) {
   const estimate = campaign.sendEstimate, left = recipients ?? estimate?.recipients ?? null
   // The ramp only says something when it holds this send back: more recipients than its first step's hour.
   const ramp = estimate?.ramp && left !== null && left > estimate.ramp.ceilingPerHour ? estimate.ramp : null
-  const finish = estimate?.ratePerSecond && left ? estimateFinish({ recipients: left, start, ratePerSecond: estimate.ratePerSecond, rateShare, perDay, ramp: ramp && { step: ramp.step - 1, startedAt: null, released: 0 } }) : null
+  const localFinish = estimate?.ratePerSecond && left ? estimateFinish({ recipients: left, start, ratePerSecond: estimate.ratePerSecond, rateShare, perDay, ramp: ramp && { step: ramp.step - 1, startedAt: null, released: 0 } }) : null
+  const link = estimate?.linkAllowance && left !== null && left > estimate.linkAllowance.left ? estimate.linkAllowance : null
+  const apiFinish = link && estimate?.seconds != null && left === estimate.recipients ? start + estimate.seconds * 1000 : null
+  const linkBinds = Boolean(link && (localFinish === null || apiFinish === null || apiFinish >= localFinish))
+  const finish = localFinish !== null && apiFinish !== null ? Math.max(localFinish, apiFinish) : (apiFinish ?? localFinish)
   const span = finish === null ? '' : relativeTime(new Date(finish).toISOString(), start)
   const takes = !span ? '' : span === 'in under a minute' ? 'Takes under a minute' : `Takes ${span.replace(/^in /, 'about ')}`
   const ramping = ramp ? `ramps up from ${number(ramp.ceilingPerHour)} an hour` : ''
-  const text = takes ? `${takes}${ramping ? `: it ${ramping}` : ''}.` : ramping ? `It ${ramping}.` : ''
-  return <p className="review-detail campaign-send-estimate" title={finish === null ? undefined : `Last recipients go out about ${atUtc(new Date(finish).toISOString())}`}>{text}</p>
+  const text = linkBinds
+    ? `${linkAllowanceLine(link!, left)}${ramping ? ` Ramps up from ${number(ramp!.ceilingPerHour)} an hour.` : ''}`
+    : takes ? `${takes}${ramping ? `: it ${ramping}` : ''}.` : ramping ? `It ${ramping}.` : ''
+  if (!text) return null
+  return <p className="review-detail campaign-send-estimate" title={finish === null ? undefined : `Last recipients go out about ${atZoned(new Date(finish).toISOString())}`}>{text}</p>
 }
 
 // Pause, resume, and daily-limit controls for a send that is still releasing recipients.
@@ -189,14 +223,14 @@ export function CampaignPacing({ campaign }: { campaign: Campaign }) {
   return <div className="campaign-pacing">
     {paused && <div className="campaign-scheduled" data-tone={campaign.status === 'failed' ? 'danger' : 'warning'} role="status">
       <div className="campaign-pacing-banner">{campaign.status === 'failed' ? <><strong>Sending failed</strong>
-        <span>Resume continues where it stopped.{expansion.pausedAt && <span className="muted" title={atUtc(expansion.pausedAt)}> Paused {relativeTime(expansion.pausedAt)}.</span>}</span></>
+        <span>Resume continues where it stopped.{expansion.pausedAt && <span className="muted" title={atZoned(expansion.pausedAt)}> Paused {relativeTime(expansion.pausedAt)}.</span>}</span></>
         // An automatic pause says why first.
-        : <span>{expansion.pauseReason && `${expansion.pauseReason.message} `}{expansion.pausedAt && <><span title={atUtc(expansion.pausedAt)}>Paused {relativeTime(expansion.pausedAt)}.</span> </>}Queued emails still send.</span>}
+        : <span>{expansion.pauseReason && `${expansion.pauseReason.message} `}{expansion.pausedAt && <><span title={atZoned(expansion.pausedAt)}>Paused {relativeTime(expansion.pausedAt)}.</span> </>}Queued emails still send.</span>}
         {canAdminister && <Button variant="primary" size="sm" loading={resume.isPending} disabled={busy} onClick={() => void run(() => resume.mutateAsync(campaign.id))}>Resume</Button>}
       </div>
     </div>}
     <div className="campaign-summary-line">
-      <span>{perDay ? <>{released} · {number(perDay)}/day{nextSlice && <span title={atUtc(pacing!.nextWindowAt!)}>{nextSlice}</span>}</> : released}{rateShare}</span>
+      <span>{perDay ? <>{released} · {number(perDay)}/day{nextSlice && <span title={atZoned(pacing!.nextWindowAt!)}>{nextSlice}</span>}</> : released}{rateShare}</span>
       {active && canAdminister && <Button variant="secondary" size="sm" loading={pause.isPending} disabled={busy} onClick={() => void run(() => pause.mutateAsync(campaign.id))}>Pause</Button>}
     </div>
     {perDay && (active || paused) && <div className="campaign-summary-line muted"><span>Released in this 24-hour slice</span><span>{number(pacing?.windowExpanded ?? 0)} / {number(perDay)}</span></div>}

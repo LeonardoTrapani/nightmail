@@ -6,7 +6,7 @@ import { flowQueries, type Flow, type FlowEnrollmentState, type FlowEnrollmentSu
 import { ApiError } from '../../data/types'
 import { DataTable, Dialog, EmptyState, ErrorState, Icon, Pagination, SectionHeader, SkeletonText, StatusBadge } from '../../components/ui'
 import { PrivateAddress } from '../../components/PrivateAddress'
-import { date, label as words, shortDateTime } from '../../lib/format'
+import { date, label as words, shortDateTimeZoned } from '../../lib/format'
 import { useCursorPagination } from '../../lib/pagination'
 import { WrittenSubject } from './FlowGraph'
 import { peopleColumns } from './skeletons'
@@ -25,10 +25,10 @@ function reasonWords(reason: string | null | undefined) {
   return reason.startsWith('tag:') ? `tagged ${reason.slice(4)}` : own(stopWords, reason) ?? words(reason).toLowerCase()
 }
 
-/** One email step's counts in a few words ("2 waiting here", "1 skipped: tagged upgraded"); nothing until someone reached it. */
-export function sendCounts(counts: FlowStepCounts | undefined) {
+/** One email step's counts in a few words ("2 waiting here", "1 skipped"); names the reason only when it differs from the step's skip condition. */
+export function sendCounts(counts: FlowStepCounts | undefined, skipTag?: string) {
   if (!counts) return undefined
-  const parts = [...counts.waiting > 0 ? [`${counts.waiting} waiting here`] : [], ...Object.entries(counts.skipped).map(([reason, n]) => `${n} skipped: ${reasonWords(reason)}`)]
+  const parts = [...counts.waiting > 0 ? [`${counts.waiting} waiting here`] : [], ...Object.entries(counts.skipped).map(([reason, n]) => skipTag && reason === `tag:${skipTag}` ? `${n} skipped` : `${n} skipped: ${reasonWords(reason)}`)]
   return parts.length ? parts : undefined
 }
 /** A wait's count: how many are waiting there now, only when anyone is. */
@@ -40,7 +40,7 @@ export const peopleText = (inFlow: number, used: number, cap: number) => `${inFl
 const stateWords: Record<FlowEnrollmentState, string> = { active: 'Active', completed: 'Completed', exited: 'Stopped', failed: 'Stopped' }
 const stateText = (state: FlowEnrollmentState) => own(stateWords, state) ?? words(state)
 const stateTone = (state: FlowEnrollmentState) => state === 'active' || state === 'completed' ? 'success' : 'neutral'
-const day = (at: string) => date(at, { month: 'short', day: 'numeric', timeZone: 'UTC' })
+const day = (at: string) => date(at, { month: 'short', day: 'numeric' })
 /** When a person entered (their next decision's time says nothing a reader can act on), or when or why they left. */
 function whereText(row: FlowEnrollmentSummary) {
   if (row.state === 'active') return `Entered ${day(row.startedAt)}`
@@ -80,7 +80,7 @@ function outcome(step: FlowTraceStep) {
   switch (step.state) {
     case 'pending': return step.type === 'send' ? 'Waiting at this email' : step.type === 'wait' ? `Waiting until ${day(step.dueAt)}` : 'Waiting'
     case 'skipped': return `Skipped: ${reasonWords(step.decision.reason)}`
-    case 'done': return step.type === 'exit' ? `Completed · ${shortDateTime(when)}` : `Waited until ${day(when)}`
+    case 'done': return step.type === 'exit' ? `Completed · ${shortDateTimeZoned(when)}` : `Waited until ${day(when)}`
     case 'cancelled': return `Stopped: ${reasonWords(step.decision.reason)}`
   }
 }

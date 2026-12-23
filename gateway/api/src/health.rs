@@ -4,10 +4,11 @@
 //! an address or anything a request carried.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::Serialize;
+use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::db::Database;
@@ -29,6 +30,7 @@ const FLUSH: Duration = Duration::from_secs(20);
 const RESTING_TICKS: u64 = 3;
 /// The whole write, the connection included. Postgres itself gives up after a second for a lock and three for the statement.
 const DEADLINE: Duration = Duration::from_secs(5);
+const FINAL_DEADLINE: Duration = Duration::from_secs(2);
 
 /// One row of the batch, with the keys in the order flushCounters writes them.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -197,6 +199,12 @@ impl Counters {
         0
     }
 
+    /// Once, after the last request and any periodic write. Skip backoff for this new batch;
+    /// a previously dropped batch is never put back or retried.
+    pub async fn flush_final(&self, db: &Database) {
+        self.flush(db, u64::MAX, FINAL_DEADLINE).await;
+    }
+
     /// Kind, key and count of each row not written yet.
     #[cfg(test)]
     pub fn counted(&self) -> Vec<(String, String, u64)> {
@@ -207,14 +215,17 @@ impl Counters {
     }
 }
 
-/// Writes the counters every 20 seconds until the process ends. Like api/src/server.ts it writes nothing on the way out:
-/// what was counted since the last write (20 seconds at most) ends with the process.
-pub async fn flush_every(owned: Arc<Owned>) {
+/// On shutdown finish the current write, leaving the requests still draining for flush_final.
+pub async fn flush_every(owned: &Owned, mut shutdown: watch::Receiver<()>) {
     let mut ticks = interval_at(Instant::now() + FLUSH, FLUSH);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // One tick every 20 seconds: u64 outlasts any process.
     for tick in 0..=u64::MAX {
-        ticks.tick().await;
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            _ = ticks.tick() => {}
+        }
         owned.health.flush(&owned.db, tick, DEADLINE).await;
     }
 }

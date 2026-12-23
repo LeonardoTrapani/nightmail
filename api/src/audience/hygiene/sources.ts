@@ -59,11 +59,36 @@ const sha = (text: string) => createHash('sha256').update(text).digest('hex');
  */
 export async function fetchSource(source: Source, previousCount: number | null, fetcher: typeof fetch = fetch): Promise<FetchedSource> {
   const response = await fetcher(source.url, { signal: AbortSignal.timeout(30_000), headers: { accept: 'text/plain, application/json' } });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const declared = Number(response.headers.get('content-length') ?? 0);
-  if (declared > source.maxBytes) throw new Error(`${declared} bytes is over ${source.maxBytes}`);
-  const text = await response.text();
-  if (text.length > source.maxBytes) throw new Error(`${text.length} bytes is over ${source.maxBytes}`);
+  if (!response.ok) { await response.body?.cancel().catch(() => {}); throw new Error(`HTTP ${response.status}`); }
+  const rawLength = response.headers.get('content-length');
+  const declared = rawLength !== null && rawLength.trim() !== '' ? Number(rawLength) : 0;
+  if (Number.isFinite(declared) && declared > source.maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`${declared} bytes is over ${source.maxBytes}`);
+  }
+  let text = '', bytes = 0;
+  if (response.body) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    const parts: string[] = [];
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > source.maxBytes) {
+          void reader.cancel().catch(() => {});
+          throw new Error(`${bytes} bytes is over ${source.maxBytes}`);
+        }
+        parts.push(decoder.decode(value, { stream: true }));
+      }
+      const tail = decoder.decode();
+      if (tail) parts.push(tail);
+    } finally {
+      reader.releaseLock();
+    }
+    text = parts.join('');
+  }
   const parsed = source.parse(text);
   const valid = source.kind === 'roles' ? (e: string) => /^[a-z0-9][a-z0-9._+-]{0,63}$/.test(e) : (e: string) => NAME.test(e);
   const unique = [...new Set(parsed.entries)], entries = unique.filter(valid).sort();
@@ -71,7 +96,7 @@ export async function fetchSource(source: Source, previousCount: number | null, 
   if (previousCount && entries.length < previousCount / 2) throw new Error(`${entries.length} entries is under half the last copy's ${previousCount}`);
   if (unique.length - entries.length > Math.max(50, unique.length * 0.01)) throw new Error(`${unique.length - entries.length} malformed entries`);
   if (source.kind === 'disposable') { const listed = NEVER_LISTED.filter(d => entries.includes(d)); if (listed.length) throw new Error(`it lists ${listed.join(', ')}`); }
-  return { name: source.name, entries, ...parsed.mx ? { mx: [...new Set(parsed.mx)].filter(h => NAME.test(h)).sort() } : {}, sha256: sha(text), bytes: text.length, fetchedAt: new Date().toISOString() };
+  return { name: source.name, entries, ...parsed.mx ? { mx: [...new Set(parsed.mx)].filter(h => NAME.test(h)).sort() } : {}, sha256: sha(text), bytes, fetchedAt: new Date().toISOString() };
 }
 
 export type BuiltLists = { version: string; builtAt: string; disposable: string; providers: string[]; providerMx: string[]; roles: string[];

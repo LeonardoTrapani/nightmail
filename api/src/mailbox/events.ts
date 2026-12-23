@@ -1,5 +1,5 @@
 import {ActionRetry,answeredStatus,deliverEndpoint} from '../webhooks/endpoint-delivery.js';
-import { refusedForGood, retryAfterMs } from '../rituals/retry.js';
+import { refusedForGood, statusRetryAfterMs } from '../rituals/retry.js';
 import { and, eq, getTableColumns, gt, inArray, isNotNull, max, sql, type SQL } from 'drizzle-orm';
 import { ApiError, lazyModule, ModuleLoadError } from '../core/errors.js';
 import type { DbExecutor, JobHandler } from '../core/types.js';
@@ -77,20 +77,38 @@ export async function latestCursor(db: DbExecutor, workspaceId: string, scope: E
 }
 
 const loadEndpoints = lazyModule(() => import('../webhooks/endpoints.js'));
+const loadWebhookCrypto = lazyModule(() => import('../webhooks/crypto.js'));
 const webhookJob: JobHandler = async (runtime, payload, job) => {
   const delivery=job.webhook!==undefined?job.webhook:(await runtime.db.execute<import('../core/types.js').ClaimedWebhook>(sql`WITH claimed AS (SELECT ${job.id}::text AS id,${job.workspaceId}::text AS workspace_id,'mailbox.webhook' AS type,${JSON.stringify(payload)}::jsonb AS payload),${inboundHookClaim} SELECT * FROM inbound_hooks WHERE blocked IS NULL`)).rows[0];
   if(!delivery)return;
+  const maxAttempts = mailboxWebhookAttempts(delivery);
+  let breakerExhausted = false;
+  let cryptoMod: Awaited<ReturnType<typeof loadWebhookCrypto>> | undefined;
+  if ((delivery.type === undefined || delivery.type === 'webhook') && delivery.url) {
+    cryptoMod = await loadWebhookCrypto();
+    let normalizedUrl: string | undefined;
+    try { normalizedUrl = cryptoMod.webhookUrl(runtime, delivery.url); } catch { /* Let sendToEndpoint report INVALID_WEBHOOK_URL. */ }
+    if (normalizedUrl) {
+      const open = await cryptoMod.webhookBreaker(webhookSecretBinding(job.workspaceId, delivery.webhook_id), normalizedUrl);
+      if (open) {
+        const deferred = cryptoMod.breakerDeferral(open, payload, Math.max(0, job.attempts - 1), maxAttempts);
+        if (deferred) throw deferred;
+        breakerExhausted = true;
+      }
+    }
+  }
   const {sendToEndpoint}=await loadEndpoints();
-  let statusCode: number | null = null, error: string | null = null, retryable = true;
+  let statusCode: number | null = null, error: string | null = null, retryable = true, caught: unknown;
   let actionError:ActionRetry|undefined;try {
-    const result=await deliverEndpoint(runtime,job.workspaceId,delivery,()=>sendToEndpoint(runtime,job.workspaceId,delivery),job);
+    const result=await deliverEndpoint(runtime,job.workspaceId,delivery,()=>sendToEndpoint(runtime,job.workspaceId,delivery,breakerExhausted),job);
     // Paused after the claim (the fence parked it for resume), or no longer this claim's: nothing was sent.
     if(result.parked)return;
     statusCode = result.status;
     // A plain subscription retries 408, 429, a 5xx and a network error, waiting at least its Retry-After; any other 4xx is final.
-    if (statusCode < 200 || statusCode >= 300) { error = 'WEBHOOK_HTTP_ERROR'; retryable = !refusedForGood(statusCode); actionError = new ActionRetry(error, retryAfterMs(result.retryAfter)); }
-  } catch (e) { if(e instanceof ActionRetry)actionError=e;if (e instanceof ModuleLoadError || e instanceof JobDeferred) throw e; statusCode = answeredStatus(e); error = e instanceof ApiError ? e.code : 'WEBHOOK_NETWORK_ERROR'; retryable = !(e instanceof ApiError) || e.retryable; }
-  const retry = Boolean(error) && retryable && job.attempts < mailboxWebhookAttempts(delivery);
+    if (statusCode < 200 || statusCode >= 300) { error = 'WEBHOOK_HTTP_ERROR'; retryable = !refusedForGood(statusCode); actionError = new ActionRetry(error, statusRetryAfterMs(statusCode, result.retryAfter)); }
+  } catch (e) { caught = e; if(e instanceof ActionRetry)actionError=e;if (e instanceof ModuleLoadError || e instanceof JobDeferred) throw e; statusCode = answeredStatus(e); error = e instanceof ApiError ? e.code : 'WEBHOOK_NETWORK_ERROR'; retryable = !(e instanceof ApiError) || e.retryable; }
+  const endpointFailed = breakerExhausted && (cryptoMod ?? await loadWebhookCrypto()).isEndpointFailure(statusCode, caught);
+  const retry = Boolean(error) && retryable && !endpointFailed && job.attempts < maxAttempts;
   const record=sql`recorded AS (UPDATE mailbox_webhook_deliveries d SET attempt_count=attempt_count+1,status=${!error?'delivered':retry?'pending':'failed'},last_status_code=${statusCode}::int,last_error=${error}::text,updated_at=now() FROM settled WHERE d.id=${delivery.delivery_id} AND d.workspace_id=${job.workspaceId} AND d.generation=${delivery.generation} AND d.status='pending')`;
   if(job.recordWithSettlement)job.recordWithSettlement(record);else await runtime.db.execute(sql`WITH settled AS (SELECT 1),${record} SELECT 1`);
   if(actionError&&retry)throw actionError;

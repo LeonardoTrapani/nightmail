@@ -63,7 +63,7 @@ export type MirroredMessage = {
   id: string; author: 'customer' | 'agent' | 'system'; kind?: string | null; text: string;
   tools?: { label: string; ok: boolean }[]; attachments?: string[];
   files?: { id: string; name: string; type: string; size: number }[];
-  source?: string; delivery?: 'sent' | 'failed' | 'held'; reason?: HeldReason; at?: string;
+  source?: string; delivery?: 'sent' | 'failed' | 'held'; reason?: HeldReason | null; at?: string;
 };
 
 /** What the support platform mirrors about a conversation; each field is optional. */
@@ -109,11 +109,17 @@ export type FeedbackReport = { conversationId: string; ticketId: string; filedAt
 /** The triage agent's note on a report: its words, a suggested classification, and earlier reports from the same workspace. */
 export type TriageNoteInput = { summary: string; cause: string; classification: 'bug' | 'docs_gap' | 'neither' | 'question'; duplicates: string[] };
 /** An agent's report that asks something, to answer by email: the person's own conversation, its first message the report (untrusted). */
+export type AgentAnswerTriage = {
+  classification: 'bug' | 'docs_gap' | 'neither' | 'question';
+  summary: string;
+  githubUrl: string | null;
+};
 export type AgentAnswer = {
   conversationId: string; messageId: string; reportConversationId: string; filedAt: string;
   credential: 'apiKey' | 'agentToken' | 'mcp' | 'dashboard'; credentialEnd: string | null;
   subject: string | null; text: string;
   person: { userId: string; email: string; name: string | null }; workspace: { id: string; name: string };
+  triage?: AgentAnswerTriage | null;
 };
 
 /** The methods of Nightmail's SupportPlatform WorkerEntrypoint, shared between api/src/worker.ts and support/src/nightmail.ts. */

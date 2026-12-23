@@ -202,6 +202,32 @@ export function registerPublicEvents(app: App) {
     }
     await next();
   };
+  const cfnTopicArn = (config: Runtime['config']) => config.multiTenant && config.platformAccount ? `arn:aws:sns:us-east-2:${config.platformAccount}:nightmail-byo-setup` : null;
+  // When BYO is off (default or kill switch), still verify and handle stack Delete notifications so existing
+  // customer stacks don't stall in DELETE_FAILED. Everything else short-circuits before cert fetch or DB access.
+  app.use('/v1/events/cloudformation', async (c, next) => {
+    if (c.req.method !== 'POST' || c.env.config.byoV2) return next();
+    const expected = cfnTopicArn(c.env.config);
+    const bytes = new Uint8Array(await c.req.raw.arrayBuffer());
+    if (bytes.byteLength > 512 * 1024) return c.json({ accepted: true }, 202);
+    let raw: unknown;
+    try { raw = JSON.parse(new TextDecoder().decode(bytes)); } catch { return c.json({ accepted: true }, 202); }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return c.json({ accepted: true }, 202);
+    const env = raw as Record<string, unknown>;
+    if (typeof env.TopicArn === 'string' && (!expected || env.TopicArn !== expected)) {
+      throw new ApiError(403, 'SNS_TOPIC_NOT_ALLOWED', 'Only the platform\'s stack topic is accepted here.');
+    }
+    if (!expected || env.TopicArn !== expected || env.Type !== 'Notification' || typeof env.Message !== 'string') {
+      return c.json({ accepted: true }, 202);
+    }
+    let inner: unknown;
+    try { inner = JSON.parse(env.Message); } catch { return c.json({ accepted: true }, 202); }
+    if (!inner || typeof inner !== 'object' || Array.isArray(inner) || (inner as Record<string, unknown>).RequestType !== 'Delete') {
+      return c.json({ accepted: true }, 202);
+    }
+    c.req.raw = new Request(c.req.raw.url, { method: c.req.raw.method, headers: c.req.raw.headers, body: bytes });
+    await next();
+  });
   app.use('/v1/events/ses', snsText);
   app.use('/v1/events/cloudformation', snsText);
   app.use('/v1/events/mx', snsText);
@@ -232,8 +258,10 @@ export function registerPublicEvents(app: App) {
   app.openapi(createRoute({ method: 'post', path: '/v1/events/cloudformation', operationId: 'receiveCloudFormationSnsEvent', tags: ['Events'], security: [], description: 'CloudFormation requests from connected AWS accounts\' role stacks, delivered by SNS from the platform\'s setup topic. AWS-signed ingress only.', request: { body: { required: true, content: { 'application/json': { schema: snsSchema }, 'text/plain': { schema: z.string().openapi('SnsPlainTextEnvelope') } } } }, responses: { 202: response(SnsAccepted), ...errors } }), async c => {
     let raw: unknown; try { raw = JSON.parse(await c.req.text()); } catch { throw new ApiError(400, 'SNS_INVALID_ENVELOPE', 'Expected an SNS JSON envelope.'); }
     const parsed = snsSchema.safeParse(raw); if (!parsed.success) throw new ApiError(400, 'SNS_INVALID_ENVELOPE', 'Expected a complete signed SNS envelope.');
-    const envelope = parsed.data, trusted = await verifySns(envelope, c.env, c.req.header(clientIpHeader) ?? 'unknown'), account = c.env.config.platformAccount;
-    if (!c.env.config.multiTenant || !account || envelope.TopicArn !== `arn:aws:sns:us-east-2:${account}:nightmail-byo-setup`) throw new ApiError(403, 'SNS_TOPIC_NOT_ALLOWED', 'Only the platform\'s stack topic is accepted here.');
+    const envelope = parsed.data, expected = cfnTopicArn(c.env.config);
+    // The topic before the signature: another topic, signed or not, is never fetched a certificate for.
+    if (!expected || envelope.TopicArn !== expected) throw new ApiError(403, 'SNS_TOPIC_NOT_ALLOWED', 'Only the platform\'s stack topic is accepted here.');
+    const trusted = await verifySns(envelope, c.env, c.req.header(clientIpHeader) ?? 'unknown');
     if (envelope.Type === 'SubscriptionConfirmation') {
       const url = trustedSnsUrl(envelope.SubscribeURL!, trusted.host, false);
       if (url.searchParams.get('Action') !== 'ConfirmSubscription' || url.searchParams.get('TopicArn') !== envelope.TopicArn || url.searchParams.get('Token') !== envelope.Token || url.searchParams.size !== 3) throw new ApiError(403, 'SNS_UNTRUSTED_URL', 'SNS confirmation fields differ.');
@@ -242,7 +270,14 @@ export function registerPublicEvents(app: App) {
       return c.json({ accepted: true }, 202);
     }
     if (envelope.Type !== 'Notification') return c.json({ accepted: false }, 202);
-    if (await (await wrapModuleLoad(() => import('./byo/regional.js'))).stackNotification(c.env, envelope.Message)) try { await c.env.wake?.(1); } catch { log('warn', { code: 'QUEUE_WAKE_FAILED' }); }
+    let queued = false;
+    try {
+      queued = await (await wrapModuleLoad(() => import('./byo/regional.js'))).stackNotification(c.env, envelope.Message);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 429) c.header('Retry-After', '60');
+      throw error;
+    }
+    if (queued) try { await c.env.wake?.(1); } catch { log('warn', { code: 'QUEUE_WAKE_FAILED' }); }
     return c.json({ accepted: true }, 202);
   });
   app.openapi(createRoute({ method: 'post', path: '/v1/events/ses', operationId: 'receiveSesSnsEvent', tags: ['Events'], security: [], request: { body: { required: true, content: { 'application/json': { schema: snsSchema }, 'text/plain': { schema: z.string().openapi('SnsPlainTextEnvelope') } } } }, responses: { 202: response(SnsAccepted), ...errors } }), async c => {

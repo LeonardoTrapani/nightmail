@@ -1,18 +1,18 @@
 /* The support chat (SupportPanel.tsx). Borderless: one solid overlay surface on a soft drop, no edge line or inner rule;
-   spacing separates the header, the conversation and the message box. Desktop: a card docked right above Help, the
-   launcher in the page's bottom-right corner (styles/app.css), growing out of it; the page stays usable beside it. Phone: a sheet above the tab bar. Motion is micro only: the
-   panel's open and close, entrances, the caret, the status line's dot, sheen and labels. Under reduced motion each
-   keeps a short fade and loses its travel. */
-.support-panel { --rest: max(var(--help-clear), calc(var(--keyboard-inset, 0px) + var(--space-8))); position: fixed; right: var(--help-right); bottom: var(--rest); z-index: 40; display: flex; flex-direction: column; width: min(400px, calc(100vw - var(--sidebar-width) - 2 * var(--launcher-inset))); height: min(640px, calc(100dvh - var(--rest) - 84px)); overflow: hidden; --support-bg: var(--color-overlay-surface, var(--color-layer-1)); background: var(--support-bg); color: var(--color-text); border-radius: var(--radius-lg); box-shadow: var(--shadow-dialog); outline: none; transform-origin: calc(100% - var(--help-width) / 2) calc(100% + var(--space-12) + var(--help-size) / 2); opacity: 0; transform: translateY(6px) scale(.97); visibility: hidden; transition: opacity 140ms ease-out, transform 160ms ease-out, visibility 0s 160ms; }
+   spacing separates the header, the conversation and the message box. Desktop: a card docked in the window's bottom-right
+   corner, under the top bar's Help button (which opens it); the page stays usable beside it. Tablet: the same card, its
+   height kept under the top bar. Phone: a sheet resting on the screen's foot, above the keyboard. Motion is micro only:
+   the panel's open and close, entrances, the caret, the status line's dot and labels. Under reduced motion each keeps a
+   short fade and loses its travel. */
+.support-panel { --rest: max(var(--dock-clear), calc(var(--keyboard-inset, 0px) + var(--space-8))); position: fixed; right: var(--dock-right); bottom: var(--rest); z-index: 40; display: flex; flex-direction: column; width: min(400px, calc(100vw - 2 * (var(--frame-pad) + var(--space-16)))); height: min(640px, calc(100dvh - var(--rest) - 84px)); overflow: hidden; --support-bg: var(--color-overlay-surface, var(--color-layer-1)); background: var(--support-bg); color: var(--color-text); border-radius: var(--radius-lg); box-shadow: var(--shadow-popover); outline: none; transform-origin: 100% calc(100% + var(--space-12)); opacity: 0; transform: translateY(6px) scale(.97); visibility: hidden; transition: opacity 140ms ease-out, transform 160ms ease-out, visibility 0s 160ms; }
 .support-panel[data-open] { opacity: 1; transform: none; visibility: visible; transition: opacity 180ms var(--ease-out-strong), transform 260ms var(--ease-out-strong), visibility 0s; }
 @starting-style { .support-panel[data-open] { opacity: 0; transform: translateY(6px) scale(.97); } }
-/* A tablet (the compact shell, wider than a phone): the card stands on the launcher, above the tab bar, and reaches up to
-   the top bar at most. */
-.app-shell--compact .support-panel:not(.support-panel--sheet) { inset: auto var(--help-right) max(var(--help-clear), calc(var(--keyboard-inset, 0px) + var(--space-8))) auto; width: min(400px, calc(100vw - 2 * var(--help-right))); height: min(720px, calc(100dvh - var(--mobile-bar-height) - env(safe-area-inset-top) - var(--space-12) - max(var(--help-clear), calc(var(--keyboard-inset, 0px) + var(--space-8))))); max-height: none; }
+/* A tablet (the compact shell, wider than a phone): the card keeps clear of the screen's edges and reaches up to the top
+   bar at most. */
+.app-shell--compact .support-panel:not(.support-panel--sheet) { inset: auto var(--dock-right) var(--rest) auto; width: min(400px, calc(100vw - 2 * var(--dock-right))); height: min(720px, calc(100dvh - var(--chrome-height) - env(safe-area-inset-top) - var(--space-12) - var(--rest))); max-height: none; }
 
-/* Phone: a full-height sheet resting on the tab bar (which stays in reach), above the keyboard while typing. Get started
-   has no tab bar: the sheet rests on the screen's bottom edge. */
-.support-panel--sheet { inset: max(var(--space-12), env(safe-area-inset-top)) 0 max(calc(var(--tab-bar-height, 0px) + env(safe-area-inset-bottom)), var(--keyboard-inset, 0px)); z-index: 29; width: auto; height: auto; border-radius: var(--radius-sheet) var(--radius-sheet) 0 0; opacity: 1; transform: translateY(100%); transition: transform 220ms var(--ease-out-strong), visibility 0s 220ms; }
+/* Phone: a full-height sheet resting on the screen's foot, above the keyboard while typing. */
+.support-panel--sheet { inset: max(var(--space-12), env(safe-area-inset-top)) 0 max(env(safe-area-inset-bottom), var(--keyboard-inset, 0px)); z-index: 29; width: auto; height: auto; border-radius: var(--radius-sheet) var(--radius-sheet) 0 0; opacity: 1; transform: translateY(100%); transition: transform 220ms var(--ease-out-strong), visibility 0s 220ms; }
 .support-panel--sheet[data-open] { transform: none; transition: transform 320ms var(--ease-drawer), visibility 0s; }
 @starting-style { .support-panel--sheet[data-open] { transform: translateY(100%); } }
 .support-panel--sheet .ui-sheet__grab { height: 16px; padding-top: var(--space-6); }
@@ -20,32 +20,21 @@
 .support-overlay[data-open] { opacity: 1; visibility: visible; transition: opacity 240ms ease-out, visibility 0s; }
 html:has(.support-overlay[data-open]) { overflow: hidden; }
 
-.support-panel__header { display: flex; flex: none; align-items: center; gap: var(--space-12); height: 56px; padding: 0 var(--space-8) 0 var(--space-16); }
-.support-panel--sheet .support-panel__header { height: 48px; touch-action: none; }
-.support-panel__mark { flex: none; }
+.support-panel__header { display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--space-12); height: var(--row-height); padding: 0 var(--space-8) 0 var(--space-16); }
+.support-panel--sheet .support-panel__header { height: var(--row-height); touch-action: none; }
 .support-panel__heading { flex: 1; min-width: 0; }
-.support-panel__heading h2 { font-size: var(--text-md); line-height: 20px; font-weight: var(--font-weight-bold); letter-spacing: -.13px; }
-.support-panel__subtitle { display: flex; align-items: center; gap: var(--space-6); min-height: var(--leading-xs); color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
-.support-panel__subtitle[data-tone='success'] { --dot: var(--color-success-marker); }
-.support-panel__subtitle[data-tone='warning'] { --dot: var(--color-warning-marker); }
-.support-panel__subtitle[data-tone='danger'] { --dot: var(--color-danger-marker); }
-.support-panel__subtitle[data-tone='neutral'] { --dot: var(--color-faint); }
-.support-panel__dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--dot); transition: background-color 240ms ease; }
-.support-panel__subtitle-text { min-width: 0; overflow-wrap: anywhere; animation: support-fade 200ms ease-out; }
-.support-panel__actions { display: flex; align-items: center; gap: var(--space-2); }
-/* Keyboard focus in the panel is a solid fill: the overlay's own hover step (the panel floats over the page). */
-.support-panel .ui-button--ghost:focus-visible { background: var(--color-overlay-hover, var(--color-hover)); color: var(--color-text); }
-.support-panel .ui-button--primary:focus-visible { background: var(--color-accent-hover); }
+.support-panel__heading h2 { margin: 0; font-size: var(--text-lg); line-height: var(--leading-lg); font-weight: var(--font-weight-semibold); letter-spacing: var(--tracking-heading); }
+.support-panel__actions { display: flex; align-items: center; }
+/* Keyboard focus in the panel adds the hover fill to the system's ring. */
+.support-panel .ui-button--ghost:focus-visible { background: var(--color-hover); color: var(--color-text); }
+.support-panel .ui-button--primary:focus-visible { background: var(--color-primary-hover); }
 
 /* The card keeps 84 px free at the top, so on a short window it never covers a page's header actions (44 px tall on touch). */
 /* The conversation grows down from the top; while the reader is at the bottom it follows the newest line. */
 .support-log { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; outline: none; }
-.support-log:focus-visible { background: var(--color-overlay-hover, var(--color-active-bg)); }
+.support-log:focus-visible { background: var(--color-active-bg); }
 /* --tray: the screenshot tray's height while it covers the bottom of the conversation (AttachmentTray). */
-.support-log__inner { display: flex; flex-direction: column; gap: var(--space-20); padding: var(--space-20) var(--space-16) calc(var(--space-24) + var(--tray, 0px)); }
-.support-loading { display: flex; flex-direction: column; gap: var(--space-20); }
-.support-loading__agent { display: flex; flex-direction: column; gap: var(--space-8); }
-.support-loading__user { display: flex; justify-content: flex-end; padding-left: 12%; }
+.support-log__inner { display: flex; flex-direction: column; gap: var(--space-20); padding: var(--space-12) var(--space-16) calc(var(--space-24) + var(--tray, 0px)); }
 .support-message { min-width: 0; animation: support-enter 240ms var(--ease-out-strong) both; }
 .support-message[data-restored], .support-message--opening { animation: none; }
 .support-message--agent { display: flex; flex-direction: column; gap: var(--space-12); }
@@ -62,15 +51,15 @@ html:has(.support-overlay[data-open]) { overflow: hidden; }
 .support-text pre { padding: var(--space-8) var(--space-12); overflow-wrap: anywhere; white-space: pre-wrap; border-radius: var(--radius-sm); background: var(--color-well, var(--color-layer-2)); font-size: var(--text-xs); line-height: 18px; }
 .support-text pre code { padding: 0; background: none; }
 .support-message--notice .support-text { color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
-/* A reply from someone on the team: their name over it, as a small mono label (the agent's answers carry none). */
-.support-message__author { margin: 0; color: var(--color-muted); font-family: var(--font-body); font-size: var(--text-xs); line-height: 16px; }
+/* A reply from someone on the team: their name over it, small and muted (the agent's answers carry none). */
+.support-message__author { margin: 0; color: var(--color-muted); font-size: var(--text-xs); line-height: 16px; }
 /* The person's own messages: on the right, on one solid step. No tails, no avatar, no edge. */
 .support-message--user { display: flex; flex-direction: column; align-items: flex-end; gap: var(--space-4); padding-left: 12%; }
 .support-user-images { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-6); max-width: 100%; }
 .support-user-images img { display: block; width: 120px; height: 84px; object-fit: cover; object-position: top left; border-radius: var(--radius-sm); background: var(--color-layer-2); }
 .support-user-images__placeholder { display: flex; flex-direction: column; justify-content: center; gap: var(--space-4); width: 120px; height: 84px; padding: var(--space-8) var(--space-12); border-radius: var(--radius-sm); background: var(--color-layer-2); color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
 .support-user-images__name { overflow: hidden; color: var(--color-text); text-overflow: ellipsis; white-space: nowrap; }
-.support-user { max-width: 100%; padding: var(--space-6) var(--space-12); border-radius: var(--radius-sm); background: var(--color-overlay-control); white-space: pre-wrap; }
+.support-user { max-width: 100%; padding: var(--space-6) var(--space-12); border-radius: var(--radius-sm); background: var(--color-control); white-space: pre-wrap; }
 .support-failed { display: flex; align-items: center; gap: var(--space-4); color: var(--color-danger); font-size: var(--text-xs); line-height: var(--leading-xs); }
 .support-failed .ui-button { margin-right: calc(-1 * var(--button-pad-x)); }
 /* Under what went to the team as a ticket (the chat couldn't take it): one quiet line, its text read from the left. */
@@ -82,20 +71,22 @@ html:has(.support-overlay[data-open]) { overflow: hidden; }
 .support-caret { padding-left: var(--space-6); border-radius: var(--radius-2xs); background: var(--color-text); opacity: .55; }
 
 /* What the agent is doing while it works on an answer: one line in the message, as tall as a line of its text (which
-   takes its place). A breathing dot, and a slow sheen across the label; a new label rolls in over the old one. */
+   takes its place). A breathing dot, and a new label rolls in over the old one. */
 .support-status { display: flex; align-items: center; gap: var(--space-8); height: 22px; margin: 0; color: var(--color-muted); font-size: var(--text-sm); line-height: 22px; animation: support-fade 240ms ease-out both; }
 .support-status__dot, .support-tool__dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--color-text); }
 .support-status__dot { animation: support-breathe 1.4s ease-in-out infinite; }
 .support-status__label { display: grid; flex: 1; min-width: 0; height: 22px; overflow: hidden; }
+/* While the agent works its status line shimmers, as the Console's working text does (its TextShimmer): the one moving
+   gradient here, clipped to the words. */
 .support-status__text { grid-area: 1 / 1; white-space: nowrap;
   background: linear-gradient(90deg, var(--color-muted) 35%, var(--color-text) 50%, var(--color-muted) 65%) 0 0 / 300% 100%; -webkit-background-clip: text; background-clip: text; color: transparent;
   animation: support-sheen 2.4s linear infinite; }
 .support-status__text[data-entering] { animation: support-roll-in 280ms var(--ease-out-strong) both, support-sheen 2.4s linear infinite; }
 .support-status__text[data-leaving] { animation: support-roll-out 200ms ease-out both; }
 @keyframes support-breathe { 50% { opacity: .45; transform: scale(.7); } }
-@keyframes support-sheen { from { background-position: 100% 0; } to { background-position: 0 0; } }
 @keyframes support-roll-in { from { opacity: 0; transform: translateY(6px); filter: blur(2px); } }
 @keyframes support-roll-out { to { opacity: 0; transform: translateY(-6px); filter: blur(2px); } }
+@keyframes support-sheen { from { background-position: 100% 0; } to { background-position: 0 0; } }
 
 /* Cards in the conversation: the consent request and the filed ticket, each one solid step off the panel, no edge. */
 .support-card { padding: var(--space-12); border-radius: var(--radius-sm); background: var(--color-well, var(--color-layer-2)); font-size: var(--text-sm); line-height: var(--leading-sm); animation: support-card-in 280ms var(--ease-out-strong) both; }
@@ -154,9 +145,9 @@ html:has(.support-overlay[data-open]) { overflow: hidden; }
    writes and the box is empty, Send turns into Stop. */
 .support-composer { position: relative; flex: none; padding: var(--space-4) var(--space-12) var(--space-12); }
 /* The box is a solid control fill a step off the panel: a stronger step on hover and while typing, never an outline. */
-.support-composer__box { display: flex; align-items: flex-end; gap: var(--space-8); padding: var(--space-4) var(--space-4) var(--space-4) var(--space-12); border-radius: var(--radius-sm); background: var(--color-overlay-control, var(--color-control, var(--color-surface))); transition: background-color var(--motion-duration) var(--ease-standard); }
-@media (hover: hover) and (pointer: fine) { .support-composer__box:hover:not(:focus-within):not([data-disabled]) { background: var(--color-overlay-control-hover, var(--color-control-hover, var(--color-layer-2))); } }
-.support-composer__box:focus-within { background: var(--color-overlay-control-focus, var(--color-control-focus, var(--color-layer-2))); }
+.support-composer__box { display: flex; align-items: flex-end; gap: var(--space-8); padding: var(--space-4) var(--space-4) var(--space-4) var(--space-12); border-radius: var(--radius-sm); background: var(--color-control); transition: background-color var(--motion-duration) var(--ease-standard); }
+@media (hover: hover) and (pointer: fine) { .support-composer__box:hover:not(:focus-within):not([data-disabled]) { background: var(--color-control-hover); } }
+.support-composer__box:focus-within { background: var(--color-control-focus); }
 .support-composer__box[data-disabled] { background: var(--color-well, var(--color-layer-2)); }
 .support-composer__input { flex: 1; min-width: 0; height: 28px; max-height: 132px; padding: var(--space-4) 0; border: 0; background: none; color: var(--color-text); font: inherit; font-size: var(--text-md); line-height: 20px; resize: none; outline: none; }
 .support-composer__input::placeholder { color: var(--color-muted); opacity: 1; }
@@ -168,13 +159,12 @@ html:has(.support-overlay[data-open]) { overflow: hidden; }
 @media (hover: hover) and (pointer: fine) { .ui-button.support-composer__attach:hover:not(:disabled) { color: var(--color-text); transition-duration: 0ms; } }
 
 /* Screenshots waiting to be sent, over the bottom of the conversation in two fixed layers (SupportPanel.tsx, TRAY_LINE and
-   TRAY_THUMBS): the status line just above the message box, the thumbnails above it, a short fade above the top one. */
+   TRAY_THUMBS): the status line just above the message box and the thumbnails above it. */
 .support-tray { display: contents; }
 .support-tray[hidden] { display: none; }
 .support-tray__thumbs, .support-tray__line { position: absolute; left: 0; right: 0; z-index: 1; background: var(--support-bg); }
 .support-tray__line { bottom: 100%; height: 24px; padding: var(--space-4) var(--space-12); }
 .support-tray__thumbs { bottom: calc(100% + 24px); height: 60px; display: flex; gap: var(--space-8); margin: 0; padding: var(--space-8) var(--space-12) var(--space-4); list-style: none; }
-.support-tray__thumbs::before, .support-tray__line:only-child::before { content: ''; position: absolute; left: 0; right: 0; bottom: 100%; height: 12px; background: linear-gradient(to bottom, transparent, var(--support-bg)); pointer-events: none; }
 .support-thumb { position: relative; flex: none; width: 48px; height: 48px; animation: support-card-in 240ms var(--ease-out-strong) both; }
 .support-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top left; border-radius: var(--radius-sm); background: var(--color-layer-2); transition: opacity 200ms ease-out; }
 .support-thumb[data-state='uploading'] img { opacity: .55; }
@@ -202,7 +192,7 @@ html:has(.support-overlay[data-open]) { overflow: hidden; }
 .support-composer__icons > svg:last-child, .support-composer__send[data-stop] .support-composer__icons > svg:first-child { opacity: 0; transform: scale(.5); }
 .support-composer__send[data-stop] .support-composer__icons > svg:last-child { opacity: 1; transform: none; }
 .support-composer--closed { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); min-height: 56px; padding: var(--space-12) var(--space-16); color: var(--color-muted); }
-@media (pointer: coarse), (max-width: 899px) {
+@media (pointer: coarse), (max-width: 640px) {
   .support-composer__input { height: var(--control-height-sm); padding-block: calc((var(--control-height-sm) - var(--leading-lg)) / 2); font-size: var(--text-lg); line-height: var(--leading-lg); }
   .ui-button.support-composer__send, .ui-button.support-composer__attach { width: 36px; height: 36px; }
   .support-thumb__remove::after { inset: -13px; }
@@ -223,7 +213,7 @@ html:has(.support-overlay[data-open]) { overflow: hidden; }
   @starting-style { .support-panel[data-open] { opacity: 0; transform: none; } }
   .support-overlay { transition: opacity 150ms ease-out, visibility 0s 150ms !important; }
   .support-overlay[data-open] { transition: opacity 150ms ease-out, visibility 0s !important; }
-  .support-message, .support-status, .support-card, .support-inline, .support-ticket__mark, .support-panel__subtitle-text, .support-thumb { animation: support-fade 150ms ease-out both !important; }
+  .support-message, .support-status, .support-card, .support-inline, .support-ticket__mark, .support-thumb { animation: support-fade 150ms ease-out both !important; }
   .support-thumb__bar, .support-thumb__remove { transition: none !important; }
   .support-tray__line .support-tool__dot { animation: none !important; }
   .support-message[data-restored], .support-message--opening, .support-message[data-restored] :is(.support-card, .support-ticket__mark) { animation: none !important; }

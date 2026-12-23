@@ -14,17 +14,23 @@ export function setLogContext(context: { service: string; deploy?: unknown; samp
   logContext.deploy = typeof context.deploy === 'string' && /^[0-9a-f]{7,40}$/.test(context.deploy) ? context.deploy.slice(0, 12) : undefined;
   logContext.sample = context.sample;
 }
-const ROUTINE_CODES = new Set(['JOB_COMPLETED', 'QUEUE_WAKE', 'QUEUE_WAKE_COALESCED', 'JOB_DEFERRED']);
+// Routine background info codes sampled at 1% (warn, error and slow >= SLOW_REQUEST_MS stay at 100%).
+// CONTENT_SCREEN_CALL and DISPATCH_EMAIL self-sample marketing calls at 10% and keep transactional calls at 100%;
+// DISPATCH_RUN already omits idle polls and is asserted in acceptance tests.
+const ROUTINE_CODES = new Set([
+  'JOB_COMPLETED', 'QUEUE_WAKE', 'QUEUE_WAKE_COALESCED', 'QUEUE_FOLLOW', 'JOB_DEFERRED',
+  'JOB_DRAIN', 'FEEDBACK_BATCH', 'QUEUE_BACKLOG',
+]);
 /**
  * A request or job that took this long is evidence, so its line is always written, whatever the sampling: on 23 November
  * 2026 a 45-second "Send now" answered 202 and was sampled out. Ordinary requests answer in well under a second.
  */
 export const SLOW_REQUEST_MS = 2_000;
-const slow = (fields: Record<string, unknown>) => [fields.durationMs, fields.runtimeMs, fields.jobMs].some(ms => typeof ms === 'number' && ms >= SLOW_REQUEST_MS);
+const slow = (fields: Record<string, unknown>) => [fields.durationMs, fields.runtimeMs, fields.jobMs, fields.ms, fields.totalMs].some(ms => typeof ms === 'number' && ms >= SLOW_REQUEST_MS);
 // Sample routine successes at the source, NOT whole invocations: a sampled-out request still logs every failure, and
 // a kept line carries its `sampleRate` so counts are estimated as 1/sampleRate lines each. A slow one is never sampled.
 function sampleRate(level: 'info' | 'warn' | 'error', fields: Record<string, unknown>) {
-  if (level !== 'info' || logContext.sample === false || slow(fields) || fields.deprecationEvent === 'attempt' || fields.accountStart === true) return 1;
+  if (level !== 'info' || logContext.sample === false || slow(fields) || fields.deprecationEvent === 'attempt' || fields.accountStart === true || fields.code === 'ORIGIN_RESPONSE') return 1;
   if (typeof fields.code === 'string' && ROUTINE_CODES.has(fields.code)) return 0.01;
   return typeof fields.status === 'number' && fields.status < 400 ? 0.1 : 1;
 }

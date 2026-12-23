@@ -809,6 +809,8 @@ export function registerRouting(app: App) {
         version = routing.version;
       }
       const result = matchRouting(routing, to, spam !== 'PASS', dmarc, received);
+      const { warnForwardSenders } = await import('../webhooks/endpoints.js');
+      await warnForwardSenders(c.env, c.env.db, w, result.recipients);
       return c.json({ version, unsaved: !!input.config, verdicts: { spam, dmarc }, message, recipients: result.recipients }, 200);
     },
   );

@@ -13,6 +13,7 @@ COPY app/package.json app/bun.lock ./
 RUN bun install --frozen-lockfile
 COPY app/ ./
 COPY api/openapi.json /src/api/openapi.json
+COPY docs/ /src/docs/
 RUN bun run build
 
 FROM api-source AS build

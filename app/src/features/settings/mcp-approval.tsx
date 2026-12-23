@@ -9,7 +9,7 @@ import { useApiDef, useApiMutation, useSession } from '../../data/context'
 import { invalidate } from '../../data/invalidation'
 import { queries } from '../../data/queries'
 import { McpApproval } from './hosted'
-import { Row } from './sections'
+import { Row, SettingsSubPage } from './sections'
 import { agentAccess, connectionTitle } from './key-labels'
 
 // One connected agent (/settings/mcp/<id>), linked from Settings and the rules page. One agent is one account: the account
@@ -33,7 +33,7 @@ export function McpApprovalPage() {
     setSwitching(true)
     try { await session!.switchAccount(account, location.pathname) } finally { setSwitching(false) }
   }
-  return <div className="stack mcp-approval">
+  return <SettingsSubPage section="account"><div className="stack mcp-approval">
     <PageHeader title="Connected agent" backTo="/settings#account" actions={self && connection.data ? <StatusBadge status={agentAccess(connection.data.permissions)} tone="neutral" /> : undefined} />
     <SectionHeader title="Account" />
     {browser.isError ? <ErrorState error={browser.error} onRetry={() => void browser.refetch()} />
@@ -49,7 +49,7 @@ export function McpApprovalPage() {
         : connection.data.status === 'active' ? <div className="settings-rows"><McpApproval key={`${connection.data.id}:${connection.data.workspaceId}`} app={connection.data} workspaces={self.workspaces ?? []} linked={false} onRevoke={() => revoke.mutate(connection.data!.id)} /></div>
         : <div className="settings-rows"><Row title={connectionTitle(connection.data)}>{connection.data.status === 'expired' ? 'Expired · reconnect the client' : 'Revoked · reconnect the client'}</Row></div>}
     </>}
-  </div>
+  </div></SettingsSubPage>
 }
 
 // The agent's account, as one plain row: no radio, no picker, and no badge for a choice there is only one of.

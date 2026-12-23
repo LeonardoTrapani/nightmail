@@ -722,6 +722,36 @@ export type Contact = {
     updatedAt: string;
 };
 
+export type BatchUpsertContactsResult = {
+    data: Array<Contact>;
+    created: number;
+    updated: number;
+    /**
+     * Contacts skipped because their address belongs to a deleted retained-consent record.
+     */
+    skipped: number;
+};
+
+export type BatchUpsertContactsInput = {
+    /**
+     * Up to 1000 contacts to create or update by email. Duplicate emails in the same request keep the last entry. Never changes consent or suppression, and never restores a deleted contact.
+     */
+    contacts: Array<{
+        email: string;
+        name?: string;
+        /**
+         * Up to 50 key/value pairs, at most 16 KiB of JSON total.
+         */
+        properties?: {
+            [key: string]: string | number | boolean | null;
+        };
+        /**
+         * Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission. A contact on more than 200 lists is not replaced this way (409 CONTACT_LISTS_TOO_MANY): use addListMembers and removeListMember.
+         */
+        listIds?: Array<string>;
+    }>;
+};
+
 export type ContactDetail = {
     id: string;
     workspaceId: string;
@@ -2165,7 +2195,7 @@ export type SendEmailInput = {
      */
     topicId?: string;
     /**
-     * Request outbound harm screening at accept time for live transactional mail. Hosted live screening is operator-controlled and cannot be disabled by setting this field to false. Simulated mail is not screened. A positive reject verdict fails the request synchronously with 422 CONTENT_REJECTED_SPAM (nothing queued); during a temporary outage of both classifiers, the message is accepted (202) and held unscreened until a classifier answers. Mandatory Hosted screening with no classifier configured returns retryable 503 CONTENT_SCREEN_UNAVAILABLE with Retry-After.
+     * Request outbound harm screening at accept time for live transactional mail. Hosted live screening is operator-controlled and cannot be disabled by setting this field to false. Simulated mail is not screened. A positive reject verdict fails the request synchronously with 422 CONTENT_REJECTED_SPAM (nothing queued); during a temporary content classifier outage, the message is accepted (202) and held unscreened until the content classifier answers. Mandatory Hosted screening with no classifier configured returns retryable 503 CONTENT_SCREEN_UNAVAILABLE with Retry-After.
      */
     screen?: boolean;
     /**
@@ -2265,7 +2295,7 @@ export type BatchSendEmailItem = {
      */
     topicId?: string;
     /**
-     * Request outbound harm screening at accept time for live transactional mail. Hosted live screening is operator-controlled and cannot be disabled by setting this field to false. Simulated mail is not screened. A positive reject verdict fails the request synchronously with 422 CONTENT_REJECTED_SPAM (nothing queued); during a temporary outage of both classifiers, the message is accepted (202) and held unscreened until a classifier answers. Mandatory Hosted screening with no classifier configured returns retryable 503 CONTENT_SCREEN_UNAVAILABLE with Retry-After.
+     * Request outbound harm screening at accept time for live transactional mail. Hosted live screening is operator-controlled and cannot be disabled by setting this field to false. Simulated mail is not screened. A positive reject verdict fails the request synchronously with 422 CONTENT_REJECTED_SPAM (nothing queued); during a temporary content classifier outage, the message is accepted (202) and held unscreened until the content classifier answers. Mandatory Hosted screening with no classifier configured returns retryable 503 CONTENT_SCREEN_UNAVAILABLE with Retry-After.
      */
     screen?: boolean;
 };
@@ -2725,6 +2755,19 @@ export type CampaignDelivery = {
          * When present, the daily pacing window is the shared link allowance, or the link record is held for operator review.
          */
         linkHold?: 'daily_budget' | 'blocklist';
+        /**
+         * Present when linkHold is daily_budget: this workspace’s daily recipient share today and at the next 00:00 UTC reset.
+         */
+        linkDaily?: {
+            /**
+             * This workspace’s share of the shared link domain’s allowance today.
+             */
+            today: number;
+            /**
+             * This workspace’s share of the shared link domain’s allowance at the next 00:00 UTC reset.
+             */
+            next: number;
+        };
         until: string;
     } | null;
     /**
@@ -2757,7 +2800,28 @@ export type CampaignSendEstimate = {
     ratePerSecond: number | null;
     ramp: CampaignRamp;
     /**
-     * How long releasing the recipients left takes from when it starts (the campaign's last change, updatedAt, or scheduledAt): from the ramp, the daily cap (pacing.perDay), the rate share and the region's send rate. A draft is estimated without a daily cap at the full rate. An estimate: it assumes clean, prompt feedback and leaves out the list probe's wait, quota holds and other mail sharing the rate. Null when it cannot be told (no audience count or send rate yet).
+     * Present when the campaign’s links go on the shared link domain and this workspace’s remaining share on the first day it sends is smaller than the recipient count.
+     */
+    linkAllowance?: {
+        /**
+         * This workspace’s share of the shared link domain’s allowance on the first day it sends.
+         */
+        today: number;
+        /**
+         * Recipients left in this workspace’s own share on the first day it sends (today’s share minus this workspace’s use today, or the full share for a future scheduled day).
+         */
+        left: number;
+        /**
+         * This workspace’s share of the shared link domain’s allowance at the next 00:00 UTC reset after the first day it sends.
+         */
+        next: number;
+        /**
+         * Estimated UTC days to release the remaining recipients under the shared link warm-up allowance, capped at 60.
+         */
+        days: number;
+    };
+    /**
+     * How long releasing the recipients left takes from when it starts (the campaign's last change, updatedAt, or scheduledAt): from the ramp, the daily cap (pacing.perDay), the shared link domain's daily allowance when it applies, the rate share and the region's send rate. A draft is estimated without a daily cap at the full rate. An estimate: it assumes clean, prompt feedback and leaves out the list probe's wait, quota holds and other mail sharing the rate. Null when it cannot be told (no audience count or send rate yet).
      */
     seconds: number | null;
     /**
@@ -4800,12 +4864,8 @@ export type RoutingChange = {
 };
 
 export type RoutingDiff = {
-    before: MailRoute & ({
-        [key: string]: unknown;
-    } | null);
-    after: MailRoute & ({
-        [key: string]: unknown;
-    } | null);
+    before: MailRoute | null;
+    after: MailRoute | null;
 };
 
 export type CreateMailRoute = {
@@ -4859,12 +4919,8 @@ export type UpdateMailRoute = {
 export type RoutingAuditEntry = {
     version: number;
     resourceId: string;
-    before: MailRoute & ({
-        [key: string]: unknown;
-    } | null);
-    after: MailRoute & ({
-        [key: string]: unknown;
-    } | null);
+    before: MailRoute | null;
+    after: MailRoute | null;
     actor: {
         type: string;
         id: string;
@@ -5419,7 +5475,7 @@ export type RuleTimelineStep = {
     kind: 'decisions';
     line: number;
     /**
-     * Decision name → the answer the rule read: the scores passed in, recorded answers or each decision’s onError value.
+     * Decision name → the answer the rule read: the scores passed in, live or recorded answers, or each decision’s onError value.
      */
     scores: {
         [key: string]: number | boolean;
@@ -6700,9 +6756,10 @@ export type InboundOverview = {
          * attachedTo as addresses: an inbox ID reads as its primary address.
          */
         addresses: Array<string>;
-        recipe: RuleRecipeRef & ({
-            [key: string]: unknown;
-        } | null);
+        /**
+         * The recipe it was made from (listRuleRecipes), while its source is still what the recipe writes; null for a script.
+         */
+        recipe: RuleRecipeRef | null;
         /**
          * False when it is turned off: it keeps its addresses and doesn’t run.
          */
@@ -6743,9 +6800,10 @@ export type InboundOverview = {
          * attachedTo as addresses: an inbox ID reads as its primary address.
          */
         addresses: Array<string>;
-        recipe: RitualRecipeRef & ({
-            [key: string]: unknown;
-        } | null);
+        /**
+         * The recipe it was made from (listRuleRecipes), while its source is still what the recipe writes; null for a script.
+         */
+        recipe: RitualRecipeRef | null;
         /**
          * False when it is turned off: it keeps its addresses and doesn’t run.
          */
@@ -6792,9 +6850,10 @@ export type InboundOverviewRoute = {
      */
     match: string;
     host: string;
-    address: InboundAddress & ({
-        [key: string]: unknown;
-    } | null);
+    /**
+     * The address that owns this route (address, inbox and address-pattern rows).
+     */
+    address: InboundAddress | null;
     /**
      * The explicit route for this match, when one exists.
      */
@@ -7658,9 +7717,10 @@ export type PublicStats = {
 };
 
 export type OverviewSetup = {
-    domains: DomainPage & ({
-        [key: string]: unknown;
-    } | null);
+    /**
+     * The ten newest domains, exactly as listDomains with limit=10 and refresh=false returns them (continue there with nextCursor). Null when listDomains would refuse the caller, such as a member or a self-hosted installation without live SES.
+     */
+    domains: DomainPage | null;
     /**
      * Null when listApiKeys would refuse the caller: it needs unrestricted manage, and agent tokens never list keys.
      */
@@ -8435,7 +8495,7 @@ export type GetCurrentIdentityResponses = {
          */
         uiNotes?: boolean;
         /**
-         * Dashboard sessions: whether createWorkspace lets this session create another workspace. Hosted, only staff can for now; everyone else has one workspace and gets 403 WORKSPACE_LIMIT. False for keys, MCP and agent tokens.
+         * Dashboard sessions: whether createWorkspace currently lets this session create another workspace. Hosted: true for staff, or when the account owns or sponsors fewer than 3 workspaces, at least one workspace it owns and sponsors has finished its sending evaluation, and no owned or sponsored workspace is paused, restricted or under a marketing hold. False for keys, MCP and agent tokens.
          */
         canCreateWorkspace?: boolean;
         /**
@@ -8471,7 +8531,7 @@ export type GetCurrentIdentityResponses = {
             name: string;
         }> | null;
         /**
-         * The hosts mail apps connect to: IMAP on 993 (TLS) or 143 (STARTTLS), SMTP on 465 (TLS) or 587 (STARTTLS). An app password signs in to both. SMTP also takes the username apikey with an SMTP login as the password: an API key that can only send and is limited to sender domains or addresses; a send-only key for every domain is refused. Null when this installation has no IMAP/SMTP gateway.
+         * The hosts mail apps connect to: IMAP on 993 (TLS) or 143 (STARTTLS), SMTP on 465 (TLS) or 587 (STARTTLS). An app password signs in to both. SMTP also takes the username apikey with an SMTP login as the password: an API key that can only send, for its sender domains, every domain or its addresses. Null when this installation has no IMAP/SMTP gateway.
          */
         mailServers?: {
             imap: string;
@@ -9851,6 +9911,71 @@ export type CreateContactResponses = {
 };
 
 export type CreateContactResponse = CreateContactResponses[keyof CreateContactResponses];
+
+export type UpsertContactsData = {
+    body: BatchUpsertContactsInput;
+    path?: never;
+    query?: never;
+    url: '/v1/contacts/batch';
+};
+
+export type UpsertContactsErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type UpsertContactsError = UpsertContactsErrors[keyof UpsertContactsErrors];
+
+export type UpsertContactsResponses = {
+    /**
+     * Success
+     */
+    200: BatchUpsertContactsResult;
+};
+
+export type UpsertContactsResponse = UpsertContactsResponses[keyof UpsertContactsResponses];
 
 export type DeleteContactData = {
     body?: never;
@@ -23226,6 +23351,10 @@ export type TestRulesData = {
         scores?: {
             [key: string]: number;
         };
+        /**
+         * Ask the configured AI classifier to evaluate the rule’s decisions(...) questions live (zero retention on the classifier, zero emails sent or stored, zero email bodies logged). Works for both messageId and pasted mime (up to 256 KiB). Capped at 20/min and 500/day per workspace. Cannot be combined with scores.
+         */
+        evaluateDecisions?: boolean;
     };
     path?: never;
     query?: never;
@@ -23292,6 +23421,12 @@ export type TestRulesResponses = {
         }>;
         trace: Array<RuleTraceRow>;
         steps: number;
+        /**
+         * Raw 0–1 classifier scores returned when evaluateDecisions is true, keyed by decision question.
+         */
+        decisionScores?: {
+            [key: string]: number;
+        };
     };
 };
 

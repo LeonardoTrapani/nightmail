@@ -77,6 +77,7 @@ export interface Storage {
   list?(prefix: string, after?: string): Promise<{ objects: { key: string; uploaded: Date }[]; cursor?: string }>;
 }
 export type ScreenModel = { apiKey: string; endpoint: string; model: string; threshold: number };
+export type ScreenTarget = { apiKey: string; endpoint: string; model: string };
 type JevFModel = ScreenModel & { deadlineMs: number; maxConcurrency: number };
 export interface Config {
   /** Requests per minute per credential. */
@@ -120,6 +121,8 @@ export interface Config {
   dashboardAnalytics?: boolean;
   /** Hosted: staff members' approved agents may use the support inbox over MCP (src/support/agents.ts, SUPPORT_AGENT_ACCESS=on). Off unless set. */
   supportAgentAccess?: boolean;
+  /** SHA-256 fingerprints of a staff approval and the one support case it may pause. */
+  operatorPause?: { approval: string; target: string };
   /** Hosted: flows, automated mail an app's events start (src/flows/, NIGHTMAIL_FLOWS=on). Off unless set: their routes answer 404 (flows/gate.ts). */
   flows?: boolean;
   /** Hosted: senders, sub-tenants inside a workspace (src/senders/, NIGHTMAIL_SENDERS=on). Off unless set: their routes answer 404 (senders/gate.ts). */
@@ -170,6 +173,8 @@ export interface Config {
   rampLines?: import('../standing/ramp-lines.js').RampLinesOverride | null;
   /** NIGHTMAIL_ABUSE_MONITORING: abuse monitoring (src/operator/abuse/monitor.ts) records from this instant on. Undefined: off. */
   abuseMonitoring?: { since: string };
+  /** NIGHTMAIL_SENDER_OBSERVATIONS: the private lines sender observations are made by (src/operator/abuse/sender-observation-lines.ts). Null: none is made. */
+  senderObservations?: import('../operator/abuse/sender-observation-lines.js').SenderObservationLines | null;
   /** ABUSE_SLACK_WEBHOOK_URL, else OPERATOR_SLACK_WEBHOOK_URL: where abuse-monitoring alerts are posted (src/operator/abuse/alerts.ts). Undefined: stored only. */
   abuseSlackWebhookUrl?: string;
   /** OPERATOR_SLACK_WEBHOOK_URL: where the operator alerts (src/operator/alerts.ts) and the health alerts (src/operator/health/routes.ts) are posted. Undefined: nothing is posted. */
@@ -213,7 +218,7 @@ export interface Config {
   simulatedSes: { latencyMs: number; maxSendRate: number; deliveryDelayMs: number };
   // Pacing target relative to the provider quota: factor (1.1 aims 10% above) and an optional absolute live rate.
   /** `bulk`: campaign copies share SES SendBulkEmail calls (DISPATCH_BULK_SEND; src/sending/bulk.ts). */
-  dispatch: { rateFactor: number; txReservePercent?: number; targetRate?: number; dailyHeadroomPercent: number; customerSharePercent: number; bulk?: boolean };
+  dispatch: { rateFactor: number; txReservePercent?: number; targetRate?: number; dailyHeadroomPercent: number; customerSharePercent: number; bulk?: boolean; rustPartitions?: string[] };
   encryptionKey: string;
   previousEncryptionKey?: string;
   awsAccountId?: string;
@@ -222,10 +227,8 @@ export interface Config {
   inboundTopicArns?: string[];
   reputationAlertUrl?: string;
   // Outbound harm screening and opted-in inbound Ritual decisions.
-  screen?: { mode: 'reject' | 'flag'; jevf: JevFModel };
+  screen?: { mode: 'reject' | 'flag'; jevf: JevFModel; secondary?: ScreenTarget };
   screenSettingIssues?: string[];
-  // Historical comparison consumer settings; new configurations do not produce comparisons.
-  shadow?: JevFModel;
   // Screened-text limits (src/screening/classifier.ts): one message, and one campaign screened once for all its recipients.
   screenLimits: { messageBytes: number; campaignBytes: number };
   aws?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string };
@@ -234,9 +237,13 @@ export interface Config {
 export interface RenderedImage { data: Uint8Array; mimeType: 'image/png'; }
 export interface PublicImage { data: Uint8Array; contentType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'; }
 export type FeedbackItem = { region: string; topicArn: string; messageId: string; message: Record<string, unknown>; topicKind?:'byo'|'shared'; mac?: string };
+/** Per-request Worker database wall times (integer ms, numbers only) logged on requests >= 3 s. */
+export type DbTiming = { totalMs: number; connectMs: number; firstMs?: number; calls: number };
 export interface Runtime {
   mailR2?: { bucket: R2Bucket; name: string; write: boolean };
   db: Database; storage: Storage; config: Config;
+  /** Per-request Worker pool timing snapshot relative to a `performance.now()` start timestamp. */
+  dbTiming?: (since: number) => DbTiming;
   // Workers' public egress guards connect-time DNS; Node instead pins the checked IP in TLS.
   placementEdge?: { probesPerJob:number };
   wake?: (readyJobs?: number, immediate?: 'webhook'|'ingest') => Promise<void>;
@@ -261,10 +268,6 @@ export interface Runtime {
    *  save (saved: the revision it made) in the background, never delaying or failing the request: nothing when nobody
    *  is in the room, and its name (lookup, given a runtime of its own) is looked up only when someone is. */
   campaignRooms?: { connect: (name: string, person: import('../campaigns/room-protocol.js').RoomPerson) => Promise<Response>; visit: (name: string, credential: string, lookup: (runtime: Runtime) => Promise<string | null>, saved?: number) => void };
-  /** Where the screen's requests go to be repeated to the second classifier (src/screening/shadow.ts flushShadow), on a
-   *  platform that must not make those calls in the invocation that sends mail: Cloudflare puts them on a queue whose
-   *  consumer makes them. Returns at once and never throws. Without it they run in this process, in the background. */
-  shadow?: (items: import('../screening/shadow.js').ShadowItem[]) => void;
   // Verified provider feedback (and simulated callbacks) leave the request path through this
   // sink and are ingested in batches, never through the sending jobs table.
   feedback?: { enqueue: (items: FeedbackItem[]) => Promise<void> };
@@ -319,7 +322,7 @@ export type AppEnv = { Bindings: Runtime; Variables: { actor: Actor; boundedBody
   accountRequestMetrics?: AccountRequestMetrics;
   rateLimitedWorkspace?: string; // The verified credential's workspace, when the budget refuses it before the actor is set.
   /** The error code and field a failed request answered with, for its request log line. `unmatched`: no route did. */
-  failure?: { code: string; mcpStale?: import('../mcp/session.js').StaleReason; field?: string; databaseCode?: string; unmatched?: boolean; origin?: { originClass: string; fetchSite?: string }; attachmentTypes?: AttachmentTypes; reason?: string };
+  failure?: { code: string; mcpStale?: import('../mcp/session.js').StaleReason; field?: string; databaseCode?: string; unmatched?: boolean; origin?: { originClass: string; fetchSite?: string }; attachmentTypes?: AttachmentTypes; reason?: string; steps?: Record<string, number | string | number[]> };
   /** The inbound mail server's config pull or recording probe, every few seconds from each server: counted apart from requests
    *  (counters.ts countProbe), logged only when it fails, and then without a request ID. */
   probe?: 'config' | 'probe';

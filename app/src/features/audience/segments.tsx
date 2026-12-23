@@ -7,8 +7,8 @@ import { ApiError, type Segment } from '../../data/types'
 import { SearchField, Button, ButtonLink, DataTable, EmptyState, ErrorState, Field, IconButton, Input, LoadingRegion, PageHeader, Pagination, SectionHeader, Select, Textarea, fieldError, MutationError } from '../../components/ui'
 import { AudienceRouteSkeleton, AudienceSummarySkeleton, segmentColumns } from './skeletons'
 import { date, ListPicker, number, ruleSummary } from './shared'
-import { useAdaptivePageSize } from '../../lib/pagination'
-import { AudienceHeader } from './header'
+import { useAdaptivePageSize, useDebounced } from '../../lib/pagination'
+import { AudienceFrame } from './header'
 
 function SegmentsEmpty({ search, onClear }: { search: string; onClear: () => void }) {
   return search ? <EmptyState title="No matching segments" action={<Button onClick={onClear}>Clear search</Button>} />
@@ -20,8 +20,9 @@ export function SegmentsPage() {
   const [page, setPage] = useState(1)
   const [search, setSearch] = useState('')
   useEffect(() => setPage(1), [adaptivePageSize])
-  const query = useApiQuery(['segments', { page, search, pageSize: adaptivePageSize }], (api, signal) => api.segments.list({ page, search, pageSize: adaptivePageSize }, signal))
-  return <div className="audience-page"><AudienceHeader actions={<ButtonLink variant="primary" to="/audience/segments/new">Create segment</ButtonLink>} /><div className="data-toolbar"><SearchField className="search-box--list" aria-label="Search segments" placeholder="Search segments" value={search} onChange={event => { setSearch(event.target.value); setPage(1) }} /></div>{query.isError ? <ErrorState error={query.error} onRetry={() => query.refetch()} /> : <><DataTable tableRef={tableRef} rows={query.data?.items ?? []} loading={query.isPending} skeletonRows={adaptivePageSize} minRows={adaptivePageSize} rowKey={row => row.id} rowHref={row => `/audience/segments/${row.id}`} empty={<SegmentsEmpty search={search} onClear={() => { setSearch(''); setPage(1) }} />} columns={[{ ...segmentColumns[0], render: row => <span className="audience-cell-text" title={row.name}>{row.name}</span> }, { ...segmentColumns[1], render: row => { const text = ruleSummary(row.rule); return <span className="audience-cell-text" title={text}>{text}</span> } }, { ...segmentColumns[2], render: row => date(row.updatedAt) }]} />{query.data && <Pagination page={query.data.page} pageSize={adaptivePageSize} nextCursor={query.data.nextCursor} onPageChange={setPage} />}</>}</div>
+  const debouncedSearch = useDebounced(search.trim())
+  const query = useApiQuery(['segments', { page, search: debouncedSearch, pageSize: adaptivePageSize }], (api, signal) => api.segments.list({ page, search: debouncedSearch, pageSize: adaptivePageSize }, signal))
+  return <AudienceFrame actions={<ButtonLink variant="primary" to="/audience/segments/new">Create segment</ButtonLink>}><div className="data-toolbar"><SearchField className="search-box--list" aria-label="Search segments" placeholder="Search segments" value={search} onChange={event => { setSearch(event.target.value); setPage(1) }} /></div>{query.isError ? <ErrorState error={query.error} onRetry={() => query.refetch()} /> : <><DataTable tableRef={tableRef} rows={query.data?.items ?? []} loading={query.isPending} skeletonRows={adaptivePageSize} minRows={adaptivePageSize} rowKey={row => row.id} rowHref={row => `/audience/segments/${row.id}`} empty={<SegmentsEmpty search={debouncedSearch} onClear={() => { setSearch(''); setPage(1) }} />} columns={[{ ...segmentColumns[0], render: row => <span className="audience-cell-text" title={row.name}>{row.name}</span> }, { ...segmentColumns[1], render: row => { const text = ruleSummary(row.rule); return <span className="audience-cell-text" title={text}>{text}</span> } }, { ...segmentColumns[2], render: row => date(row.updatedAt) }]} />{query.data && <Pagination page={query.data.page} pageSize={adaptivePageSize} nextCursor={query.data.nextCursor} onPageChange={setPage} />}</>}</AudienceFrame>
 }
 
 // The editor for the API's public segment rule: a leaf {field, operator, value}, {field, operator, days} or a property's

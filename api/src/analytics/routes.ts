@@ -182,62 +182,135 @@ async function gzip(bytes: Uint8Array) {
   return new Uint8Array(await new Response(new Blob([bytes as BlobPart]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
 }
 
+const COMPACT_LEASE_KEY = 'maintenance:analytics-compact';
+const COMPACT_CHUNK_SIZE = 64;
+const COMPACT_MAX_OBJECTS = 1000;
+const COMPACT_MAX_BYTES = 16 * 1024 * 1024;
+const COMPACT_MAX_LIST_PAGES = 10;
+const COMPACT_CONCURRENCY = 4;
+
 /**
- * Hourly: each settled hour's raw batches become one gzip NDJSON object under events/ (per 64 batches), then the
- * batches are deleted; compacted days past the retention go too. The object's name is a digest of the batches in it, so
- * two runs at once write the same object. A batch whose delete failed is compacted again later; readers deduplicate
- * by event ID (docs/analytics.md).
+ * Hourly: each settled hour's raw batches become gzip NDJSON objects under events/ (per 64 batches), capped per
+ * invocation by object count and raw byte budget. A short-lived lease row in job_schedule serializes overlapping runs
+ * without holding a Postgres connection open across object-storage I/O (safe on Hyperdrive transaction pooling).
+ * Intermediate batches are deleted immediately after verifying their compacted chunk was written so a busy hour never
+ * wedges permanently; the hour's final batch is deleted only after rollupHour commits so a crash keeps a retry trigger.
+ * Readers deduplicate by event ID (docs/analytics.md).
  */
 export async function compactAnalytics(runtime: Runtime, now = Date.now()) {
   const store = analyticsStore(runtime), result = { hours: 0, batches: 0, expired: 0 };
   if (!runtime.config.dashboardAnalytics || !store.list) return result;
-  const raw = ANALYTICS_ROOT + 'raw/', settled = partition(now - SETTLE_MS), hours = new Map<string, string[]>();
-  await expireSalts(runtime, new Date(now).toISOString().slice(0,10));
-  let after: string | undefined;
-  do {
-    const page = await store.list(raw, after);
-    for (const { key } of page.objects) {
-      const hour = key.slice(raw.length).split('/', 2).join('/');
-      if (/^dt=\d{4}-\d{2}-\d{2}\/h=\d{2}$/.test(hour) && hour < settled) { const keys = hours.get(hour); if (keys) keys.push(key); else hours.set(hour, [key]); }
-    }
-    // Never publish a partial hour because its keys crossed a listing page.
-    const last = page.objects.at(-1)?.key;
-    after = last && last < raw + settled ? page.cursor : undefined;
-  } while (after);
-  for (const [hour, keys] of hours) {
-    for (let start = 0; start < keys.length; start += 64) {
-      const part = keys.slice(start, start + 64);
-      const bodies = await eachLimit(part, 8, key => store.get(key));
-      // If another run already removed a raw object, don't overwrite its complete part with a partial body.
-      const present = part.filter((_key,index) => bodies[index]);
-      const lines = bodies.map(object => object ? decoder.decode(object.body) : '').filter(Boolean).map(body => body.endsWith('\n') ? body : body + '\n').join('');
-      if (lines) await store.put(ANALYTICS_ROOT + 'events/' + hour + '/' + (await digest(present.join('\n'))).slice(0,16) + '.ndjson.gz', await gzip(encoder.encode(lines)), 'application/gzip');
-    }
-    const ms = Date.parse(hour.slice(3,13)+'T'+hour.slice(-2)+':00:00Z');
-    await rollupHour(runtime, ms); // Commit before deleting raw: a crash at any point leaves a retry trigger.
-    await eachLimit(keys, 8, key => store.delete(key));
-    result.batches += keys.length; result.hours++;
-  }
-  // The days just past the retention, a week of them, so a few missed runs still catch up.
-  for (let back = 0; back < 7; back++) {
-    const day = new Date(now - (ANALYTICS_RETENTION_DAYS + back) * DAY_MS).toISOString().slice(0, 10);
-    let cursor: string | undefined;
+  const lease = (await runtime.db.execute<{ fence: string }>(sql`INSERT INTO job_schedule (workspace_id, next_wake_at)
+    VALUES (${COMPACT_LEASE_KEY}, clock_timestamp() + interval '5 minutes')
+    ON CONFLICT (workspace_id) DO UPDATE SET next_wake_at = excluded.next_wake_at
+    WHERE job_schedule.next_wake_at IS NULL OR job_schedule.next_wake_at <= clock_timestamp()
+    RETURNING next_wake_at::text AS fence`)).rows[0]?.fence;
+  if (!lease) return result;
+  try {
+    const raw = ANALYTICS_ROOT + 'raw/', settled = partition(now - SETTLE_MS), hours = new Map<string, string[]>();
+    const truncatedHours = new Set<string>(), completedHours = new Set<string>();
+    await expireSalts(runtime, new Date(now).toISOString().slice(0, 10));
+    let after: string | undefined, collected = 0, listPages = 0, capped = false, lastHour: string | undefined;
     do {
-      const page = await store.list(ANALYTICS_ROOT + 'events/dt=' + day + '/', cursor);
-      await eachLimit(page.objects, 8, object => store.delete(object.key));
-      result.expired += page.objects.length; cursor = page.cursor;
-    } while (cursor);
+      const page = await store.list(raw, after);
+      listPages++;
+      let stop = false;
+      for (const { key } of page.objects) {
+        const hour = key.slice(raw.length).split('/', 2).join('/');
+        if (!/^dt=\d{4}-\d{2}-\d{2}\/h=\d{2}$/.test(hour)) continue;
+        if (hour >= settled) { stop = true; break; }
+        if (collected >= COMPACT_MAX_OBJECTS) {
+          capped = true;
+          if (hours.has(hour)) truncatedHours.add(hour);
+          stop = true;
+          break;
+        }
+        const keys = hours.get(hour);
+        if (keys) keys.push(key); else hours.set(hour, [key]);
+        lastHour = hour;
+        collected++;
+      }
+      const last = page.objects.at(-1)?.key;
+      if (!stop && page.cursor && last && last < raw + settled) {
+        if (listPages >= COMPACT_MAX_LIST_PAGES) {
+          capped = true;
+          if (lastHour) truncatedHours.add(lastHour);
+          after = undefined;
+        } else {
+          after = page.cursor;
+        }
+      } else {
+        after = undefined;
+      }
+    } while (after);
+    let bytesProcessed = 0;
+    outer: for (const [hour, keys] of hours) {
+      let wroteHour = false;
+      for (let start = 0; start < keys.length; start += COMPACT_CHUNK_SIZE) {
+        const part = keys.slice(start, start + COMPACT_CHUNK_SIZE);
+        const bodies = await eachLimit(part, COMPACT_CONCURRENCY, key => store.get(key));
+        // If another run already removed a raw object, don't overwrite its complete part with a partial body.
+        const present = part.filter((_key, index) => bodies[index]);
+        let chunkBytes = 0;
+        for (const object of bodies) if (object) chunkBytes += object.body.byteLength;
+        const lines = bodies.map(object => object ? decoder.decode(object.body) : '').filter(Boolean).map(body => body.endsWith('\n') ? body : body + '\n').join('');
+        if (lines) {
+          const compressed = await gzip(encoder.encode(lines));
+          const chunkKey = ANALYTICS_ROOT + 'events/' + hour + '/' + (await digest(present.join('\n'))).slice(0, 16) + '.ndjson.gz';
+          await store.put(chunkKey, compressed, 'application/gzip');
+          const verified = await store.get(chunkKey);
+          if (!verified || verified.body.byteLength !== compressed.byteLength) {
+            throw new Error('Compacted analytics chunk could not be verified after write.');
+          }
+          wroteHour = true;
+        }
+        bytesProcessed += chunkBytes;
+        const isFinalChunkOfHour = !truncatedHours.has(hour) && start + COMPACT_CHUNK_SIZE >= keys.length;
+        if (isFinalChunkOfHour) {
+          // Commit the hour rollup before deleting its last raw batch so a crash still leaves a retry trigger.
+          if (wroteHour || present.length) {
+            const ms = Date.parse(hour.slice(3, 13) + 'T' + hour.slice(-2) + ':00:00Z');
+            await rollupHour(runtime, ms);
+          }
+          if (present.length) await eachLimit(present, COMPACT_CONCURRENCY, key => store.delete(key));
+          result.batches += present.length;
+          result.hours++;
+          completedHours.add(hour);
+        } else {
+          // Remaining raw batches in this hour act as the retry trigger; reclaim compacted raw objects immediately.
+          if (present.length) await eachLimit(present, COMPACT_CONCURRENCY, key => store.delete(key));
+          result.batches += present.length;
+        }
+        if (bytesProcessed >= COMPACT_MAX_BYTES) {
+          if (!isFinalChunkOfHour) truncatedHours.add(hour);
+          capped = true;
+          break outer;
+        }
+      }
+    }
+    // The days just past the retention, a week of them, so a few missed runs still catch up.
+    for (let back = 0; back < 7; back++) {
+      const day = new Date(now - (ANALYTICS_RETENTION_DAYS + back) * DAY_MS).toISOString().slice(0, 10);
+      let cursor: string | undefined;
+      do {
+        const page = await store.list(ANALYTICS_ROOT + 'events/dt=' + day + '/', cursor);
+        await eachLimit(page.objects, COMPACT_CONCURRENCY, object => store.delete(object.key));
+        result.expired += page.objects.length; cursor = page.cursor;
+      } while (cursor);
+    }
+    const cutoff = new Date(now - ANALYTICS_RETENTION_DAYS*DAY_MS).toISOString().slice(0,10)+'T00:00:00Z';
+    await runtime.db.execute(sql`DELETE FROM analytics_hours WHERE hour < ${cutoff}`);
+    await runtime.db.execute(sql`DELETE FROM analytics_funnel_first WHERE hour < ${cutoff}`);
+    // Best-effort, like the steps beside this one: it catches up next hour, and never keeps a rolled-up hour from being sent.
+    await recordSignUps(runtime, new Date(Math.floor((now-SETTLE_MS)/3_600_000)*3_600_000).toISOString()).catch(error => logAnalyticsFailure(error, 'ANALYTICS_SIGN_UPS_FAILED', {}));
+    if (runtime.config.analyticsPush) {
+      const latest = (Math.floor((now-SETTLE_MS)/3_600_000)-1)*3_600_000;
+      if (!capped && !completedHours.has(partition(latest))) await rollupHour(runtime, latest);
+      await pushDue(runtime, now);
+    }
+    if (result.hours || result.batches || result.expired) log('info', { code: 'ANALYTICS_COMPACTED', ...result, ...(capped ? { capped: true } : {}) });
+    return result;
+  } finally {
+    await runtime.db.execute(sql`UPDATE job_schedule SET next_wake_at = NULL WHERE workspace_id = ${COMPACT_LEASE_KEY} AND next_wake_at = ${lease}::timestamptz`).catch(() => {});
   }
-  const cutoff = new Date(now - ANALYTICS_RETENTION_DAYS*DAY_MS).toISOString().slice(0,10)+'T00:00:00Z';
-  await runtime.db.execute(sql`DELETE FROM analytics_hours WHERE hour < ${cutoff}`);
-  await runtime.db.execute(sql`DELETE FROM analytics_funnel_first WHERE hour < ${cutoff}`);
-  // Best-effort, like the steps beside this one: it catches up next hour, and never keeps a rolled-up hour from being sent.
-  await recordSignUps(runtime, new Date(Math.floor((now-SETTLE_MS)/3_600_000)*3_600_000).toISOString()).catch(error => logAnalyticsFailure(error, 'ANALYTICS_SIGN_UPS_FAILED', {}));
-  if (runtime.config.analyticsPush) {
-    const latest = (Math.floor((now-SETTLE_MS)/3_600_000)-1)*3_600_000;
-    if (!hours.has(partition(latest))) await rollupHour(runtime,latest);
-    await pushDue(runtime,now);
-  }
-  if (result.hours || result.expired) log('info', { code: 'ANALYTICS_COMPACTED', ...result });
-  return result;
 }

@@ -7,11 +7,13 @@ import { principal } from './gateway.js';
 import { boundMailBucket, mailKey, withMailObjects } from '../mailbox/objects.js';
 import { mimeIndex } from '../mailbox/mime-index.js';
 import { stripBlindRecipients, submissionParties } from '../mailbox/mime.js';
-import { sendFromMailbox, resolveAttachments } from '../mailbox/send.js';
+import { prescreenMailboxSend, sendFromMailbox, resolveAttachments, type OutgoingMessage } from '../mailbox/send.js';
 import { protocolScoreCap } from '../standing/sender-score.js';
 import {savePreview} from './preview.js';
 import { sealedPassthrough, submittedFile, type Submitted } from './submit.js';
 import { parseSubmission, sealedMime } from './submission-mime.js';
+
+const SEND_LOCK_TIMEOUT = '3s';
 
 /** An app password's SMTP submission: sent from its inbox and kept, as the app wrote it without blind recipients, in
  *  its Sent folder. When the copy doesn't fit the inbox's quota the message is still sent, without the copy, and the
@@ -45,6 +47,39 @@ export async function contentWrite(c: Ctx, p: Submitted) {
   const cap = await protocolScoreCap(rt, who.w);
   // A quota is only what the inbox sets (null: none), as for received mail and APPEND.
   const space = sql`(b.quota_messages IS NULL OR s.messages<b.quota_messages) AND (b.quota_bytes IS NULL OR s.bytes+${raw.length}<=b.quota_bytes)`;
+  const actor: Actor = { workspaceId: who.w, keyId: p.kid, domains: [], permissions: ['send'] };
+  const stamp = m?.messageId?.trim() ?? null;
+  const outgoing = (box: typeof mailboxes.$inferSelect, stored: boolean): OutgoingMessage => ({
+    scope: { workspaceId: who.w },
+    actor,
+    mailbox: box,
+    from: sender,
+    fromName: m.from?.name,
+    to,
+    cc,
+    bcc,
+    replyTo: (m.replyTo ?? []).flatMap((a) => (a.address ? [a.address] : [])),
+    subject: m.subject || '(no subject)',
+    text: m.text ?? ' ',
+    html: m.html,
+    attachments,
+    mime,
+    inReplyTo: m.inReplyTo && /^<[^<>\s\x00-\x1f]{1,990}>$/.test(m.inReplyTo) ? m.inReplyTo.slice(1, -1) : null,
+    references: (m.references ?? '')
+      .split(/\s+/)
+      .filter((v) => /^<[^<>\s\x00-\x1f]{1,990}>$/.test(v))
+      .slice(-64)
+      .map((v) => v.slice(1, -1)),
+    headers: [],
+    screen: true,
+    tracking: false,
+    protocolArchive: { mid, key, bucket, bytes: raw.length, mime: index, clientId: stamp, stored },
+  });
+  // The classifier is asked now, before the Sent copy is uploaded, never under the inbox_state lock below (which ingest,
+  // flags and expunge also take): the transaction takes a verdict only for exactly the content it queues (mailbox/send.ts
+  // prescreenMailboxSend). Whether the copy is kept is no part of what it judges.
+  const [unlocked] = await rt.db.select().from(mailboxes).where(and(eq(mailboxes.id, who.b), eq(mailboxes.workspaceId, who.w)));
+  const prescreen = unlocked ? await prescreenMailboxSend(rt, outgoing(unlocked, true)) : undefined;
   // Upload the Sent copy before the transaction, as APPEND does: the upload must not hold the inbox_state lock (which
   // ingest, flags and expunge also take) or a pooled connection. The transaction keeps it only if the inbox still has room.
   const uploaded = !!(await rt.db.execute(sql`SELECT FROM inbox_state s JOIN mailboxes b ON b.id=s.inbox_id WHERE s.inbox_id=${who.b} AND ${space}`)).rowCount;
@@ -54,6 +89,10 @@ export async function contentWrite(c: Ctx, p: Submitted) {
   let settled = false;
   const sent = await rt.db.transaction(async (tx) => {
     settled = false;
+    // One stalled mailbox must not hold a pooled connection: wait at most SEND_LOCK_TIMEOUT for inbox_state or the send
+    // scope's locks, far above a normal send's 25-150 ms, then give a retryable 503 (55P03, TRANSIENT_SQLSTATES) that
+    // the gateway answers 451 so the client retries, instead of queueing up to 100 s behind the lock.
+    await tx.execute(sql`SELECT set_config('lock_timeout',${SEND_LOCK_TIMEOUT},true)`);
     const box = (
       await tx
         .select()
@@ -78,7 +117,6 @@ export async function contentWrite(c: Ctx, p: Submitted) {
     // SMTP submissions have no reply-author suppression exemption. Don't acknowledge
     // known undeliverable mail; dispatch still rechecks for changes after this commit.
     if (active.suppressed) throw new ApiError(422, 'RECIPIENT_INELIGIBLE', 'Recipient is not eligible for delivery.');
-    const stamp = m?.messageId?.trim() ?? null;
     // An inbox has no daily or monthly cap of its own (inbox_state.protocol_daily and protocol_monthly are no longer
     // read): only the workspace's daily limit, which the send admission applies again.
     const used = (
@@ -88,34 +126,8 @@ export async function contentWrite(c: Ctx, p: Submitted) {
     ).rows[0]!;
     if (used.day + p.to.length > cap)
       throw new ApiError(429, 'INBOX_SEND_LIMIT', 'The workspace’s daily sending limit is reached.');
-    const actor: Actor = { workspaceId: who.w, keyId: p.kid, domains: [], permissions: ['send'] };
     c.set('actor', actor);
-    const { message } = await sendFromMailbox(rt, tx, {
-      scope: { workspaceId: who.w },
-      actor,
-      mailbox: box,
-      from: sender,
-      fromName: m.from?.name,
-      to,
-      cc,
-      bcc,
-      replyTo: (m.replyTo ?? []).flatMap((a) => (a.address ? [a.address] : [])),
-      subject: m.subject || '(no subject)',
-      text: m.text ?? ' ',
-      html: m.html,
-      attachments,
-      mime,
-      inReplyTo: m.inReplyTo && /^<[^<>\s\x00-\x1f]{1,990}>$/.test(m.inReplyTo) ? m.inReplyTo.slice(1, -1) : null,
-      references: (m.references ?? '')
-        .split(/\s+/)
-        .filter((v) => /^<[^<>\s\x00-\x1f]{1,990}>$/.test(v))
-        .slice(-64)
-        .map((v) => v.slice(1, -1)),
-      headers: [],
-      screen: true,
-      tracking: false,
-      protocolArchive: { mid, key, bucket, bytes: raw.length, mime: index, clientId: stamp, stored },
-    });
+    const { message } = await sendFromMailbox(rt, tx, { ...outgoing(box, stored), prescreen });
     await tx.execute(
       sql`INSERT INTO inbox_protocol_sends VALUES(${who.b},(now() AT TIME ZONE 'UTC')::date,${p.to.length}) ON CONFLICT(inbox_id,day) DO UPDATE SET accepted=inbox_protocol_sends.accepted+excluded.accepted`,
     );

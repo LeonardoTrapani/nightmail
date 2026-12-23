@@ -12,9 +12,6 @@ pub(super) enum Json {
     Obj(Vec<(String, Json)>),
 }
 
-/// The most members an owned object has: a send's fifteen keys (a header has two, `unsubscribe` one, a batch one).
-const MAX_MEMBERS: usize = 15;
-
 /// What a route's owned body can hold.
 pub(super) struct Limits {
     /// The deepest it nests.
@@ -23,21 +20,41 @@ pub(super) struct Limits {
     outer_items: usize,
     /// The longest array anywhere else.
     items: usize,
+    /// The most members an owned object has (a header has two, `unsubscribe` one, a batch one).
+    max_members: usize,
 }
 
-/// A single send: the body, its `headers` array, one header object; `to` with 50 addresses (cc and bcc 49, headers 15,
-/// replyTo 10).
+/// A single plain-text send: the body (15 keys), its `headers` array, one header object; `to` with 50 addresses
+/// (cc and bcc 49, headers 15, replyTo 10).
 pub(super) const SEND: Limits = Limits {
     depth: 3,
     outer_items: 50,
     items: 50,
+    max_members: 15,
 };
 
-/// A batch: the body, `emails` with up to 100 items, an item, its `headers`, one header; inside an item a send's limits.
+/// A single hosted send (adds optional `html`, 16 keys).
+pub(super) const SEND_HOSTED: Limits = Limits {
+    depth: 3,
+    outer_items: 50,
+    items: 50,
+    max_members: 16,
+};
+
+/// A plain-text batch: the body, `emails` with up to 100 items, an item, its `headers`, one header.
 pub(super) const BATCH: Limits = Limits {
     depth: 5,
     outer_items: 100,
     items: 50,
+    max_members: 15,
+};
+
+/// A hosted batch (each item may include optional `html`, 16 keys).
+pub(super) const BATCH_HOSTED: Limits = Limits {
+    depth: 5,
+    outer_items: 100,
+    items: 50,
+    max_members: 16,
 };
 
 /// The value the text holds, or None when it is not JSON, or is JSON an owned body cannot be (see the module doc).
@@ -116,7 +133,9 @@ impl Reader<'_> {
             }
             let key = self.string()?;
             // A repeated key (compared decoded, as JSON.parse compares them), or more members than an owned object has.
-            if members.len() == MAX_MEMBERS || members.iter().any(|(seen, _)| *seen == key) {
+            if members.len() == self.limits.max_members
+                || members.iter().any(|(seen, _)| *seen == key)
+            {
                 return None;
             }
             self.space();

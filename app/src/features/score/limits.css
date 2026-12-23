@@ -6,9 +6,8 @@
 .limits-table-scroll { overflow-x: auto; }
 .limits-table { width: 100%; border-collapse: collapse; font-size: var(--text-xs); line-height: var(--leading-xs); font-variant-numeric: tabular-nums; }
 .limits-table :is(th, td) { height: 32px; padding: 0 var(--space-12) 0 0; text-align: left; white-space: nowrap; }
-.limits-table th { color: var(--color-faint); font-family: var(--font-body); font-size: var(--text-xs); font-weight: 400; }
+.limits-table th { color: var(--color-faint); font-family: var(--font-body); font-size: var(--text-xs); font-weight: var(--font-weight-regular); }
 .limits-table :is(th, td):nth-child(n + 2) { text-align: right; }
-.limits-table td:nth-child(n + 2) { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .limits-table:not(.limits-table--lines) :is(th, td):first-child { padding-left: var(--space-8); }
 .limits-table :is(th, td):last-child { padding-right: 0; }
 .limits-notes { display: flex; flex-direction: column; gap: var(--space-4); margin: 0; padding-inline-start: var(--space-20); color: var(--color-muted); }
@@ -17,14 +16,13 @@
 .limits-table--lines { table-layout: fixed; }
 .limits-table--lines :is(th, td) { height: auto; padding-block: var(--space-6); white-space: normal; vertical-align: top; text-align: left; text-wrap: pretty; }
 .limits-table--lines :is(th, td):nth-child(n + 2) { text-align: left; }
-.limits-table--lines td:nth-child(n + 2) { font-family: inherit; }
 .limits-table--lines tbody th { color: var(--color-text); font-family: inherit; font-size: inherit; letter-spacing: 0; text-transform: none; }
 .limits-table--lines :is(th, td):first-child { width: 22%; }
 .limits-ladder { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
 .limits-ladder > li { display: flex; flex-direction: column; gap: var(--space-6); padding: var(--space-12) 0; }
 .limits-ladder__head { display: flex; align-items: center; gap: var(--space-8); }
 .limits-ladder > li > p + p { margin-top: calc(-1 * var(--space-4)); }
-.limits-ladder__mark { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; background: var(--color-layer-2); color: var(--tone-ink); font-family: var(--font-mono); font-size: var(--text-label); line-height: 1; }
+.limits-ladder__mark { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; background: var(--color-control); color: var(--tone-ink); font-size: var(--text-label); line-height: 1; }
 .limits-ladder > li > ul { display: flex; flex-direction: column; gap: var(--space-4); margin: 0; padding-inline-start: var(--space-20); font-size: var(--text-xs); line-height: var(--leading-xs); font-variant-numeric: tabular-nums; }
 /* A workspace's own limit (Overview's daily limit dialog, the score explainer): a quiet label over each line, then the pace. */
 .limit-story { display: flex; flex-direction: column; gap: var(--space-16); font-size: var(--text-sm); line-height: var(--leading-sm); }

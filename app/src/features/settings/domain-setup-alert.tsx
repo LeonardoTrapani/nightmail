@@ -63,12 +63,13 @@ export function DomainSetupAlert({ domain, gap, page = false, actions }: { domai
     {page ? actions && <span className="domain-setup-links">{actions}</span> : <span className="domain-setup-links"><Link to={`/domains/${domain.id}`}>Open the domain</Link></span>}
   </Alert>
   const one = gap.missing === 1, where = gap.host ? `at ${gap.host.name}` : 'where your DNS is hosted'
+  const body = page ? (gap.wildcard ? wildcardMessage(gap.wildcard, gap.host?.name) : null)
+    : `Mail from ${domain.name} can’t be sent until ${one ? 'it is' : 'they are'} published ${where}.${gap.wildcard ? ` ${wildcardMessage(gap.wildcard, gap.host?.name)}` : ''}`
+  const links = (!page || gap.host?.url) ? <span className="domain-setup-links">
+    {!page && <Link to={`/domains/${domain.id}`}>View records</Link>}
+    {gap.host?.url && <a href={gap.host.url} target="_blank" rel="noreferrer">Open {gap.host.name} DNS<ArrowUpRight size={14} aria-hidden /></a>}
+  </span> : null
   return <Alert tone="warning" title={page ? gapTitle(gap) : `${domain.name}: ${gapTitle(gap)}`} data-domain-setup="">
-    {page ? (gap.wildcard ? `${wildcardMessage(gap.wildcard, gap.host?.name)} Then press Check now.` : `Add ${one ? 'it' : 'them'} ${where}, then press Check now.`)
-      : `Mail from ${domain.name} can’t be sent until ${one ? 'it is' : 'they are'} published ${where}.${gap.wildcard ? ` ${wildcardMessage(gap.wildcard, gap.host?.name)}` : ''}`}
-    {(!page || gap.host?.url) && <span className="domain-setup-links">
-      {!page && <Link to={`/domains/${domain.id}`}>View records</Link>}
-      {gap.host?.url && <a href={gap.host.url} target="_blank" rel="noreferrer">Open {gap.host.name} DNS<ArrowUpRight size={14} aria-hidden /></a>}
-    </span>}
+    {body || links ? <>{body}{links}</> : null}
   </Alert>
 }

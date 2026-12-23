@@ -209,7 +209,7 @@ async function triageFeedback(env: Env, now: number) {
  * conversation Nightmail opened for it (conversation.ts startAgentAnswer), in a thread of its own. Claimed a few at a
  * time (Nightmail hands each out at most three times); the answer's turn counts against the agents' own daily pool.
  */
-async function agentAnswers(env: Env) {
+export async function agentAnswers(env: Env) {
   if (!env.CONSOLE_GATEWAY_KEY) return 0;
   const due = platformBody(await env.BANE.agentAnswersDue(AGENT_ANSWERS_PER_SWEEP)).data;
   let n = 0;

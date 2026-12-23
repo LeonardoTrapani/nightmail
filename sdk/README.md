@@ -205,7 +205,7 @@ The generated exports include contacts, lists, segments, campaigns, attachments,
 
 Stored-template data follows SES rendering semantics: nested JSON is supported, but SES does not escape HTML substitutions. Escape untrusted data for its HTML context before submission. Simulated deployments do not invoke the SES renderer.
 
-Webhook payloads use Standard Webhooks-style headers: `webhook-id`, `webhook-timestamp`, `webhook-signature` (`v1,<base64>`). The signed string is `id.timestamp.rawBody`; decode the base64 bytes after `whsec_` before verifying HMAC-SHA256. Verify the raw request bytes, bound timestamp skew, and deduplicate event IDs. For inbound (receiving) webhooks, `verifyWebhook` in `@nightmail/sdk/webhooks` does this for you.
+Webhook payloads use Standard Webhooks-style headers: `webhook-id`, `webhook-timestamp`, `webhook-signature` (`v1,<base64>`). The signed string is `id.timestamp.rawBody`; decode the base64 bytes after `whsec_` before verifying HMAC-SHA256. Verify the raw request bytes, bound timestamp skew, and deduplicate by `webhook-id`. For inbound (receiving) webhooks, `verifyWebhook` in `@nightmail/sdk/webhooks` does this for you.
 
 ### Route received mail
 

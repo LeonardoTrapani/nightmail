@@ -112,8 +112,10 @@ and open nothing. A trickle under 25 an hour and 5 a half hour of an ordinary ty
 
 ### mail-behind
 Mail sent through the API (not a campaign's copies) that is queued and due: warns when the oldest has waited 5
-minutes, pages at 30, each for two ticks. Mail scheduled for later or waiting out an SES throttle is not due. A
-dispatcher that stopped (quota unknown, storage down, a shard that never woke) shows here even when it logs nothing.
+minutes, pages at 30, each for two ticks. Mail scheduled for later or waiting out an SES throttle is not due, and mail
+paused or paced by its own workspace (paused connection or sponsor, marketing hold, rolling growth cap, active minute
+burst cap) or a paused child sender is excluded. A dispatcher that stopped (quota unknown, storage down, a shard that
+never woke) shows here even when it logs nothing.
 
 **An agent checks first**
 1. `GET /v1/operator/health`: `directMail` (growing or draining?), and whether `errors` lists `SES_*`, `STORAGE_TEMPORARILY_UNAVAILABLE` or `DISPATCH_CLAIM_BUSY`.

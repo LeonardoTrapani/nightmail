@@ -19,5 +19,5 @@ export function CampaignArchiveButton({ campaign, compact = false, onSuccess }: 
   }
   return compact
     ? <IconButton label={`${archived ? 'Restore' : 'Archive'} ${campaign.name}`} title={title} disabled={active} loading={mutation.isPending} onClick={event => { event.stopPropagation(); void update() }}>{archived ? <ArchiveRestore size={16} /> : <Archive size={16} />}</IconButton>
-    : <Button variant="secondary" title={title} disabled={active} loading={mutation.isPending} onClick={() => void update()}>{label}</Button>
+    : <Button variant="secondary" size="sm" title={title} disabled={active} loading={mutation.isPending} onClick={() => void update()}>{label}</Button>
 }

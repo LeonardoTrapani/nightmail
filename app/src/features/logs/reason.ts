@@ -1,5 +1,5 @@
 import type { Email, EmailEvent } from '../../data/types'
-import { date, shortDateTime } from '../../lib/format'
+import { shortDate, shortDateTimeZoned } from '../../lib/format'
 
 // Why a sent email ended as it did and what happens next, in one sentence under its status: a bounce, a complaint, a
 // suppressed address, a refusal and a delay. `said` is the receiving server's own reply, when SES reported one.
@@ -44,8 +44,8 @@ const suppressions: Record<string, (on: string) => string> = {
 const last = (events: EmailEvent[], ...types: string[]) => [...events].reverse().find(event => types.includes(event.type))
 // A date stays on one line: its spaces don't break.
 const whole = (text: string) => text.replaceAll(' ', '\u00a0')
-const day = (at: string) => whole(date(at, { month: 'short', day: 'numeric', ...(new Date(at).getUTCFullYear() === new Date().getUTCFullYear() ? {} : { year: 'numeric' }), timeZone: 'UTC' }))
-const deadline = (at: string) => whole(`${shortDateTime(at)} UTC`)
+const day = (at: string) => whole(shortDate(at))
+const deadline = (at: string) => whole(shortDateTimeZoned(at))
 // The reply without the protocol SES names before it.
 const saidBy = (event?: EmailEvent) => event?.diagnostic?.replace(/^smtp;\s*/i, '') || undefined
 // "it" for a sentence already about the address.

@@ -443,13 +443,17 @@ export type RampAt = { step: number; startedAt: number | null; released: number 
  * RAMP.advance says. An estimate: it assumes clean, immediate feedback and leaves out the list probe's wait, quota holds
  * and other mail sharing the rate.
  */
-export function estimateFinish(o: { recipients: number; start: number; ratePerSecond: number; rateShare?: number | null; perDay?: number | readonly number[] | null; day?: { startedAt: number | null; released: number; index?: number } | null; ramp?: RampAt | null }): number | null {
+export function estimateFinish(o: { recipients: number; start: number; ratePerSecond: number; rateShare?: number | null; perDay?: number | readonly number[] | null; day?: { startedAt: number | null; released: number; index?: number } | null; ramp?: RampAt | null; link?: { resetAt: number; cap: (dayIndex: number) => number } | null }): number | null {
   const perMs = o.ratePerSecond * (o.rateShare ?? 1) / 1000, perDay = o.perDay ?? null, DAY = 86_400_000;
   if (!(perMs > 0) || !Number.isFinite(o.recipients)) return null;
+  const link = o.link ?? null;
+  if (link && !(link.cap(0) > 0 || link.cap(1) > 0)) return null;
   const cap = (index: number) => perDay === null ? Infinity : typeof perDay === 'number' ? perDay : perDay[Math.min(index, perDay.length - 1)] ?? Infinity;
+  const linkCap = (index: number) => link ? link.cap(index) : Infinity;
   let left = Math.max(0, o.recipients), t = o.start;
   let step = o.ramp ? o.ramp.step : RAMP.steps.length, hourStart = o.ramp?.startedAt ?? null, hourUsed = o.ramp?.released ?? 0;
   let dayStart = o.day?.startedAt ?? null, dayUsed = o.day?.released ?? 0, dayIndex = o.day?.index ?? 0;
+  let linkEnd = link ? link.resetAt : Infinity, linkUsed = 0, linkIndex = 0;
   for (let i = 0; i < 100_000 && left > 1e-6; i++) {
     const ramping = step < RAMP.steps.length;
     if (ramping && hourStart !== null && t >= hourStart + RAMP_HOUR_MS) {
@@ -459,12 +463,20 @@ export function estimateFinish(o: { recipients: number; start: number; ratePerSe
     }
     if (ramping && hourStart === null) hourStart = t;
     if (perDay !== null && (dayStart === null || t >= dayStart + DAY)) { if (dayStart !== null) dayIndex++; dayStart = t; dayUsed = 0; }
+    if (link && t >= linkEnd) {
+      const skipped = Math.floor((t - linkEnd) / DAY) + 1;
+      linkIndex += skipped; linkEnd += skipped * DAY; linkUsed = 0;
+    }
     const hourLeft = ramping ? RAMP.steps[step]!.ceilingPerHour - hourUsed : Infinity, dayLeft = cap(dayIndex) - dayUsed;
-    if (hourLeft <= 0 || dayLeft <= 0) { t = Math.max(hourLeft <= 0 ? hourStart! + RAMP_HOUR_MS : t, dayLeft <= 0 ? dayStart! + DAY : t); continue; }
-    const n = Math.min(left, hourLeft, dayLeft);
-    const end = Math.min(t + n / perMs, ramping ? hourStart! + RAMP_HOUR_MS : Infinity, perDay !== null ? dayStart! + DAY : Infinity);
+    const linkLeft = link ? linkCap(linkIndex) - linkUsed : Infinity;
+    if (hourLeft <= 0 || dayLeft <= 0 || linkLeft <= 1e-6) {
+      t = Math.max(hourLeft <= 0 ? hourStart! + RAMP_HOUR_MS : t, dayLeft <= 0 ? dayStart! + DAY : t, linkLeft <= 1e-6 ? linkEnd : t);
+      continue;
+    }
+    const n = Math.min(left, hourLeft, dayLeft, linkLeft);
+    const end = Math.min(t + n / perMs, ramping ? hourStart! + RAMP_HOUR_MS : Infinity, perDay !== null ? dayStart! + DAY : Infinity, link ? linkEnd : Infinity);
     const sent = Math.min(n, (end - t) * perMs);
-    left -= sent; hourUsed += sent; dayUsed += sent; t = end;
+    left -= sent; hourUsed += sent; dayUsed += sent; linkUsed += sent; t = end;
   }
   return left > 1e-6 ? null : Math.round(t);
 }

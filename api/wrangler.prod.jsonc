@@ -21,7 +21,14 @@
     "not_found_handling": "none",
     "run_worker_first": ["/", "/v1", "/v1/*", "/api", "/api/*", "/mcp", "/mcp/*", "/.well-known", "/.well-known/*", "/unsubscribe", "/unsubscribe/*", "/i/*", "/health", "/health/*", "/internal/*", "/openapi.json", "/docs.md", "/docs/operations/*", "/docs/tags/*", "/llms.txt"]
   },
+  "vpc_services": [{ "binding": "NIGHTMAIL_ORIGIN_VPC", "service_id": "01a26ba4-9956-7aa2-8f0c-9ba2c27bcd1f" }],
   "vars": {
+    "NIGHTMAIL_ORIGIN_URL": "http://127.0.0.1:8889",
+    "NIGHTMAIL_ORIGIN_MODE": "owned",
+    "NIGHTMAIL_ORIGIN_TRAFFIC": "canary",
+    "NIGHTMAIL_BACKGROUND_OWNER": "worker",
+    "NIGHTMAIL_ORIGIN_SAMPLE_RATE": "1.00",
+    "NIGHTMAIL_ORIGIN_SENDS": "on",
     "NIGHTMAIL_MAIL_BUCKET": "nightmail-prod-mail",
     "BYO_STACK_PREFIX": "Nightmail",
     // Connected AWS accounts' SNS topics and stacks report here, and their role allows only this host.
@@ -48,14 +55,14 @@
     // Mail apps connect to imap.nightmail.dev and smtp.nightmail.dev (the gateway certificate names both). Shown only
     // while the deploy binds MAILGW_API_TOKEN (bane:mailGatewayEnabled in infra/pulumi/Pulumi.production.yaml).
     "MAILGW_PUBLIC_DOMAIN": "nightmail.dev",
-    "NIGHTMAIL_MX_INBOUND_PUBLIC_KEYS": "{\"audience\":\"https://nightmail.dev\",\"keys\":[{\"slot\":\"A\",\"publicKey\":\"c2d88a0c1240872572603c4a087bbe290f8672933dc143d129725baa4da0def7\"}],\"retired\":[],\"legacySlots\":[]}",
+    "NIGHTMAIL_MX_INBOUND_PUBLIC_KEYS": "{\"audience\":\"https://nightmail.dev\",\"keys\":[{\"slot\":\"A\",\"publicKey\":\"c2d88a0c1240872572603c4a087bbe290f8672933dc143d129725baa4da0def7\"},{\"slot\":\"B\",\"publicKey\":\"f792fe21a3bfc61090f8eed1ed7796d08859c8da8d4aa5e437887cf99b0c4eab\"}],\"retired\":[],\"legacySlots\":[]}",
     "NIGHTMAIL_MX_INBOUND_REGION": "us-east-2",
     // Our own MX hostname. While NIGHTMAIL_RECEIVING_MX is on (and our own inbound mail server is), a domain added then points
     // its receiving MX record here, for good (src/mailbox/dns.ts); domains added before never change. Off: domains added
     // from then on receive through Amazon SES as before (enrollment paused), and those already on this name keep receiving
     // here. Turning it on, or back off, is a pull request that changes this line.
     "NIGHTMAIL_RECEIVING_MX_HOST": "inbound.mx.nightmail.dev",
-    "NIGHTMAIL_RECEIVING_MX": "off",
+    "NIGHTMAIL_RECEIVING_MX": "on",
     // The SNS topic its hosts report through (mx-infra/ output targetHealthTopicArn; src/operator/health/mx.ts): empty, so
     // POST /v1/events/mx answers 404 and Health has no own-MX section. Setting the exact ARN here turns both on.
     "NIGHTMAIL_MX_HEALTH_TOPIC": "",
@@ -83,6 +90,9 @@
     // tools, and each connection works only once its person approves it from a staff dashboard session (Operator →
     // Agents). "off" refuses every agent at once, approvals included.
     "SUPPORT_AGENT_ACCESS": "on",
+    // Public allowlist fingerprints, not credentials: one staff approval and one reviewed case at one standing
+    // version. Neither value can be presented by a caller. Remove this setting to stop listing the pause tool.
+    "OPERATOR_PAUSE_AUTHORIZATION": "1cadbbb667697a0360836505039798e5966a210adb9cd616a7aa8504d158567e.de0dd0221007b72111621a42448d6044fd440d6cc72f2d01b8bda150370349ac",
     // The domain setup reminder email (src/domains/setup.ts). On since 2026-11-24 (Ryan approved, Statusglass A89).
     // The DNS check and the dashboard's banner run either way.
     "DOMAIN_SETUP_REMINDER": "on",
@@ -94,7 +104,7 @@
     // Senders (src/senders/): sub-tenants inside a workspace, each with its own daily limit carved from the workspace's.
     // Off: every senders route answers 404, MCP lists none of their tools and no send is judged by them. Turning it on is
     // a pull request that changes this line.
-    "NIGHTMAIL_SENDERS": "off",
+    "NIGHTMAIL_SENDERS": "on",
     // The fence in the Idempotency-Key protocol (src/core/idempotency.ts completeHeld): a keyed send that prepares outside
     // its transaction (a screened or template send, an upload) commits only while its claim is still its own. Off: today's
     // statement. Turning it on, or back off, is a pull request that changes this line.
@@ -142,6 +152,7 @@
     "SIMULATED_SES_RATE": "5000",
     "DISPATCH_SHARDS": "8",
     "DISPATCH_RATE_FACTOR": "1.05",
+    "NIGHTMAIL_DISPATCH_RUST_PARTITIONS": "009882681002:us-east-2",
     "API_RATE_LIMIT_PER_MINUTE": "10000",
     "WORK_QUEUE_NAME": "nightmail-prod-work",
     "WEBHOOK_QUEUE_NAME": "nightmail-prod-webhooks",
@@ -184,13 +195,11 @@
       { "binding": "LEGACY_FEEDBACK_DLQ", "queue": "nightmail-prod-feedback-dlq" },
       { "binding": "FEEDBACK_QUEUE", "queue": "nightmail-prod-feedback-v2" },
       { "binding": "FEEDBACK_PRIORITY_QUEUE", "queue": "nightmail-prod-feedback-priority" },
-      // The second classifier in the content screen's shadow (src/screening/shadow.ts). Nothing is sent to it without JEVF_API_KEY.
+      // The retired second classifier's queue. Nothing sends to it any more; it stays bound until the queue is retired.
       { "binding": "JEVF_QUEUE", "queue": "nightmail-prod-jevf" }
     ],
     "consumers": [
-      // The only place the second classifier is called: four calls an invocation (and the database's connection, of an
-      // invocation's six) by two invocations, eight calls in all. A batch whose rows could not be written is delivered
-      // again twice, then gone: no dead-letter queue, and a redelivered request is recorded as lost, never asked again.
+      // Drains anything left on the retired second classifier's queue: src/worker.ts queue acknowledges it unread.
       { "queue": "nightmail-prod-jevf", "max_batch_size": 4, "max_batch_timeout": 1, "max_retries": 2, "max_concurrency": 2 },
       // Wake messages are hints, not jobs: drain Postgres once for hints already waiting together.
       { "queue": "nightmail-prod-work", "max_batch_size": 1, "max_batch_timeout": 0, "max_retries": 3, "max_concurrency": 8 },

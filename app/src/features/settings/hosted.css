@@ -1,8 +1,9 @@
-/* Hosted settings: a narrower list of sections (SubNav) beside one section at a time, its top level with the list's first
-   group. */
-.hosted-settings > .ui-subnav-layout { --subnav-width: 192px; }
-.hosted-settings__content { display: flex; flex-direction: column; gap: var(--space-16); min-width: 0; padding-top: var(--subnav-head); animation: section-enter 120ms ease-out both; }
-@container subnav (width < 880px) { .hosted-settings__content { padding-top: 0; } }
+/* Hosted settings: the Console's settings layout. One section at a time, made of cards, in a 640px column. From 900px
+   the shell's sidebar lists the sections, and the column stands alone, centred in the page's frame. */
+.hosted-settings.ui-subnav-frame--sidebar > .ui-subnav-layout { grid-template-columns: minmax(0, var(--page-form)); justify-content: center; padding-right: 0; }
+.hosted-settings__content { display: flex; flex-direction: column; gap: var(--space-32); min-width: 0; animation: section-enter 120ms ease-out both; }
+/* A page of its own (a webhook, a connected agent) keeps the column's rhythm inside the frame. */
+.hosted-settings__content > .settings-page.stack { gap: var(--space-16); }
 .hosted-settings__content > .ui-section-header { margin-bottom: calc(-1 * var(--space-8)); }
 .settings-actions { display: flex; justify-content: flex-end; align-items: center; gap: var(--space-8); }
 .hosted-settings__content > .settings-actions { margin-bottom: calc(-1 * var(--space-4)); }
@@ -44,7 +45,8 @@
 .settings-name .ui-button[data-hidden] { visibility: hidden; }
 .settings-mcp { position: relative; display: flex; align-items: center; gap: var(--space-8); }
 .settings-mcp .ui-button[data-hidden] { visibility: hidden; }
-.settings-mcp__workspace { width: 200px; }
+/* The workspace picker is as wide as what it names, not the row's fill: a full-width select reads as an empty field. */
+.ui-select-trigger.settings-mcp__workspace { flex: none; width: auto; max-width: 100%; }
 .settings-name-error { position: absolute; top: calc(100% + 6px); left: 0; z-index: 2; width: min(360px, 100%); text-align: left; white-space: normal; }
 .settings-score { display: inline-flex; align-items: baseline; gap: var(--space-8); padding: 0; border: 0; background: none; color: var(--color-text); font: inherit; text-decoration: none; cursor: pointer; }
 /* The postal address on one line, cut at the edge with the full address in its title (on a phone it wraps); Edit stays at the end. */
@@ -57,21 +59,25 @@
 .settings-readonly > svg { flex: none; color: var(--color-muted); }
 .settings-row__error { color: var(--color-danger); font-size: var(--text-xs); line-height: var(--leading-xs); }
 .settings-score b { font-weight: var(--font-weight-bold); }
-.settings-score__grade { font-family: var(--font-mono); font-weight: 700; }
+.settings-score__grade { font-weight: var(--font-weight-medium); }
 .settings-score svg { align-self: center; color: var(--color-muted); transition: transform 160ms var(--ease-out-strong); }
 @media (hover: hover) and (pointer: fine) { .settings-score:hover svg { transform: translate(2px, -2px); } .settings-score:hover svg.lucide-chevron-right { transform: translateX(2px); } }
 .settings-score:focus-visible { background: var(--color-hover); text-decoration: none; }
 
-/* A section's settings sit on borderless cards one surface step up, parted by the column's gap: a title (and its link)
-   over the rows. Inside a card every row is three columns above a phone, a 160px label, the value, and its action at the
+/* A section's settings sit on cards one surface step in, parted by the column's gap: a title (and its link) over the
+   rows. Inside a card every row is three columns above a phone, a 160px label, the value, and its action at the
    row's end (Edit, Sign out, Disconnect), 44px tall so nothing moves as values load; the bottom padding is smaller by
    the last row's own space, and a card with no title has that smaller padding at its top too. The rows' selector stays at
    one class's weight (:where), so a row that stacks on a tablet (.settings-mcp, below) still does. A name field keeps to
    a name's width. A danger card holds only what can't be undone, its label in the danger tone. */
-.settings-card { display: flex; flex-direction: column; min-width: 0; padding: var(--space-20) var(--space-20) var(--space-12); border-radius: var(--radius-lg); background: var(--color-layer-1); }
-.settings-card:not(:has(> .settings-card__head)) { padding-top: var(--space-12); }
-.settings-card__head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-16); min-height: var(--control-height); margin-bottom: var(--space-4); }
-.settings-card__head > h2 { margin: 0; font-size: var(--text-md); line-height: var(--leading-md); font-weight: var(--font-weight-semibold); }
+/* The Console's settings section: its title (13px medium, in a 28px row) over its card, 12px apart; the card (the
+   card's fill under a half-pixel edge, 6px corners) holds the rows, 20px inside. */
+.settings-card { display: flex; flex-direction: column; min-width: 0; }
+.settings-card > .settings-rows { padding: var(--space-8) var(--space-20); border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-card); }
+.settings-card > .settings-rows:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.settings-card > .settings-rows:where(:focus-visible) { border-color: var(--color-border-muted); }
+.settings-card__head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-16); min-height: var(--control-height); margin-bottom: var(--space-12); }
+.settings-card__head > h2 { margin: 0; font-size: var(--text-md); line-height: var(--leading-heading); font-weight: var(--font-weight-medium); }
 .settings-card__link { display: inline-flex; align-items: center; gap: var(--space-4); color: var(--color-muted); font-size: var(--text-sm); line-height: var(--leading-sm); text-decoration: none; }
 @media (hover: hover) and (pointer: fine) { .settings-card__link:hover { color: var(--color-text); } }
 .settings-card__link:focus-visible { color: var(--color-text); }
@@ -80,10 +86,15 @@
 .settings-card .settings-name-input.ui-input { flex: 0 1 360px; }
 .settings-card--danger .settings-row__label > span:first-child { color: var(--color-danger); }
 @media (min-width: 641px) {
-  :where(.settings-card .settings-rows) > .settings-row { grid-template-columns: 160px minmax(0, 1fr) auto; gap: var(--space-16); height: 44px; }
+  .settings-card > .settings-rows { padding-block: 0; }
+  /* A row is the Console's: 20px over and under its control, so 68px with a 28px control. */
+  :where(.settings-card .settings-rows) > .settings-row { grid-template-columns: 160px minmax(0, 1fr) auto; gap: var(--space-24); height: auto; min-height: calc(var(--control-height) + 2 * var(--space-20)); }
   :where(.settings-card .settings-rows) > .settings-row:not(:has(> .settings-row__action)) { grid-template-columns: 160px minmax(0, 1fr); }
+  /* In a card a row is its label on the left and its value or control at the right, a hairline between rows. */
+  :where(.settings-card .settings-rows) > .settings-row > .settings-row__control { justify-content: flex-end; text-align: right; }
+  :where(.settings-card .settings-rows) > .settings-row + .settings-row { border-top: var(--hairline) solid var(--color-border); }
   /* The name's text starts on the values' edge, its fill hanging the field's padding outside it. */
-  .settings-card .settings-name { margin-inline-start: calc(-1 * var(--control-pad-x)); }
+  .settings-card .settings-name { margin-inline-start: 0; }
 }
 
 /* Phone: each row puts its label above a full-width control when the control is a field. */
@@ -130,7 +141,7 @@
   .settings-mcp .ui-button--danger { margin-inline-start: auto; }
 }
 @media (max-width: 640px) {
-  .settings-mcp__workspace { flex: 1 0 100%; width: auto; }
+  .ui-select-trigger.settings-mcp__workspace { flex: 1 0 100%; }
 }
 
 /* The MCP connection page (mcp-approval.tsx): one 53px row for the agent's account (its avatar, name and address), the

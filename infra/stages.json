@@ -4,6 +4,7 @@
   },
   "production": {
     "branchRoutingHash": "372615885b825eac15f0163b053cd2a1d096b2373b802d8198aed39e9c726eaf",
+    "bootstrapReaderRoleHash": "ebd5fd45146572d89ff83a8dc4227c67c04556ed57265666b0b4b60d8aedd6bc",
     "ownerRoutingHash": "ac128c7afa84775868f6fe597c4bae75952447b33c967e738b2e29379c510364"
   }
 }

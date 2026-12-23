@@ -7,6 +7,8 @@ import { productName } from '../brand.js';
 import { permissionOf } from '../core/operation-permissions.js';
 import { flowsRoute } from '../flows/gate.js';
 import { sendersRoute, withoutSenderField } from '../senders/paths.js';
+import { normalizeNullableRefs } from '../docs/schema-fields.js';
+import { API_FIELD_NAMES } from '../api-field-names.js';
 
 type ObjectValue = Record<string, any>;
 /** Toolsets group tools for advertising only; authority comes from the grant and the API. */
@@ -18,6 +20,7 @@ export interface McpOperation {
   readonly apiArgs: (args: ObjectValue) => ObjectValue;
   readonly validate: (value: unknown) => boolean;
   readonly validateOutput: (status: number, value: unknown) => boolean;
+  readonly checkOutput: (status: number, value: unknown) => { valid: true } | { valid: false; issues: string[] };
   readonly pollPage: boolean;
   /** Mailbox content or receiving administration: hidden from outbound-only and domain-restricted grants. */
   readonly inbound?: boolean;
@@ -90,17 +93,17 @@ export const EMAIL_SEND_ROUTING = 'Use sendEmail for one-off sends to 50 or fewe
 export const FEEDBACK_INSTRUCTIONS = `If something in ${productName} gets in your way while you do a task, tell us with sendFeedback: what happened and what would have made it easier. Include the request ID if you have one. One report per distinct problem, then carry on: a question is answered by email to a person, never through the tool.`;
 export const EMAIL_SEND_CONFIRMATION = 'Before sending or scheduling any email, including campaign tests, present the recipients or audience, message content or reviewed campaign revision, and send time, then obtain explicit user confirmation. OAuth access, a request to prepare a draft, or setting confirm=true is not confirmation. Ask again if the recipients, content, or timing changes.';
 const METHODS = new Set(['get', 'post', 'put', 'patch', 'delete']);
-// Listings must not offer what REST refuses. These mirror the handlers' permission checks where
-// they differ from the method default (reads need read, writes need manage): actor(c, 'send')
-// for email, attachment and campaign work, read-only delegation (a read grant may mint a read
-// agent token; it still needs confirm=true), and manageKeys() reads.
-const SEND_LEVEL = new Set(['sendEmail', 'sendEmailBatch', 'cancelEmail', 'rescheduleEmail', 'uploadAttachment', 'deleteAttachment', 'createCampaign', 'updateCampaign', 'setCampaignArchived', 'deleteCampaign', 'testCampaign', 'sendFlowTestEmail', 'sendCampaign', 'scheduleCampaign', 'cancelCampaign', 'unscheduleCampaign', 'rescheduleCampaign', 'pauseCampaign', 'resumeCampaign', 'setCampaignPacing', 'renderCampaignPreviewImage', 'renderCampaignTemplatePreviewImage']);
-const READ_LEVEL_WRITES = new Set(['createAgentToken', 'sendFeedback']);
 /** Listed for every connection that may call them, whatever toolsets it asked for: an agent reports friction wherever it is. */
 export const ALWAYS_LISTED = new Set(['sendFeedback']);
-const MANAGE_LEVEL_READS = new Set(['listApiKeys', 'listApiKeyChanges', 'listAgentTokens', 'listAppPasswords', 'listBillingLedger', 'listBillingPayments', 'getBillingPayment', 'listActivity']);
-// No permission check in REST: GET /v1/me reads c.get('actor'), so a send-only grant may call it.
-const ANY_AUTHENTICATED = new Set(['getCurrentIdentity']);
+/**
+ * Listings must not offer what REST refuses. The permission a workspace credential needs comes from the operation's row
+ * (operation-permissions.ts), which the acceptance test "permission table" holds to REST's answers, never from the HTTP
+ * method: any credential of the workspace for access any (GET /v1/me reads only the actor), send for Send email, manage
+ * for a write level (key administration and billing reads included) and read for a read level (a read grant mints a read
+ * agent token, with confirm=true). A row without a level keeps the method default: reads need read, writes manage.
+ */
+const credentialPermission = (row: ReturnType<typeof permissionOf>, write: boolean): McpOperation['permission'] =>
+  row?.access === 'any' ? 'any' : row?.permission === 'sendEmail' ? 'send' : row?.level === 'write' ? 'manage' : row?.level === 'read' ? 'read' : write ? 'manage' : 'read';
 const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
 function invalid(message: string): never { throw new Error(`Invalid MCP catalog: ${message}`); }
 function object(value: unknown): value is ObjectValue { return value !== null && typeof value === 'object' && !Array.isArray(value); }
@@ -204,7 +207,28 @@ function localSchema(spec: ObjectValue, root: Tool['inputSchema']): Tool['inputS
   if (bytes(schema) > 512 * 1024) invalid('Tool schema exceeds its byte limit.');
   return schema as unknown as Tool['inputSchema'];
 }
-function validator(schema: Tool['inputSchema'] | NonNullable<Tool['outputSchema']>): (value: unknown) => boolean {
+type OutputCheckResult = { valid: true } | { valid: false; issues: string[] };
+type OutputCheck = (value: unknown) => OutputCheckResult;
+const SCHEMA_KEYWORD = /^[A-Za-z0-9_$-]{1,40}$/;
+let knownFieldNames: ReadonlySet<string> | undefined;
+function sanitizeOutputIssues(errors: readonly { instanceLocation?: string; keyword?: string }[]): string[] {
+  const fields = knownFieldNames ??= new Set(API_FIELD_NAMES);
+  const seen = new Set<string>(), out: string[] = [];
+  for (const unit of errors) {
+    const raw = typeof unit.instanceLocation === 'string' ? unit.instanceLocation.replace(/^#\/?/, '') : '';
+    const segments = raw ? raw.split('/').map(s => s.replaceAll('~1', '/').replaceAll('~0', '~')) : [];
+    const shown = segments.slice(0, 8).map(s => /^\d+$/.test(s) ? s : fields.has(s) ? s : '*');
+    const path = shown.join('.') + (segments.length > 8 ? '.…' : '');
+    const keyword = typeof unit.keyword === 'string' && SCHEMA_KEYWORD.test(unit.keyword) ? unit.keyword : 'invalid';
+    const entry = `${path || '(root)'}: ${keyword}`;
+    if (seen.has(entry)) continue;
+    seen.add(entry);
+    if (out.length < 5) out.push(entry);
+  }
+  if (seen.size > out.length) out.push(`and ${seen.size - out.length} more`);
+  return out;
+}
+function compileValidator(schema: Tool['inputSchema'] | NonNullable<Tool['outputSchema']>): OutputCheck {
   const copy = structuredClone(schema) as Schema;
   // Advertise formats, but let the API enforce them: cfworker's URL/email formats are not Zod's.
   // Only visit schema positions, never properties named "format" or enum/const data.
@@ -224,7 +248,14 @@ function validator(schema: Tool['inputSchema'] | NonNullable<Tool['outputSchema'
   }
   annotations(copy);
   const compiled = new Validator(copy, '2020-12', true);
-  return value => compiled.validate(value).valid;
+  return value => {
+    const res = compiled.validate(value);
+    return res.valid ? { valid: true } : { valid: false, issues: sanitizeOutputIssues(res.errors) };
+  };
+}
+function validator(schema: Tool['inputSchema'] | NonNullable<Tool['outputSchema']>): (value: unknown) => boolean {
+  const check = compileValidator(schema);
+  return value => check(value).valid;
 }
 function freeze(value: unknown): void {
   if (value && typeof value === 'object') {
@@ -272,7 +303,7 @@ const DESCRIPTIONS: Record<string, string> = {
   applyRules: 'Replace the whole rule config in one version: sources, attachments, sender lists and decision opt-ins. Every problem comes back at once in error.details with rule, line, column and hint. Dry-run first with testRules.',
   saveRule: 'Create or replace one rule source by key. Check it first with checkRule. Attach it with attachRules.',
   attachRules: 'Replace the ordered list of rule attachments. Each runs on mail to its target (inbox ID or address); the first rule that acts stops the chain unless continue is true.',
-  testRules: 'Dry-run saved or proposed rules against a stored message (messageId) or pasted MIME. Returns the trace (lines, scores, actions and a step-by-step timeline of each condition and its result) and the resulting deliveries. Never delivers, never asks the AI, never saves.',
+  testRules: 'Dry-run saved or proposed rules against a stored message (messageId) or pasted MIME. Returns the trace (lines, scores, actions and a step-by-step timeline of each condition and its result) and the resulting deliveries. Pass evaluateDecisions: true (instead of scores) to ask the AI classifier live (20/min and 500/day per workspace). Never delivers or saves mail.',
   getInboundOverview: 'Every route mail can take, in one read: addresses, agent inboxes, address patterns, explicit routes and catch-alls, each with the rules that run on it and where its mail goes (to). Also counts per kind, the rules, the endpoints and the domains. Filter with kind, origin, domain and q; page with cursor.',
   checkRule: 'Compile one rule source against this workspace without saving. Returns every problem with line, column and a hint, plus the endpoints, decisions and lists it uses.',
   getRuleTypings: 'TypeScript declarations for rules, generated from this workspace’s endpoints, inbox keys and sender lists. Read it to learn exactly what a rule can call.',
@@ -318,7 +349,7 @@ function descriptionFor(name: string, operation: ObjectValue): string {
 
 function successSchemas(spec: ObjectValue, operation: ObjectValue, pollPage: boolean) {
   const variants: Tool['inputSchema'][] = [];
-  const validators = new Map<number, (value: unknown) => boolean>();
+  const validators = new Map<number, OutputCheck>();
   for (const [status, definition] of Object.entries(operation.responses)) {
     // A 303 with a JSON body (a stored preview's link) is a result too: the tool returns the link, never the bytes behind it.
     if (!/^2\d\d$/.test(status) && !(status === '303' && reference(spec, definition as ObjectValue).content?.['application/json'])) continue;
@@ -331,12 +362,14 @@ function successSchemas(spec: ObjectValue, operation: ObjectValue, pollPage: boo
       root = { ...root, properties: { ...rest, nextCursor: { ...cursor, description: 'Pass as cursor to continue.' } }, required: ['data', 'nextCursor'] };
     }
     const schema = { type: 'object' as const, ...root };
-    validators.set(Number(status), validator(localSchema(spec, schema)));
+    validators.set(Number(status), compileValidator(localSchema(spec, schema)));
     if (!variants.some(v => JSON.stringify(v) === JSON.stringify(schema))) variants.push(schema);
   }
   if (!variants.length) invalid('Expected a successful response.');
+  const checkOutput = (status: number, value: unknown): OutputCheckResult =>
+    validators.get(status)?.(value) ?? { valid: false, issues: ['(status): unexpected'] };
   return { outputSchema: localSchema(spec, variants.length === 1 ? variants[0] : { type: 'object', anyOf: variants }),
-    validateOutput: (status: number, value: unknown) => validators.get(status)?.(value) === true };
+    checkOutput, validateOutput: (status: number, value: unknown) => checkOutput(status, value).valid };
 }
 
 // What bounds the per-operation catalog is the legacy session ID (session.ts), which carries 4 characters per listed tool
@@ -345,7 +378,7 @@ function successSchemas(spec: ObjectValue, operation: ObjectValue, pollPage: boo
 // suite keeps (1,800). Raised from 256 for flows' operations, about 265 with them.
 const MAX_OPERATION_TOOLS = 320;
 export function buildMcpCatalog(app: App, senders = true): ReadonlyMap<string, McpOperation> {
-  const document = app.getOpenAPI31Document({ openapi: '3.1.0', info: { title: `${productName} API`, version: '0.1.0' } });
+  const document = normalizeNullableRefs(app.getOpenAPI31Document({ openapi: '3.1.0', info: { title: `${productName} API`, version: '0.1.0' } }));
   // While senders are off no tool lists their senderId field, as the published reference never does: every schema below (a
   // tool's input, its output and their $defs) and its validator come from the document without it.
   const spec = senders ? document : withoutSenderField(document);
@@ -394,20 +427,25 @@ export function buildMcpCatalog(app: App, senders = true): ReadonlyMap<string, M
         if (name === 'enableInboundDomain') result.body = { force: false };
         return result;
       };
-      let { outputSchema, validateOutput } = successSchemas(spec, operation, pollPage);
+      let { outputSchema, checkOutput, validateOutput } = successSchemas(spec, operation, pollPage);
       const invitations = Object.hasOwn(INVITATIONS, name) ? INVITATIONS[name] : undefined;
-      if (invitations) { const check = validator(invitations.output); outputSchema = invitations.output; validateOutput = (status, value) => status === 200 && check(value); }
+      if (invitations) {
+        const check = compileValidator(invitations.output);
+        outputSchema = invitations.output;
+        checkOutput = (status, value) => status === 200 ? check(value) : { valid: false, issues: ['(status): unexpected'] };
+        validateOutput = (status, value) => checkOutput(status, value).valid;
+      }
       const tag = operation.tags?.[0], toolset = TAG_TOOLSET[tag] ?? invalid(`Unknown toolset for ${name}`);
       const receiving = ['routing', 'rules', 'endpoints'].includes(toolset) || (toolset === 'admin' && tag.startsWith('Inbound ')) || tag === 'Inbound addresses' || name === 'createInboxConnection';
       const tool: Tool = { name, description: descriptionFor(name, operation), inputSchema: input, outputSchema, annotations: { readOnlyHint: !write, destructiveHint: write && (method === 'delete' || /^(?:delete|remove|revoke|cancel|disable|rotate|restore|apply|release)/.test(name)), idempotentHint: !write || method === 'put', openWorldHint: true } };
       freeze(tool);
       // The path guards are REST's own predicates (core/access.ts). On a mailbox path mailboxAuth, not a permission, decides.
-      const mailbox = mailboxRoute(path);
-      const permission = ANY_AUTHENTICATED.has(name) || mailbox ? 'any' : MANAGE_LEVEL_READS.has(name) ? 'manage' : SEND_LEVEL.has(name) ? 'send' : READ_LEVEL_WRITES.has(name) ? 'read' : write ? 'manage' : 'read';
+      const mailbox = mailboxRoute(path), requires = permissionOf(name);
+      const permission = mailbox ? 'any' : credentialPermission(requires, write);
       const ownerOnly = receiving || ownerRoute(method, path);
       operations.set(name, Object.freeze({ tool, method, path, queryParameters, write, confirm, apiArgs, pollPage, toolset, receiving, inbound: receiving || toolset === 'inboxes', inbox: INBOX_PERMISSIONS[name], untrustedContent: UNTRUSTED_READS.has(name), permission, ownerOnly, mailbox,
         receivingConsent: receivingConsentRoute(path), unrestricted: unrestrictedRoute(path), keyAdmin: keyAdminRoute(method, path), agentTokenMint: agentTokenMintRoute(method, path),
-        receivingAdmin: receivingAdminRoute(path), lasting: lastingRoute(method, path), selfHostedOnly: SELF_HOSTED_ONLY.has(name), memberAdmin: memberAdminRoute(method, path), view: invitations?.view, requires: permissionOf(name), validate: validator(input), validateOutput,
+        receivingAdmin: receivingAdminRoute(path), lasting: lastingRoute(method, path), selfHostedOnly: SELF_HOSTED_ONLY.has(name), memberAdmin: memberAdminRoute(method, path), view: invitations?.view, requires, validate: validator(input), checkOutput, validateOutput,
         ...(flowsRoute(method, path) ? { feature: 'flows' as const } : sendersRoute(path) ? { feature: 'senders' as const } : {}) }));
     }
   }

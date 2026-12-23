@@ -30,15 +30,14 @@ export function comparisonQuestions(c: Comparison): Question[] {
   const cited = c.rows.flatMap(row => row.source ? [row.source] : [])
   return [
     { id: 'price', question: `What does ${vendor} cost for ${asked(c.sizes[1]!)}?`,
-      answer: `For ${usage(c.sizes[1]!)}: ${money(open.theirs.cents)} a month on ${vendor} ${open.theirs.plan}, the least ${vendor} lists for that, before tax (${read}). The same mail costs ${open.ours.text} on Nightmail${open.ours.uc === 0n ? `: ${free}` : ''}.` },
+      answer: `For ${usage(c.sizes[1]!)}: ${money(open.theirs.cents)} a month on ${vendor} ${/^\d/.test(open.theirs.plan) ? `(${open.theirs.plan})` : open.theirs.plan}, ${c.needs ? `plus ${c.needs}, ` : ''}the least ${c.leastOf ?? `${vendor} lists`} for that on monthly billing, before tax (${read}). The same mail costs ${open.ours.text} on Nightmail${open.ours.uc === 0n ? `: ${free}` : ''}.` },
     ...large.ours.uc < ucOf(large.theirs.cents) ? [{ id: 'less' as const, question: `Does Nightmail cost less than ${vendor} at ${asked(c.sizes[2]!)}?`,
-      answer: `Yes. For ${usage(c.sizes[2]!)}, ${vendor} costs ${money(large.theirs.cents)} a month (${large.theirs.plan}) and Nightmail ${large.ours.text}${large.ours.uc === 0n ? `, ${free}` : ''} (${read}).` }] : [],
+      answer: `Yes. For ${usage(c.sizes[2]!)}, ${vendor} costs ${money(large.theirs.cents)} a month (${large.theirs.plan})${c.needs ? ` plus ${c.needs},` : ''} and Nightmail ${large.ours.text}${large.ours.uc === 0n ? `, ${free}` : ''} (${read}).` }] : [],
     { id: 'charges', question: `How does ${vendor} charge, and how does Nightmail?`,
       answer: `${c.lead} Nightmail’s price: ${nightmail.perThousand} per 1,000 emails, sent or received, after ${formatCount(nightmail.freeSent)} sent and ${formatCount(nightmail.freeReceived)} received free every month; contacts and teammates are free.` },
     { id: 'has', question: `What does Nightmail have that ${vendor} charges for or lacks?`,
-      answer: c.rows.map(row => row.text).join(' ') + (cited.length ? ` (Read on ${listOf([...new Set(cited.map(source => host(source.url)))])}, ${dayOf(cited.map(source => source.checked).sort().at(-1)!)}.)` : '') },
-    ...c.gaps?.length ? [{ id: 'lacks' as const, question: `What does ${vendor} have that Nightmail doesn’t?`, ...gapsAnswer(c) }]
-      : c.without?.length ? [{ id: 'lacks' as const, question: `What does ${vendor} have that Nightmail doesn’t?`, answer: `${capital(listOf(c.without))}: Nightmail doesn’t have them.` }] : [],
+      answer: c.rows.map(row => row.text).join(' ') + (cited.length ? ` (Read on ${listOf([...new Set(cited.map(source => host(source.url)))])}, ${checkedOn(cited.map(source => source.checked))}.)` : '') },
+    ...c.gaps?.length ? [{ id: 'lacks' as const, question: `What does ${vendor} have that Nightmail doesn’t?`, ...gapsAnswer(c) }] : [],
   ]
 }
 
@@ -61,4 +60,3 @@ function gapsAnswer(c: Comparison): Pick<Question, 'answer' | 'links'> {
     links: pages.map(source => ({ text: name(source.url), href: source.url })),
   }
 }
-const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)

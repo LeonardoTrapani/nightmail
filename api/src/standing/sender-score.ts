@@ -8,7 +8,7 @@ import { ApiError, requiredOf, restrictedArea, unrestrictedRequired, errors } fr
 import { isoTime, json, response, security } from '../core/http.js';
 import type { App, Runtime } from '../core/types.js';
 import { burstFor, EVALUATION, evaluateLadder, FACTOR_KEYS, FREEZE_FLOOR, GOOD_STANDING, GROWTH, GRADE_BANDS, GRADES, gradeOf, marketingHourFor, nextBand, quality, reserveFor, round, stepRank, STEPS, type DayEvidence, type DomainAuth, type Factor, type Reason, type Step } from '../standing-model.js';
-import { emailAccepted, emailBounced, emailComplained, emailDelivered, emailHas } from '../sending/outcomes.js';
+import { emailAccepted, emailBounced, emailComplained, emailDelivered, emailHas, hasRealRecipient } from '../sending/outcomes.js';
 
 // GET /v1/sender-score reads what the ten-minute standing job stored (src/standing/engine.ts): the score, its factors, the
 // daily limit it sets (none in good standing) and the ladder step. A workspace without a Hosted connection (self-hosted, BYO) has no standing;
@@ -128,7 +128,7 @@ export async function loadStanding(runtime: Runtime, wid: string, storedOnly = f
     pc AS (SELECT * FROM provider_connections WHERE workspace_id=${wid} AND kind='shared')${storedOnly ? sql`` : sql`,
     mail AS MATERIALIZED (SELECT (e.created_at AT TIME ZONE 'UTC')::date AS day,e.status,e.error_code,e.event_outcomes,e.provider_id,e.campaign_id,e.snapshot->>'kind' AS kind,
         lower(substring(e.from_address from '@([A-Za-z0-9.-]+)')) AS domain
-      FROM sending_emails e WHERE e.workspace_id=${wid} AND NOT e.simulated AND hosted_real_cost(e.to_addresses||e.cc_addresses||e.bcc_addresses)>0
+      FROM sending_emails e WHERE e.workspace_id=${wid} AND NOT e.simulated AND (${hasRealRecipient('e')})
         AND NOT EXISTS (SELECT FROM s) AND e.created_at>=date_trunc('day',now(),'UTC')-interval '29 days')`}
     SELECT (SELECT to_jsonb(s) FROM s) AS standing,
       coalesce((SELECT json_agg(json_build_object('date',to_char(d.day,'YYYY-MM-DD'),'score',round(d.score,1)) ORDER BY d.day) FROM sender_score_daily d

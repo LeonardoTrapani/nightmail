@@ -90,7 +90,7 @@ export const ctxFields: Record<string, Field> = {
   local: s('Local part of the recipient.'),
   host: s('Domain of the recipient.'),
   subaddress: s('Text after + in the local part.', true),
-  route: o('The route this rule runs on.', { id: s('Route ID.', true), tier: s('exact, pattern, plus, catch-all or default.') }),
+  route: o('The route this rule runs on.', { id: s('Route ID.', true), tier: s('exact, address, pattern, subaddress, catchall or default.') }),
   defaults: list('Destinations routing already chose (inbox and webhook IDs).', s('Destination ID.')),
   junk: b('True when the message is junk so far.'),
   now: s('Receipt time (ISO 8601). Rules have no clock.'),

@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use axum::http::StatusCode;
+use axum::http::header::{HeaderName, HeaderValue};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::time::Instant;
@@ -38,6 +39,7 @@ pub struct MailRow {
     pub scheduled_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    pub sender_id: Option<String>,
 }
 
 /// What an owned request came to.
@@ -46,34 +48,62 @@ pub struct Outcome {
     pub workspace: Option<String>,
     /// What the key statement took, waiting for a connection included.
     pub timing: Duration,
+    /// Optional `ETag` response header emitted on success (e.g. `getRouting`, `getRules`).
+    pub etag: Option<String>,
+    /// Optional status and optional logged failure code override on `Ok` (e.g. `unsubscribeByLink`
+    /// HTML 404, or `createInbox` `clientId` replay 200).
+    pub status: Option<(StatusCode, Option<&'static str>)>,
+    /// Optional `Content-Type` override on `Ok` (defaults to `application/json`).
+    pub content_type: Option<&'static str>,
+    /// Extra headers applied to both `Ok` and `Err` responses (`append` for `link`, `insert` otherwise).
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    /// Optional import-read memory lease held until the `Ok` response body finishes writing or drops.
+    pub(crate) lease: Option<crate::reads::ImportGuard>,
     pub result: Result<String, Failure>,
 }
 
 /// What a getEmail came to.
 pub enum Read {
-    /// A key made for a child sender: nothing was charged, touched or read for it, and TypeScript answers the request.
-    Sender,
+    /// A sender key, or an approval key in the dedicated read slot. Nothing was charged, touched or read.
+    Unowned,
     /// This server's answer.
-    Answered(Outcome),
+    Answered(Box<Outcome>),
 }
 
-pub async fn get_email(db: &Database, settings: &Owned, key_hash: &str, id: &str) -> Read {
+pub async fn get_email(
+    db: &Database,
+    settings: &Owned,
+    key_hash: &str,
+    id: &str,
+    reads_only: bool,
+) -> Read {
     let started = Instant::now();
-    let row = db.key_get_email(settings.rate_limit, key_hash, id).await;
+    let row = db
+        .key_get_email(settings.rate_limit, key_hash, id, reads_only)
+        .await;
     let timing = started.elapsed();
-    let outcome = |workspace, result| Outcome {
-        workspace,
-        timing,
-        result,
+    let outcome = |workspace, result| {
+        Box::new(Outcome {
+            workspace,
+            timing,
+            etag: None,
+            status: None,
+            content_type: None,
+            headers: Vec::new(),
+            lease: None,
+            result,
+        })
     };
     let key = match row.and_then(auth::working_key) {
         Ok(key) => key,
         Err(failure) => return Read::Answered(outcome(None, Err(failure))),
     };
-    // A key made for a child sender: the statement charged, touched and read nothing for it (db.rs KEY_GET_EMAIL), and
-    // TypeScript answers the request.
-    if key.sender_id.is_some() {
-        return Read::Sender;
+    // Fail closed if KEY_GET_EMAIL disagrees: never hand back a charged key or serve an uncharged read.
+    let unowned = key.sender_id.is_some() || (reads_only && key.grant_id.is_some());
+    match (unowned, key.used) {
+        (true, None) => return Read::Unowned,
+        (false, Some(_)) => {}
+        _ => return Read::Answered(outcome(None, Err(Failure::internal()))),
     }
     let found = match &key.grant_id {
         None => key.mail.clone(),
@@ -83,18 +113,18 @@ pub async fn get_email(db: &Database, settings: &Owned, key_hash: &str, id: &str
             Err(failure) => return Read::Answered(outcome(None, Err(failure))),
         },
     };
-    let result = answer(&key, found);
+    let result = answer(&key, found, settings.senders);
     Read::Answered(outcome(Some(key.workspace_id), result))
 }
 
 /// The answer to an accepted key.
-fn answer(key: &KeyRow, found: Found) -> Result<String, Failure> {
+fn answer(key: &KeyRow, found: Found, senders: bool) -> Result<String, Failure> {
     auth::may_read(key)?;
     let Some(row) = found? else {
         let message = "Email was not found.";
         return Err(Failure::new(StatusCode::NOT_FOUND, "NOT_FOUND", message));
     };
-    view(&row, key.manages()).ok_or_else(Failure::internal)
+    view(&row, key.manages(), senders).ok_or_else(Failure::internal)
 }
 
 #[derive(Serialize)]
@@ -121,6 +151,9 @@ struct Email<'a> {
     scheduled_at: Option<&'a str>,
     created_at: &'a str,
     updated_at: &'a str,
+    // Omitted while senders are off, null for the workspace itself while they are on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sender_id: Option<Option<&'a str>>,
 }
 
 /// api/src/sending/schemas.ts Status.
@@ -142,7 +175,7 @@ const STATUSES: [&str; 14] = [
 ];
 
 /// api/src/campaigns/views.ts emailView: nothing for a stored row outside the published schema.
-fn view(row: &MailRow, manages: bool) -> Option<String> {
+pub(crate) fn view(row: &MailRow, manages: bool, senders: bool) -> Option<String> {
     let scheduled = row.status == "scheduled";
     let status = if scheduled { "queued" } else { &row.status };
     let kind = row.kind.as_deref()?;
@@ -176,6 +209,7 @@ fn view(row: &MailRow, manages: bool) -> Option<String> {
         scheduled_at: row.scheduled_at.as_deref(),
         created_at: &row.created_at,
         updated_at: &row.updated_at,
+        sender_id: senders.then_some(row.sender_id.as_deref()),
     };
     serde_json::to_string(&email).ok()
 }
@@ -187,7 +221,7 @@ pub fn strings(value: &Value) -> Option<Vec<&str>> {
 
 /// api/src/core/errors.ts redactCapabilityText, whose pattern (api/src/core/capabilities.ts) is
 /// `u_[0-9a-f]{64}|fwd_[0-9a-f]{64}|con_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}|(?<=\blink=)[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{43}`.
-fn redact(subject: &str) -> String {
+pub(crate) fn redact(subject: &str) -> String {
     let mut clean = String::with_capacity(subject.len());
     let (mut kept, mut at) = (0, 0);
     // A match is ASCII from its first byte to its last, so it starts and ends between characters.
@@ -271,6 +305,7 @@ pub(crate) mod tests {
             scheduled_at: None,
             created_at: "2026-11-29 14:30:00.123456+00".into(),
             updated_at: "2026-11-29 14:30:02.001+00".into(),
+            sender_id: None,
         }
     }
 
@@ -278,8 +313,16 @@ pub(crate) mod tests {
 
     #[test]
     fn a_transactional_email_for_a_full_access_key() {
-        let got = answer(&key(&["manage"], &[]), Ok(Some(transactional())));
-        assert_eq!(got.as_deref(), Ok(TRANSACTIONAL));
+        let manager = key(&["manage"], &[]);
+        let prefix = TRANSACTIONAL.strip_suffix('}').unwrap();
+        for (sender_id, expected) in [(None, "null"), (Some("snd_1"), r#""snd_1""#)] {
+            let mut mail = transactional();
+            mail.sender_id = sender_id.map(str::to_owned);
+            let off = answer(&manager, Ok(Some(mail.clone())), false);
+            assert_eq!(off.as_deref(), Ok(TRANSACTIONAL));
+            let on = answer(&manager, Ok(Some(mail)), true).unwrap();
+            assert_eq!(on, format!(r#"{prefix},"senderId":{expected}}}"#));
+        }
     }
 
     #[test]
@@ -298,7 +341,7 @@ pub(crate) mod tests {
             updated_at: "2026-11-29 14:31:01.25+00".into(),
             ..transactional()
         };
-        let got = answer(&key(&["read"], &[]), Ok(Some(row.clone())));
+        let got = answer(&key(&["read"], &[]), Ok(Some(row.clone())), false);
         assert_eq!(
             got.as_deref(),
             Ok(
@@ -306,7 +349,7 @@ pub(crate) mod tests {
             )
         );
         for manager in [key(&["manage"], &[]), key(&["manage"], &["acme.com"])] {
-            let stored = answer(&manager, Ok(Some(row.clone()))).unwrap();
+            let stored = answer(&manager, Ok(Some(row.clone())), false).unwrap();
             assert!(stored.contains(&row.subject));
         }
     }
@@ -319,14 +362,14 @@ pub(crate) mod tests {
             Ok(Some(transactional())),
             Err(Failure::internal()),
         ] {
-            assert_eq!(answer(&sender, found).unwrap_err().status, 403);
+            assert_eq!(answer(&sender, found, false).unwrap_err().status, 403);
         }
-        let missing = answer(&key(&["read"], &[]), Ok(None)).unwrap_err();
+        let missing = answer(&key(&["read"], &[]), Ok(None), false).unwrap_err();
         assert_eq!(
             missing,
             Failure::new(StatusCode::NOT_FOUND, "NOT_FOUND", "Email was not found.")
         );
-        let unreadable = answer(&key(&["read"], &[]), Err(Failure::internal()));
+        let unreadable = answer(&key(&["read"], &[]), Err(Failure::internal()), false);
         assert_eq!(unreadable, Err(Failure::internal()));
         let id = crate::respond::RequestId::from_u128(0x6f1c_0d7e_8a9b_4c2d_8e3f_4051_6273_8495);
         assert_eq!(
@@ -342,7 +385,7 @@ pub(crate) mod tests {
             scheduled_at: Some("2026-12-01 10:00:00+00".into()),
             ..transactional()
         };
-        let body = view(&row, true).unwrap();
+        let body = view(&row, true, false).unwrap();
         assert!(body.contains(r#""status":"queued","#));
         assert!(body.contains(r#""scheduled":true,"scheduledAt":"2026-12-01 10:00:00+00","#));
         // Mail waiting to be retried has a time too, and is not scheduled.
@@ -350,7 +393,7 @@ pub(crate) mod tests {
             status: "queued".into(),
             ..row
         };
-        let body = view(&retried, true).unwrap();
+        let body = view(&retried, true, false).unwrap();
         assert!(body.contains(r#""scheduled":false,"scheduledAt":"2026-12-01 10:00:00+00","#));
     }
 
@@ -361,13 +404,13 @@ pub(crate) mod tests {
                 status: status.into(),
                 ..transactional()
             };
-            assert!(view(&row, true).is_some(), "{status}");
+            assert!(view(&row, true, false).is_some(), "{status}");
         }
         let wrong = |change: fn(&mut MailRow)| {
             let mut row = transactional();
             change(&mut row);
             assert_eq!(
-                answer(&key(&["manage"], &[]), Ok(Some(row))),
+                answer(&key(&["manage"], &[]), Ok(Some(row)), false),
                 Err(Failure::internal())
             );
         };
@@ -388,7 +431,7 @@ pub(crate) mod tests {
             subject: "\"\\/\u{8}\u{c}\n\r\t\u{1}\u{1f}\u{7f}\u{2028}é😀".into(),
             ..transactional()
         };
-        let body = view(&row, true).unwrap();
+        let body = view(&row, true, false).unwrap();
         assert!(
             body.contains(
                 "\"subject\":\"\\\"\\\\/\\b\\f\\n\\r\\t\\u0001\\u001f\u{7f}\u{2028}é😀\""

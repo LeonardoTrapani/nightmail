@@ -1,6 +1,7 @@
 import { Plugin } from '@opencode/plugin';
 import type { OpenCodeWorkerd } from '@opencode/sdk/workerd';
 import type { Env } from '../env.js';
+import { timeoutSignal } from '../nightmail.js';
 import { MissingSecret } from '../tokens.js';
 import { withSpent, type Harness, type HarnessEvent, type HarnessTool, type TurnInput, type TurnResult, type Usage } from './harness.js';
 import { TOOLS, ToolFailure, type Param, type ToolHost } from './tools.js';
@@ -15,7 +16,7 @@ import { log } from '../log.js';
 // retries and eviction recovery; we give it one custom agent, our tools as a plugin, and a fetch it must use for every
 // request. Upgrading means bumping @opencode/sdk and @opencode/plugin together (pinned, see package.json).
 //
-// Pinned model (owner decision): Claude Opus 5.5 at medium effort through Console's inference gateway, nothing else.
+// Pinned model (owner decision): DeepSeek V4.1 Flash Ultra Fast at high reasoning effort via OpenCode Console's gateway, nothing else.
 // The pin is enforced four ways: the config model, the agent model, the session model (without it OpenCode would fall
 // back to any available model) and a provider policy; and the fetch below refuses any request that isn't exactly it.
 // A conversation whose session was made under an earlier pin is switched to this one before its next turn.
@@ -24,13 +25,17 @@ import { log } from '../log.js';
 // customer-facing support agent (SUPPORT, one object per conversation) and the feedback triage agent (agent/triage.ts,
 // one object per report). Neither ever sees the other's prompt, tools or sessions.
 
-export const MODEL = { providerID: 'anthropic', model: 'claude-opus-5-5', variant: 'medium' } as const;
+export const MODEL = { providerID: 'opencode', model: 'deepseek-v4.1-flash-ultra-fast', variant: 'high' } as const;
 const PIN = `${MODEL.model}#${MODEL.variant}`;
 const MAX_STEPS = 25;
 /** Set while a turn runs: still set when the next turn starts, it means the last one was cut off (an eviction). */
 const TURN_OPEN = 'support:opencode-turn-open';
 /** How long the first turn after a cut-off one waits for OpenCode's resumed run to start (it starts at boot). */
 const RESUME_WAIT_MS = 3_000;
+/** Per-request ceiling on an outbound model gateway call so a hung stream or socket cannot wedge the Durable Object. */
+const MODEL_FETCH_TIMEOUT_MS = 120_000;
+/** Grace period after aborting a turn before closing the event stream if OpenCode never emits an interrupted event. */
+const INTERRUPT_GRACE_MS = 10_000;
 /** OpenCode's error type for a response the provider blocked or the model refused. */
 const CONTENT_FILTER = 'provider.content-filter';
 /** Deny everything, then allow these tools (OpenCode lists only the tools a session's rules allow). */
@@ -45,27 +50,52 @@ export type Profile<H> = { agent: string; title: string; system: string; tools: 
 /** The customer-facing support agent. */
 export const SUPPORT: Profile<ToolHost> = { agent: 'support', title: 'Support conversation', system: systemPrompt(), tools: TOOLS, steps: MAX_STEPS };
 
-function config<H>(gatewayURL: string, profile: Profile<H>): OpenCodeWorkerd.Configuration {
+/** Builds the OpenCode configuration for a profile (exported for test assertions on compaction and model pin). */
+export function agentConfig<H>(gatewayURL: string, profile: Profile<H>): OpenCodeWorkerd.Configuration {
   return {
     default_agent: profile.agent,
     model: MODEL,
     // Only the gateway-backed provider exists, so nothing can resolve to another provider as a fallback.
     policies: [
       { action: 'provider.use', resource: '*', effect: 'deny' },
-      { action: 'provider.use', resource: 'anthropic', effect: 'allow' },
+      { action: 'provider.use', resource: MODEL.providerID, effect: 'allow' },
       { action: 'websearch.use', resource: '*', effect: 'deny' },
     ],
     // No apiKey: OpenCode sends none, and modelFetch adds the gateway key. The key never enters OpenCode's config,
-    // storage or the model's context.
-    providers: { anthropic: { settings: { baseURL: gatewayURL } } },
+    // storage or the model's context. Declared inline because models.fetch is disabled and @opencode/sdk 2.2.7's
+    // bundled snapshot predates deepseek-v4.1-flash-ultra-fast (released 2026-12-07).
+    providers: {
+      [MODEL.providerID]: {
+        settings: { baseURL: gatewayURL },
+        models: {
+          [MODEL.model]: {
+            name: 'DeepSeek V4.1 Flash Ultra Fast',
+            family: 'deepseek-flash',
+            package: '@opencode/ai/providers/openai-compatible',
+            compatibility: { reasoningField: 'reasoning_content' },
+            capabilities: {
+              tools: true,
+              temperature: true,
+              input: ['text', 'image/jpeg', 'image/png', 'image/gif', 'image/webp'],
+              output: ['text'],
+              reasoning: { supported: true, toggle: true, effort: ['low', 'high', 'max'] },
+            },
+            limit: { context: 1_000_000, output: 384_000 },
+            cost: { input: 1.2, output: 4.8, cache: { read: 0.024 } },
+          },
+        },
+      },
+    },
     agents: {
       [profile.agent]: { mode: 'primary', model: MODEL, system: profile.system, steps: profile.steps, permissions: rules(profile.tools.map(t => t.name)) },
+      // Auto-compaction uses the exact pinned model and reasoning effort so modelFetch admits it.
+      compaction: { model: MODEL },
       build: { disabled: true }, plan: { disabled: true }, general: { disabled: true }, explore: { disabled: true },
       // Title and summary would call a smaller model: never.
       title: { disabled: true }, summary: { disabled: true },
     },
-    // The 500K-token conversation budget stays under the model's window, so compaction (another model call) is off.
-    compaction: { auto: false },
+    // No per-conversation token cap: long and multi-day threads compact automatically instead of hitting a ceiling.
+    compaction: { auto: true },
     websearch: false,
     snapshots: false,
     share: 'disabled',
@@ -73,51 +103,59 @@ function config<H>(gatewayURL: string, profile: Profile<H>): OpenCodeWorkerd.Con
 }
 
 type Fetch = (input: Request | string | URL, init?: RequestInit) => Promise<Response>;
+type ModelRequest = { model?: string; reasoning_effort?: string };
 
 /**
- * The only way out of the isolate for OpenCode: requests to the gateway get the key and must be the pinned model at the
- * pinned effort; anything else is refused. In tests, MODEL_FAKE stands in for the network. `system`: the agent's own
- * prompt, cached for an hour.
+ * The only way out of the isolate for OpenCode: requests must hit GATEWAY_URL/chat/completions over POST with the
+ * pinned model and reasoning_effort; anything else is refused. In tests, MODEL_FAKE stands in for the network.
  */
-export function modelFetch(env: Env, system = SUPPORT.system): Fetch {
-  const root = env.GATEWAY_URL.replace(/\/$/, '');
+export function modelFetch(env: Env): Fetch {
+  const base = new URL(env.GATEWAY_URL.replace(/\/$/, ''));
+  const expectedPath = `${base.pathname.replace(/\/$/, '')}/chat/completions`;
   return async (input, init) => {
     const request = new Request(input, init);
-    if (!request.url.startsWith(`${root}/`)) return new Response('egress denied', { status: 403 });
+    let target: URL;
+    try { target = new URL(request.url); } catch { return new Response('egress denied', { status: 403 }); }
+    if (request.method !== 'POST' || target.origin !== base.origin || target.pathname !== expectedPath || target.search || target.hash) {
+      return new Response('egress denied', { status: 403 });
+    }
     const key = env.CONSOLE_GATEWAY_KEY;
     if (!key) throw new MissingSecret('CONSOLE_GATEWAY_KEY');
-    let body: ModelRequest | undefined;
-    if (request.method === 'POST') {
-      body = await request.clone().json<ModelRequest>().catch(() => undefined);
-      if (body?.model !== MODEL.model || body?.output_config?.effort !== MODEL.variant) {
-        log('error', { event: 'model', code: 'MODEL_PIN_VIOLATED', model: body?.model ?? null, effort: body?.output_config?.effort ?? null });
-        return Response.json({ type: 'error', error: { type: 'invalid_request_error', message: 'This Worker only sends the pinned model.' } }, { status: 400 });
-      }
+    const body = await request.clone().json<ModelRequest>().catch(() => undefined);
+    if (body?.model !== MODEL.model || body?.reasoning_effort !== MODEL.variant) {
+      log('error', { event: 'model', code: 'MODEL_PIN_VIOLATED', model: body?.model ?? null, effort: body?.reasoning_effort ?? null });
+      return Response.json({ error: { type: 'invalid_request_error', message: 'This Worker only sends the pinned model.' } }, { status: 400 });
     }
     const headers = new Headers(request.headers);
     headers.delete('x-api-key');
     headers.set('authorization', `Bearer ${key}`);
-    let send = new Request(request, { headers });
-    if (body && cacheForAnHour(body, system)) {
-      headers.delete('content-length');
-      send = new Request(request.url, { method: 'POST', headers, body: JSON.stringify(body), signal: request.signal });
-    }
-    return env.MODEL_FAKE ? env.MODEL_FAKE.fetch(send) : fetch(send);
+    const send = new Request(request, { headers, redirect: 'manual', signal: timeoutSignal(MODEL_FETCH_TIMEOUT_MS, request.signal) });
+    const started = Date.now(), response = await (env.MODEL_FAKE ? env.MODEL_FAKE.fetch(send) : fetch(send));
+    if (!response.body) return response;
+    // One line per model call: how long the gateway took to answer, to send its first bytes and to finish (no content).
+    const headersMs = Date.now() - started;
+    let firstByteMs: number | undefined, bytes = 0;
+    // Logged when the body ends or its reader stops early: OpenCode cancels a stream once it has the last event, so the
+    // end of the stream alone is never reached in production.
+    let logged = false;
+    const report = (ended: 'done' | 'cancelled' | 'failed') => {
+      if (logged) return;
+      logged = true;
+      log('info', { event: 'model', code: 'MODEL_CALL', status: response.status, ended, headersMs, firstByteMs, durationMs: Date.now() - started, bytes });
+    };
+    const reader = response.body.getReader();
+    const timed = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) { report('done'); controller.close(); return; }
+          firstByteMs ??= Date.now() - started; bytes += value.byteLength; controller.enqueue(value);
+        } catch (error) { report('failed'); controller.error(error); }
+      },
+      cancel(reason) { report('cancelled'); return reader.cancel(reason); },
+    });
+    return new Response(timed, response);
   };
-}
-
-type CacheControl = { type: string; ttl?: string };
-type ModelRequest = { model?: string; output_config?: { effort?: string }; tools?: { cache_control?: CacheControl }[]; system?: { text?: string; cache_control?: CacheControl }[] };
-/**
- * The tools and the system prompt are the same for every conversation: their cache breakpoints (OpenCode's, on the last
- * tool and on each system part) last an hour instead of five minutes, so a chat opened after a quiet spell doesn't
- * prefill them again. The per-customer system part and the messages keep five minutes. Console's gateway honours `ttl`.
- */
-function cacheForAnHour(body: ModelRequest, system: string): boolean {
-  const parts = [body.tools?.at(-1), body.system?.[0]?.text === system ? body.system[0] : undefined];
-  let changed = false;
-  for (const part of parts) if (part?.cache_control?.type === 'ephemeral' && part.cache_control.ttl !== '1h') { part.cache_control = { type: 'ephemeral', ttl: '1h' }; changed = true; }
-  return changed;
 }
 
 /**
@@ -179,7 +217,7 @@ export async function createHarness<H = ToolHost>(env: Env, storage: DurableObje
   });
   const { OpenCodeWorkerd } = await import('@opencode/sdk/workerd');
   const opencode = await OpenCodeWorkerd.create({
-    storage, config: config(env.GATEWAY_URL, profile), plugins: [plugin], fetch: modelFetch(env, profile.system), models: { fetch: false },
+    storage, config: agentConfig(env.GATEWAY_URL, profile), plugins: [plugin], fetch: modelFetch(env), models: { fetch: false },
     // The runtime's own warnings: its fixed text (scrubbed and cut short), never the attributes, which can carry turn data.
     log: { level: 'warn', emit: entry => log(entry.level === 'warn' ? 'warn' : 'error', { event: 'opencode', code: 'OPENCODE', note: String(entry.message).slice(0, 120), errorType: entry.cause === undefined ? undefined : errorTypeOf(entry.cause) }) },
   });
@@ -242,6 +280,7 @@ export async function createHarness<H = ToolHost>(env: Env, storage: DurableObje
       current.host = tools; current.allowed = new Set(input.tools); current.context = input.context;
       const usage: Usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: 0 }, started = Date.now();
       const texts: string[] = [], names = new Map<string, string>();
+      let firstTextMs: number | undefined;
       let outcome = 'failed' as 'succeeded' | 'failed' | 'interrupted', error: string | undefined, failure: string | undefined, refused = false;
       const listen = new AbortController();
       const done = (async () => {
@@ -249,15 +288,18 @@ export async function createHarness<H = ToolHost>(env: Env, storage: DurableObje
           const data = event.data ?? {};
           if (data.sessionID !== sessionID) continue;
           switch (event.type) {
-            // Text is taken whole when each part ends: nothing the model writes is passed on before the turn is over.
-            case 'session.text.ended': if (typeof data.text === 'string' && data.text.trim()) texts.push(data.text.trim()); break;
+            // The turn's text is each part taken whole when it ends. As it is written it is only reported: a chat
+            // releases it to the panel through the output gate, an email ignores it.
+            case 'session.text.delta': if (typeof data.delta === 'string' && data.delta) { firstTextMs ??= Date.now() - started; onEvent({ type: 'text.delta', delta: data.delta }); } break;
+            case 'session.text.ended': if (typeof data.text === 'string') { if (data.text.trim()) texts.push(data.text.trim()); onEvent({ type: 'text.end', text: data.text }); } break;
             case 'session.tool.input.started': names.set(String(data.id), String(data.name)); break;
             case 'session.tool.called': onEvent({ type: 'tool.start', callId: String(data.id), tool: names.get(String(data.id)) ?? 'tool', args: (data.input ?? {}) as Record<string, unknown> }); break;
             case 'session.tool.success': onEvent({ type: 'tool.end', callId: String(data.id), tool: names.get(String(data.id)) ?? 'tool', ok: true }); break;
             case 'session.tool.failed': onEvent({ type: 'tool.end', callId: String(data.id), tool: names.get(String(data.id)) ?? 'tool', ok: false }); break;
+            case 'session.compaction.ended':
+            case 'session.compaction.failed':
             case 'session.step.ended': {
               const t = data.tokens ?? {};
-              // Uncached input (and cache writes) apart from cache reads, which cost a tenth: the budget weighs them so.
               usage.inputTokens += Number(t.input ?? 0) + Number(t.cache?.write ?? 0);
               usage.outputTokens += Number(t.output ?? 0) + Number(t.reasoning ?? 0);
               usage.cacheReadTokens += Number(t.cache?.read ?? 0);
@@ -280,7 +322,11 @@ export async function createHarness<H = ToolHost>(env: Env, storage: DurableObje
           }
         }
       })();
-      const stop = () => { void opencode.sessions.interrupt({ sessionID } as never).catch(() => {}); };
+      let interruptGrace: ReturnType<typeof setTimeout> | undefined;
+      const stop = () => {
+        void opencode.sessions.interrupt({ sessionID } as never).catch(() => {});
+        interruptGrace ??= setTimeout(() => { outcome = 'interrupted'; listen.abort(); }, INTERRUPT_GRACE_MS);
+      };
       signal.addEventListener('abort', stop, { once: true });
       let prompted = false;
       try {
@@ -301,6 +347,7 @@ export async function createHarness<H = ToolHost>(env: Env, storage: DurableObje
         // Whatever its steps had spent goes with the error, so the caller counts it (harness.ts spentBy).
         throw withSpent(error, usage);
       } finally {
+        if (interruptGrace !== undefined) clearTimeout(interruptGrace);
         signal.removeEventListener('abort', stop);
         listen.abort();
         current.host = null; current.allowed = new Set();
@@ -308,7 +355,7 @@ export async function createHarness<H = ToolHost>(env: Env, storage: DurableObje
       // One line per model turn: its outcome, time, tokens and cost, and how many tools and images it used. A refusal is
       // the model's answer, not a failure: the conversation sends its fixed decline and logs MODEL_REFUSAL.
       const failed = outcome === 'failed' && !refused;
-      log(failed ? 'error' : 'info', { event: 'turn', agent: profile.agent, outcome: refused ? 'refused' : outcome, code: failed ? 'TURN_FAILED' : undefined, failure: failed ? failure : undefined, durationMs: Date.now() - started, ...usage, tools: names.size, images: input.images?.length ?? 0 });
+      log(failed ? 'error' : 'info', { event: 'turn', agent: profile.agent, outcome: refused ? 'refused' : outcome, code: failed ? 'TURN_FAILED' : undefined, failure: failed ? failure : undefined, durationMs: Date.now() - started, firstTextMs, ...usage, tools: names.size, images: input.images?.length ?? 0 });
       if (refused) return { text: '', usage, aborted: false, refused: true };
       return { text: unfenced(texts.join('\n\n')), usage, aborted: outcome === 'interrupted', ...(failed ? { error: error ?? 'failed' } : {}) };
     },

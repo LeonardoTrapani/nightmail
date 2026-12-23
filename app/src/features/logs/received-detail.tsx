@@ -8,7 +8,7 @@ import { Alert, CopyButton, Dot, ErrorState, Identifier, PageHeader, Sheet, type
 import { useEmailDocument } from '../../components/EmailPreview'
 import { EmailViews, type InsightSource } from '../../components/EmailInsight'
 import { AddressList, PrivateAddress, Sender } from '../../components/PrivateAddress'
-import { fileSize, label, shortDateTime } from '../../lib/format'
+import { fileSize, label, shortDateTimeZoned } from '../../lib/format'
 import { EmailBar, EmailDetailSkeleton, EmailFactsStrip } from './skeletons'
 import { useDetailLayout } from './detail-layout'
 import { ThreadChip, ThreadRows, ThreadTimeline, threaded, threadItems, useThreadPrefetch } from './thread'
@@ -136,7 +136,7 @@ function ReceivedFacts({ email }: { email: ReceivedEmailDetail }) {
   const facts: Record<string, Omit<Fact, 'label'>> = {
     From: { value: <Sender name={email.from.name} address={email.from.address} /> },
     To: { value: <Recipients email={email} /> },
-    Received: { value: <time dateTime={email.receivedAt}>{shortDateTime(email.receivedAt)} UTC</time>, mono: true },
+    Received: { value: <time dateTime={email.receivedAt}>{shortDateTimeZoned(email.receivedAt)}</time> },
     Region: { value: email.region ?? '—', mono: true },
   }
   return <EmailFactsStrip kind="received" multiTenant={multiTenant} label="Email details" fact={name => facts[name]!} />
@@ -162,7 +162,7 @@ function detailRows(email: ReceivedEmailDetail): [string, ReactNode][] {
   const { routed } = recipientsOf(email)
   return [
     ...email.addresses && !routed ? [['Address', <Mailboxes email={email} />] as [string, ReactNode]] : [],
-    ...email.sentAt ? [['Sent', <time dateTime={email.sentAt}>{shortDateTime(email.sentAt)} UTC</time>] as [string, ReactNode]] : [],
+    ...email.sentAt ? [['Sent', <time dateTime={email.sentAt}>{shortDateTimeZoned(email.sentAt)}</time>] as [string, ReactNode]] : [],
     ...email.cc.length ? [['Cc', <><AddressList values={email.cc.map(cc => cc.address)} />{more(Math.max(0, (email.ccCount ?? email.cc.length) - email.cc.length))}</>] as [string, ReactNode]] : [],
     ...email.replyTo.length ? [['Reply-To', <><AddressList values={email.replyTo.map(item => item.address)} />{more(Math.max(0, (email.replyToCount ?? email.replyTo.length) - email.replyTo.length))}</>] as [string, ReactNode]] : [],
     ...email.sizeBytes != null ? [['Size', fileSize(email.sizeBytes)] as [string, ReactNode]] : [],
@@ -195,7 +195,7 @@ function FactList({ email, multiTenant }: { email: ReceivedEmailDetail; multiTen
   return <dl className="email-fact-list">
     <div><dt>From</dt><dd><Sender name={email.from.name} address={email.from.address} /></dd></div>
     <div><dt>To</dt><dd><Recipients email={email} /></dd></div>
-    <div><dt>Received</dt><dd><time dateTime={email.receivedAt}>{shortDateTime(email.receivedAt)} UTC</time></dd></div>
+    <div><dt>Received</dt><dd><time dateTime={email.receivedAt}>{shortDateTimeZoned(email.receivedAt)}</time></dd></div>
     {detailRows(email).map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}
     {!multiTenant && email.region && <div><dt>Region</dt><dd>{email.region}</dd></div>}
     <div><dt>ID</dt><dd className="email-fact-list__id"><code className="identifier">{email.id}</code><CopyButton value={email.id} label="Copy message ID" /></dd></div>

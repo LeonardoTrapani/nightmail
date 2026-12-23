@@ -677,14 +677,20 @@ const ATTRIBUTES: Record<string, (value: string) => string | undefined> = {
   start: digits, value: digits, hspace: v => digits(v) && Number(v) <= 300 ? v : undefined, vspace: v => digits(v) && Number(v) <= 300 ? v : undefined, size: v => /^[1-7]$/.test(v) ? v : undefined,
   bgcolor: v => colorOf(v) ? v : undefined, color: v => colorOf(v) ? v : undefined, face: family, type: keywords('1', 'a', 'A', 'i', 'I', 'disc', 'circle', 'square'), nowrap: () => '', noshade: () => '',
 };
-const META = { charset: () => 'utf-8', name: keywords('viewport', 'color-scheme', 'supported-color-schemes', 'x-apple-disable-message-reformatting', 'format-detection'), 'http-equiv': keywords('content-type', 'x-ua-compatible'), content: (v: string) => /^[\w\s,;=:./-]{0,200}$/.test(v) ? v : undefined };
+// Omit color-scheme / supported-color-schemes: probationCopy strips <style> (including prefers-color-scheme:dark),
+// so keeping light-dark meta tells Apple Mail not to auto-invert light inline colors on a dark canvas (#171717 on #000).
+const META = { charset: () => 'utf-8', name: keywords('viewport', 'x-apple-disable-message-reformatting', 'format-detection'), 'http-equiv': keywords('content-type', 'x-ua-compatible'), content: (v: string) => /^[\w\s,;=:./-]{0,200}$/.test(v) ? v : undefined };
 const FONT_SIZE_ATTRIBUTE: Record<string, number> = { 1: 10, 2: 13, 3: 16, 4: 18, 5: 24, 6: 32, 7: 48 };
 const UA_SCALE: Record<string, number> = { small: 1 / 1.2, sub: 1 / 1.2, sup: 1 / 1.2, big: 1.2, h5: 0.83, h6: 0.67 };
 const PREHEADER_STYLE = 'display:none;max-height:0;overflow:hidden;opacity:0;mso-hide:all';
 const hides = (style: string) => /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?|max-height\s*:\s*0(?:px)?|font-size\s*:\s*[01](?:\.\d+)?(?:px|pt)?)\s*(?:;|$)/i.test(style);
 
-// A percentage is of a 600 px column; one with no number before it ("%") declares nothing.
-const lengthOf = (v: string | undefined) => v === undefined ? undefined : /%$/.test(v) ? (/^(?:\d+(?:\.\d+)?|\.\d+)%$/.test(v) ? Math.round(parseFloat(v) * 6) : undefined) : /^\d+$/.test(v) ? Number(v) : px(v);
+// A percentage is of a 600 px column; one with no number before it ("%") declares nothing. A negative length draws
+// nothing at any size and declares nothing: counted, it would subtract its area from the pictures beside it.
+const lengthOf = (v: string | undefined) => {
+  const n = v === undefined ? undefined : /%$/.test(v) ? (/^(?:\d+(?:\.\d+)?|\.\d+)%$/.test(v) ? Math.round(parseFloat(v) * 6) : undefined) : /^\d+$/.test(v) ? Number(v) : px(v);
+  return n !== undefined && n < 0 ? undefined : n;
+};
 /** The area a client draws a picture at: per side the larger of the attribute and the style, full width when neither is declared. */
 function drawnArea(attribute: (name: string) => string | undefined, style: (name: string) => string | undefined) {
   const side = (name: 'width' | 'height') => { const sizes = [lengthOf(style(name)), lengthOf(attribute(name))].filter((n): n is number => n !== undefined); return sizes.length ? Math.max(...sizes) : undefined; };

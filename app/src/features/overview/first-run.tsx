@@ -8,8 +8,7 @@ import { queries } from '../../data/queries'
 import { resourceOf } from '../../data/invalidation'
 import { errorText, type SenderScore } from '../../data/types'
 import { openConnectAgent, useConnectAgentOpen } from '../../lib/connect-agent'
-import { number } from '../../lib/format'
-import { matches, usePhone } from '../../lib/media'
+import { usePhone } from '../../lib/media'
 import { useTestSend } from '../docs/test-send'
 import type { SetupRead } from './setup'
 import './first-run.css'
@@ -35,10 +34,6 @@ export type StepKey = 'send' | 'domain' | 'agent'
 type Stored = 'on' | 'done' | 'dismissed' | 'off'
 /** Real recipients (the sender score's count) under which a workspace with no grade is still new. */
 const FRESH_RECIPIENTS = 25
-/** What the strip takes above the figures on a desktop: its fixed height (first-run.css: 80px and a control, 44px on a
- *  touch screen) and its .ov-lead row's 4 + 12px padding. */
-export const stripSpace = () => 80 + (matches('(pointer: coarse)') ? 44 : 28) + 16
-
 const storeKey = (workspaceId: string) => `nightmail.overview.start.${workspaceId}`
 const memory = new Map<string, Stored | null>(), listeners = new Set<() => void>()
 function read(workspaceId: string): Stored | null {

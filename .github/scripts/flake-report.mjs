@@ -14,10 +14,15 @@ const runs = dirs.filter(name => !name.startsWith('nightly-cls-')), clsRuns = di
 const tests = new Map(); // name -> { passed, failed, errors: string[] }
 const suiteFailures = [];
 // Each repetition now has multiple artifacts. Missing uploads must not turn a broken shard into a clean night.
+const clsShards = ['0', '1', '2', '3', '4', '5', '6', '7', 'alone', 'docs'];
+const clsPrepResult = process.env.CLS_PREP_RESULT;
+if (clsPrepResult && clsPrepResult !== 'success') suiteFailures.push(`CLS prep: ${clsPrepResult} (CLS shards did not run)`);
 const repetitions = JSON.parse(process.env.NIGHTLY_RUNS ?? 'null');
 if (repetitions) for (const run of repetitions) {
   for (const fixture of ['integration', 'simulated', 'simulated-heavy']) if (!runs.includes(`nightly-acceptance-${run}-${fixture}`)) suiteFailures.push(`run ${run}: missing ${fixture} acceptance artifact`);
-  if (!clsRuns.includes(`nightly-cls-${run}`)) suiteFailures.push(`CLS run ${run}: missing its artifact`);
+  if (!clsPrepResult || clsPrepResult === 'success') {
+    for (const shard of clsShards) if (!clsRuns.includes(`nightly-cls-${run}-${shard}`)) suiteFailures.push(`CLS run ${run} (${shard}): missing its artifact`);
+  }
 }
 const acceptanceCount = repetitions?.length ?? runs.length, clsCount = repetitions?.length ?? clsRuns.length;
 for (const run of runs) {
@@ -47,17 +52,26 @@ for (const run of runs) {
 // CLS gate runs: a measurement fails when the page errors or its CLS is above the gate's 0.001 limit.
 const shifts = new Map(); // "page (device scheme mode)" -> { failed, total, worst, error }
 for (const run of clsRuns) {
-  let results = [];
-  try { results = JSON.parse(readFileSync(join(root, run, 'report.json'), 'utf8')); } catch {
-    let outcome = {}; try { outcome = JSON.parse(readFileSync(join(root, run, 'outcome.json'), 'utf8')); } catch {}
-    suiteFailures.push(`CLS run ${outcome.run ?? run}: no report (${outcome.outcome ?? 'unknown'}: the build or fixture failed, see the run log)`);
+  let outcome = {}; try { outcome = JSON.parse(readFileSync(join(root, run, 'outcome.json'), 'utf8')); } catch {}
+  const label = outcome.run && outcome.shard ? `${outcome.run} (${outcome.shard})` : outcome.run ?? run;
+  if (outcome.shard === 'docs' || run.endsWith('-docs')) {
+    if (outcome.outcome !== 'success') suiteFailures.push(`CLS run ${label}: ${outcome.outcome ?? 'unknown'} (see the run log)`);
     continue;
   }
+  let results = [];
+  try { results = JSON.parse(readFileSync(join(root, run, 'report.json'), 'utf8')); } catch {
+    suiteFailures.push(`CLS run ${label}: no report (${outcome.outcome ?? 'unknown'}: the build or fixture failed, see the run log)`);
+    continue;
+  }
+  let failedHere = 0;
   for (const r of results) {
     const key = `${r.page} (${r.device} ${r.scheme} ${r.mode})`, row = shifts.get(key) ?? { failed: 0, total: 0, worst: 0, error: '' };
     row.total++;
-    if (r.error || r.cls > 0.001) { row.failed++; row.worst = Math.max(row.worst, r.cls ?? 0); row.error ||= r.error ?? ''; }
+    if (r.error || r.cls > 0.001) { row.failed++; failedHere++; row.worst = Math.max(row.worst, r.cls ?? 0); row.error ||= r.error ?? ''; }
     shifts.set(key, row);
+  }
+  if (outcome.outcome && outcome.outcome !== 'success' && failedHere === 0) {
+    suiteFailures.push(`CLS run ${label}: ${outcome.outcome} with no failing measurement (see the run log)`);
   }
 }
 const shifting = [...shifts].filter(([, r]) => r.failed > 0).sort((a, b) => b[1].failed - a[1].failed);

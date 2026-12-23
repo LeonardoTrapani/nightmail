@@ -7,7 +7,6 @@ import { productName, publicOrigin } from '../api/src/brand.ts'
 import { describeBody, NO_FIELD_BODIES, responseRows } from '../api/src/docs/schema-fields.ts'
 import { isPublicPage, RENAMED_OPERATIONS } from '../api/src/docs/site-index.ts'
 import { legalMarkdown, renderLegal } from './legal-markdown.ts'
-import { guideMarkdown } from './guide-markdown.ts'
 import { linkCard, maxLine, shareTitle, withCard, type Card, type CardWords } from './link-card.ts'
 import { appFiles, bootScript, noCss, pageCss, paint, paintedCss } from './painted-page.ts'
 import { GUIDE_NAMES } from './src/features/docs/guide-names.ts'
@@ -112,9 +111,24 @@ export function sitePages({ address }: { address: string | null }): Plugin {
       const latest = legal.map(doc => doc.updated).sort((a, b) => Date.parse(b) - Date.parse(a))[0]!
       const pages: SitePage[] = [
         { path: '/docs', title: docsTitle(null), description: document.info.description ?? '', markdown: '/docs.md', card: docsCard },
-        // A guide written as Markdown (guide-names.ts markdown) has that file as its own twin, with its canonical address under its title.
-        ...GUIDE_NAMES.map(guide => ({ path: `/docs/${guide.id}`, title: docsTitle(guide.title), names: [guide.title], description: guide.summary, card: { name: `docs-${guide.id}`, lines: titleLines(guide.title), caption: `Guide · ${productName} API docs` },
-          ...guide.markdown ? { markdown: `/docs/${guide.id}.md`, twin: readFileSync(repository + guide.markdown, 'utf8').replace(/^(# .+\n)/, `$1\nCanonical page: ${publicOrigin}/docs/${guide.id}\n`) } : { markdown: '/docs.md' } })),
+        // Each guide publishes a full Markdown twin (guide-names.ts markdown) with its canonical address under its title.
+        ...GUIDE_NAMES.map(guide => {
+          const raw = readFileSync(repository + guide.markdown, 'utf8').replace(/\r\n/g, '\n')
+          if (!/^# .+\n/.test(raw)) this.error(`${guide.markdown} must start with a # Title heading on line 1.`)
+          const twin = raw
+            .replace(/^(# .+\n)/, `$1\nCanonical page: ${publicOrigin}/docs/${guide.id}\n`)
+            // Repo-only relative screenshots (docs/images/*) aren't bundled into app/dist/.
+            .replace(/^!\[[^\]]*\]\(images\/[^)]+\)\n*/gm, '')
+          return {
+            path: `/docs/${guide.id}`,
+            title: docsTitle(guide.title),
+            names: [guide.title],
+            description: guide.summary,
+            card: { name: `docs-${guide.id}`, lines: titleLines(guide.title), caption: `Guide · ${productName} API docs` },
+            markdown: `/docs/${guide.id}.md`,
+            twin,
+          }
+        }),
         ...operations.map(operation => ({ path: `/docs/api/${operation.id}`, title: docsTitle(operation.summary), names: [operation.summary, operationTitle(operation.id)], description: operationDescription(operation), markdown: `/docs/operations/${operation.id}.md`, card: docsCard, operation: operation.id })),
         { path: '/legal', title: legalTitle('Legal'), modified: isoDay(latest), description: `The terms and policies that apply to ${productName}: ${legal.map(doc => doc.title).join(', ')}.`, markdown: '/legal.md',
           card: { name: 'legal', lines: ['Terms and policies'], caption: `${legal.length} documents, last updated ${latest}.` }, painted: {},
@@ -140,10 +154,10 @@ export function sitePages({ address }: { address: string | null }): Plugin {
         return String((asset as { source: string | Uint8Array }).source)
       }).join('')
       const { module: shell } = await runnerImport<typeof import('./src/features/legal/prerender.tsx')>(legalShell, { root, configFile: false, logLevel: 'error', plugins: [legalMarkdown(), noCss] })
-      // The docs pages (the overview, the 10 guides, the published operations' reference), where the build knows its address: drawn
+      // The docs pages (the overview, the 12 guides, the published operations' reference), where the build knows its address: drawn
       // by the app's docs page as a signed-out visitor sees it (prerender.tsx) from the API definition it fetches, with one
       // stylesheet for all of them (the docs' CSS cut down to what any of them uses).
-      const docsModule = address ? (await runnerImport<typeof import('./src/features/docs/prerender.tsx')>(docsShell, { root, configFile: false, logLevel: 'error', plugins: [noCss, guideMarkdown()] })).module : null
+      const docsModule = address ? (await runnerImport<typeof import('./src/features/docs/prerender.tsx')>(docsShell, { root, configFile: false, logLevel: 'error', plugins: [noCss] })).module : null
       const painter = docsModule?.docsPainter(document as never, address!) ?? null
       const reference = new Map(painter ? pages.flatMap(page => page.path === '/docs' || page.path.startsWith('/docs/') ? [[page.path, painter(page.path)] as const] : []) : [])
       const docsPaint = { shell: 'page-shell', extraCss: docsModule ? docsModule.MEDIA_CSS + THEME_SWITCH_CSS : undefined, css: [...new Set([files.css.slice(1), ...pageCss(bundle, ['/features/docs/index.tsx'])])].map(file => {

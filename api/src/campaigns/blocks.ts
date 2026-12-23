@@ -168,7 +168,7 @@ const attribute = (element: Element, name: string) => element.attrs.find(a => a.
 
 function allowAttributes(element: Element, allowed: Record<string, (value: string) => boolean>) {
   for (const { name, value } of attrs(element)) {
-    const check = allowed[name];
+    const check = Object.hasOwn(allowed, name) ? allowed[name] : undefined;
     if (!check) fail(`Unsupported attribute ${name} on ${describe(element)}.`);
     if (!check(value)) fail(`Invalid ${name} value on ${describe(element)}.`);
   }
@@ -326,10 +326,10 @@ function renderInline(node: Node): string {
     case 'sup': return `<sup>${inner}</sup>`;
     case 'code': return `<code style="${styles.code}">${inner}</code>`;
     case 'br': return '<br>';
-    case 'span': { const style = attribute(node, 'style') ?? ''; return `<span style="${/text-transform\s*:\s*uppercase/i.test(style) ? 'text-transform:uppercase' : customStyle(node)}">${inner}</span>`; }
+    case 'span': { const style = attribute(node, 'style') ?? ''; return `<span style="${/text-transform\s*:\s*uppercase/i.test(style) ? 'text-transform:uppercase' : escape(customStyle(node))}">${inner}</span>`; }
     case 'a': {
       const target = attribute(node, 'target');
-      return `<a href="${escape(attribute(node, 'href') ?? '')}"${target ? ` target="${escape(target)}" rel="noopener noreferrer"` : ''} style="${styles.link}${customStyle(node)}">${inner}</a>`;
+      return `<a href="${escape(attribute(node, 'href') ?? '')}"${target ? ` target="${escape(target)}" rel="noopener noreferrer"` : ''} style="${styles.link}${escape(customStyle(node))}">${inner}</a>`;
     }
     default: return inner;
   }
@@ -342,7 +342,7 @@ function renderImage(element: Element, link?: Element): string {
   const width = attribute(element, 'width')?.trim(), height = attribute(element, 'height')?.trim(), align = attribute(element, 'align') ?? 'left';
   const size = width ? `width:${/%$/.test(width) ? width : `${width}px`};` : '';
   const margin = align === 'center' ? 'margin:0 auto 16px;' : align === 'right' ? 'margin:0 0 16px auto;' : '';
-  const image = `<img src="${escape(attribute(element, 'src') ?? '')}" alt="${escape(attribute(element, 'alt') ?? '')}"${width && !/%$/.test(width) ? ` width="${width}"` : ''}${height && !/%$/.test(height) ? ` height="${height}"` : ''} style="${styles.img}${size}${margin}${customStyle(element)}">`;
+  const image = `<img src="${escape(attribute(element, 'src') ?? '')}" alt="${escape(attribute(element, 'alt') ?? '')}"${width && !/%$/.test(width) ? ` width="${width}"` : ''}${height && !/%$/.test(height) ? ` height="${height}"` : ''} style="${styles.img}${size}${margin}${escape(customStyle(element))}">`;
   return link ? `<a href="${escape(attribute(link, 'href') ?? '')}" style="display:block;text-decoration:none">${image}</a>` : image;
 }
 const LIST_INHERITED_STYLE = new Set(['color', 'font-size', 'font-weight', 'line-height', 'letter-spacing', 'text-decoration']);
@@ -362,28 +362,31 @@ function renderList(element: Element, inherited = ''): string {
       if (isElement(child) && child.tagName === 'p') return inlineChildren(child);
       return renderInline(child);
     });
-    return `<li style="${styles.li}${itemInherited}${customStyle(item)}">${parts.join('')}</li>`;
+    return `<li style="${styles.li}${escape(itemInherited)}${escape(customStyle(item))}">${parts.join('')}</li>`;
   });
   const start = attribute(element, 'start');
-  return `<${element.tagName}${start ? ` start="${escape(start)}"` : ''} style="${styles.list}${own}">${items.join('')}</${element.tagName}>`;
+  return `<${element.tagName}${start ? ` start="${escape(start)}"` : ''} style="${styles.list}${escape(own)}">${items.join('')}</${element.tagName}>`;
 }
 function renderBlock(node: Node): string {
   if (!isElement(node)) return '';
   const tag = node.tagName;
-  if (HEADINGS.has(tag) || tag === 'p') return `<${tag} style="${styles[tag]}${alignStyle(node)}${customStyle(node)}">${inlineChildren(node) || '<br>'}</${tag}>`;
+  if (HEADINGS.has(tag) || tag === 'p') return `<${tag} style="${styles[tag]}${alignStyle(node)}${escape(customStyle(node))}">${inlineChildren(node) || '<br>'}</${tag}>`;
   if (tag === 'ul' || tag === 'ol') return renderList(node);
   if (tag === 'blockquote') {
-    const inner = node.childNodes.map(child => isElement(child) && child.tagName === 'p' ? `<p style="${styles.p}margin:0 0 8px;color:inherit;${alignStyle(child)}${customStyle(child)}">${inlineChildren(child)}</p>` : renderInline(child)).join('');
-    return `<blockquote style="${styles.blockquote}${customStyle(node)}">${inner}</blockquote>`;
+    const inner = node.childNodes.map(child => isElement(child) && child.tagName === 'p' ? `<p style="${styles.p}margin:0 0 8px;color:inherit;${alignStyle(child)}${escape(customStyle(child))}">${inlineChildren(child)}</p>` : renderInline(child)).join('');
+    return `<blockquote style="${styles.blockquote}${escape(customStyle(node))}">${inner}</blockquote>`;
   }
-  if (tag === 'pre') { const code = node.childNodes.find((child): child is Element => isElement(child) && child.tagName === 'code'); return `<pre style="${styles.pre}${customStyle(node)}">${code ? code.childNodes.map(renderInline).join('') : ''}</pre>`; }
-  if (tag === 'hr') return `<hr style="${styles.hr}${customStyle(node)}">`;
+  if (tag === 'pre') { const code = node.childNodes.find((child): child is Element => isElement(child) && child.tagName === 'code'); return `<pre style="${styles.pre}${escape(customStyle(node))}">${code ? code.childNodes.map(renderInline).join('') : ''}</pre>`; }
+  if (tag === 'hr') return `<hr style="${styles.hr}${escape(customStyle(node))}">`;
   if (tag === 'img') return renderImage(node);
   if (tag === 'a') {
     if (node.attrs.some(a => a.name === 'data-button')) {
       const align = attribute(node, 'align') ?? 'left';
       const custom = customStyle(node), background = /(?:^|;)background-color:([^;]+)/.exec(custom)?.[1] ?? BUTTON, radius = /(?:^|;)border-radius:([^;]+)/.exec(custom)?.[1] ?? '4px';
-      return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" align="${align}" style="margin:0 0 16px;${align === 'center' ? 'margin-left:auto;margin-right:auto;' : align === 'right' ? 'margin-left:auto;' : ''}"><tr><td bgcolor="${escape(legacyColor(background))}" style="border-radius:${escape(radius)};background-color:${escape(background)}"><a href="${escape(attribute(node, 'href') ?? '')}" style="${styles.button}${custom}">${inlineChildren(node)}</a></td></tr></table>`;
+      // A full-width row holds the button so the next block starts under it: an aligned table on its own floats, and the
+      // paragraph after it wraps beside the button. The row's cell aligns the button's own table (Outlook reads align).
+      const position = align === 'left' ? '' : ` align="${align}" style="margin:${align === 'center' ? '0 auto' : '0 0 0 auto'}"`;
+      return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="width:100%;margin:0 0 16px"><tr><td align="${align}" style="text-align:${align}"><table role="presentation" cellpadding="0" cellspacing="0" border="0"${position}><tr><td bgcolor="${escape(legacyColor(background))}" style="border-radius:${escape(radius)};background-color:${escape(background)}"><a href="${escape(attribute(node, 'href') ?? '')}" style="${styles.button}${escape(custom)}">${inlineChildren(node)}</a></td></tr></table></td></tr></table>`;
     }
     const image = node.childNodes.find((child): child is Element => isElement(child) && child.tagName === 'img');
     return image ? renderImage(image, node) : '';
@@ -391,10 +394,10 @@ function renderBlock(node: Node): string {
   if (tag === 'div') {
     const columns = node.childNodes.filter((child): child is Element => isElement(child) && child.tagName === 'div');
     const width = `${(100 - 4 * (columns.length - 1)) / columns.length}%`;
-    const cells = columns.map(column => `<td width="${width}" valign="top" style="width:${width};vertical-align:top;${customStyle(column)}">${column.childNodes.map(renderBlock).join('')}</td>`).join('<td width="4%" style="width:4%;font-size:0;line-height:0">&nbsp;</td>');
+    const cells = columns.map(column => `<td width="${width}" valign="top" style="width:${width};vertical-align:top;${escape(customStyle(column))}">${column.childNodes.map(renderBlock).join('')}</td>`).join('<td width="4%" style="width:4%;font-size:0;line-height:0">&nbsp;</td>');
     return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="width:100%;margin:0 0 16px"><tr>${cells}</tr></table>`;
   }
-  if (tag === 'section') return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="width:100%;margin:0 0 16px"><tr><td style="${customStyle(node)}">${node.childNodes.map(renderBlock).join('')}</td></tr></table>`;
+  if (tag === 'section') return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="width:100%;margin:0 0 16px"><tr><td style="${escape(customStyle(node))}">${node.childNodes.map(renderBlock).join('')}</td></tr></table>`;
   return '';
 }
 

@@ -1,0 +1,28 @@
+name: Dev suites
+
+# Starts the suites (ci.yml by dispatch) on dev's tip when it has a commit they haven't passed on (docs/ci.md). A schedule
+# of its own keeps ci.yml's runs on dev to the real ones, which dev-proof.sh reads.
+on:
+  schedule:
+    - cron: '11,41 * * * *'
+
+permissions: {}
+
+concurrency:
+  group: dev-suites
+
+jobs:
+  start:
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/dev-suites-start.sh

@@ -3,7 +3,7 @@ import { FacetRail, SplitPane, statusTone, type Facet, type FacetGroup, type Ton
 import type { LogCounts, LogDirection, LogEntry } from '../../data/types'
 import { label } from '../../lib/format'
 
-// Logs' filters beside the list, from 1440 px; narrower, the toolbar's status and stream pickers filter instead, so
+// Logs' filters as the page's side selector, from 1200 px; narrower, the toolbar's status and stream pickers filter instead, so
 // each filter is on screen once. Each value counts what choosing it would list: the log's dates under the other filters
 // (GET /v1/logs/facets), not the page on screen. Until the exact response arrives, the statuses keep their dashes. A
 // direction lists a fixed set of rows, so the route skeleton, a loading page and a loaded one hold the same space, and
@@ -31,7 +31,8 @@ export function pickerStatuses(statuses: string[], active: string) {
 }
 /** Whether a status can be combined with the chosen stream: received mail has none. */
 export const withStream = (status: string, stream: string) => stream === 'all' || !receivedStatuses.includes(status)
-const countWidth = 68
+// Room for a seven-figure count beside the longest label (Transactional) in the selector's 180px column.
+const countWidth = 66
 
 export type LogFilters = { statuses: string[]; status: string; stream: string; streams: boolean; setStatus: (value: string) => void; setStream: (value: string) => void }
 type RailFilters = Pick<LogFilters, 'statuses' | 'streams'> & Partial<LogFilters>

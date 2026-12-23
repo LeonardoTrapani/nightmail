@@ -332,6 +332,1917 @@ test('mail gateway: private admission binds the credential lane and append metad
   const response=await fetch(BASE+path,{method:'POST',body:'{}',redirect:'error'});
   assert.equal(response.status,403);
 });
+test('visibleMail trims unmatched trailing URL brackets in linear time while preserving balanced pairs',async()=>{
+  const { visibleMail } = await import('./src/mailbox/inboxes/content.js');
+  const t0 = performance.now();
+  const many = visibleMail('https://example.com/p' + ')'.repeat(64_000), null, 'links');
+  assert.ok(performance.now() - t0 < 2000, 'trailing bracket trimming must be linear');
+  assert.equal(many.extract.links[0]?.href, 'https://example.com/p');
+  assert.equal(visibleMail('see (https://example.com/a(b)).)', null, 'links').extract.links[0]?.href, 'https://example.com/a(b)');
+  assert.equal(visibleMail('see [https://example.com/a[1]]]', null, 'links').extract.links[0]?.href, 'https://example.com/a[1]');
+  assert.equal(visibleMail('see {https://example.com/a{1}}}', null, 'links').extract.links[0]?.href, 'https://example.com/a%7B1%7D');
+});
+
+test('classifier readHtml parses nested CSS functions in linear time without double-parsing fallbacks',async()=>{
+  const { readHtml } = await import('./src/screening/classifier.js');
+  const nested = '<style>p::before{content:' + 'f(x,'.repeat(60) + '"hi"' + ')'.repeat(60) + '}</style><p></p>';
+  const t0 = performance.now();
+  const res = await readHtml(nested);
+  assert.ok(performance.now() - t0 < 2000, 'nested CSS functions must not blow up exponentially');
+  assert.match(res.text, /hi/);
+  assert.match((await readHtml('<style>p::before{content:attr(data-x,"fb")}</style><p data-x="ok"></p>')).text, /ok/);
+  assert.match((await readHtml('<style>p{--a:"ok"}p::before{content:var(--a,"fb")}</style><p></p>')).text, /ok/);
+  assert.match((await readHtml('<style>p::before{content:var(--missing,"fb")}</style><p></p>')).text, /fb/);
+  assert.ok((await readHtml('<style>p::before{content:url(https://example.com/a,b)}</style><p></p>')).hosts.has('example.com'));
+});
+
+test('origin edge gates reads mode to the 70 granted reads, allows active-mode writes and JSON reads, and falls back safely',async()=>{
+  const { originOrLocal, originRequest, workerResponse } = await import('./src/adapters/origin-edge.js');
+  const site = 'https://edge-reads.example', target = 'http://127.0.0.1:8789';
+  const rawKey = `nm_${'b'.repeat(64)}`;
+  const bearer = `Bearer ${rawKey}`;
+  const expectedKeyHash = createHash('sha256').update(rawKey).digest('hex');
+  assert.match(expectedKeyHash, /^[0-9a-f]{64}$/);
+  const reqId = `req_${'c'.repeat(32)}`;
+  const makeEnv = (fetchImpl: Fetcher['fetch'] = (async () => new Response()) as unknown as Fetcher['fetch'], mode?: string) => ({
+    PUBLIC_URL: site, NIGHTMAIL_ORIGIN_TRAFFIC: 'canary', NIGHTMAIL_ORIGIN_SAMPLE_RATE: '1',
+    ...(mode !== undefined ? { NIGHTMAIL_ORIGIN_MODE: mode } : {}),
+    NIGHTMAIL_ORIGIN_URL: target, NIGHTMAIL_ORIGIN_TOKEN: 'a'.repeat(64),
+    NIGHTMAIL_ORIGIN_VPC: { fetch: fetchImpl },
+  });
+  const readsEnv = makeEnv();
+  const explicitReadsEnv = makeEnv(undefined, 'reads');
+  const activeEnv = makeEnv(undefined, 'active');
+  const makeReq = (path: string, init: RequestInit = {}, rawUrl?: string) => {
+    const request = new Request(site + path, { ...init, headers: { authorization: bearer, 'cf-connecting-ip': '203.0.113.10', ...init.headers as Record<string, string> } });
+    if (rawUrl) Object.defineProperty(request, 'url', { value: rawUrl });
+    return request;
+  };
+  const forwarded = (path: string, init: RequestInit = {}, env: object = activeEnv) => {
+    const request = makeReq(path, init);
+    return originRequest(env, request, new URL(request.url), request.headers);
+  };
+  const jsonBody = '{"name":"vip"}';
+  const jsonHeaders = (body: string, extra: Record<string, string> = {}) => ({
+    'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body)), ...extra,
+  });
+
+  // Default (unset NIGHTMAIL_ORIGIN_MODE) and explicit 'reads' match the 70 reads-slot-eligible GETs and keep writes off.
+  // gateway/api/src/reads/mod.rs reads_slot_eligible (PR #1396) plus getEmail.
+  const granted = new Set(['getEmail', 'listEmails', 'listEmailEvents', 'getWorkspaceSettings', 'listAgentTokens', 'listWebhookDeliveries', 'getWebhookDelivery',
+    'listContacts', 'getContact', 'listContactConsentEvents', 'listContactLists', 'getContactList', 'listTopics', 'listSegments', 'getSegment', 'getTemplateAsset',
+    'getCampaignState', 'getBillingUsage', 'listBillingLedger', 'listBillingPayments', 'getBillingPayment', 'getUsage', 'listActivity', 'listWorkspaceInvitations',
+    'listWorkspaceMembers', 'listAppPasswords', 'listRegions', 'getCurrentIdentity', 'getCampaignContentGuide', 'listCampaignTemplates', 'getCampaignTemplate',
+    'listNewsletters', 'listContactImports', 'listListMembers', 'getMetrics', 'listLogs', 'getInboundScanPolicy', 'listInboundWebhookDeliveries', 'listInboundDomains',
+    'getInboundDomain', 'listReceivingHosts', 'listInboundSubdomains', 'getInboundSubdomain', 'listInboundAddresses', 'getInboundAddress', 'listInboxes', 'getInbox',
+    'listInboxFolders', 'getInboxChanges', 'listInboundThreads', 'listInboundMessages', 'getRouting', 'listRoutes', 'getRoute', 'getRoutingAudit', 'listRoutingVersions',
+    'getRoutingVersion', 'getRules', 'getRule', 'listRuleVersions', 'listRuleRecipes', 'listRuleTemplates', 'getRuleTypings', 'listDomains', 'getDomain', 'listCampaigns',
+    'getContactImport', 'listInboundEvents', 'getSenderScore', 'getPublicStats']);
+  const deferred = ['listApiKeys', 'listApiKeyChanges', 'getRuleVersion', 'getOverviewSetup', 'getBilling', 'getAttachment', 'listWebhooks', 'getWebhook',
+    'listInboundWebhooks', 'getInboundWebhook', 'listEndpoints', 'getEndpoint', 'getEndpointReplyForwarding', 'unsubscribeByLink', 'getCampaignStats', 'listInboxAppPasswords'];
+  assert.equal(granted.size, 70);
+  const contract = JSON.parse(await readFile(new URL('./openapi.json', import.meta.url), 'utf8')) as { paths: Record<string, Record<string, { operationId: string }>> };
+  const reads = Object.entries(contract.paths).flatMap(([path, operations]) => operations.get ? [[operations.get.operationId, path] as const] : []);
+  const fill = (path: string) => path.replace(/\{(\w+)\}/g, (_, name: string) => name === 'v' ? '1' : name === 'key' || name === 'name' ? 'ops' : name === 'token' ? `u_${'0'.repeat(64)}` : `email_${'a'.repeat(32)}`);
+  const sample = (operationId: string, path: string) => fill(path) + (operationId === 'getInboxChanges' ? '?since=0' : '');
+  for (const env of [readsEnv, explicitReadsEnv]) {
+    for (const [operationId, path] of reads) {
+      assert.equal(forwarded(sample(operationId, path), {}, env)?.target, granted.has(operationId) ? target + sample(operationId, path) : undefined, operationId);
+    }
+    for (const path of ['/v1/emails?limit=10&status=delivered&kind=marketing', '/v1/contacts?consent=subscribed&risky=true', '/v1/routing?format=config',
+      '/v1/inbound/events?wait=0&after=42', '/v1/logs?direction=received&status=spam', '/v1/inboxes/mbx_1/changes?since=7']) {
+      assert.equal(forwarded(path, {}, env)?.target, target + path, path);
+    }
+    for (const path of ['/v1/emails?region=us-east-1', '/v1/emails?limit=0', '/v1/emails?limit=5&limit=5', '/v1/emails?cursor=abc', '/v1/emails?limit=%31',
+      '/v1/public/stats?x=1', '/v1/inboxes/mbx_1/changes', '/v1/inbound/events?wait=10', '/v1/logs?direction=received&kind=marketing', '/v1/routing?format=json',
+      '/v1/emails/send', '/v1/emails/email_x', '/v1/rules/scripts/Ops', '/v1/unknown', '/v1/api-keys', '/v1/webhooks',
+      '/v1/inbound/messages/msg_1/raw', '/v1/inbound/messages/msg_1/attachments/att_1', '/v1/inbound/messages/msg_1/parts/att_1']) {
+      assert.equal(forwarded(path, {}, env), undefined, path);
+    }
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']) {
+      assert.equal(forwarded('/v1/lists', { method }, env), undefined, method);
+      if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
+        assert.equal(forwarded('/v1/lists', { method, body: jsonBody, headers: jsonHeaders(jsonBody) }, env), undefined, `${method} body`);
+      }
+    }
+  }
+  assert.equal(reads.filter(([operationId]) => granted.has(operationId)).length, 70);
+  assert.deepEqual(deferred.filter(operationId => !reads.some(([id]) => id === operationId)), []);
+
+  // Unknown or unsupported NIGHTMAIL_ORIGIN_MODE values fail closed.
+  for (const badMode of ['shadow', 'bogus', '']) {
+    assert.equal(forwarded('/v1/contacts', {}, makeEnv(undefined, badMode)), undefined, `mode:${badMode}`);
+  }
+
+  // Owned (no-upstream read/write) mode: forwards broader GETs and small JSON/bodiless writes with x-nightmail-key-hash only.
+  const ownedEnv = makeEnv(undefined, 'owned');
+  const ownedGet = forwarded('/v1/inbound/messages/msg_1', { headers: { 'x-nightmail-key-hash': 'f'.repeat(64) } }, ownedEnv);
+  assert.equal(ownedGet?.target, `${target}/v1/inbound/messages/msg_1`);
+  assert.equal(ownedGet?.headers.get('authorization'), null, 'owned mode must omit raw Authorization');
+  assert.equal(ownedGet?.headers.get('x-nightmail-key-hash'), null, 'originRequest hashes lazily in fetchOrigin');
+  assert.equal(ownedGet?.bearerKey, rawKey);
+  const ownedPost = forwarded('/v1/lists', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody, { 'Idempotency-Key': 'idem-owned' }) }, ownedEnv);
+  assert.equal(ownedPost?.target, `${target}/v1/lists`);
+  assert.equal(ownedPost?.method, 'POST');
+  assert.equal(ownedPost?.headers.get('authorization'), null, 'owned mode must omit raw Authorization on writes');
+  assert.equal(ownedPost?.bearerKey, rawKey);
+  assert.equal(ownedPost?.headers.get('idempotency-key'), 'idem-owned');
+  assert.equal(forwarded('/v1/emails/send', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv), undefined, 'owned mode excludes hosted sends');
+  assert.equal(forwarded('/v1/emails/check', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv)?.target, `${target}/v1/emails/check`, 'owned mode routes checkEmail to origin');
+  assert.equal(forwarded('/v1/emails/preview', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv)?.target, `${target}/v1/emails/preview`, 'owned mode routes previewEmail to origin');
+  assert.equal(forwarded('/v1/rules/test', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv)?.target, `${target}/v1/rules/test`, 'owned mode routes testRules to origin');
+
+  // Active (reverse-proxy) mode: eligible reads and writes.
+  assert.equal(forwarded('/v1/emails/em_1')?.target, `${target}/v1/emails/em_1`);
+  assert.equal(forwarded('/v1/campaigns')?.target, `${target}/v1/campaigns`);
+  assert.equal(forwarded('/v1/emails')?.target, `${target}/v1/emails`);
+  assert.equal(forwarded('/v1/attachments/att_1')?.target, `${target}/v1/attachments/att_1`);
+  assert.equal(forwarded('/v1/contacts?cursor=abc&limit=25')?.target, `${target}/v1/contacts?cursor=abc&limit=25`);
+  assert.equal(forwarded('/v1/inbound/messages/msg_1')?.target, `${target}/v1/inbound/messages/msg_1`);
+
+  const postReq = makeReq('/v1/lists', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody, { 'user-agent': 'nightmail-sdk/1.0' }) });
+  const postFwd = originRequest(activeEnv, postReq, new URL(postReq.url), postReq.headers);
+  assert.equal(postFwd?.target, `${target}/v1/lists`);
+  assert.equal(postFwd?.method, 'POST');
+  assert.equal(postFwd?.expectedLength, Buffer.byteLength(jsonBody));
+  assert.equal(postFwd?.headers.get('content-type'), 'application/json');
+  assert.equal(postFwd?.headers.get('content-length'), String(Buffer.byteLength(jsonBody)));
+  assert.equal(postFwd?.headers.get('user-agent'), 'nightmail-sdk/1.0');
+  assert.equal(postFwd?.headers.get('authorization'), bearer, 'active reverse-proxy mode keeps Authorization for the gateway upstream');
+  assert.equal(postFwd?.headers.get('x-nightmail-key-hash'), null, 'active reverse-proxy mode never forwards x-nightmail-key-hash');
+  assert.equal(postFwd?.bearerKey, undefined);
+  assert.equal(postReq.bodyUsed, false, 'originRequest must never read the request body');
+  const activeGetFwd = forwarded('/v1/campaigns', { headers: { 'x-nightmail-key-hash': 'f'.repeat(64) } }, activeEnv);
+  assert.equal(activeGetFwd?.headers.get('authorization'), bearer);
+  assert.equal(activeGetFwd?.headers.get('x-nightmail-key-hash'), null);
+  assert.equal(activeGetFwd?.bearerKey, undefined);
+  for (const env of [readsEnv, explicitReadsEnv]) {
+    const readsFwd = forwarded('/v1/campaigns', { headers: { 'x-nightmail-key-hash': 'f'.repeat(64) } }, env);
+    assert.equal(readsFwd?.headers.get('authorization'), null, 'reads mode must omit raw Authorization on outgoing headers');
+    assert.equal(readsFwd?.headers.get('x-nightmail-key-hash'), null, 'originRequest hashes lazily in fetchOrigin');
+    assert.equal(readsFwd?.bearerKey, rawKey);
+  }
+  const stripped = workerResponse(new Response(null, { status: 204, headers: { 'x-nightmail-key-hash': expectedKeyHash } }), 1, 2, true);
+  assert.equal(stripped.headers.get('x-nightmail-key-hash'), null);
+
+  const patchFwd = forwarded('/v1/contacts/ct_1', { method: 'PATCH', body: jsonBody, headers: jsonHeaders(jsonBody, { 'Idempotency-Key': '  idem-123  ', 'content-type': 'Application/JSON; Charset=UTF-8' }) });
+  assert.equal(patchFwd?.target, `${target}/v1/contacts/ct_1`);
+  assert.equal(patchFwd?.headers.get('idempotency-key'), 'idem-123');
+  assert.equal(patchFwd?.headers.get('content-type'), 'Application/JSON; Charset=UTF-8');
+
+  const putFwd = forwarded('/v1/settings/workspace', { method: 'PUT', body: jsonBody, headers: jsonHeaders(jsonBody) });
+  assert.equal(putFwd?.target, `${target}/v1/settings/workspace`);
+
+  const maxBody = 'x'.repeat(65_536);
+  assert.equal(forwarded('/v1/lists', { method: 'POST', body: maxBody, headers: jsonHeaders(maxBody) })?.expectedLength, 65_536);
+
+  const delFwd = forwarded('/v1/lists/lst_1', { method: 'DELETE' });
+  assert.equal(delFwd?.target, `${target}/v1/lists/lst_1`);
+  assert.equal(delFwd?.expectedLength, 0);
+  assert.equal(delFwd?.headers.get('content-length'), null);
+
+  const pauseFwd = forwarded('/v1/campaigns/cmp_1/pause', { method: 'POST', headers: { 'content-length': '0' } });
+  assert.equal(pauseFwd?.target, `${target}/v1/campaigns/cmp_1/pause`);
+  assert.equal(pauseFwd?.expectedLength, 0);
+
+  // Oversized User-Agent is omitted rather than forwarded.
+  assert.equal(forwarded('/v1/campaigns', { headers: { 'user-agent': 'u'.repeat(513) } })?.headers.get('user-agent'), null);
+
+  // Excluded paths (including 3xx redirects and non-JSON/binary GET routes) stay directly on TypeScript in active mode.
+  for (const [method, path] of [
+    ['POST', '/v1/emails'], ['POST', '/v1/emails/send'], ['POST', '/v1/emails/batch'],
+    ['GET', '/v1/inbound/events'], ['POST', '/v1/events/ses'],
+    ['GET', '/v1/campaigns/cmp_1/room'], ['GET', '/v1/attachments/att_1/content'],
+    ['POST', '/v1/attachments'], ['POST', '/v1/attachments/upload'],
+    ['GET', '/v1/inbound/messages/msg_1/raw'],
+    ['GET', '/v1/inbound/messages/msg_1/attachments/att_1'],
+    ['GET', '/v1/inbound/messages/msg_1/parts/att_1'],
+    ['GET', '/v1/templates/tpl_1/preview-image'],
+    ['GET', '/v1/campaigns/cmp_1/preview-image'],
+    ['GET', '/v1/domains/dom_1/dns-setup/return/tok_1'],
+    ['GET', '/v1/objects/tok_1'],
+    ['GET', '/v1/ui-notes/screenshots/tok_1'],
+  ] as const) {
+    const init: RequestInit = method === 'POST' ? { method, body: jsonBody, headers: jsonHeaders(jsonBody) } : { method };
+    assert.equal(forwarded(path, init), undefined, `${method} ${path}`);
+  }
+
+  // Rejected methods, headers, credentials, bodies, idempotency keys, paths and queries.
+  for (const method of ['HEAD', 'OPTIONS']) assert.equal(forwarded('/v1/contacts', { method }), undefined, method);
+  for (const headers of <Record<string, string>[]>[
+    { cookie: 'nightmail.session_token=x' }, { upgrade: 'websocket' },
+    { 'if-none-match': '"etag"' }, { 'if-modified-since': 'Fri, 18 Dec 2026 00:00:00 GMT' },
+    { 'if-match': '"etag"' }, { 'if-unmodified-since': 'Fri, 18 Dec 2026 00:00:00 GMT' }, { 'if-range': '"etag"' },
+    { 'x-nightmail-environment': 'test' }, { authorization: 'Bearer session-jwt' }, { authorization: `Bearer nm_mbx_${'b'.repeat(64)}` },
+    { 'content-length': '2' },
+  ]) assert.equal(forwarded('/v1/contacts', { headers }), undefined, JSON.stringify(headers));
+
+  const tooBig = 'x'.repeat(65_537);
+  assert.equal(forwarded('/v1/lists', { method: 'POST', body: tooBig, headers: jsonHeaders(tooBig) }), undefined);
+  assert.equal(forwarded('/v1/lists', { method: 'POST', body: jsonBody, headers: { 'content-type': 'application/json' } }), undefined);
+  assert.equal(forwarded('/v1/lists', { method: 'POST', body: jsonBody, headers: { 'content-type': 'application/json', 'content-length': '0' } }), undefined);
+  assert.equal(forwarded('/v1/lists', { method: 'POST', body: '{}', headers: { 'content-type': 'application/json', 'content-length': '02' } }), undefined);
+  assert.equal(forwarded('/v1/lists', { method: 'POST', body: '--b', headers: { 'content-type': 'multipart/form-data; boundary=b', 'content-length': '3' } }), undefined);
+  assert.equal(forwarded('/v1/lists', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody, { 'transfer-encoding': 'chunked' }) }), undefined);
+  assert.equal(forwarded('/v1/lists', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody, { expect: '100-continue' }) }), undefined);
+  assert.equal(forwarded('/v1/lists', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody, { 'content-encoding': 'gzip' }) }), undefined);
+  for (const badKey of ['', 'k'.repeat(201), 'k'.repeat(257), 'é'.repeat(129), 'has space', 'k1,k2']) {
+    assert.equal(forwarded('/v1/lists', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody, { 'idempotency-key': badKey }) }), undefined, `idem:${badKey.length}`);
+  }
+  const dupIdemReq = makeReq('/v1/lists', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) });
+  dupIdemReq.headers.append('idempotency-key', 'k1');
+  dupIdemReq.headers.append('idempotency-key', 'k2');
+  assert.equal(originRequest(activeEnv, dupIdemReq, new URL(dupIdemReq.url), dupIdemReq.headers), undefined);
+
+  // Path traversal (including raw unnormalized request.url as delivered by workerd), length caps and non-/v1/ paths.
+  for (const rawPath of ['/v1/lists/../secret', '/v1/lists/%2e%2e', '/v1/lists/..', '/v1/lists/a\\b']) {
+    const rawReq = makeReq('/v1/lists', {}, site + rawPath);
+    assert.equal(originRequest(activeEnv, rawReq, new URL(site + '/v1/lists'), rawReq.headers), undefined, rawPath);
+    assert.equal(originRequest(activeEnv, rawReq, { origin: site, protocol: 'https:', pathname: rawPath, search: '' } as URL, rawReq.headers), undefined, `url:${rawPath}`);
+    assert.equal(originRequest(readsEnv, rawReq, new URL(site + '/v1/lists'), rawReq.headers), undefined, `reads:${rawPath}`);
+  }
+  for (const path of ['/v1/lists/a..b', '/v1/lists/a%2fb', '/v1/lists/a%5cb', '/v1/lists/a%00b', `/v1/${'a'.repeat(509)}`, `/v1/lists?q=${'a'.repeat(2046)}`, '/v1', '/v2/lists', '/health']) {
+    assert.equal(forwarded(path), undefined, path);
+  }
+
+  // originOrLocal forwarding, replay safety, retryable flags and circuit behavior (shifted clock leaves no cooldown behind).
+  const realNow = Date.now;
+  let now = realNow() - 120_000;
+  Date.now = () => now;
+  try {
+    const realDigest = crypto.subtle.digest.bind(crypto.subtle);
+    const countDigests = async <T>(fn: () => Promise<T>): Promise<[T, number]> => {
+      let digests = 0;
+      crypto.subtle.digest = (async (...args: Parameters<SubtleCrypto['digest']>) => { digests++; return realDigest(...args); }) as SubtleCrypto['digest'];
+      try { return [await fn(), digests]; }
+      finally { crypto.subtle.digest = realDigest; }
+    };
+
+    // 1. 204 x-nightmail-origin-unowned: 1 replays exact JSON body into local(body) even after origin consumes it.
+    // Active (reverse-proxy) mode sends Authorization: Bearer (and drops any caller x-nightmail-key-hash without hashing)
+    // while preserving Authorization for local().
+    const unownedSeen: string[] = [];
+    const unownedEnv = makeEnv((async (req: Request) => {
+      assert.equal(req.headers.get('authorization'), bearer);
+      assert.equal(req.headers.get('x-nightmail-key-hash'), null);
+      unownedSeen.push(await req.text());
+      return new Response(null, { status: 204, headers: { 'x-nightmail-origin-unowned': '1' } });
+    }) as unknown as Fetcher['fetch'], 'active');
+    const payload = '{"name":"café","n":42}';
+    const r1 = makeReq('/v1/lists', { method: 'POST', body: payload, headers: jsonHeaders(payload, { 'x-nightmail-key-hash': 'f'.repeat(64) }) });
+    const f1 = originRequest(unownedEnv, r1, new URL(r1.url), r1.headers)!;
+    assert.equal(f1.headers.get('authorization'), bearer);
+    assert.equal(f1.headers.get('x-nightmail-key-hash'), null);
+    let replayed = '';
+    let localAuth1: string | null = null;
+    const [res1, activeDigests] = await countDigests(() => originOrLocal(f1, unownedEnv, performance.now(), async body => {
+      assert.ok(body instanceof ArrayBuffer);
+      const localReq = new Request(r1.url, { method: r1.method, headers: r1.headers, body, redirect: r1.redirect });
+      localAuth1 = localReq.headers.get('authorization');
+      replayed = await localReq.text();
+      return Response.json({ local: true }, { status: 201 });
+    }));
+    assert.equal(activeDigests, 0, 'active mode must not hash the bearer key');
+    assert.equal(f1.headers.get('authorization'), bearer);
+    assert.equal(f1.headers.get('x-nightmail-key-hash'), null);
+    assert.deepEqual(unownedSeen, [payload]);
+    assert.equal(replayed, payload);
+    assert.equal(localAuth1, bearer);
+    assert.equal(r1.headers.get('authorization'), bearer);
+    assert.equal(res1.status, 201);
+
+    // 2. 204 WITH x-request-id returns directly without calling local().
+    let localCalls = 0;
+    const delEnv = makeEnv((async () => new Response(null, { status: 204, headers: { 'x-request-id': reqId } })) as unknown as Fetcher['fetch'], 'active');
+    const r2 = makeReq('/v1/lists/lst_1', { method: 'DELETE' });
+    const res2 = await originOrLocal(originRequest(delEnv, r2, new URL(r2.url), r2.headers)!, delEnv, performance.now(), async () => { localCalls++; return new Response(); });
+    assert.equal(res2.status, 204);
+    assert.equal(localCalls, 0);
+
+    // 3. 201 JSON with x-request-id returns directly without calling local().
+    const createdEnv = makeEnv((async () => Response.json({ id: 'lst_1' }, { status: 201, headers: { 'x-request-id': reqId } })) as unknown as Fetcher['fetch'], 'active');
+    const r3 = makeReq('/v1/lists', { method: 'POST', body: payload, headers: jsonHeaders(payload) });
+    const res3 = await originOrLocal(originRequest(createdEnv, r3, new URL(r3.url), r3.headers)!, createdEnv, performance.now(), async () => { localCalls++; return new Response(); });
+    assert.equal(res3.status, 201);
+    assert.deepEqual(await res3.json(), { id: 'lst_1' });
+    assert.equal(localCalls, 0);
+
+    // 4. 503 without x-nightmail-not-forwarded on unkeyed POST returns 503 ORIGIN_RESULT_UNKNOWN (retryable: false), never calls local(), and opens circuit.
+    let originCalls = 0;
+    const failEnv = makeEnv((async (req: Request) => {
+      originCalls++;
+      assert.equal(req.headers.get('authorization'), bearer);
+      assert.equal(req.headers.get('x-nightmail-key-hash'), null);
+      return new Response('down', { status: 503 });
+    }) as unknown as Fetcher['fetch'], 'active');
+    const r4 = makeReq('/v1/lists', { method: 'POST', body: payload, headers: jsonHeaders(payload) });
+    const res4 = await originOrLocal(originRequest(failEnv, r4, new URL(r4.url), r4.headers)!, failEnv, performance.now(), async () => { localCalls++; return new Response(); });
+    assert.equal(res4.status, 503);
+    const err4 = (await res4.json()) as { error: { code: string; message: string; retryable: boolean } };
+    assert.equal(err4.error.code, 'ORIGIN_RESULT_UNKNOWN');
+    assert.equal(err4.error.retryable, false);
+    assert.equal(err4.error.message.includes('Retry the request.'), false);
+    assert.equal(localCalls, 0);
+    const r4b = makeReq('/v1/lists', { method: 'POST', body: payload, headers: jsonHeaders(payload) });
+    await originOrLocal(originRequest(failEnv, r4b, new URL(r4b.url), r4b.headers)!, failEnv, performance.now(), async body => {
+      assert.equal(body, undefined);
+      assert.equal(r4b.bodyUsed, false, 'open circuit must skip buffering');
+      assert.equal(r4b.headers.get('authorization'), bearer);
+      localCalls++;
+      return new Response(null, { status: 200 });
+    });
+    assert.equal(originCalls, 1);
+    assert.equal(localCalls, 1);
+
+    // 4b. Other unkeyed writes (PUT/PATCH/DELETE) also return ORIGIN_RESULT_UNKNOWN with retryable: false.
+    for (const [method, path, init] of [
+      ['PATCH', '/v1/contacts/ct_1', { method: 'PATCH', body: payload, headers: jsonHeaders(payload) }],
+      ['PUT', '/v1/settings/workspace', { method: 'PUT', body: payload, headers: jsonHeaders(payload) }],
+      ['DELETE', '/v1/lists/lst_1', { method: 'DELETE' }],
+    ] as const) {
+      now += 11_000;
+      localCalls = 0;
+      const req = makeReq(path, init);
+      const res = await originOrLocal(originRequest(failEnv, req, new URL(req.url), req.headers)!, failEnv, performance.now(), async () => { localCalls++; return new Response(); });
+      assert.equal(res.status, 503, method);
+      const body = (await res.json()) as { error: { code: string; retryable: boolean } };
+      assert.equal(body.error.code, 'ORIGIN_RESULT_UNKNOWN', method);
+      assert.equal(body.error.retryable, false, method);
+      assert.equal(localCalls, 0, method);
+    }
+
+    // 4c. Keyed write returns ORIGIN_RESULT_UNKNOWN with retryable: true (client may reuse the same Idempotency-Key).
+    now += 11_000;
+    localCalls = 0;
+    const r4c = makeReq('/v1/lists', { method: 'POST', body: payload, headers: jsonHeaders(payload, { 'Idempotency-Key': 'idem-safe-1' }) });
+    const res4c = await originOrLocal(originRequest(failEnv, r4c, new URL(r4c.url), r4c.headers)!, failEnv, performance.now(), async () => { localCalls++; return new Response(); });
+    assert.equal(res4c.status, 503);
+    const err4c = (await res4c.json()) as { error: { code: string; message: string; retryable: boolean } };
+    assert.equal(err4c.error.code, 'ORIGIN_RESULT_UNKNOWN');
+    assert.equal(err4c.error.retryable, true);
+    assert.ok(err4c.error.message.includes('Idempotency-Key'));
+    assert.equal(localCalls, 0);
+
+    // 4d. GET failure in explicit reads mode sends only x-nightmail-key-hash, returns ORIGIN_UNAVAILABLE (retryable: true),
+    // and opens the circuit so the next reads-mode request falls back locally without hashing bearerKey.
+    now += 11_000;
+    localCalls = 0;
+    let readsFailCalls = 0;
+    const failReadsEnv = makeEnv((async (req: Request) => {
+      readsFailCalls++;
+      assert.equal(req.headers.get('x-nightmail-key-hash'), expectedKeyHash);
+      assert.equal(req.headers.get('authorization'), null);
+      return new Response('down', { status: 503 });
+    }) as unknown as Fetcher['fetch'], 'reads');
+    const r4d = makeReq('/v1/campaigns');
+    const res4d = await originOrLocal(originRequest(failReadsEnv, r4d, new URL(r4d.url), r4d.headers)!, failReadsEnv, performance.now(), async () => { localCalls++; return new Response(); });
+    assert.equal(res4d.status, 503);
+    const err4d = (await res4d.json()) as { error: { code: string; retryable: boolean } };
+    assert.equal(err4d.error.code, 'ORIGIN_UNAVAILABLE');
+    assert.equal(err4d.error.retryable, true);
+    assert.equal(readsFailCalls, 1);
+    assert.equal(localCalls, 0);
+    const r4e = makeReq('/v1/campaigns');
+    const f4e = originRequest(failReadsEnv, r4e, new URL(r4e.url), r4e.headers)!;
+    const [, openCircuitDigests] = await countDigests(() => originOrLocal(f4e, failReadsEnv, performance.now(), async body => {
+      assert.equal(body, undefined);
+      assert.equal(r4e.headers.get('authorization'), bearer);
+      localCalls++;
+      return new Response(null, { status: 200 });
+    }));
+    assert.equal(openCircuitDigests, 0, 'open circuit must skip hashing bearerKey in reads mode');
+    assert.equal(f4e.headers.get('x-nightmail-key-hash'), null);
+    assert.equal(f4e.headers.get('authorization'), null);
+    assert.equal(readsFailCalls, 1);
+    assert.equal(localCalls, 1);
+
+    // 5. 503 x-nightmail-not-forwarded: 1 (no x-request-id) replays exact body into local(body).
+    now += 11_000;
+    const notFwdEnv = makeEnv((async (req: Request) => {
+      await req.arrayBuffer();
+      return new Response(null, { status: 503, headers: { 'x-nightmail-not-forwarded': '1' } });
+    }) as unknown as Fetcher['fetch'], 'active');
+    const r5 = makeReq('/v1/lists', { method: 'POST', body: payload, headers: jsonHeaders(payload) });
+    let replayed5 = '';
+    const res5 = await originOrLocal(originRequest(notFwdEnv, r5, new URL(r5.url), r5.headers)!, notFwdEnv, performance.now(), async body => {
+      assert.ok(body instanceof ArrayBuffer);
+      replayed5 = new TextDecoder().decode(body);
+      return Response.json({ recovered: true });
+    });
+    assert.equal(replayed5, payload);
+    assert.equal(res5.status, 200);
+
+    // 6. Network throw returns 503 ORIGIN_RESULT_UNKNOWN (retryable: false) for unkeyed POST and never calls local().
+    now += 11_000;
+    localCalls = 0;
+    const throwEnv = makeEnv((async () => { throw new Error('reset'); }) as unknown as Fetcher['fetch'], 'active');
+    const r6 = makeReq('/v1/lists', { method: 'POST', body: payload, headers: jsonHeaders(payload) });
+    const res6 = await originOrLocal(originRequest(throwEnv, r6, new URL(r6.url), r6.headers)!, throwEnv, performance.now(), async () => { localCalls++; return new Response(); });
+    assert.equal(res6.status, 503);
+    const err6 = (await res6.json()) as { error: { code: string; retryable: boolean } };
+    assert.equal(err6.error.code, 'ORIGIN_RESULT_UNKNOWN');
+    assert.equal(err6.error.retryable, false);
+    assert.equal(localCalls, 0);
+
+    // 7. Body length mismatch skips origin and passes buffered body to local(body) without tripping circuit.
+    now += 11_000;
+    originCalls = 0;
+    const mismatchEnv = makeEnv((async () => { originCalls++; return Response.json({}, { headers: { 'x-request-id': reqId } }); }) as unknown as Fetcher['fetch'], 'active');
+    const r7 = makeReq('/v1/lists', { method: 'POST', body: '{}', headers: { 'content-type': 'application/json', 'content-length': '10' } });
+    let mismatchBody = '';
+    await originOrLocal(originRequest(mismatchEnv, r7, new URL(r7.url), r7.headers)!, mismatchEnv, performance.now(), async body => {
+      assert.ok(body instanceof ArrayBuffer);
+      mismatchBody = new TextDecoder().decode(body);
+      return new Response(null, { status: 400 });
+    });
+    assert.equal(originCalls, 0);
+    assert.equal(mismatchBody, '{}');
+    const r7b = makeReq('/v1/campaigns');
+    await originOrLocal(originRequest(mismatchEnv, r7b, new URL(r7b.url), r7b.headers)!, mismatchEnv, performance.now(), async () => new Response());
+    assert.equal(originCalls, 1);
+
+    // 8. Default reads-mode 204 unowned handoff falls back cleanly without tripping circuit,
+    // replacing any caller x-nightmail-key-hash without mutating origin.headers and omitting Authorization.
+    now += 11_000;
+    let readsOriginCalls = 0;
+    let readsLocalCalls = 0;
+    const readsUnownedEnv = makeEnv((async (req: Request) => {
+      readsOriginCalls++;
+      assert.equal(req.headers.get('x-nightmail-key-hash'), expectedKeyHash);
+      assert.equal(req.headers.get('authorization'), null);
+      return new Response(null, { status: 204, headers: { 'x-nightmail-origin-unowned': '1' } });
+    }) as unknown as Fetcher['fetch']);
+    const r8 = makeReq('/v1/campaigns', { headers: { 'x-nightmail-key-hash': 'f'.repeat(64) } });
+    const f8 = originRequest(readsUnownedEnv, r8, new URL(r8.url), r8.headers)!;
+    assert.equal(f8.headers.get('authorization'), null);
+    assert.equal(f8.headers.get('x-nightmail-key-hash'), null);
+    const res8 = await originOrLocal(f8, readsUnownedEnv, performance.now(), async body => {
+      readsLocalCalls++;
+      assert.equal(body, undefined);
+      assert.equal(r8.headers.get('authorization'), bearer);
+      return Response.json({ local: true });
+    });
+    assert.equal(f8.headers.get('authorization'), null);
+    assert.equal(f8.headers.get('x-nightmail-key-hash'), null);
+    assert.equal(res8.status, 200);
+    assert.equal(readsOriginCalls, 1);
+    assert.equal(readsLocalCalls, 1);
+  } finally {
+    Date.now = realNow;
+  }
+});
+test('origin edge strips wake/shadow headers, fires 202 wakes, uses 20s send timeout, gates NIGHTMAIL_ORIGIN_SENDS, and routes owned preview-image GETs', async t => {
+  const { clientHeaders, originOrLocal, originRequest, setOriginSampleRateOverride, workerResponse } = await import('./src/adapters/origin-edge.js');
+  type OriginWake = import('./src/adapters/origin-edge.js').OriginWake;
+  const site = 'https://edge-sends.example', target = 'http://127.0.0.1:8889';
+  const rawKey = `nm_${'d'.repeat(64)}`;
+  const bearer = `Bearer ${rawKey}`;
+  const expectedKeyHash = createHash('sha256').update(rawKey).digest('hex');
+  const reqId = `req_${'e'.repeat(32)}`;
+  const body = '{"from":"a@example.com","to":"b@example.com","subject":"hi","text":"hello"}';
+  const jsonHeaders = (payload: string, extra: Record<string, string> = {}) => ({
+    'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)), ...extra,
+  });
+  const makeEnv = (fetchImpl: Fetcher['fetch'] = (async () => new Response()) as unknown as Fetcher['fetch'], mode = 'owned', sends?: string, sampleRate = '1') => ({
+    PUBLIC_URL: site, NIGHTMAIL_ORIGIN_TRAFFIC: 'canary', NIGHTMAIL_ORIGIN_SAMPLE_RATE: sampleRate,
+    NIGHTMAIL_ORIGIN_MODE: mode,
+    ...(sends !== undefined ? { NIGHTMAIL_ORIGIN_SENDS: sends } : {}),
+    NIGHTMAIL_ORIGIN_URL: target, NIGHTMAIL_ORIGIN_TOKEN: 'a'.repeat(64),
+    NIGHTMAIL_ORIGIN_VPC: { fetch: fetchImpl },
+  });
+  const makeReq = (path: string, init: RequestInit = {}) => new Request(site + path, {
+    ...init,
+    headers: { authorization: bearer, 'cf-connecting-ip': '203.0.113.20', ...(init.headers as Record<string, string>) },
+  });
+  const fwd = (path: string, init: RequestInit = {}, env: object = makeEnv()) => {
+    const req = makeReq(path, init);
+    return originRequest(env, req, new URL(req.url), clientHeaders(req, '203.0.113.20'));
+  };
+
+  // 1. Incoming request header stripping via clientHeaders and allowlisted outgoing headers.
+  const spoofedHeaders = {
+    'x-nightmail-dispatch-wake': '009882681002:us-east-2:1:1',
+    'x-nightmail-job-wake': '9',
+    'x-nightmail-shadow-send': '1',
+    'x-nightmail-ts-status': '202',
+    'x-nightmail-ts-code': 'OK',
+    'x-nightmail-ts-screen': 'passed',
+    'x-nightmail-ts-hash': '0'.repeat(64),
+    'x-nightmail-ts-extra': 'spoof',
+    'x-nightmail-origin-token': 'f'.repeat(64),
+    'x-nightmail-key-hash': 'f'.repeat(64),
+    'x-nightmail-origin-unowned': '1',
+    'idempotency-key': 'idem-1',
+  };
+  const inbound = clientHeaders(makeReq('/v1/lists', { headers: spoofedHeaders }), '203.0.113.20');
+  for (const name of Object.keys(spoofedHeaders)) {
+    if (name === 'idempotency-key') assert.equal(inbound.get(name), 'idem-1');
+    else assert.equal(inbound.get(name), null, `clientHeaders must strip ${name}`);
+  }
+  assert.equal(inbound.get('x-nightmail-client-ip'), '203.0.113.20');
+  assert.equal(inbound.get('authorization'), bearer);
+  const rawReq = makeReq('/v1/lists', { method: 'POST', body, headers: jsonHeaders(body, spoofedHeaders) });
+  const rawFwd = originRequest(makeEnv(), rawReq, new URL(rawReq.url), rawReq.headers)!;
+  for (const name of ['x-nightmail-dispatch-wake', 'x-nightmail-job-wake', 'x-nightmail-shadow-send', 'x-nightmail-ts-status', 'x-nightmail-ts-extra', 'x-nightmail-key-hash']) {
+    assert.equal(rawFwd.headers.get(name), null, `outgoing must omit spoofed ${name}`);
+  }
+
+  // 2. workerResponse strips wake/shadow/ts headers unconditionally (both routed=true and routed=false).
+  for (const routed of [true, false]) {
+    const res = workerResponse(new Response(JSON.stringify({ ok: true }), {
+      status: 202,
+      headers: {
+        'content-type': 'application/json',
+        'x-nightmail-dispatch-wake': '009882681002:us-east-2:1:1',
+        'x-nightmail-job-wake': '3',
+        'x-nightmail-shadow-send': '1',
+        'x-nightmail-ts-status': '202',
+        'x-nightmail-ts-custom': 'x',
+        'x-nightmail-client-ip': '203.0.113.20',
+      },
+    }), 1, 2, routed);
+    for (const name of ['x-nightmail-dispatch-wake', 'x-nightmail-job-wake', 'x-nightmail-shadow-send', 'x-nightmail-ts-status', 'x-nightmail-ts-custom', 'x-nightmail-client-ip']) {
+      assert.equal(res.headers.get(name), null, `workerResponse(routed=${routed}) must strip ${name}`);
+    }
+  }
+
+  // 3. NIGHTMAIL_ORIGIN_SENDS=off (unset, explicit 'off', and invalid values) keeps all 8 hosted send routes off the origin.
+  const directSends = ['/v1/emails/send', '/v1/emails/batch'];
+  const extendedSends = [
+    '/v1/campaigns/cmp_1/send', '/v1/campaigns/cmp_1/schedule', '/v1/campaigns/cmp_1/test',
+    '/v1/endpoints/ops/verification', '/v1/inbound/threads', '/v1/inbound/threads/thr_1/reply',
+  ];
+  const allSends = [...directSends, ...extendedSends];
+  for (const sends of [undefined, 'off', '', 'canary', 'ON', 'true', 'shadow ']) {
+    for (const mode of ['owned', 'active']) {
+      const env = makeEnv(undefined, mode, sends);
+      for (const path of allSends) {
+        assert.equal(fwd(path, { method: 'POST', body, headers: jsonHeaders(body) }, env), undefined, `mode=${mode} sends=${String(sends)} ${path}`);
+      }
+    }
+  }
+  // POST /v1/emails remains excluded even when NIGHTMAIL_ORIGIN_SENDS=on; reads mode blocks all sends.
+  assert.equal(fwd('/v1/emails', { method: 'POST', body, headers: jsonHeaders(body) }, makeEnv(undefined, 'owned', 'on')), undefined);
+  for (const sends of ['shadow', 'on']) {
+    for (const path of allSends) {
+      assert.equal(fwd(path, { method: 'POST', body, headers: jsonHeaders(body) }, makeEnv(undefined, 'reads', sends)), undefined, `reads sends=${sends} ${path}`);
+    }
+  }
+
+  // 4. Preview-image GET routing is owned-mode only (active and reads remain excluded, non-GET remains excluded).
+  for (const path of ['/v1/campaigns/cmp_1/preview-image', '/v1/templates/tpl_1/preview-image', '/v1/templates/tpl_1/preview-image?published=true']) {
+    const ownedPreview = fwd(path, { method: 'GET' }, makeEnv(undefined, 'owned'));
+    assert.equal(ownedPreview?.target, target + path);
+    assert.equal(ownedPreview?.previewImage, true);
+    assert.equal(fwd(path, { method: 'GET' }, makeEnv(undefined, 'active')), undefined, `active ${path}`);
+    assert.equal(fwd(path, { method: 'GET' }, makeEnv(undefined, 'reads')), undefined, `reads ${path}`);
+  }
+  assert.equal(fwd('/v1/campaigns/cmp_1/preview-image', { method: 'POST', body, headers: jsonHeaders(body) }, makeEnv(undefined, 'owned')), undefined);
+
+  // 5. Runtime tests with shifted clock, timeout spy, and clean override teardown.
+  const realNow = Date.now;
+  let now = realNow() - 240_000;
+  Date.now = () => now;
+  const timeouts: number[] = [];
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => { timeouts.push(ms); return realTimeout(ms); });
+  try {
+    // 5a. 20s timeout on all 8 send routes vs 8s on ordinary writes and 5s on ordinary reads.
+    const okEnv = makeEnv((async (req: Request) => {
+      assert.equal(req.headers.get('x-nightmail-key-hash'), expectedKeyHash);
+      assert.equal(req.headers.get('authorization'), null);
+      assert.equal(req.headers.get('x-nightmail-shadow-send'), null);
+      return Response.json({ id: 'email_1', status: 'queued', simulated: false }, { status: 202, headers: { 'x-request-id': reqId } });
+    }) as unknown as Fetcher['fetch'], 'owned', 'on');
+    for (const path of allSends) {
+      timeouts.length = 0;
+      const f = fwd(path, { method: 'POST', body, headers: jsonHeaders(body) }, okEnv);
+      assert.ok(f, `expected send route ${path} to forward in on mode`);
+      assert.equal(f.timeoutMs, 20_000, path);
+      await originOrLocal(f, okEnv, performance.now(), async () => new Response('unexpected', { status: 500 }));
+      assert.deepEqual(timeouts, [20_000], `AbortSignal.timeout for ${path}`);
+    }
+    // Query strings and empty bodies on send routes stay on TypeScript.
+    assert.equal(fwd('/v1/emails/send?x=1', { method: 'POST', body, headers: jsonHeaders(body) }, okEnv), undefined);
+    assert.equal(fwd('/v1/emails/send', { method: 'POST', headers: { 'content-length': '0' } }, okEnv), undefined);
+    assert.equal(fwd('/v1/campaigns/cmp_1/send?x=1', { method: 'POST', body, headers: jsonHeaders(body) }, okEnv), undefined);
+    assert.equal(fwd('/v1/campaigns/cmp_1/send', { method: 'POST', headers: { 'content-length': '0' } }, okEnv), undefined);
+
+    for (const path of ['/v1/lists', '/v1/campaigns/cmp_1/pause']) {
+      timeouts.length = 0;
+      const f = fwd(path, { method: 'POST', body, headers: jsonHeaders(body) }, okEnv)!;
+      assert.equal(f.timeoutMs, 8_000, path);
+      await originOrLocal(f, okEnv, performance.now(), async () => new Response());
+      assert.deepEqual(timeouts, [8_000], `AbortSignal.timeout for ${path}`);
+    }
+    timeouts.length = 0;
+    const readF = fwd('/v1/campaigns', { method: 'GET' }, okEnv)!;
+    assert.equal(readF.timeoutMs, 5_000);
+    await originOrLocal(readF, okEnv, performance.now(), async () => new Response());
+    assert.deepEqual(timeouts, [5_000]);
+    // GET /v1/inbound/threads stays a 5s read, not a send write.
+    assert.equal(fwd('/v1/inbound/threads', { method: 'GET' }, okEnv)?.timeoutMs, 5_000);
+
+    // 5b. Wake callback triggered on 202 (merging duplicate partitions, ignoring invalid/non-202, always stripping headers).
+    const wakes: OriginWake[] = [];
+    const wakeEnv = makeEnv((async () => Response.json({ id: 'email_1' }, {
+      status: 202,
+      headers: {
+        'x-request-id': reqId,
+        'x-nightmail-dispatch-wake': '009882681002:us-east-2:2:0, 009882681002:eu-west-1:1:1, 009882681002:us-east-2:3:1, bad, UPPER:us-east-2:1:1, 009882681002:us-east-2:0:1, 009882681002:us-east-2:1:2',
+        'x-nightmail-job-wake': '12',
+      },
+    })) as unknown as Fetcher['fetch'], 'owned', 'on');
+    const wakeRes = await originOrLocal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, wakeEnv)!, wakeEnv, performance.now(), async () => new Response(), {
+      onWake: w => { wakes.push(w); },
+    });
+    assert.equal(wakeRes.status, 202);
+    assert.equal(wakeRes.headers.get('x-nightmail-dispatch-wake'), null);
+    assert.equal(wakeRes.headers.get('x-nightmail-job-wake'), null);
+    assert.deepEqual(wakes, [{
+      requestId: reqId,
+      dispatch: [
+        { accountId: '009882681002', region: 'us-east-2', count: 5, priority: true },
+        { accountId: '009882681002', region: 'eu-west-1', count: 1, priority: true },
+      ],
+      jobs: 12,
+    }]);
+
+    // Immutable origin response headers (as returned by workerd fetch) still strip cleanly.
+    const immutableWakeEnv = makeEnv((async () => {
+      const res = Response.json({ id: 'email_imm' }, { status: 202, headers: { 'x-request-id': reqId, 'x-nightmail-job-wake': '4' } });
+      Object.defineProperty(res.headers, 'delete', { value() { throw new TypeError('immutable'); } });
+      return res;
+    }) as unknown as Fetcher['fetch'], 'owned', 'on');
+    const immWakes: OriginWake[] = [];
+    const immRes = await originOrLocal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, immutableWakeEnv)!, immutableWakeEnv, performance.now(), async () => new Response(), {
+      onWake: w => { immWakes.push(w); },
+    });
+    assert.equal(immRes.headers.get('x-nightmail-job-wake'), null);
+    assert.deepEqual(immWakes, [{ requestId: reqId, dispatch: [], jobs: 4 }]);
+
+    // Non-202 and zero/malformed wake headers never call onWake, yet headers are still stripped.
+    const non202Wakes: OriginWake[] = [];
+    const non202Env = makeEnv((async () => Response.json({ id: 'lst_1' }, {
+      status: 201,
+      headers: { 'x-request-id': reqId, 'x-nightmail-dispatch-wake': '009882681002:us-east-2:1:1', 'x-nightmail-job-wake': '1' },
+    })) as unknown as Fetcher['fetch'], 'owned', 'on');
+    const non202Res = await originOrLocal(fwd('/v1/lists', { method: 'POST', body, headers: jsonHeaders(body) }, non202Env)!, non202Env, performance.now(), async () => new Response(), {
+      onWake: w => { non202Wakes.push(w); },
+    });
+    assert.equal(non202Res.status, 201);
+    assert.equal(non202Res.headers.get('x-nightmail-dispatch-wake'), null);
+    assert.equal(non202Res.headers.get('x-nightmail-job-wake'), null);
+    assert.deepEqual(non202Wakes, []);
+
+    const zeroWakes: OriginWake[] = [];
+    const zeroWakeEnv = makeEnv((async () => Response.json({ id: 'email_2' }, {
+      status: 202,
+      headers: { 'x-request-id': reqId, 'x-nightmail-dispatch-wake': 'malformed', 'x-nightmail-job-wake': '0' },
+    })) as unknown as Fetcher['fetch'], 'owned', 'on');
+    const zeroWakeRes = await originOrLocal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, zeroWakeEnv)!, zeroWakeEnv, performance.now(), async () => new Response(), {
+      onWake: w => { zeroWakes.push(w); },
+    });
+    assert.equal(zeroWakeRes.headers.get('x-nightmail-job-wake'), null);
+    assert.deepEqual(zeroWakes, []);
+
+    // A rejecting or throwing onWake never breaks the 202 response.
+    const throwWakeRes = await originOrLocal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, wakeEnv)!, wakeEnv, performance.now(), async () => new Response(), {
+      onWake: () => { throw new Error('wake failed'); },
+    });
+    assert.equal(throwWakeRes.status, 202);
+    const rejectWakeRes = await originOrLocal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, wakeEnv)!, wakeEnv, performance.now(), async () => new Response(), {
+      onWake: async () => { throw new Error('wake rejected'); },
+    });
+    assert.equal(rejectWakeRes.status, 202);
+
+    // 5c. on mode respects origin.read_sample_rate kill switch, passes through 204 unowned, and never replays on failure.
+    setOriginSampleRateOverride(site, 0, now + 60_000);
+    assert.equal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, okEnv), undefined);
+    assert.equal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, makeEnv(undefined, 'owned', 'shadow')), undefined);
+    setOriginSampleRateOverride(site, undefined);
+
+    let unownedOriginCalls = 0;
+    const unownedSendEnv = makeEnv((async () => {
+      unownedOriginCalls++;
+      return new Response(null, { status: 204, headers: { 'x-nightmail-origin-unowned': '1' } });
+    }) as unknown as Fetcher['fetch'], 'owned', 'on');
+    let localBody = '';
+    const unownedSendRes = await originOrLocal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, unownedSendEnv)!, unownedSendEnv, performance.now(), async buf => {
+      localBody = new TextDecoder().decode(buf);
+      return Response.json({ local: true }, { status: 202 });
+    });
+    assert.equal(unownedSendRes.status, 202);
+    assert.equal(localBody, body);
+    assert.equal(unownedOriginCalls, 1);
+
+    let failLocalCalls = 0;
+    const failSendEnv = makeEnv((async () => { throw new Error('timeout'); }) as unknown as Fetcher['fetch'], 'owned', 'on');
+    const failUnkeyed = await originOrLocal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, failSendEnv)!, failSendEnv, performance.now(), async () => { failLocalCalls++; return new Response(); });
+    assert.equal(failUnkeyed.status, 503);
+    const failUnkeyedErr = (await failUnkeyed.json()) as { error: { code: string; retryable: boolean } };
+    assert.equal(failUnkeyedErr.error.code, 'ORIGIN_RESULT_UNKNOWN');
+    assert.equal(failUnkeyedErr.error.retryable, false);
+    assert.equal(failLocalCalls, 0);
+    now += 11_000;
+    const failKeyed = await originOrLocal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body, { 'Idempotency-Key': 'idem-send-1' }) }, failSendEnv)!, failSendEnv, performance.now(), async () => { failLocalCalls++; return new Response(); });
+    const failKeyedErr = (await failKeyed.json()) as { error: { code: string; retryable: boolean } };
+    assert.equal(failKeyedErr.error.code, 'ORIGIN_RESULT_UNKNOWN');
+    assert.equal(failKeyedErr.error.retryable, true);
+    assert.equal(failLocalCalls, 0);
+
+    // 5d. shadow mode: owned only (blocked in active), direct/batch only (not R8b), fires via waitUntil after local() with digest headers, never mutates response or trips circuit.
+    now += 11_000;
+    assert.equal(fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) }, makeEnv(undefined, 'active', 'shadow')), undefined);
+    for (const path of extendedSends) {
+      assert.equal(fwd(path, { method: 'POST', body, headers: jsonHeaders(body) }, makeEnv(undefined, 'owned', 'shadow')), undefined, `shadow excludes ${path}`);
+    }
+    const shadowSeen: { url: string; headers: Headers; body: string }[] = [];
+    const shadowEnv = makeEnv((async (req: Request) => {
+      shadowSeen.push({ url: req.url, headers: new Headers(req.headers), body: await req.text() });
+      return new Response(null, { status: 204, headers: { 'x-request-id': reqId } });
+    }) as unknown as Fetcher['fetch'], 'owned', 'shadow');
+    const shadowFwd = fwd('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body, { 'Idempotency-Key': 'idem-shadow' }) }, shadowEnv)!;
+    assert.equal(shadowFwd.shadow, true);
+    assert.equal(shadowFwd.headers.get('x-nightmail-shadow-send'), '1');
+    assert.equal(shadowFwd.timeoutMs, 20_000);
+    const pending: Promise<unknown>[] = [];
+    const localPayload = { id: 'email_1', status: 'queued', simulated: false, screen: { status: 'passed' } };
+    const shadowClientRes = await originOrLocal(shadowFwd, shadowEnv, performance.now(), async buf => {
+      assert.equal(shadowSeen.length, 0, 'shadow fetch must not start before local() finishes');
+      assert.equal(new TextDecoder().decode(buf), body);
+      return Response.json(localPayload, { status: 202, headers: { 'x-custom': 'keep' } });
+    }, { waitUntil: p => { pending.push(p); } });
+    assert.equal(shadowClientRes.status, 202);
+    assert.equal(shadowClientRes.headers.get('x-custom'), 'keep');
+    assert.deepEqual(await shadowClientRes.json(), localPayload);
+    assert.equal(pending.length, 1);
+    await Promise.all(pending);
+    assert.equal(shadowSeen.length, 1);
+    assert.equal(shadowSeen[0]!.url, `${target}/v1/emails/send`);
+    assert.equal(shadowSeen[0]!.body, body);
+    assert.equal(shadowSeen[0]!.headers.get('x-nightmail-shadow-send'), '1');
+    assert.equal(shadowSeen[0]!.headers.get('x-nightmail-key-hash'), expectedKeyHash);
+    assert.equal(shadowSeen[0]!.headers.get('authorization'), null);
+    assert.equal(shadowSeen[0]!.headers.get('idempotency-key'), 'idem-shadow');
+    assert.equal(shadowSeen[0]!.headers.get('x-nightmail-ts-status'), '202');
+    assert.equal(shadowSeen[0]!.headers.get('x-nightmail-ts-screen'), 'passed');
+    assert.equal(shadowSeen[0]!.headers.get('x-nightmail-ts-code'), null);
+    assert.equal(shadowSeen[0]!.headers.get('x-nightmail-ts-hash'), null);
+
+    // Shadow refusal attaches x-nightmail-ts-code; failing shadow fetch never retries or trips the live circuit.
+    shadowSeen.length = 0;
+    pending.length = 0;
+    let shadowFailCalls = 0;
+    const shadowFailEnv = makeEnv((async (req: Request) => {
+      shadowFailCalls++;
+      shadowSeen.push({ url: req.url, headers: new Headers(req.headers), body: await req.text() });
+      throw new Error('shadow boom');
+    }) as unknown as Fetcher['fetch'], 'owned', 'shadow');
+    const batchBody = JSON.stringify({ emails: [{ from: 'a@example.com', to: 'b@example.com', subject: 'hi', text: 'hello' }] });
+    const shadowErrRes = await originOrLocal(fwd('/v1/emails/batch', { method: 'POST', body: batchBody, headers: jsonHeaders(batchBody) }, shadowFailEnv)!, shadowFailEnv, performance.now(), async () => {
+      return Response.json({ error: { code: 'CONTENT_REJECTED_SPAM', message: 'nope' } }, { status: 422 });
+    }, { waitUntil: p => { pending.push(p); } });
+    assert.equal(shadowErrRes.status, 422);
+    assert.equal(((await shadowErrRes.json()) as { error: { code: string } }).error.code, 'CONTENT_REJECTED_SPAM');
+    await Promise.all(pending);
+    assert.equal(shadowFailCalls, 1, 'shadow copy must never retry');
+    assert.equal(shadowSeen[0]!.headers.get('x-nightmail-ts-status'), '422');
+    assert.equal(shadowSeen[0]!.headers.get('x-nightmail-ts-code'), 'CONTENT_REJECTED_SPAM');
+    // Live origin call still runs immediately (shadow failure did not trip the circuit).
+    let liveAfterShadow = 0;
+    const liveProbeEnv = makeEnv((async () => { liveAfterShadow++; return Response.json({ ok: true }, { headers: { 'x-request-id': reqId } }); }) as unknown as Fetcher['fetch'], 'owned', 'on');
+    await originOrLocal(fwd('/v1/campaigns', { method: 'GET' }, liveProbeEnv)!, liveProbeEnv, performance.now(), async () => new Response());
+    assert.equal(liveAfterShadow, 1);
+
+    // Without waitUntil, shadow skips origin and runs local() directly.
+    const noWaitReq = makeReq('/v1/emails/send', { method: 'POST', body, headers: jsonHeaders(body) });
+    const noWaitFwd = originRequest(shadowEnv, noWaitReq, new URL(noWaitReq.url), clientHeaders(noWaitReq, '203.0.113.20'))!;
+    shadowSeen.length = 0;
+    await originOrLocal(noWaitFwd, shadowEnv, performance.now(), async buf => {
+      assert.equal(buf, undefined);
+      assert.equal(noWaitReq.bodyUsed, false);
+      return Response.json(localPayload, { status: 202 });
+    });
+    assert.equal(shadowSeen.length, 0);
+
+    // 5e. Preview-image GET responses: 204 unowned fallback, 303 redirect + JSON, 200 image/png + headers, 429 Retry-After, and bad 303 rejection.
+    const previewUnownedEnv = makeEnv((async () => new Response(null, { status: 204, headers: { 'x-nightmail-origin-unowned': '1' } })) as unknown as Fetcher['fetch'], 'owned');
+    let previewLocalCalls = 0;
+    const prevFallback = await originOrLocal(fwd('/v1/campaigns/cmp_1/preview-image', {}, previewUnownedEnv)!, previewUnownedEnv, performance.now(), async () => {
+      previewLocalCalls++;
+      return Response.json({ fallback: true }, { status: 200 });
+    });
+    assert.equal(prevFallback.status, 200);
+    assert.equal(previewLocalCalls, 1);
+
+    const previewTag = '0xiDIE3fbBfVH10e9dyp5HT1fnAHQlRR2kMtQavZWr8';
+    const previewUrl = `${site}/v1/preview-images/abc.${previewTag}`;
+    const preview303Env = makeEnv((async () => Response.json({ url: previewUrl, expiresAt: '2026-12-19T17:00:00.000Z', mimeType: 'image/png' }, {
+      status: 303, headers: { 'x-request-id': reqId, location: previewUrl, 'cache-control': 'no-store' },
+    })) as unknown as Fetcher['fetch'], 'owned');
+    const prev303 = workerResponse(await originOrLocal(fwd('/v1/templates/tpl_1/preview-image?published=true', {}, preview303Env)!, preview303Env, performance.now(), async () => new Response()), 1, 2, true);
+    assert.equal(prev303.status, 303);
+    assert.equal(prev303.headers.get('location'), previewUrl);
+    assert.equal(((await prev303.json()) as { url: string }).url, previewUrl);
+
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const previewPngEnv = makeEnv((async () => new Response(pngBytes, {
+      status: 200,
+      headers: { 'x-request-id': reqId, 'content-type': 'image/png', etag: '"p1"', 'cache-control': 'private, max-age=60' },
+    })) as unknown as Fetcher['fetch'], 'owned');
+    const prevPng = workerResponse(await originOrLocal(fwd('/v1/campaigns/cmp_1/preview-image', {}, previewPngEnv)!, previewPngEnv, performance.now(), async () => new Response()), 1, 2, true);
+    assert.equal(prevPng.status, 200);
+    assert.equal(prevPng.headers.get('content-type'), 'image/png');
+    assert.equal(prevPng.headers.get('etag'), '"p1"');
+    assert.equal(prevPng.headers.get('cache-control'), 'private, max-age=60');
+    assert.deepEqual(new Uint8Array(await prevPng.arrayBuffer()), pngBytes);
+
+    const preview429Env = makeEnv((async () => Response.json({ error: { code: 'PREVIEW_BUSY', message: 'busy' } }, {
+      status: 429, headers: { 'x-request-id': reqId, 'retry-after': '5' },
+    })) as unknown as Fetcher['fetch'], 'owned');
+    const prev429 = await originOrLocal(fwd('/v1/campaigns/cmp_1/preview-image', {}, preview429Env)!, preview429Env, performance.now(), async () => new Response());
+    assert.equal(prev429.status, 429);
+    assert.equal(prev429.headers.get('retry-after'), '5');
+
+    const bad303Env = makeEnv((async () => Response.json({ url: previewUrl }, { status: 303, headers: { 'x-request-id': reqId } })) as unknown as Fetcher['fetch'], 'owned');
+    const bad303 = await originOrLocal(fwd('/v1/campaigns/cmp_1/preview-image', {}, bad303Env)!, bad303Env, performance.now(), async () => new Response());
+    assert.equal(bad303.status, 503);
+    assert.equal(((await bad303.json()) as { error: { code: string } }).error.code, 'ORIGIN_UNAVAILABLE');
+
+    now += 11_000;
+    const noReqId303Env = makeEnv((async () => new Response(null, { status: 303, headers: { location: previewUrl } })) as unknown as Fetcher['fetch'], 'owned');
+    const noReqId303 = await originOrLocal(fwd('/v1/campaigns/cmp_1/preview-image', {}, noReqId303Env)!, noReqId303Env, performance.now(), async () => new Response());
+    assert.equal(noReqId303.status, 503);
+    assert.equal(((await noReqId303.json()) as { error: { code: string } }).error.code, 'ORIGIN_UNAVAILABLE');
+
+    now += 11_000;
+    const html303Env = makeEnv((async () => new Response('<html>redirect</html>', { status: 303, headers: { 'x-request-id': reqId, location: previewUrl, 'content-type': 'text/html' } })) as unknown as Fetcher['fetch'], 'owned');
+    const html303 = await originOrLocal(fwd('/v1/campaigns/cmp_1/preview-image', {}, html303Env)!, html303Env, performance.now(), async () => new Response());
+    assert.equal(html303.status, 503);
+    assert.equal(((await html303.json()) as { error: { code: string } }).error.code, 'ORIGIN_UNAVAILABLE');
+
+    for (const status of [302, 307] as const) {
+      now += 11_000;
+      const okRedirEnv = makeEnv((async () => new Response(null, { status, headers: { 'x-request-id': reqId, location: previewUrl } })) as unknown as Fetcher['fetch'], 'owned');
+      const okRedir = workerResponse(await originOrLocal(fwd('/v1/campaigns/cmp_1/preview-image', {}, okRedirEnv)!, okRedirEnv, performance.now(), async () => new Response()), 1, 2, true);
+      assert.equal(okRedir.status, status);
+      assert.equal(okRedir.headers.get('location'), previewUrl);
+    }
+
+    for (const [status, badLocation] of [
+      [303, 'javascript:alert(1)'],
+      [303, 'https://evil.example/v1/preview-images/abc.def'],
+      [303, `${site}.evil.example/v1/preview-images/abc.def`],
+      [303, '/v1/preview-images/abc.def'],
+      [303, '//evil.example/v1/preview-images/abc.def'],
+      [303, `${site}/v1/preview-images/`],
+      [303, `${site}/v1/preview-images/../../etc/passwd`],
+      [303, `${site}/v1/preview-images/abc..def`],
+      [303, `${site}/v1/preview-images/abc.def, https://evil.example/x`],
+      [303, `${site}/v1/preview-images/abc.def?next=https://evil.example`],
+      [303, `${site}/v1/preview-images/abc.def`],
+      [303, `${site}/v1/preview-images/abc`],
+      [303, `${site}/v1/preview-images/abc.${previewTag}.extra`],
+      [303, `${site}/v1/preview-images/${'a'.repeat(981)}.${previewTag}`],
+      [302, 'https://evil.example/v1/preview-images/abc.def'],
+      [307, 'javascript:alert(1)'],
+    ] as const) {
+      now += 11_000;
+      let localCalled = 0;
+      const badLocEnv = makeEnv((async () => new Response(null, { status, headers: { 'x-request-id': reqId, location: badLocation } })) as unknown as Fetcher['fetch'], 'owned');
+      const badLoc = await originOrLocal(fwd('/v1/campaigns/cmp_1/preview-image', {}, badLocEnv)!, badLocEnv, performance.now(), async () => { localCalled++; return new Response(); });
+      assert.equal(badLoc.status, 503, `${status} ${badLocation}`);
+      assert.equal(((await badLoc.json()) as { error: { code: string } }).error.code, 'ORIGIN_UNAVAILABLE', `${status} ${badLocation}`);
+      assert.equal(localCalled, 0, `must not replay after origin answered ${status} ${badLocation}`);
+    }
+  } finally {
+    setOriginSampleRateOverride(site, undefined);
+    Date.now = realNow;
+  }
+});
+
+test('Nightly report: a day with too few samples is no p95 baseline, and a real regression is still found', async t => {
+  const { mkdtemp, mkdir, writeFile, readFile, rm } = await import('node:fs/promises');
+  const { execFileSync } = await import('node:child_process');
+  const { tmpdir } = await import('node:os'), { join, delimiter } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'nightly-report-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const end = Date.parse('2026-01-08T08:00:00.000Z'), day = 86_400_000;
+  const state = join(dir, 'state', 'production'), bin = join(dir, 'bin');
+  await Promise.all([mkdir(state, { recursive: true }), mkdir(bin)]);
+  await writeFile(join(bin, 'gh'), '#!/bin/sh\necho "[]"\n', { mode: 0o755 }); // No open issues; nothing reaches GitHub.
+  // Three cached days. The batch route's two quiet days hold one fast request each and its busy day is as slow as today;
+  // the send route is steady at 1 s on ten samples a day.
+  for (const [ago, batch] of [[1, { n: 82, p95: 4000 }], [2, { n: 1, p95: 2400 }], [3, { n: 1, p95: 900 }]] as const) {
+    const to = new Date(end - ago * day).toISOString();
+    const route = (path: string, value: { n: number; p95: number }) => ({ method: 'POST', route: path, total: value.n, c4: 0, c5: 0, codes: {}, failures: {}, ...value });
+    await writeFile(join(state, `${to.slice(0, 13)}.json`), JSON.stringify({ stage: 'production', from: new Date(end - (ago + 1) * day).toISOString(), to, events: 1, expected: 1, complete: true,
+      requests: { total: 1, c4: 0, c5: 0 }, codes: {}, deploys: {}, background: {},
+      routes: { 'POST /v1/emails/batch': route('/v1/emails/batch', batch), 'POST /v1/emails/send': route('/v1/emails/send', { n: 10, p95: 1000 }) } }));
+  }
+  // Workers Logs: 25 successful requests of 4.1 s on each route in today's production window, and nothing else.
+  const lines = ['/v1/emails/batch', '/v1/emails/send'].flatMap(route => Array.from({ length: 25 }, (_, i) => ({ timestamp: end - 60_000, $metadata: { id: `${route}:${i}` },
+    source: { event: 'request', level: 'info', method: 'POST', route, status: 202, durationMs: 4100, sampleRate: 1 } })));
+  const preload = join(dir, 'workers-logs.mjs');
+  await writeFile(preload, `const lines = ${JSON.stringify(lines)};
+globalThis.fetch = async (url, init) => {
+  if (!String(url).startsWith('https://api.cloudflare.com/')) throw new Error('Unexpected request');
+  const { view, timeframe, parameters: { filters } } = JSON.parse(init.body);
+  const today = timeframe.to === ${end} && filters[0].value === 'nightmail-production' && filters.some(item => item.key === 'method' && item.operation === 'exists');
+  const found = today ? lines : [];
+  return Response.json({ success: true, result: view === 'events' ? { events: { events: found } } : { calculations: [{ aggregates: [{ count: found.length }] }] } });
+};
+`);
+  const { NIGHTLY_FILE_ISSUES: _files, NIGHTLY_AWS_PROFILE_DEV: _dev, NIGHTLY_AWS_PROFILE_PRODUCTION: _production, ...env } = process.env;
+  execFileSync(process.execPath, ['--import', 'tsx', '--import', preload, 'scripts/nightly-report.ts'], { encoding: 'utf8', timeout: 60_000,
+    env: { ...env, PATH: `${bin}${delimiter}${process.env.PATH}`, CLOUDFLARE_API_TOKEN: 'synthetic', NIGHTLY_REPORT_DIR: dir, NIGHTLY_END: new Date(end).toISOString() } });
+  const summary = JSON.parse(await readFile(join(dir, 'nightly-2026-01-08.json'), 'utf8')) as { notFiled: { fingerprint: string; title: string }[] };
+  assert.deepEqual(summary.notFiled.map(item => [item.fingerprint, item.title]),
+    [['p95|POST /v1/emails/send', 'POST /v1/emails/send p95 latency rose from 1,000 ms to 4,100 ms']]);
+  // The report's table reads the same baseline.
+  const report = await readFile(join(dir, 'nightly-2026-01-08.md'), 'utf8');
+  assert.match(report, /\| `POST \/v1\/emails\/send` \| 4100 ms \| 1000 ms \| ×4\.10 \| 25 \|/);
+  assert.doesNotMatch(report, /`POST \/v1\/emails\/batch` \| 4100 ms/);
+});
+
+test('dispatch.owner runtime override: schema parity with leases.rs, precedence, expiry, fail-closed worker, and dispatcher/DO residual drain behavior', async t => {
+  const {
+    OVERRIDE_KEYS,
+    RuntimeOverrideInput,
+    clearRuntimeOverridesCache,
+    dispatchPartitionKey,
+    hasFreshRuntimeOverrides,
+    hasLiveDispatchLease,
+    hasLoadedRuntimeOverrides,
+    loadRuntimeOverrides,
+    parseDispatchPartitionKey,
+    peekDispatchOwnerOverrides,
+    peekLiveDispatchLease,
+    resolveDispatchOwner,
+    seedRuntimeOverrides,
+    setRuntimeOverride,
+  } = await import('./src/operator/overrides.js');
+  const { isDispatchOwnedByRust, runDispatcher } = await import('./src/sending/dispatcher.js');
+  const { CONFIG_KEYS, loadConfig } = await import('./src/config.js');
+  type CachedOverride = import('./src/operator/overrides.js').CachedOverride;
+  type Runtime = import('./src/core/types.js').Runtime;
+  type DbExecutor = import('./src/core/types.js').DbExecutor;
+
+  const BASE = '123456789012:us-east-1';
+  const SHARD = '123456789012:us-east-1:0/4';
+  const OTHER_SHARD = '123456789012:us-east-1:1/4';
+  const ELSEWHERE = '999999999999:us-west-2';
+  const NOW = 1_800_000_000_000;
+  const FAR = NOW + 3_600_000;
+  const reason = 'Shift partition dispatch owner during R9 cutover test';
+  const row = (value: string | number, scope: CachedOverride['scope'], expiresAtMs = FAR, version = 1): CachedOverride => ({
+    id: `ovr_${version}`, key: 'dispatch.owner', value, scope, expiresAtMs, version,
+  });
+
+  // 1. Key registration, canonical partition key parsing, and operator input schema.
+  assert.ok(OVERRIDE_KEYS.includes('dispatch.owner'));
+  assert.deepEqual(parseDispatchPartitionKey(BASE), { raw: BASE, baseKey: BASE });
+  assert.deepEqual(parseDispatchPartitionKey(SHARD), { raw: SHARD, baseKey: BASE });
+  assert.deepEqual(parseDispatchPartitionKey('123456789012:us-east-1:0/1'), { raw: '123456789012:us-east-1:0/1', baseKey: BASE });
+  assert.deepEqual(parseDispatchPartitionKey('123456789012:us-gov-west-1:255/256'), { raw: '123456789012:us-gov-west-1:255/256', baseKey: '123456789012:us-gov-west-1' });
+  assert.equal(dispatchPartitionKey('us-east-1', '123456789012'), BASE);
+  assert.equal(dispatchPartitionKey('us-east-1', '123456789012', { index: 0, count: 4 }), SHARD);
+  assert.equal(dispatchPartitionKey('us-east-1'), undefined);
+  assert.equal(dispatchPartitionKey('us-east-1', '123456789012', { index: 4, count: 4 }), undefined);
+
+  for (const input of [
+    { key: 'dispatch.owner', value: 'rust', minutes: 60, reason },
+    { key: 'dispatch.owner', value: 'worker', scope: null, minutes: 1, reason },
+    { key: 'dispatch.owner', value: 'rust', scope: { partition: BASE }, minutes: 1440, reason },
+    { key: 'dispatch.owner', value: 'rust', scope: { partition: SHARD }, minutes: 30, reason },
+  ]) {
+    assert.equal(RuntimeOverrideInput.safeParse(input).success, true, JSON.stringify(input));
+  }
+  for (const badValue of ['both', 'RUST', 'Worker', '', 1, true, null, { owner: 'rust' }]) {
+    assert.equal(RuntimeOverrideInput.safeParse({ key: 'dispatch.owner', value: badValue, minutes: 10, reason }).success, false, String(badValue));
+  }
+  const badScopes: unknown[] = [
+    {},
+    { partition: '' },
+    { partition: 'us-east-1' },
+    { partition: ` ${BASE}` },
+    { partition: `${BASE} ` },
+    { partition: '12345:us-east-1' },
+    { partition: '123456789012:US-EAST-1' },
+    { partition: `123456789012:${'aa-' + 'b'.repeat(28) + '-1'}` },
+    { partition: '123456789012:us-east-1:4/4' },
+    { partition: '123456789012:us-east-1:0/0' },
+    { partition: '123456789012:us-east-1:0/257' },
+    { partition: '123456789012:us-east-1:01/4' },
+    { partition: '123456789012:us-east-1:0/04' },
+    { partition: '123456789012:us-east-1:0/2/3' },
+    { partition: '123456789012:us-east-1:' },
+    { partition: 7 },
+    { partition: null },
+    { workspaceId: 'ws_1' },
+    { source: 'api' },
+    { partition: BASE, workspaceId: 'ws_1' },
+    { Partition: BASE },
+    BASE,
+    [BASE],
+    true,
+    0,
+  ];
+  for (const badScope of badScopes) {
+    assert.equal(RuntimeOverrideInput.safeParse({ key: 'dispatch.owner', value: 'rust', scope: badScope, minutes: 10, reason }).success, false, JSON.stringify(badScope));
+  }
+
+  // 2. Precedence (whole key > base key > global), newest-first tie-break, expiry, and fail-closed on invalid rows.
+  assert.equal(resolveDispatchOwner([], BASE, NOW), 'worker');
+  for (const target of [BASE, SHARD, ELSEWHERE]) {
+    assert.equal(resolveDispatchOwner([row('rust', null)], target, NOW), 'rust');
+    assert.equal(resolveDispatchOwner([row('rust', undefined as unknown as null)], target, NOW), 'rust');
+  }
+  for (const badTarget of ['', ':us-east-1', 'us-east-1', ` ${BASE}`, '123456789012:us-east-1:4/4']) {
+    assert.equal(resolveDispatchOwner([row('rust', null)], badTarget, NOW), 'worker');
+  }
+  assert.equal(resolveDispatchOwner([row('rust', { partition: BASE })], BASE, NOW), 'rust');
+  assert.equal(resolveDispatchOwner([row('rust', { partition: BASE })], SHARD, NOW), 'rust');
+  assert.equal(resolveDispatchOwner([row('rust', { partition: BASE })], OTHER_SHARD, NOW), 'rust');
+  assert.equal(resolveDispatchOwner([row('rust', { partition: BASE })], ELSEWHERE, NOW), 'worker');
+  assert.equal(resolveDispatchOwner([row('rust', { partition: SHARD })], SHARD, NOW), 'rust');
+  assert.equal(resolveDispatchOwner([row('rust', { partition: SHARD })], OTHER_SHARD, NOW), 'worker');
+  assert.equal(resolveDispatchOwner([row('rust', { partition: SHARD })], BASE, NOW), 'worker');
+
+  const layered = [row('rust', null, FAR, 3), row('worker', { partition: BASE }, FAR, 2), row('rust', { partition: SHARD }, FAR, 1)];
+  assert.equal(resolveDispatchOwner(layered, SHARD, NOW), 'rust');
+  assert.equal(resolveDispatchOwner(layered, OTHER_SHARD, NOW), 'worker');
+  assert.equal(resolveDispatchOwner(layered, BASE, NOW), 'worker');
+  assert.equal(resolveDispatchOwner(layered, ELSEWHERE, NOW), 'rust');
+
+  const pulledBack = [row('worker', { partition: SHARD }, FAR, 3), row('rust', { partition: BASE }, FAR, 2), row('rust', null, FAR, 1)];
+  assert.equal(resolveDispatchOwner(pulledBack, SHARD, NOW), 'worker');
+  assert.equal(resolveDispatchOwner(pulledBack, OTHER_SHARD, NOW), 'rust');
+
+  assert.equal(resolveDispatchOwner([row('worker', null, FAR, 2), row('rust', null, FAR, 1)], BASE, NOW), 'worker');
+  assert.equal(resolveDispatchOwner([row('rust', null, FAR, 2), row('worker', null, FAR, 1)], BASE, NOW), 'rust');
+  assert.equal(resolveDispatchOwner([row('rust', { partition: BASE }, NOW)], BASE, NOW), 'worker');
+  assert.equal(resolveDispatchOwner([row('worker', { partition: BASE }, NOW), row('rust', null, FAR)], BASE, NOW), 'rust');
+  assert.equal(resolveDispatchOwner([row('rust', null, NOW + 0.25)], BASE, NOW), 'rust');
+  assert.equal(resolveDispatchOwner([row('rust', null, NOW + 1)], BASE, NOW), 'rust');
+  for (const badScope of badScopes) {
+    assert.equal(resolveDispatchOwner([row('rust', badScope as CachedOverride['scope'])], BASE, NOW), 'worker');
+  }
+  assert.equal(resolveDispatchOwner([row('bogus', null), row('rust', null, -1), row('rust', null, Number.NaN), row('rust', null, 9_007_199_254_740_992 * 2)], BASE, NOW), 'worker');
+
+  // 3. loadRuntimeOverrides drops invalid rows and rounds fractional expiresAtMs up; setRuntimeOverride serializes scope.
+  const scopeToken = {};
+  const liveFuture = Date.now() + 300_000;
+  const makeRuntime = (execute: (query: unknown) => Promise<{ rows: unknown[] }>, overrides?: Partial<Runtime['config']>, scope: object = {}): Runtime => ({
+    db: { execute } as unknown as Runtime['db'],
+    jwksCacheScope: scope,
+    config: {
+      multiTenant: true,
+      liveEnabled: true,
+      aws: { accessKeyId: 'AKIAEXAMPLE', secretAccessKey: 'secret' },
+      publicUrl: 'https://dispatch-owner.example',
+      dispatch: { rateFactor: 1, dailyHeadroomPercent: 10, customerSharePercent: 50, bulk: false },
+      ...overrides,
+    } as Runtime['config'],
+  } as Runtime);
+
+  const parseRt = makeRuntime(async () => ({
+    rows: [
+      { id: 'ovr_bad_empty', key: 'dispatch.owner', value: 'rust', scope: {}, expiresAtMs: liveFuture, version: 9 },
+      { id: 'ovr_bad_ws', key: 'dispatch.owner', value: 'rust', scope: { workspaceId: 'ws_1' }, expiresAtMs: liveFuture, version: 8 },
+      { id: 'ovr_bad_val', key: 'dispatch.owner', value: 'invalid', scope: null, expiresAtMs: liveFuture, version: 7 },
+      { id: 'ovr_bad_exp', key: 'dispatch.owner', value: 'rust', scope: null, expiresAtMs: 9_007_199_254_740_992 * 2, version: 6 },
+      { id: 'ovr_bad_str_exp', key: 'dispatch.owner', value: 'rust', scope: null, expiresAtMs: String(liveFuture), version: 5 },
+      { id: 'ovr_ok_global', key: 'dispatch.owner', value: 'rust', scope: null, expiresAtMs: liveFuture + 0.25, version: 4 },
+      { id: 'ovr_ok_shard', key: 'dispatch.owner', value: 'worker', scope: { partition: SHARD }, expiresAtMs: liveFuture, version: 3 },
+    ],
+  }), undefined, scopeToken);
+  try {
+    const loaded = await loadRuntimeOverrides(parseRt, { force: true });
+    const afterLoad = Date.now();
+    assert.deepEqual(loaded.map(r => r.id), ['ovr_ok_global', 'ovr_ok_shard']);
+    assert.equal(loaded[0]!.expiresAtMs, Math.ceil(liveFuture + 0.25));
+    assert.equal(peekDispatchOwnerOverrides(scopeToken).length, 2);
+    assert.equal(peekDispatchOwnerOverrides(scopeToken, afterLoad + 15_000).length, 0, 'stale override cache returns empty');
+    assert.equal(peekDispatchOwnerOverrides(undefined).length, 0);
+    assert.equal(resolveDispatchOwner(loaded, BASE), 'rust');
+    assert.equal(resolveDispatchOwner(loaded, SHARD), 'worker');
+  } finally {
+    clearRuntimeOverridesCache(parseRt);
+  }
+
+  const seenScopeParams: unknown[] = [];
+  const fakeTx: DbExecutor = {
+    execute: async (query: { queryChunks?: unknown[] }) => {
+      const chunks = query.queryChunks ?? [];
+      if (chunks.some(c => typeof c === 'object' && c !== null && 'value' in c && String((c as { value: unknown }).value).includes('max(version)'))) return { rows: [{ v: 1 }] };
+      const rendered = chunks.map(c => (typeof c === 'object' && c !== null && 'value' in c ? String((c as { value: unknown }).value) : '')).join('');
+      if (rendered.includes('INSERT INTO runtime_overrides')) {
+        const params = chunks.filter(c => c === null || typeof c === 'string' || typeof c === 'number');
+        seenScopeParams.push(params[3]); // (id, key, value, scope, reason, ticketRef, actor, minutes, version)
+        return { rows: [{ id: 'ovr_1', key: 'dispatch.owner', value: 'rust', scope: null, reason, ticketRef: null, createdBy: 'op', createdAt: '', expiresAt: '', endedAt: null, endedBy: null, version: 1, active: true }] };
+      }
+      return { rows: [] };
+    },
+  } as unknown as DbExecutor;
+  await setRuntimeOverride(fakeTx, { key: 'dispatch.owner', value: 'rust', scope: null, minutes: 10, reason }, 'op');
+  await setRuntimeOverride(fakeTx, { key: 'dispatch.owner', value: 'rust', scope: { partition: BASE }, minutes: 10, reason }, 'op');
+  assert.deepEqual(seenScopeParams, [null, JSON.stringify({ partition: BASE })]);
+
+  // 4. runDispatcher restricts leaseDue to residual-only rows (never skipping the lease) only for 'shared' partitions
+  //    when rust-owned AND holding a live dispatch_partition_leases row.
+  const { PgDialect } = await import('drizzle-orm/pg-core');
+  const dialect = new PgDialect();
+  const compile = (query: unknown) => dialect.sqlToQuery(query as import('drizzle-orm').SQL);
+  const logs: Array<Record<string, unknown>> = [];
+  t.mock.method(console, 'info', (line: string) => { try { logs.push(JSON.parse(line)); } catch {} });
+  t.mock.method(console, 'warn', () => {});
+  const sqlText = (query: unknown) => JSON.stringify(query);
+  const queryParams = (query: unknown) => ((query as { queryChunks?: unknown[] }).queryChunks ?? []).filter((c): c is string => typeof c === 'string');
+  const queries: string[] = [];
+  const leaseSqls: string[] = [];
+  const rustScope = {};
+  const liveLeaseKeys = new Map<string, number>([[BASE, Date.now() + 30_000]]);
+  let leaseQueryCount = 0;
+  let leaseQueryError = false;
+  let ownerRowsForRun: Array<Record<string, unknown>> = [{ id: 'ovr_r', key: 'dispatch.owner', value: 'rust', scope: { partition: SHARD }, expiresAtMs: liveFuture, version: 1 }];
+  const rustRt = makeRuntime(async query => {
+    const text = sqlText(query);
+    queries.push(text);
+    if (text.includes('runtime_overrides')) return { rows: ownerRowsForRun };
+    if (text.includes('dispatch_partition_leases')) {
+      leaseQueryCount++;
+      assert.ok(text.includes('lease_until > clock_timestamp()'), 'lease check must filter on clock_timestamp()');
+      if (leaseQueryError) throw new Error('LEASE_DB_DOWN');
+      const nowMs = Date.now();
+      const matched = queryParams(query).some(k => (liveLeaseKeys.get(k) ?? 0) > nowMs);
+      return { rows: matched ? [{ '?column?': 1 }] : [] };
+    }
+    const compiled = compile(query).sql;
+    leaseSqls.push(compiled);
+    if (compiled.includes('rust_conn_supported')) return { rows: [{ cursor: null, blocked_streams: null }] };
+    throw new Error('LEASE_REACHED');
+  }, undefined, rustScope);
+  try {
+    // Shared shard owned by rust with a live base-key lease runs 1 residual-only lease query (no provider_account_limits); caches stay warm.
+    assert.equal(peekLiveDispatchLease(rustScope, SHARD), false, 'cold lease cache fails closed');
+    const r1 = await runDispatcher(rustRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared', shard: { index: 0, count: 4 } });
+    assert.equal(r1.owner, 'rust');
+    assert.equal(r1.idle, true);
+    assert.equal(r1.claimed, 0);
+    assert.equal(queries.length, 3, '1 override query + 1 partition lease lookup + 1 residual-only lease query');
+    assert.equal(leaseSqls.length, 1);
+    assert.ok(leaseSqls[0]!.includes('NOT coalesce(((') && leaseSqls[0]!.includes('rust_conn_supported'), 'rust-owned lease carries residual predicate');
+    assert.equal(leaseSqls[0]!.includes('provider_account_limits'), false, 'idle residual lease skips provider_account_limits');
+    assert.equal(leaseQueryCount, 1);
+    assert.equal(peekLiveDispatchLease(rustScope, SHARD), true);
+    assert.equal(peekLiveDispatchLease(rustScope, SHARD, Date.now() + 10_000), false, 'stale lease cache fails closed');
+    const r2 = await runDispatcher(rustRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared', shard: { index: 0, count: 4 } });
+    assert.equal(r2.owner, 'rust');
+    assert.equal(r2.idle, true);
+    assert.equal(queries.length, 4, 'second call uses warm override and lease caches (only 1 residual-only lease query)');
+    assert.equal(logs.filter(l => l.code === 'DISPATCH_OWNED_BY_RUST' && l.partition === SHARD).length, 1, 'skip log is throttled');
+    // Unmatched sibling shard resolves to 'worker': 0 extra lease queries and proceeds into full-partition leaseDue.
+    await assert.rejects(() => runDispatcher(rustRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared', shard: { index: 1, count: 4 } }), /LEASE_REACHED/);
+    assert.equal(leaseSqls.at(-1)!.includes('rust_conn_supported'), false, 'worker-owned shard uses full-partition lease');
+    assert.equal(leaseQueryCount, 1, 'worker-owned shard never queries dispatch_partition_leases');
+
+    // Global rust + live lease: BYO and omitted kind NEVER restrict to residual-only and NEVER query dispatch_partition_leases.
+    ownerRowsForRun = [{ id: 'ovr_g', key: 'dispatch.owner', value: 'rust', scope: null, expiresAtMs: liveFuture, version: 2 }];
+    liveLeaseKeys.set(ELSEWHERE, Date.now() + 30_000);
+    clearRuntimeOverridesCache(rustRt);
+    leaseQueryCount = 0;
+    await assert.rejects(() => runDispatcher(rustRt, { region: 'us-west-2', accountId: '999999999999', kind: 'byo' }), /LEASE_REACHED/, 'BYO partition never yields');
+    assert.equal(leaseSqls.at(-1)!.includes('rust_conn_supported'), false);
+    await assert.rejects(() => runDispatcher(rustRt, { region: 'us-west-2', accountId: '999999999999' }), /LEASE_REACHED/, 'unknown-kind partition never yields');
+    assert.equal(leaseSqls.at(-1)!.includes('rust_conn_supported'), false);
+    assert.equal(leaseQueryCount, 0, 'non-shared partitions never query dispatch_partition_leases');
+
+    // Base-key lease warms peekLiveDispatchLease for both base and shard keys.
+    assert.equal(await hasLiveDispatchLease(rustRt, BASE), true);
+    assert.equal(peekLiveDispatchLease(rustScope, BASE), true);
+    assert.equal(peekLiveDispatchLease(rustScope, SHARD), true);
+
+    // Shared + rust + missing lease, expired lease, or lease query error: keep full-partition dispatching.
+    liveLeaseKeys.clear();
+    clearRuntimeOverridesCache(rustRt);
+    await assert.rejects(() => runDispatcher(rustRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared' }), /LEASE_REACHED/, 'missing lease keeps worker dispatching');
+    assert.equal(leaseSqls.at(-1)!.includes('rust_conn_supported'), false);
+
+    liveLeaseKeys.set(BASE, Date.now() - 1000);
+    clearRuntimeOverridesCache(rustRt);
+    await assert.rejects(() => runDispatcher(rustRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared' }), /LEASE_REACHED/, 'expired lease keeps worker dispatching');
+
+    liveLeaseKeys.set(BASE, Date.now() + 30_000);
+    leaseQueryError = true;
+    clearRuntimeOverridesCache(rustRt);
+    await assert.rejects(() => runDispatcher(rustRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared' }), /LEASE_REACHED/, 'lease query failure fails closed to worker');
+  } finally {
+    clearRuntimeOverridesCache(rustRt);
+  }
+
+  const failRt = makeRuntime(async query => {
+    if (sqlText(query).includes('runtime_overrides')) throw new Error('DB_DOWN');
+    if (sqlText(query).includes('dispatch_partition_leases')) throw new Error('SHOULD_NOT_QUERY_LEASE_ON_OVERRIDE_FAILURE');
+    assert.equal(compile(query).sql.includes('rust_conn_supported'), false);
+    throw new Error('LEASE_REACHED');
+  }, undefined, {});
+  try {
+    await assert.rejects(() => runDispatcher(failRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared', shard: { index: 0, count: 4 } }), /LEASE_REACHED/, 'cold override failure fails closed to worker');
+  } finally {
+    clearRuntimeOverridesCache(failRt);
+  }
+
+  // 4b. NIGHTMAIL_DISPATCH_RUST_PARTITIONS: config parsing, resolveDispatchOwner precedence, isDispatchOwnedByRust,
+  //     and fail-closed worker on missing lease, non-shared/simulated, or override-read failure.
+  assert.ok(CONFIG_KEYS.includes('NIGHTMAIL_DISPATCH_RUST_PARTITIONS'));
+  const cfgBase = { PUBLIC_URL: 'https://dispatch-owner.example', NIGHTMAIL_ROOT_SECRET: 'r'.repeat(40) };
+  assert.deepEqual(loadConfig(cfgBase).dispatch.rustPartitions, []);
+  assert.deepEqual(loadConfig({ ...cfgBase, NIGHTMAIL_DISPATCH_RUST_PARTITIONS: '' }).dispatch.rustPartitions, []);
+  assert.deepEqual(loadConfig({ ...cfgBase, NIGHTMAIL_DISPATCH_RUST_PARTITIONS: '   ' }).dispatch.rustPartitions, []);
+  assert.deepEqual(
+    loadConfig({ ...cfgBase, NIGHTMAIL_DISPATCH_RUST_PARTITIONS: ` ${SHARD} , ${ELSEWHERE} , ${SHARD} , ${OTHER_SHARD} ` }).dispatch.rustPartitions,
+    [SHARD, ELSEWHERE, OTHER_SHARD],
+  );
+  for (const bad of [
+    'not-a-partition', ',', `${BASE},`, `,${BASE}`, `${BASE},not-a-partition`,
+    '123456789012:us-east-1:00/2', `${BASE},${SHARD}`, `${SHARD},123456789012:us-east-1:1/8`,
+    Array.from({ length: 65 }, (_, i) => `123456789012:us-east-1:${i}/128`).join(','),
+  ]) {
+    assert.throws(() => loadConfig({ ...cfgBase, NIGHTMAIL_DISPATCH_RUST_PARTITIONS: bad }), { code: 'CONFIG_INVALID' }, bad);
+  }
+  const sixtyFour = [...Array.from({ length: 64 }, (_, i) => `123456789012:us-east-1:${i}/64`), '123456789012:us-east-1:0/64'].join(',');
+  assert.equal(loadConfig({ ...cfgBase, NIGHTMAIL_DISPATCH_RUST_PARTITIONS: sixtyFour }).dispatch.rustPartitions?.length, 64);
+
+  assert.equal(resolveDispatchOwner([], BASE, NOW, [BASE]), 'rust');
+  assert.equal(resolveDispatchOwner([], SHARD, NOW, [BASE]), 'rust');
+  assert.equal(resolveDispatchOwner([], OTHER_SHARD, NOW, [BASE]), 'rust');
+  assert.equal(resolveDispatchOwner([], ELSEWHERE, NOW, [BASE]), 'worker');
+  assert.equal(resolveDispatchOwner([], SHARD, NOW, [SHARD]), 'rust');
+  assert.equal(resolveDispatchOwner([], OTHER_SHARD, NOW, [SHARD]), 'worker');
+  assert.equal(resolveDispatchOwner([], BASE, NOW, [SHARD]), 'worker');
+  assert.equal(resolveDispatchOwner([], BASE, NOW, [` ${BASE} `, 'not-a-partition']), 'worker');
+  assert.equal(resolveDispatchOwner([row('worker', { partition: SHARD })], SHARD, NOW, [BASE]), 'worker');
+  assert.equal(resolveDispatchOwner([row('worker', { partition: SHARD })], OTHER_SHARD, NOW, [BASE]), 'rust');
+  assert.equal(resolveDispatchOwner([row('worker', { partition: BASE })], SHARD, NOW, [BASE]), 'worker');
+  assert.equal(resolveDispatchOwner([row('worker', { partition: BASE })], SHARD, NOW, [SHARD]), 'worker');
+  assert.equal(resolveDispatchOwner([row('worker', null)], BASE, NOW, [BASE]), 'worker');
+  assert.equal(resolveDispatchOwner([row('worker', null), row('rust', { partition: SHARD })], SHARD, NOW, [BASE]), 'rust');
+  for (const scope of [{ partition: SHARD }, { partition: BASE }, null] as const) {
+    assert.equal(resolveDispatchOwner([row('worker', scope, NOW)], SHARD, NOW, [BASE]), 'rust');
+  }
+
+  let defOverrideRows: Array<Record<string, unknown>> = [];
+  let defOverrideErr = false;
+  let defLeaseLive = true;
+  let defLeaseQueries = 0;
+  const defScope = {};
+  const defRt = makeRuntime(async query => {
+    const text = sqlText(query);
+    if (text.includes('runtime_overrides')) {
+      if (defOverrideErr) throw new Error('OVERRIDES_DB_DOWN');
+      return { rows: defOverrideRows };
+    }
+    if (text.includes('dispatch_partition_leases')) {
+      defLeaseQueries++;
+      return { rows: defLeaseLive ? [{ '?column?': 1 }] : [] };
+    }
+    throw new Error(`UNEXPECTED_QUERY: ${text}`);
+  }, { dispatch: { rateFactor: 1, dailyHeadroomPercent: 10, customerSharePercent: 50, bulk: false, rustPartitions: [BASE] } }, defScope);
+  try {
+    // 0 override rows + configured default + live lease -> true (queries lease once).
+    assert.equal(await isDispatchOwnedByRust(defRt, SHARD, 'shared'), true);
+    assert.equal(defLeaseQueries, 1);
+    assert.equal(await isDispatchOwnedByRust(defRt, SHARD, 'shared'), true);
+    assert.equal(defLeaseQueries, 1, 'warm lease cache skips extra query');
+    assert.equal(await isDispatchOwnedByRust(defRt, SHARD, 'byo'), false);
+    assert.equal(await isDispatchOwnedByRust(defRt, SHARD, undefined), false);
+    assert.equal(await isDispatchOwnedByRust({ ...defRt, config: { ...defRt.config, multiTenant: false } }, SHARD, 'shared'), false);
+    assert.equal(await isDispatchOwnedByRust({ ...defRt, config: { ...defRt.config, liveEnabled: false } }, SHARD, 'shared'), false);
+
+    // Missing lease fails closed even with configured default.
+    defLeaseLive = false;
+    clearRuntimeOverridesCache(defRt);
+    assert.equal(await isDispatchOwnedByRust(defRt, SHARD, 'shared'), false);
+
+    // Active worker override beats configured default without querying dispatch_partition_leases.
+    defLeaseLive = true;
+    defLeaseQueries = 0;
+    defOverrideRows = [{ id: 'ovr_kill', key: 'dispatch.owner', value: 'worker', scope: { partition: BASE }, expiresAtMs: liveFuture, version: 1 }];
+    clearRuntimeOverridesCache(defRt);
+    assert.equal(await isDispatchOwnedByRust(defRt, SHARD, 'shared'), false);
+    assert.equal(defLeaseQueries, 0);
+
+    // Expired worker override falls back to configured default.
+    defOverrideRows = [{ id: 'ovr_kill_exp', key: 'dispatch.owner', value: 'worker', scope: { partition: BASE }, expiresAtMs: Date.now() - 1000, version: 1 }];
+    clearRuntimeOverridesCache(defRt);
+    assert.equal(await isDispatchOwnedByRust(defRt, SHARD, 'shared'), true);
+    assert.equal(defLeaseQueries, 1);
+
+    // Cold override DB error fails closed without querying dispatch_partition_leases.
+    defOverrideRows = [];
+    defOverrideErr = true;
+    defLeaseQueries = 0;
+    clearRuntimeOverridesCache(defRt);
+    assert.equal(await isDispatchOwnedByRust(defRt, SHARD, 'shared'), false);
+    assert.equal(defLeaseQueries, 0);
+    assert.equal(hasLoadedRuntimeOverrides(defRt), false);
+    assert.equal(hasFreshRuntimeOverrides(defScope), false);
+
+    // Warm empty cache followed by failed refresh fails closed until a later load succeeds.
+    defOverrideErr = false;
+    clearRuntimeOverridesCache(defRt);
+    assert.equal(await isDispatchOwnedByRust(defRt, SHARD, 'shared'), true);
+    defOverrideErr = true;
+    await loadRuntimeOverrides(defRt, { force: true });
+    assert.equal(hasLoadedRuntimeOverrides(defRt), false);
+    assert.equal(hasFreshRuntimeOverrides(defScope), false);
+    assert.equal(await isDispatchOwnedByRust(defRt, SHARD, 'shared'), false);
+    defOverrideErr = false;
+    await loadRuntimeOverrides(defRt, { force: true });
+    assert.equal(hasLoadedRuntimeOverrides(defRt), true);
+    assert.equal(await isDispatchOwnedByRust(defRt, SHARD, 'shared'), true);
+  } finally {
+    clearRuntimeOverridesCache(defRt);
+  }
+
+  const simRt = makeRuntime(async query => {
+    if (sqlText(query).includes('runtime_overrides')) throw new Error('SHOULD_NOT_LOAD_OVERRIDES_IN_SIMULATED');
+    if (sqlText(query).includes('dispatch_partition_leases')) throw new Error('SHOULD_NOT_QUERY_LEASE_IN_SIMULATED');
+    assert.equal(compile(query).sql.includes('rust_conn_supported'), false);
+    throw new Error('LEASE_REACHED');
+  }, { liveEnabled: false }, {});
+  seedRuntimeOverrides(simRt, [row('rust', null, liveFuture)]);
+  try {
+    await assert.rejects(() => runDispatcher(simRt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared' }), /LEASE_REACHED/, 'simulated SES never skips for rust owner');
+  } finally {
+    clearRuntimeOverridesCache(simRt);
+  }
+
+  // 5. DispatcherShard invokes runDispatcher for residual-only drain without persisting an unchanged gate or logging
+  //    placement on idle Rust-owned ticks, and schedules a <=60s recheck alarm (resuming full dispatch on fail-closed).
+  const { registerHooks } = await import('node:module');
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      return specifier === 'cloudflare:workers'
+        ? { shortCircuit: true, url: 'data:text/javascript,export class DurableObject {constructor(ctx,env){this.ctx=ctx;this.env=env}} export class WorkerEntrypoint {constructor(ctx,env){this.ctx=ctx;this.env=env}}' }
+        : next(specifier, context);
+    },
+  });
+  const { DispatcherShard } = await import('./src/sending/dispatcher-do.js').finally(() => hook.deregister());
+  const stored = new Map<string, unknown>();
+  const pending: Promise<unknown>[] = [];
+  let alarm: number | null = null;
+  let gatePuts = 0;
+  let leaseAttempts = 0;
+  let residualLeaseAttempts = 0;
+  let doLeaseQueries = 0;
+  let doLeaseState: 'live' | 'none' | 'error' = 'live';
+  let activeOwnerRow: Array<Record<string, unknown>> = [{ id: 'ovr_do', key: 'dispatch.owner', value: 'rust', scope: null, expiresAtMs: liveFuture, version: 1 }];
+  const doScope = {};
+  const doRt = makeRuntime(async query => {
+    const text = sqlText(query);
+    if (text.includes('runtime_overrides')) return { rows: activeOwnerRow };
+    if (text.includes('dispatch_partition_leases')) {
+      doLeaseQueries++;
+      if (doLeaseState === 'error') throw new Error('LEASE_DB_DOWN');
+      return { rows: doLeaseState === 'live' ? [{ '?column?': 1 }] : [] };
+    }
+    leaseAttempts++;
+    const compiled = compile(query).sql;
+    if (compiled.includes('rust_conn_supported')) {
+      residualLeaseAttempts++;
+      assert.equal(compiled.includes('provider_account_limits'), false, 'DO idle residual lease skips provider_account_limits');
+      return { rows: [{ cursor: null, blocked_streams: null }] };
+    }
+    throw new Error('LEASE_REACHED');
+  }, undefined, doScope);
+  const ctx = {
+    waitUntil: (p: Promise<unknown>) => pending.push(p),
+    storage: {
+      get: async (k: string) => stored.get(k),
+      put: async (k: string, v: unknown) => { if (k === 'gate') gatePuts++; stored.set(k, v); },
+      delete: async (k: string) => stored.delete(k),
+      getAlarm: async () => alarm,
+      setAlarm: async (at: number) => { alarm = at; },
+    },
+  };
+  const shard = new DispatcherShard(ctx as unknown as DurableObjectState, {} as Env);
+  Object.assign(shard, { runtime: async () => doRt, closePool: async () => {}, flushCounts: async () => {} });
+  t.mock.method(console, 'error', () => {});
+  try {
+    const wakeRes = await shard.fetch(new Request('https://dispatcher/wake?region=us-east-1&account=123456789012&kind=shared&shard=0&count=2'));
+    assert.equal(wakeRes.status, 200);
+    assert.ok(alarm !== null);
+    const before = Date.now();
+    alarm = null;
+    await shard.alarm();
+    assert.equal(leaseAttempts, 1, 'DO invokes runDispatcher even while Rust-owned');
+    assert.equal(residualLeaseAttempts, 1, 'lease is residual-only while Rust-owned');
+    assert.equal(gatePuts, 0, 'idle unchanged gate is not persisted');
+    assert.equal(doLeaseQueries, 1);
+    assert.ok(alarm !== null && alarm >= before + 59_000 && alarm <= Date.now() + 61_000, `expected ~60s recheck alarm, got ${alarm}`);
+
+    // A follow-up wake omitting kind preserves 'shared' on the same shard and stays residual-only.
+    await shard.fetch(new Request('https://dispatcher/wake?region=us-east-1&account=123456789012&shard=0&count=2'));
+    alarm = null;
+    await shard.alarm();
+    assert.equal(leaseAttempts, 2);
+    assert.equal(residualLeaseAttempts, 2);
+    assert.equal(gatePuts, 0);
+
+    // Without a live lease (e.g. Rust down or in shadow mode), the DO dispatches the full partition.
+    doLeaseState = 'none';
+    doLeaseQueries = 0;
+    residualLeaseAttempts = 0;
+    leaseAttempts = 0;
+    clearRuntimeOverridesCache(doRt);
+    alarm = null;
+    await shard.alarm();
+    assert.equal(doLeaseQueries, 1, 'runDispatcher checks partition lease once');
+    assert.equal(residualLeaseAttempts, 0, 'full-partition lease when no live lease exists');
+    assert.ok(leaseAttempts >= 1, 'dispatches when no live lease exists');
+
+    // Lease query failure fails closed and keeps full-partition dispatching.
+    doLeaseState = 'error';
+    leaseAttempts = 0;
+    residualLeaseAttempts = 0;
+    clearRuntimeOverridesCache(doRt);
+    alarm = null;
+    await shard.alarm();
+    assert.equal(residualLeaseAttempts, 0);
+    assert.ok(leaseAttempts >= 1, 'dispatches when lease lookup fails');
+
+    // Once the override expires, the DO dispatches full partition without querying dispatch_partition_leases.
+    doLeaseState = 'live';
+    doLeaseQueries = 0;
+    leaseAttempts = 0;
+    residualLeaseAttempts = 0;
+    activeOwnerRow = [{ id: 'ovr_do_exp', key: 'dispatch.owner', value: 'rust', scope: { partition: BASE }, expiresAtMs: Date.now() - 1000, version: 1 }];
+    clearRuntimeOverridesCache(doRt);
+    alarm = null;
+    await shard.alarm();
+    assert.equal(doLeaseQueries, 0, 'expired override does not query dispatch_partition_leases');
+    assert.equal(residualLeaseAttempts, 0);
+    assert.ok(leaseAttempts >= 1, 'resumes dispatch once dispatch.owner expires');
+    assert.ok(alarm !== null, 're-arms after sentinel failure');
+
+    // BYO DO never restricts to residual-only and never queries dispatch_partition_leases even under global rust + live lease.
+    activeOwnerRow = [{ id: 'ovr_do_global', key: 'dispatch.owner', value: 'rust', scope: null, expiresAtMs: liveFuture, version: 2 }];
+    doLeaseState = 'live';
+    doLeaseQueries = 0;
+    leaseAttempts = 0;
+    residualLeaseAttempts = 0;
+    clearRuntimeOverridesCache(doRt);
+    await shard.fetch(new Request('https://dispatcher/wake?region=us-west-2&account=999999999999&kind=byo&shard=0&count=1'));
+    alarm = null;
+    await shard.alarm();
+    assert.equal(doLeaseQueries, 0, 'BYO DO never queries dispatch_partition_leases');
+    assert.equal(residualLeaseAttempts, 0);
+    assert.ok(leaseAttempts >= 1, 'BYO DO never yields');
+    await Promise.allSettled(pending);
+  } finally {
+    clearRuntimeOverridesCache(doRt);
+  }
+});
+test('dispatch.owner=rust residual-only drain: puller.rs SQL parity, NULL safety, lazy transport, burst/lease-loss, and worker wakes', async t => {
+  const { PgDialect } = await import('drizzle-orm/pg-core');
+  const { registerHooks } = await import('node:module');
+  const { rustDispatchResidualSql } = await import('./src/sending/dispatcher.js');
+  const { TAG_PREFIX } = await import('./src/core/resource-tags.js');
+  const { clearRuntimeOverridesCache, hasLiveDispatchLease, seedRuntimeOverrides } = await import('./src/operator/overrides.js');
+  const { initialGate } = await import('./src/sending/quota.js');
+  type Runtime = import('./src/core/types.js').Runtime;
+  const dialect = new PgDialect();
+
+  // 1. Exact SQL parity with gateway/api/src/dispatch/puller.rs (jsonb_falsy_sql, supported_sql, connection_supported_sql).
+  const pullerSrc = await readFile(new URL('../gateway/api/src/dispatch/puller.rs', import.meta.url), 'utf8');
+  const extractBody = (fnName: string) => {
+    const start = pullerSrc.indexOf(`fn ${fnName}`);
+    assert.ok(start >= 0, `missing ${fnName} in puller.rs`);
+    const end = pullerSrc.indexOf('\n}\n', start);
+    return pullerSrc.slice(start, end);
+  };
+  assert.ok(extractBody('jsonb_falsy_sql').includes('({expr} IS NULL OR {expr} IN (\'null\'::jsonb, \'false\'::jsonb, \'0\'::jsonb, \'\\"\\"\'::jsonb))'));
+  assert.ok(extractBody('supported_sql').includes('(NOT coalesce({alias}.simulated, true) AND NOT starts_with(coalesce({alias}.actor_key_id, \'\'), \'mcp_\') AND {deferred} AND CASE WHEN jsonb_typeof({alias}.snapshot->\'attachments\') = \'array\' THEN jsonb_array_length({alias}.snapshot->\'attachments\') = 0 ELSE true END AND {mime} AND {raw})'));
+  assert.ok(extractBody('connection_supported_sql').includes('pc.template_version IS DISTINCT FROM \'v5\' AND pc.feedback_topic_arn = \'arn:aws:sns:\' || $1 || \':\' || $2 || \':\' || $7 || CASE WHEN pc.legacy_names = false AND coalesce(pc.pool_tier, \'\') <> \'\' THEN \'-\' || pc.pool_tier ELSE \'\' END || \'-feedback\''));
+
+  const falsy = (expr: string) => `(${expr} IS NULL OR ${expr} IN ('null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb))`;
+  const expectedRow = (a: string) => `(NOT coalesce(${a}.simulated, true) AND NOT starts_with(coalesce(${a}.actor_key_id, ''), 'mcp_') AND ${falsy(`${a}.snapshot->'deferredCampaign'`)} AND CASE WHEN jsonb_typeof(${a}.snapshot->'attachments') = 'array' THEN jsonb_array_length(${a}.snapshot->'attachments') = 0 ELSE true END AND ${falsy(`${a}.snapshot->'mime'`)} AND ${falsy(`${a}.snapshot->'raw'`)})`;
+  const expectedConn = (pc: string) => `(${pc}.template_version IS DISTINCT FROM 'v5' AND ${pc}.feedback_topic_arn = 'arn:aws:sns:' || ${pc}.region || ':' || ${pc}.aws_account_id || ':' || $1 || CASE WHEN ${pc}.legacy_names = false AND coalesce(${pc}.pool_tier, '') <> '' THEN '-' || ${pc}.pool_tier ELSE '' END || '-feedback')`;
+
+  const compiledNightmail = dialect.sqlToQuery(rustDispatchResidualSql('e', 'pc', 'nightmail'));
+  assert.equal(compiledNightmail.sql, `NOT coalesce((${expectedRow('e')} AND ${expectedConn('pc')}), false)`);
+  assert.deepEqual(compiledNightmail.params, ['nightmail']);
+  const compiledDefault = dialect.sqlToQuery(rustDispatchResidualSql());
+  assert.deepEqual(compiledDefault.params, [TAG_PREFIX]);
+  assert.throws(() => rustDispatchResidualSql('e; DROP TABLE sending_emails', 'pc'), /Invalid SQL alias/);
+
+  // 2. Three-valued SQL truth table: Rust (WHERE rowSupported AND connSupported) and Worker (NOT coalesce((...), false))
+  //    form a disjoint partition, and every NULL fails safe to the Worker.
+  type Tri = boolean | null;
+  const and3 = (a: Tri, b: Tri): Tri => (a === false || b === false ? false : a === null || b === null ? null : true);
+  const eq3 = (a: string | null, b: string | null): Tri => (a === null || b === null ? null : a === b);
+  const jsonbFalsy3 = (v: unknown): boolean => v === undefined || v === null || v === false || v === 0 || v === '';
+  const evalRow = (r: { simulated: boolean | null; actorKeyId: string | null; snapshot: Record<string, unknown> | null }): boolean => {
+    const snap = r.snapshot;
+    const att = snap?.attachments;
+    const attOk = Array.isArray(att) ? att.length === 0 : true;
+    return !(r.simulated ?? true) && !(r.actorKeyId ?? '').startsWith('mcp_') && jsonbFalsy3(snap?.deferredCampaign) && attOk && jsonbFalsy3(snap?.mime) && jsonbFalsy3(snap?.raw);
+  };
+  const evalConn = (c: { templateVersion: string | null; feedbackTopicArn: string | null; region: string | null; accountId: string | null; legacyNames: boolean | null; poolTier: string | null }, tag: string): Tri => {
+    const tplOk = c.templateVersion !== 'v5';
+    const expected = c.region === null || c.accountId === null ? null : `arn:aws:sns:${c.region}:${c.accountId}:${tag}${c.legacyNames === false && (c.poolTier ?? '') !== '' ? `-${c.poolTier}` : ''}-feedback`;
+    return and3(tplOk, eq3(c.feedbackTopicArn, expected));
+  };
+  const okRow = { simulated: false as boolean | null, actorKeyId: 'nm_key' as string | null, snapshot: { kind: 'transactional' } as Record<string, unknown> | null };
+  const okConn = { templateVersion: 'v4' as string | null, feedbackTopicArn: 'arn:aws:sns:us-east-1:123456789012:nightmail-feedback' as string | null, region: 'us-east-1' as string | null, accountId: '123456789012' as string | null, legacyNames: true as boolean | null, poolTier: 'trusted' as string | null };
+  const cases: Array<[string, typeof okRow, typeof okConn, boolean]> = [
+    ['standard supported row', okRow, okConn, false],
+    ['null actor_key_id is supported', { ...okRow, actorKeyId: null }, okConn, false],
+    ['null template_version is supported', okRow, { ...okConn, templateVersion: null }, false],
+    ['empty attachments array is supported', { ...okRow, snapshot: { attachments: [] } }, okConn, false],
+    ['non-array attachments stays with Rust (Corrupt)', { ...okRow, snapshot: { attachments: 'bad' } }, okConn, false],
+    ['falsy jsonb flags are supported', { ...okRow, snapshot: { deferredCampaign: false, mime: 0, raw: '' } }, okConn, false],
+    ['trusted non-legacy matching topic', okRow, { ...okConn, legacyNames: false, poolTier: 'trusted', feedbackTopicArn: 'arn:aws:sns:us-east-1:123456789012:nightmail-trusted-feedback' }, false],
+    ['null simulated fails safe to worker', { ...okRow, simulated: null }, okConn, true],
+    ['simulated=true -> worker', { ...okRow, simulated: true }, okConn, true],
+    ['mcp_ origin -> worker', { ...okRow, actorKeyId: 'mcp_grant_1' }, okConn, true],
+    ['non-empty attachments -> worker', { ...okRow, snapshot: { attachments: ['att_1'] } }, okConn, true],
+    ['deferredCampaign truthy -> worker', { ...okRow, snapshot: { deferredCampaign: true } }, okConn, true],
+    ['mime truthy -> worker', { ...okRow, snapshot: { mime: 'raw-mime' } }, okConn, true],
+    ['raw truthy -> worker', { ...okRow, snapshot: { raw: { key: 'x' } } }, okConn, true],
+    ['template_version=v5 -> worker', okRow, { ...okConn, templateVersion: 'v5' }, true],
+    ['NULL feedback_topic_arn -> worker', okRow, { ...okConn, feedbackTopicArn: null }, true],
+    ['mismatched bane topic under nightmail -> worker', okRow, { ...okConn, feedbackTopicArn: 'arn:aws:sns:us-east-1:123456789012:bane-feedback' }, true],
+    ['NULL region -> worker', okRow, { ...okConn, region: null }, true],
+    ['NULL aws_account_id -> worker', okRow, { ...okConn, accountId: null }, true],
+  ];
+  for (const [label, r, c, wantWorker] of cases) {
+    const combined = and3(evalRow(r), evalConn(c, 'nightmail'));
+    const rustTakes = combined === true;
+    const workerTakes = !(combined ?? false);
+    assert.equal(rustTakes && workerTakes, false, `${label}: disjoint`);
+    assert.equal(rustTakes || workerTakes, true, `${label}: exhaustive`);
+    assert.equal(workerTakes, wantWorker, label);
+  }
+
+  // 3. runDispatcher: lazy transport (0 loads on idle), batchSize cap (32), drains mcp_ + attachment rows, and
+  //    mid-run lease loss drops residualOnly immediately.
+  t.mock.method(console, 'info', () => {});
+  t.mock.method(console, 'warn', () => {});
+  t.mock.method(console, 'error', () => {});
+  let transportLoads = 0, getAccountCalls = 0;
+  const sentEmails: Array<{ from: string; to: string[]; attachments: number }> = [];
+  const spyKey = '__nightmailResidualDispatchSpy';
+  (globalThis as Record<string, unknown>)[spyKey] = {
+    async loadDispatchTransport() {
+      transportLoads++;
+      class SendEmailCommand { constructor(public readonly input: { FromEmailAddress: string; Destination: { ToAddresses: string[] }; Content: { Simple?: { Attachments?: unknown[] } } }) {} }
+      class SendBulkEmailCommand { constructor(public readonly input: unknown) {} }
+      class GetAccountCommand { constructor(public readonly input: unknown) {} }
+      return {
+        SendEmailCommand, SendBulkEmailCommand, GetAccountCommand,
+        clientFor: () => ({
+          async send(cmd: unknown) {
+            if (cmd instanceof GetAccountCommand) { getAccountCalls++; return { SendQuota: { Max24HourSend: 1000, MaxSendRate: 50, SentLast24Hours: 0 } }; }
+            if (cmd instanceof SendEmailCommand) {
+              sentEmails.push({ from: cmd.input.FromEmailAddress, to: cmd.input.Destination.ToAddresses, attachments: cmd.input.Content.Simple?.Attachments?.length ?? 0 });
+              return { MessageId: `msg_${sentEmails.length}` };
+            }
+            throw new Error('UNEXPECTED_SES_COMMAND');
+          },
+        }),
+      };
+    },
+    originAllowed: async () => true,
+  };
+  const dispBase = new URL('./src/sending/dispatcher.ts', import.meta.url).href;
+  const claimBase = new URL('./src/sending/claim.ts', import.meta.url).href;
+  const quotaUrl = new URL('./src/sending/quota.ts', import.meta.url).href;
+  const eventsUrl = new URL('./src/sending/events.ts', import.meta.url).href;
+  const dispHook = registerHooks({
+    resolve(specifier, context, next) {
+      const parent = context.parentURL ?? '';
+      if (parent.includes('residualDisp=1')) {
+        if (specifier === './quota.js') return { shortCircuit: true, url: `data:text/javascript,export * from ${JSON.stringify(quotaUrl)}; export const loadDispatchTransport = () => globalThis[${JSON.stringify(spyKey)}].loadDispatchTransport();` };
+        if (specifier === './claim.js') return { shortCircuit: true, url: `${claimBase}?residualDisp=1` };
+        if (specifier === './events.js') return { shortCircuit: true, url: `data:text/javascript,export * from ${JSON.stringify(eventsUrl)}; export const originAllowed = () => globalThis[${JSON.stringify(spyKey)}].originAllowed();` };
+      }
+      return next(specifier, context);
+    },
+  });
+  const BASE = '123456789012:us-east-1';
+  const scope = {};
+  const attBytes = new TextEncoder().encode('hello attachment');
+  const attChecksum = createHash('sha256').update(attBytes).digest('hex');
+  const attRow = { id: 'att_1', workspaceId: 'ws_1', filename: 'note.txt', contentType: 'text/plain', size: attBytes.length, disposition: 'attachment', contentId: null, storageKey: 'uploads/ws_1/att_1', checksum: attChecksum, sourceTemplateAssetId: null, createdAt: new Date() };
+  const makeLeasedRow = (id: string, actorKeyId: string, to: string, attachmentIds: string[]) => ({
+    cursor: null, blocked_streams: null,
+    id, workspaceId: 'ws_1', actorKeyId, senderId: null, campaignId: null, reviewId: null, reviewOrdinal: null,
+    region: 'us-east-1', from: 'sender@example.com', to: [to], cc: [], bcc: [], subject: `Sub ${id}`,
+    status: 'queued', simulated: false, screened: true, dispatchVersion: 0,
+    scheduledAt: null, leaseUntil: null, attemptStartedAt: null, errorCode: null, accountPauseStartedAt: null,
+    createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    snapshot: { kind: 'transactional', region: 'us-east-1', from: 'sender@example.com', to: [to], cc: [], bcc: [], replyTo: [], subject: `Sub ${id}`, text: 'body', headers: [], attachments: attachmentIds },
+    snapshot_bytes: 200, installation_id: 'inst_1', default_region: 'us-east-1', enabled_regions: ['us-east-1'], ready: true,
+    connection: { id: 'conn_1', kind: 'shared', region: 'us-east-1', aws_account_id: '123456789012', role_arn: '', external_id: '', feedback_topic_arn: 'arn:aws:sns:us-east-1:123456789012:nightmail-feedback', tenant_state: 'ready', paused_at: null, legacy_names: true, pool_tier: 'trusted', managed_tenant: false, template_version: 'v4', pool_tenant_name: 'tenant-ws1' },
+    rate_retries: 0, bulk_refused: false, quota_sample: null, on_probation: false, outside: false,
+    review_version: null, review_draft: null, review_rendered: null, review_assets: null, review_screen: null, review_hash: null, review_content_hash: null, review_recipient: null,
+  });
+  let queuedBatches: Array<Array<Record<string, unknown>>> = [];
+  let leaseLive = true;
+  const recordedLeases: Array<{ sql: string; params: unknown[] }> = [];
+  const fakeExecute = async (query: unknown) => {
+    const { sql: q, params } = dialect.sqlToQuery(query as import('drizzle-orm').SQL);
+    if (q.includes('runtime_overrides')) return { rows: [{ id: 'ovr_res', key: 'dispatch.owner', value: 'rust', scope: null, expiresAtMs: Date.now() + 300_000, version: 1 }] };
+    if (q.includes('dispatch_partition_leases')) return { rows: leaseLive ? [{ '?column?': 1 }] : [] };
+    if (q.includes('WITH RECURSIVE') && q.includes('queued_owners')) {
+      recordedLeases.push({ sql: q, params });
+      const rows = queuedBatches.shift() ?? [{ cursor: null, blocked_streams: null }];
+      return { rows };
+    }
+    if (q.includes('lock_timeout')) {
+      const inputJson = params.find((p): p is string => typeof p === 'string' && p.startsWith('[{"id":'));
+      const items = JSON.parse(inputJson!) as Array<{ id: string }>;
+      return { rows: items.map(item => ({ id: item.id, status: 'attempting', error_code: null, webhooks: 0 })) };
+    }
+    if (q.includes('sending_email_events')) return { rows: [{ events: 1, updated: 1, webhooks: 0, simulated: 0 }] };
+    return { rows: [] };
+  };
+  const db = {
+    execute: fakeExecute,
+    transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn({ execute: fakeExecute }),
+    select: () => ({ from: () => ({ where: () => ({ orderBy: () => ({ execute: async () => [attRow] }) }) }) }),
+  };
+  const rt = {
+    db, jwksCacheScope: scope,
+    storage: { get: async (k: string) => k === attRow.storageKey ? { body: attBytes } : null },
+    config: {
+      multiTenant: true, liveEnabled: true, hostedScreen: false,
+      aws: { accessKeyId: 'AKIAEXAMPLE', secretAccessKey: 'secret' },
+      publicUrl: 'https://residual-drain.example',
+      simulatedSes: { deliveryDelayMs: 0 },
+      dispatch: { rateFactor: 1, dailyHeadroomPercent: 10, customerSharePercent: 50, bulk: false },
+    },
+  } as unknown as Runtime;
+  const freshGate = () => ({ ...initialGate(), quota: { maxSendRate: 50, max24HourSend: 1000, sentLast24Hours: 0, checkedAt: Date.now() }, refreshAt: Date.now() + 60_000 });
+  try {
+    const { runDispatcher: runDisp } = await import(`${dispBase}?residualDisp=1`) as typeof import('./src/sending/dispatcher.js');
+    // Idle residual tick: batchSize 48 capped to 32, 0 transport loads, 0 GetAccount calls.
+    const idle = await runDisp(rt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared', batchSize: 48, gate: freshGate() });
+    assert.deepEqual([idle.owner, idle.idle, idle.claimed, idle.sent], ['rust', true, 0, 0]);
+    assert.equal(transportLoads, 0, 'transport must not load when 0 residual rows are leased');
+    assert.equal(getAccountCalls, 0, 'GetAccount must not run when 0 residual rows are leased');
+    assert.ok(recordedLeases[0]!.params.includes(32), 'residual lease caps batchSize at 32');
+    assert.equal(recordedLeases[0]!.params.includes(48), false);
+
+    // Active residual tick: drains both an mcp_ email and an attachment email; loads transport once.
+    queuedBatches = [[
+      makeLeasedRow('em_mcp', 'mcp_tok_1', 'mcp@example.com', []),
+      makeLeasedRow('em_att', 'nm_key_1', 'att@example.com', ['att_1']),
+    ]];
+    const active = await runDisp(rt, { region: 'us-east-1', accountId: '123456789012', kind: 'shared', batchSize: 48, gate: freshGate() });
+    assert.deepEqual([active.owner, active.idle, active.claimed, active.sent], ['rust', true, 2, 2]);
+    assert.equal(transportLoads, 1, 'transport loads once when residual rows are leased');
+    assert.equal(getAccountCalls, 0);
+    assert.deepEqual(sentEmails.map(e => [e.to[0], e.attachments]), [['mcp@example.com', 0], ['att@example.com', 1]]);
+
+    // Burst interrupted by stop() while rust-owned reports idle: false so DO re-arms immediately.
+    let stopNow = false;
+    queuedBatches = [[makeLeasedRow('em_b1', 'mcp_tok_1', 'b1@example.com', [])]];
+    const burst = await runDisp(rt, {
+      region: 'us-east-1', accountId: '123456789012', kind: 'shared', batchSize: 1, gate: freshGate(),
+      onGate: () => { stopNow = true; },
+      stop: () => stopNow,
+    });
+    assert.deepEqual([burst.owner, burst.idle, burst.claimed], ['rust', false, 1]);
+
+    // Mid-run lease loss: batch 1 is residual-only, lease expires before batch 2, batch 2 drops residual filter.
+    recordedLeases.length = 0;
+    queuedBatches = [[makeLeasedRow('em_flip', 'mcp_tok_1', 'flip@example.com', [])], [{ cursor: null, blocked_streams: null }]];
+    const flipped = await runDisp(rt, {
+      region: 'us-east-1', accountId: '123456789012', kind: 'shared', batchSize: 1, gate: freshGate(),
+      onGate: () => { leaseLive = false; clearRuntimeOverridesCache(rt); },
+    });
+    assert.equal(recordedLeases.length, 2);
+    assert.equal(recordedLeases[0]!.sql.includes('rust_conn_supported'), true, 'batch 1 uses residual filter');
+    assert.equal(recordedLeases[1]!.sql.includes('rust_conn_supported'), false, 'batch 2 resumes full partition after lease loss');
+    assert.equal(flipped.owner, undefined);
+    assert.equal(flipped.idle, true);
+
+    // DispatcherShard re-arm: idle residual -> ~60s; paced retry 5s -> ~5s; paced retry 300s -> capped at ~60s; burst idle=false -> immediate.
+    let stubReport: Partial<import('./src/sending/dispatcher.js').DispatcherReport> = { owner: 'rust', idle: true, claimed: 0 };
+    const doSpyKey = '__nightmailResidualDoSpy';
+    (globalThis as Record<string, unknown>)[doSpyKey] = { runDispatcher: async () => stubReport };
+    const doBase = new URL('./src/sending/dispatcher-do.ts', import.meta.url).href;
+    const doHook = registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier === 'cloudflare:workers') return { shortCircuit: true, url: 'data:text/javascript,export class DurableObject {constructor(ctx,env){this.ctx=ctx;this.env=env}} export class WorkerEntrypoint {constructor(ctx,env){this.ctx=ctx;this.env=env}}' };
+        if ((context.parentURL ?? '').includes('residualDo=1') && specifier === './dispatcher.js') {
+          return { shortCircuit: true, url: `data:text/javascript,export const dispatchWakeKey=(r,a)=>\`\${a??''}:\${r}\`; export const runDispatcher=(...args)=>globalThis[${JSON.stringify(doSpyKey)}].runDispatcher(...args);` };
+        }
+        return next(specifier, context);
+      },
+    });
+    try {
+      const { DispatcherShard } = await import(`${doBase}?residualDo=1`) as typeof import('./src/sending/dispatcher-do.js');
+      let alarm: number | null = null, gatePuts = 0;
+      const store = new Map<string, unknown>([['identity', { region: 'us-east-1', accountId: '123456789012', kind: 'shared', shard: { index: 0, count: 1 } }]]);
+      const shard = new DispatcherShard({
+        waitUntil: () => {},
+        storage: { get: async (k: string) => store.get(k), put: async (k: string, v: unknown) => { if (k === 'gate') gatePuts++; store.set(k, v); }, delete: async (k: string) => store.delete(k), getAlarm: async () => alarm, setAlarm: async (at: number) => { alarm = at; } },
+      } as unknown as DurableObjectState, {} as Env);
+      Object.assign(shard, { runtime: async () => rt, closePool: async () => {}, flushCounts: async () => {}, logPlacement: async () => {} });
+      const now = Date.now();
+      stubReport = { owner: 'rust', idle: true, claimed: 0, paceRetryAt: now + 5_000 };
+      alarm = null; await shard.alarm();
+      assert.ok(alarm !== null && alarm >= now + 4_500 && alarm <= now + 6_000, 'short retry re-arms promptly');
+      stubReport = { owner: 'rust', idle: true, claimed: 0, paceRetryAt: now + 300_000 };
+      alarm = null; await shard.alarm();
+      assert.ok(alarm !== null && alarm <= Date.now() + 61_000, 'long retry capped at 60s recheck');
+      stubReport = { owner: 'rust', idle: false, claimed: 32 };
+      alarm = null; await shard.alarm();
+      assert.ok(alarm !== null && alarm <= Date.now() + 100, 'active residual burst re-arms immediately');
+      assert.equal(gatePuts, 1, 'gate persisted when residual rows were claimed');
+    } finally {
+      doHook.deregister();
+      delete (globalThis as Record<string, unknown>)[doSpyKey];
+    }
+  } finally {
+    dispHook.deregister();
+    delete (globalThis as Record<string, unknown>)[spyKey];
+    clearRuntimeOverridesCache(rt);
+  }
+
+  // 4. worker.ts wake routing: origin 202 onWake skips rust-owned shards (with live lease), while local
+  //    runtime.dispatch and scheduled() still wake them so residual rows drain immediately.
+  const woken: string[] = [];
+  const hyperdrive = { connectionString: 'postgres://unreachable.invalid/never' };
+  const seedRt = {
+    db: { execute: async () => ({ rows: [{ '?column?': 1 }] }) },
+    jwksCacheScope: hyperdrive,
+    config: { multiTenant: true, publicUrl: 'https://edge-wake.example' },
+  } as unknown as Runtime;
+  let vpcHits = 0;
+  const wakeSpyKey = '__nightmailResidualWakeSpy';
+  const wakeSpy: { appHits: number; poolQueries: number; onQuery?: (text: string) => { rows: unknown[] } } = { appHits: 0, poolQueries: 0 };
+  (globalThis as Record<string, unknown>)[wakeSpyKey] = wakeSpy;
+  const workerBase = new URL('./src/worker.ts', import.meta.url).href;
+  const originEdgeBase = new URL('./src/adapters/origin-edge.ts', import.meta.url).href;
+  const workerHook = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === 'cloudflare:workers') return { shortCircuit: true, url: 'data:text/javascript,export class DurableObject {constructor(ctx,env){this.ctx=ctx;this.env=env}} export class WorkerEntrypoint {constructor(ctx,env){this.ctx=ctx;this.env=env}}' };
+      if ((context.parentURL ?? '').includes('residualWake=1')) {
+        // Fresh origin-edge instance so circuit-breaker state left open by earlier origin tests cannot mask onWake.
+        if (specifier === './adapters/origin-edge.js') return { shortCircuit: true, url: `${originEdgeBase}?residualWake=1` };
+        if (specifier === './app.js') return { shortCircuit: true, url: `data:text/javascript,export const app = { async fetch(_req, runtime) { globalThis[${JSON.stringify(wakeSpyKey)}].appHits++; await runtime.dispatch?.('us-east-1', '123456789012', 1, 'shared', true, 25); return new Response('ok', { status: 202 }); } };` };
+        if (specifier === './dispatch.js') return { shortCircuit: true, url: `data:text/javascript,export const dispatchPartitions = async () => [{ region: 'us-east-1', accountId: '123456789012', kind: 'shared', maxSendRate: 25 }]; export const drainJobs = async () => 0;` };
+        if (specifier === 'pg') return { shortCircuit: true, url: `data:text/javascript,const run = async q => { const s = globalThis[${JSON.stringify(wakeSpyKey)}]; s.poolQueries++; const text = typeof q === 'string' ? q : (q && typeof q.text === 'string' ? q.text : ''); return s.onQuery ? s.onQuery(text) : { rows: [] }; }; export class Pool { on(){} async end(){} query(q){ return run(q); } async connect(){ return { query: run, release(){} }; } }` };
+      }
+      return next(specifier, context);
+    },
+  });
+  const baseEnv = (originTraffic: 'canary' | 'off', extra: Record<string, unknown> = {}) => ({
+    PUBLIC_URL: 'https://edge-wake.example', BANE_ROOT_SECRET: 's'.repeat(32), MULTI_TENANT: 'true',
+    ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', DEFAULT_SES_REGION: 'us-east-1', ENABLE_LIVE_SES: 'true',
+    AWS_ACCESS_KEY_ID: 'AKIAEXAMPLE', AWS_SECRET_ACCESS_KEY: 'secret', DISPATCH_SHARDS: '1',
+    WORK_QUEUE_NAME: 'work', FEEDBACK_QUEUE_NAME: 'feedback',
+    NIGHTMAIL_ORIGIN_TRAFFIC: originTraffic, NIGHTMAIL_ORIGIN_SAMPLE_RATE: '1',
+    NIGHTMAIL_ORIGIN_MODE: 'owned', NIGHTMAIL_ORIGIN_SENDS: 'on',
+    NIGHTMAIL_ORIGIN_URL: 'http://127.0.0.1:8889', NIGHTMAIL_ORIGIN_TOKEN: 'a'.repeat(64),
+    NIGHTMAIL_ORIGIN_VPC: {
+      async fetch() {
+        vpcHits++;
+        return Response.json({ id: 'em_origin' }, {
+          status: 202,
+          headers: { 'x-request-id': `req_${'1'.repeat(32)}`, 'x-nightmail-dispatch-wake': '123456789012:us-east-1:1:1' },
+        });
+      },
+    },
+    HYPERDRIVE: hyperdrive,
+    ADMISSION: { async limit() { return { success: true }; } },
+    ATTACHMENTS: { async put() {}, async get() { return null; }, async delete() {} },
+    WAKE_QUEUE: { async send() {} },
+    FEEDBACK_QUEUE: { async send() {}, async sendBatch() {} },
+    DISPATCHER: {
+      idFromName: (name: string) => name,
+      get: () => ({ async fetch(url: string) { woken.push(url); return new Response('ok'); } }),
+    },
+    ...extra,
+  });
+  const runWithCtx = async (fn: (ctx: { waitUntil(p: Promise<unknown>): void }) => Promise<unknown>) => {
+    const tasks: Promise<unknown>[] = [];
+    await fn({ waitUntil: p => tasks.push(p) });
+    while (tasks.length) await Promise.allSettled(tasks.splice(0));
+  };
+  try {
+    const worker = (await import(`${workerBase}?residualWake=1`)).default as unknown as {
+      fetch(req: Request, env: unknown, ctx: unknown): Promise<Response>;
+      scheduled(ctrl: unknown, env: unknown, ctx: unknown): Promise<void>;
+    };
+    const sendBody = JSON.stringify({ from: 'a@example.com', to: ['b@example.com'], subject: 'hi', text: 'hello' });
+    const makeSendReq = () => new Request('https://edge-wake.example/v1/emails/send', {
+      method: 'POST', body: sendBody,
+      headers: { authorization: `Bearer nm_${'d'.repeat(64)}`, 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(sendBody)), 'cf-connecting-ip': '203.0.113.21' },
+    });
+    // Seed rust owner + live lease on hyperdrive scope.
+    seedRuntimeOverrides(seedRt, [{ id: 'ovr_w', key: 'dispatch.owner', value: 'rust', scope: { partition: BASE }, expiresAtMs: Date.now() + 300_000, version: 1 }]);
+    assert.equal(await hasLiveDispatchLease(seedRt, BASE), true);
+
+    // 4a. Origin 202 onWake skips rust-owned shard with live cached lease (and runs 0 DB queries).
+    await runWithCtx(async ctx => { assert.equal((await worker.fetch(makeSendReq(), baseEnv('canary'), ctx)).status, 202); });
+    assert.equal(vpcHits, 1, '4a must route through origin');
+    assert.equal(wakeSpy.appHits, 0, '4a must not fall back to local app');
+    assert.equal(wakeSpy.poolQueries, 0, 'skipped origin onWake must not open a DB query');
+    assert.equal(woken.length, 0, 'origin 202 onWake skips rust-owned shard with live lease');
+
+    // 4b. Local runtime.dispatch STILL wakes rust-owned shard for residual rows.
+    await runWithCtx(async ctx => { assert.equal((await worker.fetch(makeSendReq(), baseEnv('off'), ctx)).status, 202); });
+    assert.equal(wakeSpy.appHits, 1);
+    assert.equal(woken.length, 1, 'local runtime.dispatch wakes rust-owned shard immediately');
+    assert.ok(woken[0]!.includes('region=us-east-1') && woken[0]!.includes('kind=shared'));
+
+    // 4c. scheduled() STILL wakes rust-owned shard on the minute sweep.
+    woken.length = 0;
+    await runWithCtx(ctx => worker.scheduled({ cron: '* * * * *', scheduledTime: Date.now(), noRetry() {} }, baseEnv('off'), ctx));
+    assert.ok(woken.length >= 1, 'scheduled() wakes rust-owned shard on minute sweep');
+    assert.ok(woken[0]!.includes('region=us-east-1') && woken[0]!.includes('kind=shared'));
+
+    // 4d. Origin 202 onWake fails closed (wakes DO) when the cached lease is absent.
+    woken.length = 0;
+    clearRuntimeOverridesCache(seedRt);
+    seedRuntimeOverrides(seedRt, [{ id: 'ovr_w', key: 'dispatch.owner', value: 'rust', scope: { partition: BASE }, expiresAtMs: Date.now() + 300_000, version: 1 }]);
+    await runWithCtx(async ctx => { assert.equal((await worker.fetch(makeSendReq(), baseEnv('canary'), ctx)).status, 202); });
+    assert.equal(vpcHits, 2, '4d must route through origin');
+    assert.equal(woken.length, 1, 'origin 202 onWake wakes shard when lease cache is cold');
+
+    // 4e. Origin 202 onWake warms hasLiveDispatchLease and skips DO when NIGHTMAIL_DISPATCH_RUST_PARTITIONS matches,
+    //     even with 0 runtime_overrides rows; when unset, 0 lease queries run and DO is woken.
+    woken.length = 0;
+    let overrideQueries = 0;
+    let leaseQueries = 0;
+    let failOverrides = false;
+    wakeSpy.onQuery = text => {
+      if (text.includes('runtime_overrides')) {
+        overrideQueries++;
+        if (failOverrides) throw new Error('OVERRIDES_DOWN');
+        return { rows: [] };
+      }
+      if (text.includes('dispatch_partition_leases')) {
+        leaseQueries++;
+        return { rows: [{ '?column?': 1 }] };
+      }
+      return { rows: [] };
+    };
+    clearRuntimeOverridesCache(seedRt);
+    await runWithCtx(async ctx => { assert.equal((await worker.fetch(makeSendReq(), baseEnv('canary', { NIGHTMAIL_DISPATCH_RUST_PARTITIONS: BASE }), ctx)).status, 202); });
+    assert.ok(overrideQueries >= 1, '4e loads runtime_overrides on cold cache');
+    assert.equal(leaseQueries, 1, '4e warms hasLiveDispatchLease for configured default even with 0 override rows');
+    assert.equal(woken.length, 0, '4e skips DO when configured default has a live lease');
+
+    // Warm caches with 0 override rows run 0 DB queries on subsequent wakes.
+    const queriesBeforeWarm = wakeSpy.poolQueries;
+    await runWithCtx(async ctx => { assert.equal((await worker.fetch(makeSendReq(), baseEnv('canary', { NIGHTMAIL_DISPATCH_RUST_PARTITIONS: BASE }), ctx)).status, 202); });
+    assert.equal(wakeSpy.poolQueries, queriesBeforeWarm, '4e warm repeat runs 0 DB queries');
+    assert.equal(woken.length, 0);
+
+    // Unset default with 0 override rows runs 0 lease queries and wakes DO.
+    overrideQueries = 0;
+    leaseQueries = 0;
+    woken.length = 0;
+    clearRuntimeOverridesCache(seedRt);
+    await runWithCtx(async ctx => { assert.equal((await worker.fetch(makeSendReq(), baseEnv('canary'), ctx)).status, 202); });
+    assert.ok(overrideQueries >= 1);
+    assert.equal(leaseQueries, 0, 'unset default with 0 override rows skips dispatch_partition_leases');
+    assert.equal(woken.length, 1);
+
+    // 4f. Override-read failure with NIGHTMAIL_DISPATCH_RUST_PARTITIONS configured fails closed (0 lease queries, wakes DO).
+    leaseQueries = 0;
+    woken.length = 0;
+    failOverrides = true;
+    clearRuntimeOverridesCache(seedRt);
+    await runWithCtx(async ctx => { assert.equal((await worker.fetch(makeSendReq(), baseEnv('canary', { NIGHTMAIL_DISPATCH_RUST_PARTITIONS: BASE }), ctx)).status, 202); });
+    assert.equal(leaseQueries, 0, '4f skips lease check when runtime_overrides fails to load');
+    assert.equal(woken.length, 1, '4f fails closed and wakes DO on override-read error');
+    failOverrides = false;
+
+    // 4g. Active dispatch.owner='worker' overrides NIGHTMAIL_DISPATCH_RUST_PARTITIONS (0 lease queries, wakes DO).
+    leaseQueries = 0;
+    woken.length = 0;
+    clearRuntimeOverridesCache(seedRt);
+    seedRuntimeOverrides(seedRt, [{ id: 'ovr_kill_w', key: 'dispatch.owner', value: 'worker', scope: { partition: BASE }, expiresAtMs: Date.now() + 300_000, version: 2 }]);
+    await runWithCtx(async ctx => { assert.equal((await worker.fetch(makeSendReq(), baseEnv('canary', { NIGHTMAIL_DISPATCH_RUST_PARTITIONS: BASE }), ctx)).status, 202); });
+    assert.equal(leaseQueries, 0);
+    assert.equal(woken.length, 1, '4g worker override overrides configured default rust partition');
+    wakeSpy.onQuery = undefined;
+  } finally {
+    workerHook.deregister();
+    delete (globalThis as Record<string, unknown>)[wakeSpyKey];
+    clearRuntimeOverridesCache(seedRt);
+  }
+});
 test('Cloudflare static files: build files and fonts get a lifetime, and a missing one is the Worker\'s 404',async()=>{
   // _headers applies only to files Workers Assets has: with not_found_handling none and these paths not run Worker-first,
   // a miss reaches the Worker, which answers 404 no-store (the cold isolates below), so a directory-wide lifetime keeps no shell.
@@ -1074,7 +2985,7 @@ test('MCP: every listed input schema is one the model APIs accept: plain listing
   // The whole catalog: flows, self-hosted and Hosted-only operations included, as some listing may carry each.
   const catalog = buildMcpCatalog(await createOpenApiApp()), codeMode = [...[...catalog.values()].map(op => op.tool), ...workspaceTools];
   const openMaps = new Set(['addresses.body.metadata', 'addresses.body.split|0.params', 'domains.body.metadata', 'rules.body.params', 'rules.body.senderLists', 'rules.body.recipe|0.params',
-    'rules.body.rules[].recipe.params', 'rules.body.rituals[].recipe.params', 'flows.body.definition', 'flows.body.contact.properties', 'send.body|1.emails[].template.data', 'segments.body.rule.rules[]']);
+    'contacts.body.contacts[].properties', 'rules.body.rules[].recipe.params', 'rules.body.rituals[].recipe.params', 'flows.body.definition', 'flows.body.contact.properties', 'send.body|1.emails[].template.data', 'segments.body.rule.rules[]']);
   // A sign-in's plain tools each take workspace as { type: 'string' } (server.ts), within the subset; staff sign-ins add the support tools.
   const plain = [...resourceTools(catalog), workspaceResource, ...supportTools];
   assert.deepEqual(plain.flatMap(tool => portableSchemaIssues(tool.inputSchema, tool.name, 'subset', openMaps)), []);
@@ -1711,19 +3622,31 @@ test('attachment deletion: the storage delete runs outside any database transact
   used = false; fail = true; await assert.rejects(run(), { code: 'STORAGE_DELETE_FAILED', retryable: true });
 });
 test('health: direct mail due and waiting warns at five minutes and pages at thirty, each held two ticks; a failed probe is unknown, not fine', async () => {
-  const { evaluate, emptyMemory } = await import('./src/operator/health/routes.js');
+  const { evaluate, emptyMemory, openLine, clearLine } = await import('./src/operator/health/routes.js');
   type Sample = import('./src/operator/health/routes.js').Sample;
   let memory = emptyMemory(), now = 1_800_000_000;
   const tick = (directMail: Sample['directMail']) => { const result = evaluate({ queues: [], late: [], failed: [], directMail, campaigns: [], counters: [], database: null }, memory, now); memory = result.rollup.memory; now += 60; return result; };
-  const found = (directMail: Sample['directMail']) => tick(directMail).findings.filter(f => f.kind === 'mail-behind').map(f => `${f.severity} ${f.value}: ${f.words}`);
+  const found = (directMail: Sample['directMail']) => tick(directMail).findings.filter(f => f.kind === 'mail-behind').map(f => {
+    assert.equal(openLine(f), f.words);
+    return `${f.severity} ${f.value}: ${f.words}`;
+  });
   assert.deepEqual(found({ due: 40, oldestSeconds: 30 }), []);
   assert.deepEqual(found({ due: 40, oldestSeconds: 400 }), [], 'One tick is busy, not behind.');
-  assert.deepEqual(found({ due: 40, oldestSeconds: 460 }), ['warning 460: 40 due, oldest 8 min.']);
+  assert.deepEqual(found({ due: 40, oldestSeconds: 460 }), ['warning 460: 40 direct emails queued (oldest 8 min)']);
+  assert.deepEqual(found({ due: 1, oldestSeconds: 460 }), ['warning 460: 1 direct email queued (oldest 8 min)']);
   const blind = tick(null);
-  assert.deepEqual([[...blind.blind].includes('mail'), blind.rollup.directMail, blind.rollup.memory.streaks['mail-behind']], [true, null, 2]);
-  assert.deepEqual(found({ due: 5_000, oldestSeconds: 1_900 }), ['warning 1900: 5,000+ due, oldest 32 min.']);
-  assert.deepEqual(found({ due: 5_000, oldestSeconds: 1_960 }), ['critical 1960: 5,000+ due, oldest 33 min.']);
+  assert.deepEqual([[...blind.blind].includes('mail'), blind.rollup.directMail, blind.rollup.memory.streaks['mail-behind']], [true, null, 3]);
+  assert.deepEqual(found({ due: 5_000, oldestSeconds: 1_900 }), ['warning 1900: 5,000+ direct emails queued (oldest 32 min)']);
+  assert.deepEqual(found({ due: 5_000, oldestSeconds: 1_960 }), ['critical 1960: 5,000+ direct emails queued (oldest 33 min)']);
+  assert.deepEqual(found({ due: 166, oldestSeconds: 1_860, workspaces: 1 }), ['critical 1860: 166 direct emails queued in 1 workspace (oldest 31 min; other workspaces clear)']);
+  assert.deepEqual(found({ due: 1, oldestSeconds: 1_860, workspaces: 1 }), ['critical 1860: 1 direct email queued in 1 workspace (oldest 31 min; other workspaces clear)']);
+  assert.deepEqual(found({ due: 5_000, oldestSeconds: 1_860, workspaces: 1 }), ['critical 1860: 5,000+ direct emails queued in at least 1 workspace (oldest 31 min)']);
+  assert.deepEqual(found({ due: 100, oldestSeconds: 1_860, workspaces: 1, capped: true }), ['critical 1860: 100+ direct emails queued in at least 1 workspace (oldest 31 min)']);
+  assert.deepEqual(found({ due: 420, oldestSeconds: 1_860, workspaces: 3 }), ['critical 1860: 420 direct emails queued across 3 workspaces (oldest 31 min)']);
+  assert.deepEqual(found({ due: 5_000, oldestSeconds: 1_860, workspaces: 3 }), ['critical 1860: 5,000+ direct emails queued across 3+ workspaces (oldest 31 min)']);
+  assert.deepEqual(tick({ due: 2, oldestSeconds: 1_860, workspaces: 1 }).rollup.directMail, { due: 2, oldestSeconds: 1_860, workspaces: 1, behind: true });
   assert.deepEqual(tick({ due: 0, oldestSeconds: 0 }).rollup.directMail, { due: 0, oldestSeconds: 0, behind: false });
+  assert.equal(clearLine('mail-behind', 'mail-behind'), 'Direct mail queue is clear');
 });
 test('verified attachments: the isolate cache is part of the memory budget and gives way to a reservation', async () => {
   const { verifiedAttachment } = await import('./src/sending/mime.js'), { memoryStats, reserveMemory } = await import('./src/core/isolate-memory.js'), { SEND_LIMITS } = await import('./src/sending/limits.js');
@@ -2234,12 +4157,11 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   // Its address is a verified user's now, so nothing promises to write to it: the refusal is the plain one.
   assert.equal((await login()).headers.get('location'),origin+'/?auth=error','The same verified address under another subject is refused');
   assert.deepEqual(await waitlisted(email),[]);
-  // Workspace creation follows the sign-in's staff status, not the address. Everyone else is approved, with one workspace
-  // for now: /v1/me says so before they try, and the refusal says why in those words.
+  // Non-staff Hosted accounts need at least one owned workspace that finished its sending evaluation before creating another.
   assert.equal(((await (await request('/v1/me','GET',seatSession)).json()) as {canCreateWorkspace:boolean}).canCreateWorkspace,false);
   const created=await request('/v1/workspaces','POST',seatSession,{name:'Not staff'});
   const refused=((await created.json()) as {error:{code:string;message:string}}).error;
-  assert.deepEqual([created.status,refused.code,refused.message],[403,'WORKSPACE_LIMIT','Your account can have one workspace for now.']);
+  assert.deepEqual([created.status,refused.code,refused.message],[403,'WORKSPACE_LIMIT','You can add another workspace once your first one has finished its sending evaluation.']);
 
   // GitHub and Google, as hosted: sign-in asks for no method, so the account service offers both, and the acr names
   // the one used. Staff is a Google Workspace sign-in only. Hosted, nothing is admitted without a verified address.
@@ -2421,7 +4343,195 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
       assert.deepEqual(await errorOf(await request(`/v1/workspaces/invitations/${ended.id}/accept`,'POST',existing,{})),[404,'NOT_FOUND']);
     }
   }
+  // Hosted workspace creation eligibility (non-staff), unchanged staff creation, and operatorCreateWorkspaceForUser.
+  const extraWorkspaces: string[] = [], extraUsers: string[] = [];
+  cleanup(t, async () => {
+    await db.query('DELETE FROM operator_idempotency WHERE operator_id=$1', [staffUser]);
+    if (extraWorkspaces.length) await db.query('DELETE FROM workspaces WHERE id=ANY($1)', [extraWorkspaces]);
+    if (extraUsers.length) await db.query('DELETE FROM nightmail_users WHERE id=ANY($1)', [extraUsers]);
+  });
+  const custId = randomUUID(), custWs1 = `ws_${randomUUID().replace(/-/g,'').slice(0,24)}`, custSub = randomUUID(), custEmail = `cust-${randomUUID()}@example.net`;
+  extraUsers.push(custId); extraWorkspaces.push(custWs1); subjects.push(custSub);
+  await db.query("INSERT INTO nightmail_users(id,name,email,email_verified) VALUES($1,'Customer',$2,true)", [custId, custEmail]);
+  await db.query('INSERT INTO nightmail_oidc_identities(issuer,subject,user_id) VALUES($1,$2,$3)', [issuer, custSub, custId]);
+  await db.query("INSERT INTO workspaces(id,name,slug,quota_sponsor) VALUES($1,'First',$1,$2)", [custWs1, custId]);
+  await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'owner')", [randomUUID(), custWs1, custId]);
+  use('github'); subject = custSub; email = custEmail; providerEmail = custEmail;
+  const custSession = sessionOf(await login());
+  const canCreate = async (cookie: string) => ((await (await request('/v1/me', 'GET', cookie)).json()) as { canCreateWorkspace: boolean }).canCreateWorkspace;
+  const expectLimit = async (cookie: string, name: string, status: number, message: string) => {
+    const res = await request('/v1/workspaces', 'POST', cookie, { name });
+    const err = ((await res.json()) as { error: { code: string; message: string } }).error;
+    assert.deepEqual([res.status, err.code, err.message], [status, 'WORKSPACE_LIMIT', message]);
+  };
+  const evalMsg = 'You can add another workspace once your first one has finished its sending evaluation.';
+  const holdMsg = 'Resolve the pause or restriction on your workspace before adding another.';
+  const capMsg = 'You already own 3 workspaces, the most one account can have.';
+  // No sender_standing row yet -> refused.
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Second', 403, evalMsg);
+  // Still calibrating even once calibrated_at is recorded (waiting on delivery results) -> refused.
+  await db.query("INSERT INTO sender_standing(workspace_id,phase,calibrated_at) VALUES($1,'calibrating',now())", [custWs1]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Second', 403, evalMsg);
+  // Once graded, non-staff may create a second workspace — only if they both own AND sponsor it.
+  await db.query("UPDATE sender_standing SET phase='graded',score=92 WHERE workspace_id=$1", [custWs1]);
+  // Invited co-owner of someone else's graded workspace does not qualify (seatId owns custWs1, sponsored by custId).
+  await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'owner')", [randomUUID(), custWs1, seatId]);
+  assert.equal(await canCreate(seatSession), false);
+  await expectLimit(seatSession, 'Co-owner bypass', 403, evalMsg);
+  await db.query('DELETE FROM workspace_members WHERE workspace_id=$1 AND user_id=$2', [custWs1, seatId]);
+  // A workspace the user sponsors (even without owning it) that is paused blocks creation while under the cap of 3.
+  const sponsoredWs = `ws_${randomUUID().replace(/-/g,'').slice(0,24)}`;
+  extraWorkspaces.push(sponsoredWs);
+  await db.query("INSERT INTO workspaces(id,name,slug,quota_sponsor) VALUES($1,'Sponsored',$1,$2)", [sponsoredWs, custId]);
+  await db.query("INSERT INTO provider_connections(id,workspace_id,kind,region,state,paused_at,pause_reason) VALUES($1,$1,'shared',$2,'ready',now(),'review')", [sponsoredWs, REGION]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Blocked sponsored pause', 403, holdMsg);
+  await db.query('DELETE FROM workspaces WHERE id=$1', [sponsoredWs]);
+  assert.equal(await canCreate(custSession), true);
+  const ws2Res = await request('/v1/workspaces', 'POST', custSession, { name: 'Second' });
+  assert.equal(ws2Res.status, 201);
+  const custWs2 = (await ws2Res.json() as { id: string; role: string });
+  extraWorkspaces.push(custWs2.id);
+  assert.equal(custWs2.role, 'owner');
+  // Paused or restricted on any owned or sponsored workspace blocks creation.
+  await db.query("UPDATE sender_standing SET step='restrict' WHERE workspace_id=$1", [custWs1]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Blocked restrict', 403, holdMsg);
+  await db.query("UPDATE sender_standing SET step='pause' WHERE workspace_id=$1", [custWs1]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Blocked pause step', 403, holdMsg);
+  await db.query("UPDATE sender_standing SET step='ok',pause_kind='bounce' WHERE workspace_id=$1", [custWs1]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Blocked pause kind', 403, holdMsg);
+  await db.query("UPDATE sender_standing SET pause_kind=NULL,marketing_hold=true WHERE workspace_id=$1", [custWs1]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Blocked marketing_hold', 403, holdMsg);
+  await db.query("UPDATE sender_standing SET marketing_hold=false WHERE workspace_id=$1", [custWs1]);
+  await db.query("INSERT INTO provider_connections(id,workspace_id,kind,region,state,paused_at,pause_reason) VALUES($1,$1,'shared',$2,'ready',now(),'review')", [custWs2.id, REGION]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Blocked paused conn', 403, holdMsg);
+  await db.query("UPDATE provider_connections SET paused_at=NULL,pause_reason=NULL,marketing_held_at=now(),marketing_hold_reason='review' WHERE workspace_id=$1", [custWs2.id]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Blocked marketing_held_at', 403, holdMsg);
+  await db.query("UPDATE provider_connections SET marketing_held_at=NULL,marketing_hold_reason=NULL WHERE workspace_id=$1", [custWs2.id]);
+  // A sponsor hold inherited through an owned workspace sponsored by another paused account also blocks creation.
+  const otherSponsor = randomUUID(), otherWs = `ws_${randomUUID().replace(/-/g,'').slice(0,24)}`;
+  extraUsers.push(otherSponsor); extraWorkspaces.push(otherWs);
+  await db.query("INSERT INTO nightmail_users(id,name,email,email_verified) VALUES($1,'Other',$2,true)", [otherSponsor, `other-${randomUUID()}@example.net`]);
+  await db.query("INSERT INTO workspaces(id,name,slug,quota_sponsor) VALUES($1,'Other paused',$1,$2)", [otherWs, otherSponsor]);
+  await db.query("INSERT INTO provider_connections(id,workspace_id,kind,region,state,paused_at,pause_reason) VALUES($1,$1,'shared',$2,'ready',now(),'review')", [otherWs, REGION]);
+  await db.query('UPDATE workspaces SET quota_sponsor=$2 WHERE id=$1', [custWs2.id, otherSponsor]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Blocked sponsor hold', 403, holdMsg);
+  await db.query('UPDATE workspaces SET quota_sponsor=$2 WHERE id=$1', [custWs2.id, custId]);
+  await db.query('DELETE FROM workspaces WHERE id=$1', [otherWs]);
+  // After clearing holds, creating the 3rd workspace succeeds and hitting 3 refuses with 403 WORKSPACE_LIMIT.
+  assert.equal(await canCreate(custSession), true);
+  const ws3Res = await request('/v1/workspaces', 'POST', custSession, { name: 'Third' });
+  assert.equal(ws3Res.status, 201);
+  const custWs3 = (await ws3Res.json() as { id: string }).id;
+  extraWorkspaces.push(custWs3);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Fourth', 403, capMsg);
+  // Transferring ownership of a sponsored workspace and demoting self still counts toward the cap of 3.
+  await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'owner')", [randomUUID(), custWs3, otherSponsor]);
+  await db.query("UPDATE workspace_members SET role='member' WHERE workspace_id=$1 AND user_id=$2", [custWs3, custId]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Transfer bypass', 403, capMsg);
+  await db.query("UPDATE workspace_members SET role='owner' WHERE workspace_id=$1 AND user_id=$2", [custWs3, custId]);
+  await db.query('DELETE FROM workspace_members WHERE workspace_id=$1 AND user_id=$2', [custWs3, otherSponsor]);
+  // Staff can still create a workspace without waiting for evaluation.
+  assert.equal(await canCreate(staffSession), true);
+  const staffWs2 = await request('/v1/workspaces', 'POST', staffSession, { name: 'Staff second' });
+  assert.equal(staffWs2.status, 201);
+  extraWorkspaces.push((await staffWs2.json() as { id: string }).id);
+  // Hidden operator route: POST /v1/operator/users/{userId}/workspaces.
+  assert.deepEqual(await errorOf(await request(`/v1/operator/users/${custId}/workspaces`, 'POST', custSession, { name: 'Nope' })), [403, 'OPERATOR_REQUIRED']);
+  assert.deepEqual(await errorOf(await request(`/v1/operator/users/${custId}/workspaces`, 'POST', staffSession, { name: 'Readonly' })), [403, 'OPERATOR_REQUIRED']);
+  await db.query("UPDATE platform_operators SET role='operator' WHERE user_id=$1", [staffUser]);
+  assert.deepEqual(await errorOf(await request(`/v1/operator/users/${custId}/workspaces`, 'POST', githubSession, { name: 'Not google' })), [403, 'OPERATOR_REQUIRED']);
+  assert.deepEqual(await errorOf(await request('/v1/operator/users/usr_missing/workspaces', 'POST', staffSession, { name: 'Ghost' })), [404, 'NOT_FOUND']);
+  const idemKey = `op-ws-${randomUUID()}`;
+  const opPost = (body: object) => app.fetch(new Request(`${origin}/v1/operator/users/${custId}/workspaces`, { method: 'POST', headers: { origin, cookie: staffSession, 'content-type': 'application/json', 'idempotency-key': idemKey, 'x-nightmail-client-ip': `192.0.2.${peer}` }, body: JSON.stringify(body) }), runtime);
+  const opCreatedRes = await opPost({ name: 'Operator granted' });
+  assert.equal(opCreatedRes.status, 201);
+  const opCreated = await opCreatedRes.json() as { id: string; name: string; slug: string };
+  extraWorkspaces.push(opCreated.id);
+  assert.deepEqual(Object.keys(opCreated).sort(), ['id', 'name', 'slug']);
+  assert.equal(opCreated.name, 'Operator granted');
+  // Replaying the same Idempotency-Key returns the original workspace without creating a duplicate; a different body conflicts.
+  const opReplayRes = await opPost({ name: 'Operator granted' });
+  assert.equal(opReplayRes.status, 201);
+  assert.deepEqual(await opReplayRes.json(), opCreated);
+  assert.deepEqual(await errorOf(await opPost({ name: 'Different name' })), [409, 'IDEMPOTENCY_CONFLICT']);
+  assert.deepEqual((await db.query('SELECT quota_sponsor FROM workspaces WHERE id=$1', [opCreated.id])).rows[0], { quota_sponsor: custId });
+  assert.deepEqual((await db.query('SELECT role FROM workspace_members WHERE workspace_id=$1 AND user_id=$2', [opCreated.id, custId])).rows[0], { role: 'owner' });
+  const opAudits = (await db.query('SELECT action,actor_type,actor_id,user_id,via,internal FROM audit_events WHERE workspace_id=$1', [opCreated.id])).rows;
+  assert.deepEqual(opAudits, [{ action: 'workspace.create', actor_type: 'operator', actor_id: staffUser, user_id: custId, via: 'console', internal: true }]);
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM hosted_operator_audit WHERE workspace_id=$1', [opCreated.id])).rows[0].n, 0);
+  // Operator can also create a workspace for a user who owns none yet (seatId is only an admin).
+  const seatGranted = await request(`/v1/operator/users/${seatId}/workspaces`, 'POST', staffSession, { name: 'Seat workspace' });
+  assert.equal(seatGranted.status, 201);
+  extraWorkspaces.push((await seatGranted.json() as { id: string }).id);
+  // Operator route still enforces the hard cap of 10 owned workspaces.
+  for (let i = 4; i < 10; i++) {
+    const wid = `ws_${randomUUID().replace(/-/g,'').slice(0,24)}`;
+    extraWorkspaces.push(wid);
+    await db.query('INSERT INTO workspaces(id,name,slug,quota_sponsor) VALUES($1,$2,$1,$3)', [wid, `Extra ${i}`, custId]);
+    await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'owner')", [randomUUID(), wid, custId]);
+  }
+  assert.deepEqual(await errorOf(await request(`/v1/operator/users/${custId}/workspaces`, 'POST', staffSession, { name: 'Eleventh' })), [409, 'WORKSPACE_LIMIT']);
+
   runtime.config.accountRequiredAcr=[googleAcr];
+});
+
+// The account service down, slow or overloaded while a sign-in starts (discovery or the pushed request): a retryable 503
+// ACCOUNT_SERVICE_UNAVAILABLE, never a 500 INTERNAL_ERROR that reads as a fault here; a failed discovery is not kept,
+// so the next sign-in after the service is back starts as usual.
+test('Dashboard sign-in: an account service that is unreachable, times out or answers 5xx or 429 while a sign-in starts answers a retryable 503 ACCOUNT_SERVICE_UNAVAILABLE, and the next sign-in starts once it is back', async t => {
+  const {drizzle} = await import('drizzle-orm/node-postgres');
+  const {loadConfig} = await import('./src/config.js');
+  const {createApp} = await import('./src/app.js');
+  const db = await fixtureDatabase(t), app = createApp();
+  const origin = 'https://dashboard.example.org', issuer = 'https://account-down.example.org', rp = generateKeyPairSync('ec',{namedCurve:'P-256'});
+  const runtime: import('./src/core/types.js').Runtime = { config:loadConfig({PUBLIC_URL:origin, ACCOUNT_ISSUER:issuer, ACCOUNT_CLIENT_ID:'dashboard',
+    ACCOUNT_CLIENT_PRIVATE_KEY:JSON.stringify({...rp.privateKey.export({format:'jwk'}),kid:'rp'}), BANE_ROOT_SECRET:'local-fixture-'.repeat(4), MULTI_TENANT:'true', ACCOUNT_REQUIRED_ACR:'urn:anomaly:acr:google'}),
+    db:drizzle(db), snsCertificateState:new SnsCertificateState(), storage:{async put(){throw Error('unused');},async delete(){throw Error('unused');},async get(){throw Error('unused');}} };
+  // How the account service fails, at which step: unreachable (fetch rejects), a timeout, or an HTTP status.
+  type Failure = { step: 'discovery' | 'par'; fail: 'network' | 'timeout' | number } | null;
+  let failure: Failure = null, peer = 0;
+  const failed = (step: 'discovery' | 'par') => {
+    if (failure?.step !== step) return null;
+    if (failure.fail === 'network') throw new TypeError('fetch failed');
+    if (failure.fail === 'timeout') throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+    return new Response('unavailable', {status:failure.fail, headers:{'content-type':'text/plain'}});
+  };
+  t.mock.method(globalThis,'fetch',async (url: string|URL) => {
+    assert.equal(new URL(url).origin,issuer);
+    switch(new URL(url).pathname) {
+      case '/.well-known/openid-configuration': return failed('discovery') ?? Response.json({issuer,authorization_endpoint:issuer+'/authorize',token_endpoint:issuer+'/token',jwks_uri:issuer+'/keys',pushed_authorization_request_endpoint:issuer+'/par',response_modes_supported:['query']});
+      case '/par': return failed('par') ?? Response.json({request_uri:'urn:fixture:request',expires_in:60},{status:201});
+      default: throw Error('unexpected issuer endpoint');
+    }
+  });
+  const start = async () => {
+    peer++;
+    const response = await app.fetch(new Request(origin+'/api/auth/sign-in/account',{method:'POST',headers:{origin,'content-type':'application/json','x-nightmail-client-ip':`198.51.100.${peer}`},body:JSON.stringify({callbackURL:origin+'/'})}),runtime);
+    const body = await response.json() as { url?: string; error?: { code: string; retryable: boolean } };
+    return response.status === 200 ? [200, new URL(body.url!).origin] : [response.status, body.error?.code, body.error?.retryable];
+  };
+  for (const f of [{step:'discovery',fail:'network'},{step:'discovery',fail:'timeout'},{step:'discovery',fail:503},{step:'discovery',fail:429},
+    {step:'par',fail:'network'},{step:'par',fail:'timeout'},{step:'par',fail:502},{step:'par',fail:429}] as const) {
+    // Discovery is kept per configuration for 10 minutes: a new client key makes the next start read it again.
+    if (f.step === 'discovery') runtime.config.accountClient = {...runtime.config.accountClient!, privateKey:JSON.stringify({...generateKeyPairSync('ec',{namedCurve:'P-256'}).privateKey.export({format:'jwk'}),kid:'rp'})};
+    failure = f;
+    assert.deepEqual(await start(), [503, 'ACCOUNT_SERVICE_UNAVAILABLE', true], JSON.stringify(f));
+    // Back: the next sign-in reads discovery again and starts.
+    failure = null;
+    assert.deepEqual(await start(), [200, issuer], `after ${JSON.stringify(f)}`);
+  }
 });
 
 // The sign-up limit (src/auth/signups.ts): an operator opens a number of places. A new account signing in with a mailbox
@@ -4560,6 +6670,353 @@ test('mail gateway: quota, deleted counts, expunges alone and a conditional flag
   // Revoked: no quota.
   await db.query('SELECT inbox_revoke_password($1,$2,$3)',[wid,bid,kid]);
   assert.equal((await rpc({op:'quota',kid})).status,403);
+});
+// Issue #1315: IMAP APPEND parses bodies with the inbound ingest parser and limits.
+test('mail gateway: APPEND parses text, html, snippet and search per ingest rules', async t => {
+  if (!fixtureWorker) return t.skip('requires isolated loopback storage and simulated SES');
+  const { drizzle } = await import('drizzle-orm/node-postgres');
+  const { extractParsedBody, parseInboundMime } = await import('./src/mailbox/ingest/pipeline.js');
+  const db = await fixtureDatabase(t), pool = new pg.Pool({ connectionString: FIXTURE_DATABASE_URL, max: 2, connectionTimeoutMillis: 1000 });
+  t.after(() => pool.end());
+  const wid = unique('imapb'), bid = unique('mbx'), kid = 'app_' + randomUUID(), address = `box@${wid}.invalid`, key = randomUUID();
+  const apiKey = `nm_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
+  const rt = { ...fixtureWorker.runtime, db: drizzle(pool), config: { ...fixtureWorker.runtime.config, workspaceId: wid, mailGatewayToken: key } };
+  const hash = (s: string | Uint8Array) => createHash('sha256').update(s).digest('hex');
+  await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [wid]);
+  await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status) VALUES($1,$2,$1,$3,$4,'active')", [bid, wid, address.split('@')[1], REGION]);
+  await db.query("INSERT INTO mailboxes(id,workspace_id,domain_id,address,kind,retention_mode) VALUES($1,$2,$1,$3,'inbox','forever')", [bid, wid, address]);
+  await db.query("INSERT INTO mailbox_addresses(workspace_id,address,mailbox_id,kind) VALUES($1,$2,$3,'primary')", [wid, address, bid]);
+  await db.query('INSERT INTO inbox_state(inbox_id,workspace_id,protocol_passwords) VALUES($1,$2,1)', [bid, wid]);
+  await db.query("INSERT INTO inbox_app_passwords(id,inbox_id,name,hash,protocols) VALUES($1,$2,'fixture',$1,ARRAY['imap'])", [kid, bid]);
+  await db.query(`INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains) VALUES($1,$2,'append-body',$3,$4,'["read","manage"]','[]')`, [unique('key'), wid, hash(apiKey), apiKey.slice(0, 14)]);
+  const path = '/internal/v1/mail', app = (await import('./src/app.js')).createApp();
+  const rpc = async (body: Json) => {
+    const raw = JSON.stringify(body), ts = String(Math.floor(Date.now() / 1000)), scope = hash(kid), digest = hash(raw);
+    const res = await app.fetch(new Request('http://127.0.0.1' + path, { method: 'POST', body: raw, headers: { 'x-bane-content': digest, 'x-bane-timestamp': ts, 'x-bane-scope': scope, 'x-bane-signature': createHmac('sha256', key).update(['POST', path, ts, digest, scope].join('\n')).digest('hex') } }), rt);
+    return { status: res.status, body: await res.json() as Json };
+  };
+  const append = async (raw: Buffer, flags: string[] = [], date = new Date().toISOString()) => {
+    const meta = Buffer.from(JSON.stringify({ kid, folder: 'inbox', date, flags, size: raw.length })).toString('base64'), ts = String(Math.floor(Date.now() / 1000)), scope = hash(kid), digest = hash(raw);
+    const res = await app.fetch(new Request('http://127.0.0.1' + path, { method: 'POST', body: raw, duplex: 'half', headers: { 'x-bane-append': meta, 'content-length': String(raw.length), 'x-bane-content': digest, 'x-bane-timestamp': ts, 'x-bane-scope': scope, 'x-bane-signature': createHmac('sha256', key).update(['POST', path, ts, digest, scope, hash(meta)].join('\n')).digest('hex') } } as RequestInit), rt);
+    assert.equal(res.status, 200);
+    return (await res.json() as Json).pairs[0][1] as number;
+  };
+  const apiGet = async (p: string) => {
+    const res = await app.fetch(new Request('http://127.0.0.1' + p, { headers: { authorization: `Bearer ${apiKey}` } }), rt);
+    assert.equal(res.status, 200, `${p}: ${res.status}`);
+    return await res.json() as Json;
+  };
+  const msgByUid = async (uid: number) => (await db.query("SELECT m.id,m.thread_id,m.text,m.html,m.snippet,m.body_truncated,m.status,m.mime,m.headers,m.verdicts FROM mail_messages m JOIN inbox_entries e ON e.message_id=m.id WHERE m.workspace_id=$1 AND e.inbox_id=$2 AND e.role='inbox' AND e.uid=$3", [wid, bid, uid])).rows[0];
+
+  // 1. Multipart/alternative quoted-printable message + single-part text/plain + HTML-only.
+  const multiRaw = Buffer.from([
+    'From: Ana Sender <ana@example.invalid>',
+    'To: Bob <bob@example.invalid>',
+    'Subject: =?utf-8?q?Caf=C3=A9_notes?=',
+    'Message-ID: <multi-1315@example.invalid>',
+    'MIME-Version: 1.0',
+    'Content-Type: multipart/alternative; boundary="alt-1315"',
+    '',
+    '--alt-1315',
+    'Content-Type: text/plain; charset=utf-8',
+    'Content-Transfer-Encoding: quoted-printable',
+    '',
+    'Caf=C3=A9 quarterly update:=20',
+    'revenue=3D100% and quartzneedle token.',
+    '',
+    '--alt-1315',
+    'Content-Type: text/html; charset=utf-8',
+    'Content-Transfer-Encoding: quoted-printable',
+    '',
+    '<p>Caf=C3=A9 <b>quarterly</b> update: revenue=3D100%.</p>',
+    '--alt-1315--',
+  ].join('\r\n'));
+  const plainRaw = Buffer.from('From: Carl <carl@example.invalid>\r\nTo: Bob <bob@example.invalid>\r\nSubject: Plain note\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSimple plain body with velvetcompass.\r\n');
+  const htmlOnlyRaw = Buffer.from('From: Dana <dana@example.invalid>\r\nTo: Bob <bob@example.invalid>\r\nSubject: Html only\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<div><p>Rendered HTML fallback paragraph.</p></div>\r\n');
+
+  const expectedMulti = extractParsedBody(await parseInboundMime(multiRaw), multiRaw);
+  const expectedPlain = extractParsedBody(await parseInboundMime(plainRaw), plainRaw);
+  const expectedHtml = extractParsedBody(await parseInboundMime(htmlOnlyRaw), htmlOnlyRaw);
+
+  const multiUid = await append(multiRaw);
+  const plainUid = await append(plainRaw);
+  const htmlUid = await append(htmlOnlyRaw);
+
+  const multiRow = await msgByUid(multiUid), plainRow = await msgByUid(plainUid), htmlRow = await msgByUid(htmlUid);
+  assert.deepEqual([multiRow.text, multiRow.html, multiRow.snippet, multiRow.body_truncated, multiRow.status], [expectedMulti.text, expectedMulti.html, expectedMulti.snippet, false, 'received']);
+  assert.deepEqual([plainRow.text, plainRow.html, plainRow.snippet, plainRow.body_truncated, plainRow.status], [expectedPlain.text, expectedPlain.html, expectedPlain.snippet, false, 'received']);
+  assert.deepEqual([htmlRow.text, htmlRow.html, htmlRow.snippet, htmlRow.body_truncated, htmlRow.status], [null, expectedHtml.html, expectedHtml.snippet, false, 'received']);
+  assert.equal(multiRow.mime?.type, 'multipart/alternative');
+  assert.equal(multiRow.mime?.parts?.length, 2);
+  assert.ok(Array.isArray(multiRow.headers) && multiRow.headers.length > 0);
+
+  // Visible through GET /v1/inbound/threads, GET /v1/inbound/messages/{id}?includeHtml=true, and full-text search.
+  const threads = await apiGet('/v1/inbound/threads');
+  const multiThread = threads.data.find((x: Json) => x.id === multiRow.thread_id);
+  const plainThread = threads.data.find((x: Json) => x.id === plainRow.thread_id);
+  const htmlThread = threads.data.find((x: Json) => x.id === htmlRow.thread_id);
+  assert.equal(multiThread?.snippet, expectedMulti.snippet);
+  assert.equal(plainThread?.snippet, expectedPlain.snippet);
+  assert.equal(htmlThread?.snippet, expectedHtml.snippet);
+
+  const multiDetail = await apiGet(`/v1/inbound/messages/${multiRow.id}?includeHtml=true`);
+  assert.equal(multiDetail.text, expectedMulti.text);
+  assert.equal(multiDetail.html, expectedMulti.html);
+  assert.equal(multiDetail.snippet, expectedMulti.snippet);
+  assert.ok(multiDetail.replyText.includes('Café quarterly update'));
+  assert.equal(multiDetail.bodyTruncated, false);
+  const plainDetail = await apiGet(`/v1/inbound/messages/${plainRow.id}?includeHtml=true`);
+  assert.equal(plainDetail.text, expectedPlain.text);
+  assert.equal(plainDetail.html, null);
+  assert.equal(plainDetail.snippet, expectedPlain.snippet);
+  assert.ok(plainDetail.replyText.includes('velvetcompass'));
+  const htmlDetail = await apiGet(`/v1/inbound/messages/${htmlRow.id}?includeHtml=true`);
+  assert.ok(htmlDetail.text.includes('Rendered HTML fallback paragraph.'));
+  assert.equal(htmlDetail.html, expectedHtml.html);
+
+  // Full-text search column (`search` generated tsvector) indexes appended body text.
+  const searchMulti = await apiGet('/v1/inbound/messages?q=quartzneedle');
+  assert.deepEqual(searchMulti.data.map((m: Json) => m.id), [multiRow.id]);
+  const searchPlain = await apiGet('/v1/inbound/messages?q=velvetcompass');
+  assert.deepEqual(searchPlain.data.map((m: Json) => m.id), [plainRow.id]);
+
+  // 2. Oversized body (> 1,000,000 chars within 6 MiB PARSE_LIMIT) -> truncated per ingest BODY_LIMIT rule.
+  const longBody = 'B'.repeat(1_050_000);
+  const longBodyRaw = Buffer.from(`From: Long <long@example.invalid>\r\nSubject: Long Body\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${longBody}\r\n`);
+  const expectedLong = extractParsedBody(await parseInboundMime(longBodyRaw), longBodyRaw);
+  const longUid = await append(longBodyRaw);
+  const longRow = await msgByUid(longUid);
+  assert.equal(longRow.text.length, 1_000_000);
+  assert.equal(longRow.text, expectedLong.text);
+  assert.equal(longRow.snippet, expectedLong.snippet);
+  assert.equal(longRow.body_truncated, true);
+  assert.equal(longRow.status, 'received');
+  const longDetail = await apiGet(`/v1/inbound/messages/${longRow.id}`);
+  assert.equal(longDetail.bodyTruncated, true);
+  assert.equal(longDetail.text.length, 1_000_000);
+
+  // 3. Oversized raw message (> 6 MiB PARSE_LIMIT) -> body unparsed/truncated per ingest rule, headers still searchable.
+  const hugeHead = 'From: Huge <huge@example.invalid>\r\nSubject: Huge Attachment Mail\r\nContent-Type: text/plain\r\n\r\n';
+  const hugeRaw = Buffer.concat([Buffer.from(hugeHead), Buffer.alloc(6 * 1024 * 1024 + 4096, 'Z')]);
+  const hugeUid = await append(hugeRaw);
+  const hugeRow = await msgByUid(hugeUid);
+  assert.deepEqual([hugeRow.text, hugeRow.html, hugeRow.snippet, hugeRow.body_truncated, hugeRow.status], [null, null, '', true, 'unparsed']);
+  assert.equal(hugeRow.verdicts.fields, true);
+  assert.deepEqual((await rpc({ op: 'search', kid, folder: 'inbox', field: 'subject', term: 'huge attachment' })).body, [hugeUid]);
+});
+// Staff-only operator action: synchronously re-parse empty IMAP APPEND rows for one workspace (cursor-paged, audited).
+test('operator: reparse-appended-mail fills one workspace, pages by cursor, leaves unreadable rows untouched, and refuses non-staff', async t => {
+  if (!fixtureWorker) return t.skip('requires isolated loopback storage and simulated SES');
+  const { drizzle } = await import('drizzle-orm/node-postgres');
+  const { mailKey } = await import('./src/mailbox/objects.js');
+  const db = await fixtureDatabase(t), pool = new pg.Pool({ connectionString: FIXTURE_DATABASE_URL, max: 2, connectionTimeoutMillis: 1000 });
+  t.after(() => pool.end());
+  const wid = unique('oprep'), otherWid = unique('oprep_other'), bid = unique('mbx'), otherBid = unique('mbx');
+  const origin = fixtureWorker.runtime.config.publicUrl;
+  const hash = (s: string | Uint8Array) => createHash('sha256').update(s).digest('hex');
+
+  // In-memory R2 bucket for Hosted multi-tenant mail objects.
+  const objects = new Map<string, Uint8Array>();
+  const r2Name = 'op-reparse-fixture', bucket = `r2:${r2Name}`;
+  const mailR2 = {
+    name: r2Name,
+    write: true,
+    bucket: {
+      put: async (k: string, b: Uint8Array) => { objects.set(k, new Uint8Array(b)); },
+      get: async (k: string) => {
+        const bytes = objects.get(k);
+        if (!bytes) return null;
+        return { body: new Blob([bytes as BlobPart]).stream(), size: bytes.byteLength };
+      },
+      head: async (k: string) => {
+        const bytes = objects.get(k);
+        return bytes ? { size: bytes.byteLength } : null;
+      },
+      delete: async (keys: string | string[]) => { for (const k of Array.isArray(keys) ? keys : [keys]) objects.delete(k); },
+    } as unknown as R2Bucket,
+  };
+  const rt = {
+    ...fixtureWorker.runtime,
+    db: drizzle(pool),
+    mailR2,
+    config: { ...fixtureWorker.runtime.config, multiTenant: true, workspaceId: wid },
+  };
+  const app = (await import('./src/app.js')).createApp();
+
+  // Seed two workspaces + persistent inboxes.
+  for (const [w, b] of [[wid, bid], [otherWid, otherBid]] as const) {
+    const addr = `box@${w}.invalid`;
+    await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [w]);
+    await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status) VALUES($1,$2,$1,$3,$4,'active')", [b, w, addr.split('@')[1], REGION]);
+    await db.query("INSERT INTO mailboxes(id,workspace_id,domain_id,address,kind,retention_mode) VALUES($1,$2,$1,$3,'inbox','forever')", [b, w, addr]);
+    await db.query("INSERT INTO mailbox_addresses(workspace_id,address,mailbox_id,kind) VALUES($1,$2,$3,'primary')", [w, addr, b]);
+    await db.query('INSERT INTO inbox_state(inbox_id,workspace_id,protocol_passwords) VALUES($1,$2,1)', [b, w]);
+  }
+
+  // Seed auth fixtures: staff operator (Google), operator:read (Google), operator (non-staff GitHub), regular user, API key, mailbox key.
+  const staffOp = await sessionFixture(t, { staff: true });
+  const readOp = await sessionFixture(t, { staff: true });
+  const nonStaffOp = await sessionFixture(t, { staff: false });
+  const regularUser = await sessionFixture(t, { staff: false });
+  await db.query("INSERT INTO platform_operators(user_id,role,reason) VALUES($1,'operator','reparse fixture'),($2,'operator:read','reparse fixture'),($3,'operator','reparse fixture')", [staffOp.userId, readOp.userId, nonStaffOp.userId]);
+  const apiKey = `nm_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
+  const mbxKey = `nm_mbx_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
+  await db.query(`INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains) VALUES($1,$2,'cust',$3,$4,'["read","manage"]','[]')`, [unique('key'), wid, hash(apiKey), apiKey.slice(0, 14)]);
+  await db.query(`INSERT INTO mailbox_keys(id,workspace_id,name,hash,prefix,mailbox_ids,permissions) VALUES($1,$2,'mbx',$3,$4,NULL,'["read","modify"]')`, [unique('mbk'), wid, hash(mbxKey), mbxKey.slice(0, 14)]);
+  cleanup(t, async () => {
+    await db.query('DELETE FROM operator_idempotency WHERE operator_id=$1', [staffOp.userId]);
+    await db.query('DELETE FROM hosted_operator_audit WHERE workspace_id=ANY($1)', [[wid, otherWid]]);
+    await db.query('DELETE FROM workspaces WHERE id=ANY($1)', [[wid, otherWid]]);
+  });
+
+  const post = async (targetWid: string, body: Json, headers: Record<string, string>) => {
+    const res = await app.fetch(new Request(`${origin}/v1/operator/workspaces/${targetWid}/reparse-appended-mail`, {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+    }), rt);
+    return { status: res.status, body: await res.json() as Json };
+  };
+
+  // 1. Non-staff callers are refused; unknown workspace is 404; invalid cursor is 422.
+  const expectErr = async (targetWid: string, body: Json, headers: Record<string, string>, status: number, code: string) => {
+    const r = await post(targetWid, body, headers);
+    assert.deepEqual([r.status, r.body.error?.code], [status, code]);
+  };
+  await expectErr(wid, {}, { authorization: `Bearer ${apiKey}` }, 403, 'OPERATOR_REQUIRED');
+  await expectErr(wid, {}, { authorization: `Bearer ${mbxKey}` }, 403, 'OPERATOR_REQUIRED');
+  await expectErr(wid, {}, { cookie: regularUser.cookie }, 403, 'OPERATOR_REQUIRED');
+  await expectErr(wid, {}, { cookie: readOp.cookie }, 403, 'OPERATOR_REQUIRED');
+  await expectErr(wid, {}, { cookie: nonStaffOp.cookie }, 403, 'OPERATOR_REQUIRED');
+  await expectErr('ws_missing_reparse', {}, { cookie: staffOp.cookie }, 404, 'NOT_FOUND');
+  await expectErr(wid, { cursor: 'not-valid-base64-json' }, { cookie: staffOp.cookie }, 422, 'INVALID_CURSOR');
+
+  // Helper to seed a pre-fix empty appended message in a workspace.
+  const seed = async (w: string, b: string, msgId: string, raw: Buffer | null, opts: { sizeBytes?: number; flags?: string[] } = {}) => {
+    const key = mailKey(w, 'kept', b, msgId);
+    if (raw !== null) objects.set(key, new Uint8Array(raw));
+    const sz = opts.sizeBytes ?? raw?.length ?? 64;
+    await db.query(
+      "SELECT mailgw_append($1,$2,'inbox',$3,$4,NULL,'Imported','imp@example.invalid','',now(),$5,$6,$7,'{\"headerLength\":48}'::jsonb,$8::text[])",
+      [w, b, msgId, unique('thr'), sz, bucket, key, opts.flags ?? []],
+    );
+    await db.query(`UPDATE mail_messages SET verdicts=verdicts||'{"fields":true}'::jsonb WHERE workspace_id=$1 AND id=$2`, [w, msgId]);
+    return key;
+  };
+
+  // 2. Seed rows in target workspace (multipart QP, plain, empty-body, oversized) and a row in another workspace.
+  const pfx = `msg_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  const mMulti = `${pfx}_a_multi`, mPlain = `${pfx}_b_plain`, mEmpty = `${pfx}_c_empty`, mHuge = `${pfx}_d_huge`, mOther = `${pfx}_e_other`;
+  const multiRaw = Buffer.from([
+    'From: Ana <ana@example.invalid>', 'Subject: Multi', 'MIME-Version: 1.0',
+    'Content-Type: multipart/alternative; boundary="b1"', '',
+    '--b1', 'Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: quoted-printable', '',
+    'Caf=C3=A9 sapphiretoken body.', '',
+    '--b1', 'Content-Type: text/html; charset=utf-8', '', '<p>Caf&eacute; body.</p>', '--b1--',
+  ].join('\r\n'));
+  const plainRaw = Buffer.from('From: Bob <bob@example.invalid>\r\nSubject: Plain\r\n\r\nPlain imported text.\r\n');
+  const emptyRaw = Buffer.from('From: Empty <empty@example.invalid>\r\nSubject: Empty\r\n\r\n');
+  await seed(wid, bid, mMulti, multiRaw, { flags: ['\\Flagged'] });
+  await seed(wid, bid, mPlain, plainRaw, { flags: ['\\Seen'] });
+  await seed(wid, bid, mEmpty, emptyRaw);
+  await seed(wid, bid, mHuge, null, { sizeBytes: 7 * 1024 * 1024 });
+  await seed(otherWid, otherBid, mOther, Buffer.from('From: Other <o@example.invalid>\r\nSubject: Other\r\n\r\nOther workspace body.\r\n'));
+
+  const snapState = async () => ({
+    inbox: (await db.query('SELECT messages, unread, modseq::text FROM inbox_state WHERE inbox_id=$1', [bid])).rows[0],
+    entries: (await db.query('SELECT message_id, uid, role, deleted FROM inbox_entries WHERE inbox_id=$1 ORDER BY message_id', [bid])).rows,
+    links: (await db.query('SELECT message_id, thread_id, read, flags, labels, modseq::text, received_at::text FROM mailbox_messages WHERE mailbox_id=$1 ORDER BY message_id', [bid])).rows,
+    msgs: (await db.query('SELECT id, thread_id, received_at::text FROM mail_messages WHERE workspace_id=$1 ORDER BY id', [wid])).rows,
+  });
+  const before = await snapState();
+
+  const idemKey = `reparse-${randomUUID()}`;
+  const run1 = await post(wid, { reason: 'Repair imported mail for ticket #1315' }, { cookie: staffOp.cookie, 'idempotency-key': idemKey });
+  assert.equal(run1.status, 200);
+  assert.deepEqual(run1.body, { processed: 4, parsed: 3, oversized: 1, unreadable: [], nextCursor: null, remaining: 0 });
+  // Idempotency replay returns cached response; different body conflicts.
+  const replay = await post(wid, { reason: 'Repair imported mail for ticket #1315' }, { cookie: staffOp.cookie, 'idempotency-key': idemKey });
+  assert.deepEqual([replay.status, replay.body], [200, run1.body]);
+  assert.deepEqual([(await post(wid, { limit: 10 }, { cookie: staffOp.cookie, 'idempotency-key': idemKey })).status, (await post(wid, { limit: 10 }, { cookie: staffOp.cookie, 'idempotency-key': idemKey })).body.error.code], [409, 'IDEMPOTENCY_CONFLICT']);
+
+  // Target workspace rows filled; other workspace untouched; flags/UIDs/threads/timestamps/unread untouched.
+  const rowsAfter = (await db.query('SELECT id, text, html, snippet, body_truncated, status, verdicts, updated_at::text FROM mail_messages WHERE workspace_id=$1 ORDER BY id', [wid])).rows;
+  assert.equal(rowsAfter[0].text, 'Café sapphiretoken body.\n');
+  assert.equal(rowsAfter[0].html, '<p>Caf&eacute; body.</p>');
+  assert.equal(rowsAfter[0].snippet, 'Café sapphiretoken body.');
+  assert.equal(rowsAfter[1].text, 'Plain imported text.\n');
+  assert.deepEqual([rowsAfter[2].text, rowsAfter[2].verdicts.body], [null, { parsed: true }]);
+  assert.deepEqual([rowsAfter[3].text, rowsAfter[3].body_truncated, rowsAfter[3].status, rowsAfter[3].verdicts.body], [null, true, 'unparsed', { parsed: false }]);
+  assert.deepEqual(await snapState(), before);
+  const otherRow = (await db.query('SELECT text, html, (verdicts ? \'body\') AS has_body FROM mail_messages WHERE workspace_id=$1 AND id=$2', [otherWid, mOther])).rows[0];
+  assert.deepEqual(otherRow, { text: '', html: null, has_body: false }, 'other workspace must not be touched');
+
+  // Audit event records counts only (no message content).
+  const auditRow = (await db.query("SELECT action, operator_id, reason, after FROM hosted_operator_audit WHERE workspace_id=$1 AND action='operator-reparse-appended-mail'", [wid])).rows[0];
+  assert.equal(auditRow.operator_id, staffOp.userId);
+  assert.equal(auditRow.reason, 'Repair imported mail for ticket #1315');
+  assert.deepEqual(auditRow.after, { processed: 4, parsed: 3, oversized: 1, unreadableCount: 0, remaining: 0 });
+  assert.ok(!JSON.stringify(auditRow).includes('sapphiretoken'));
+
+  // 3. Second call is a strict no-op.
+  const run2 = await post(wid, {}, { cookie: staffOp.cookie });
+  assert.deepEqual([run2.status, run2.body], [200, { processed: 0, parsed: 0, oversized: 0, unreadable: [], nextCursor: null, remaining: 0 }]);
+  assert.deepEqual(
+    (await db.query('SELECT id, updated_at::text FROM mail_messages WHERE workspace_id=$1 ORDER BY id', [wid])).rows,
+    rowsAfter.map(r => ({ id: r.id, updated_at: r.updated_at })),
+  );
+
+  // 4. Unreadable rows between two good rows: good rows fill, unreadable rows reported & left untouched, retry succeeds once object exists.
+  const g1 = `${pfx}_f1_good`, badMiss = `${pfx}_f2_miss`, badSize = `${pfx}_f3_size`, g2 = `${pfx}_f4_good`;
+  await seed(wid, bid, g1, Buffer.from('From: g1@example.invalid\r\nSubject: G1\r\n\r\nGood one.\r\n'));
+  const missKey = await seed(wid, bid, badMiss, null, { sizeBytes: 64 });
+  await seed(wid, bid, badSize, Buffer.from('From: bs@example.invalid\r\nSubject: BS\r\n\r\nShort.\r\n'), { sizeBytes: 9999 });
+  await seed(wid, bid, g2, Buffer.from('From: g2@example.invalid\r\nSubject: G2\r\n\r\nGood two.\r\n'));
+
+  const runUnreadable = await post(wid, {}, { cookie: staffOp.cookie });
+  assert.equal(runUnreadable.status, 200);
+  assert.deepEqual(runUnreadable.body, {
+    processed: 4, parsed: 2, oversized: 0,
+    unreadable: [{ id: badMiss, reason: 'object_missing' }, { id: badSize, reason: 'size_mismatch' }],
+    nextCursor: null, remaining: 2,
+  });
+  const unCheck = (await db.query("SELECT id, text, (verdicts ? 'body') AS has_body FROM mail_messages WHERE workspace_id=$1 AND id=ANY($2::text[]) ORDER BY id", [wid, [g1, badMiss, badSize, g2]])).rows;
+  assert.deepEqual(unCheck, [
+    { id: g1, text: 'Good one.\n', has_body: true },
+    { id: badMiss, text: '', has_body: false },
+    { id: badSize, text: '', has_body: false },
+    { id: g2, text: 'Good two.\n', has_body: true },
+  ]);
+
+  // Restore missing object & fix size_bytes on badMiss, then retry: badMiss fills cleanly while badSize remains untouched.
+  const restoredRaw = Buffer.from('From: r@example.invalid\r\nSubject: Restored\r\n\r\nRestored body.\r\n');
+  objects.set(missKey, new Uint8Array(restoredRaw));
+  await db.query('UPDATE mail_messages SET size_bytes=$1 WHERE workspace_id=$2 AND id=$3', [restoredRaw.length, wid, badMiss]);
+  const retryUn = await post(wid, {}, { cookie: staffOp.cookie });
+  assert.deepEqual(retryUn.body, {
+    processed: 2, parsed: 1, oversized: 0,
+    unreadable: [{ id: badSize, reason: 'size_mismatch' }],
+    nextCursor: null, remaining: 1,
+  });
+  assert.equal((await db.query('SELECT text FROM mail_messages WHERE workspace_id=$1 AND id=$2', [wid, badMiss])).rows[0].text, 'Restored body.\n');
+  await db.query('DELETE FROM mail_messages WHERE workspace_id=$1 AND id=$2', [wid, badSize]);
+
+  // 5. Cursor paging: limit=2 across 5 rows pages via nextCursor until nextCursor is null.
+  const pagedIds = Array.from({ length: 5 }, (_, i) => `${pfx}_p${i}`);
+  for (const [i, id] of pagedIds.entries()) {
+    await seed(wid, bid, id, Buffer.from(`From: p${i}@example.invalid\r\nSubject: P${i}\r\n\r\nPaged body ${i}.\r\n`));
+  }
+  const p1 = await post(wid, { limit: 2 }, { cookie: staffOp.cookie });
+  assert.equal(p1.status, 200);
+  assert.equal(p1.body.processed, 2); assert.equal(p1.body.parsed, 2); assert.equal(p1.body.remaining, 3); assert.ok(typeof p1.body.nextCursor === 'string');
+  const p2 = await post(wid, { limit: 2, cursor: p1.body.nextCursor }, { cookie: staffOp.cookie });
+  assert.equal(p2.status, 200);
+  assert.equal(p2.body.processed, 2); assert.equal(p2.body.parsed, 2); assert.equal(p2.body.remaining, 1); assert.ok(typeof p2.body.nextCursor === 'string');
+  const p3 = await post(wid, { limit: 2, cursor: p2.body.nextCursor }, { cookie: staffOp.cookie });
+  assert.equal(p3.status, 200);
+  assert.deepEqual(p3.body, { processed: 1, parsed: 1, oversized: 0, unreadable: [], nextCursor: null, remaining: 0 });
+  const pagedRows = (await db.query('SELECT id, text FROM mail_messages WHERE workspace_id=$1 AND id=ANY($2::text[]) ORDER BY id', [wid, pagedIds])).rows;
+  assert.deepEqual(pagedRows, pagedIds.map((id, i) => ({ id, text: `Paged body ${i}.\n` })));
 });
 // Migration 346: the gateway closes a send-only key's sessions and drops its cached sign-ins when this names the key.
 test('send-only SMTP: revoking a key, changing what it may send or when it expires, tells the gateway; using or renaming it does not', async t => {
@@ -13575,7 +16032,7 @@ describe('Hosted MCP OAuth and tools', () => {
           assert.deepEqual((await confirmOf(overtaken.id)).preview, { text: 'Your domain is verified.', held: 'Held by a staff pause', blocked: null });
           // An older draft with no stored reason says so, never nothing.
           await db.query('UPDATE support_messages SET held_reason = NULL WHERE id = $1', [older.draft]);
-          assert.deepEqual((await confirmOf(older.id)).preview, { text: 'Your DKIM record is fine.', held: 'Reason not recorded', blocked: null });
+          assert.deepEqual((await confirmOf(older.id)).preview, { text: 'Your DKIM record is fine.', held: 'Reason not recorded', blocked: 'Why this answer was held isn’t known, so it can’t be sent. Write a fresh reply.' });
           assert.deepEqual(await staffReplies(fresh.id), [], 'Opening it sent nothing.');
           error(await send('POST', path, keyed(reader), { token, decision: 'approve' }), 403, 'OPERATOR_REQUIRED');
           const wakesBefore = wakes.length, approved = ok(await send('POST', path, keyed(operator), { token, decision: 'approve' }));
@@ -13706,10 +16163,14 @@ describe('Hosted MCP OAuth and tools', () => {
           assert.equal(await claimedToday(), Math.max(before, TRIAGE_LIMITS.perWorkspaceDay));
           assert.equal((await db.query('SELECT count(*)::int AS n FROM support_feedback WHERE conversation_id = ANY($1) AND triage_claimed_at IS NULL', [burst])).rows[0].n, burst.length - Math.max(0, TRIAGE_LIMITS.perWorkspaceDay - before), 'The rest of its day goes without a note.');
 
-          // 15b. Only a report that asks something is answered, by email to the person chosen when it was filed (this session's
-          //      owner), in an email conversation Nightmail opens for them (verification agent); the support agent answers it
-          //      as a verified email, through the binding's due list. The note above (docs_gap) needs no answer.
-          assert.deepEqual((await db.query('SELECT answer, answer_state, answer_to FROM support_feedback WHERE conversation_id = $1', [report.conversation])).rows[0], { answer: 'email', answer_state: 'not_needed', answer_to: owner.userId });
+          // 15b. Triaged question, bug, and docs_gap reports are answered by email to the person chosen when filed
+          //      (verification agent); 'neither' stays not_needed so hostile/spam reports send no email.
+          const docsPlanned = (await db.query('SELECT answer, answer_state, answer_to, answer_conversation_id AS id FROM support_feedback WHERE conversation_id = $1', [report.conversation])).rows[0] as { answer: string; answer_state: string; answer_to: string; id: string };
+          assert.deepEqual([docsPlanned.answer, docsPlanned.answer_state, docsPlanned.answer_to], ['email', 'due', owner.userId]);
+          const noise = await file(acme, { message: 'Never mind, figured it out.', operation: 'getDomain' });
+          assert.ok((ok(reply(await platform.feedbackDue(5))).data as Json[]).some(r => r.conversationId === noise.conversation));
+          ok(reply(await platform.feedbackTriage(noise.conversation, { summary: 'No Nightmail issue reported.', cause: 'Already resolved by the caller.', classification: 'neither', duplicates: [] } as never)), 201);
+          assert.deepEqual((await db.query('SELECT answer, answer_state, answer_to FROM support_feedback WHERE conversation_id = $1', [noise.conversation])).rows[0], { answer: 'email', answer_state: 'not_needed', answer_to: owner.userId });
           const question = await file(acme, { message: 'How do I move a sending domain to another workspace?', operation: 'getDomain' });
           assert.ok((ok(reply(await platform.feedbackDue(5))).data as Json[]).some(r => r.conversationId === question.conversation));
           ok(reply(await platform.feedbackTriage(question.conversation, { summary: 'They ask how to move a sending domain to another workspace.', cause: 'A question about their own workspace; the docs cover domains.', classification: 'question', duplicates: [] } as never)), 201);
@@ -13722,7 +16183,9 @@ describe('Hosted MCP OAuth and tools', () => {
             [[1, 'customer', 'agent_report', 'How do I move a sending domain to another workspace?']]);
           // The due list: the binding's only; each handed out again only after 30 minutes with no answer reaching them.
           error(await send('POST', '/v1/operator/support/agent-answers/due', session(operator), { limit: 1 }), 403, 'SUPPORT_PLATFORM_REQUIRED');
-          const answers = ok(reply(await platform.agentAnswersDue(5))).data as Json[];
+          const allAnswers = ok(reply(await platform.agentAnswersDue(5))).data as Json[];
+          assert.equal(allAnswers.find(x => x.conversationId === docsPlanned.id)?.triage?.classification, 'docs_gap');
+          const answers = allAnswers.filter(x => x.conversationId === planned.id);
           assert.deepEqual(answers.map(x => [x.conversationId, x.reportConversationId, x.text, x.person.userId, x.person.email, x.workspace.id]),
             [[planned.id, question.conversation, 'How do I move a sending domain to another workspace?', owner.userId, ownerEmail, acme]]);
           assert.match(answers[0].messageId, /^msg_[a-z2-7]{16}$/);
@@ -14393,6 +16856,62 @@ describe('Hosted MCP OAuth and tools', () => {
             assert.equal(((await (await direct(actor, 'GET', inbox)).json()) as Json).error.code, 'SUPPORT_AGENTS_OFF');
             refused(await call(mine.token, 'supportInbox'), 'TOOL_UNAVAILABLE');
             runtime.config.supportAgentAccess = true;
+            // The inbox approval alone cannot stop mail. Only one pinned approval, and only a verified owner's
+            // support case, can use the same versioned, audited pause as the dashboard.
+            const pauseTool = 'operatorPauseWorkspace', customerCase = conversation(), unbound = conversation();
+            const address = `pause-${hex().slice(0, 8)}@example.invalid`, configured = runtime.config.support!.addressIds;
+            // Registration, not an address match, binds an account. The first email predates this account's ownership
+            // of the address. The second is verified and account-bound, but (like any email) has no workspace ID.
+            const { box, store } = await supportAddress();
+            runtime.config.support!.addressIds = [box];
+            try {
+              const register = async (conversationId: string) => ok(reply(await platform.registerConversation({
+                conversationId, evidence: { kind: 'email', messageId: await store(address, 'PASS') },
+              })), 201).mode;
+              assert.equal(await register(unbound), 'non_member');
+              await db.query('UPDATE nightmail_users SET email=$2, email_verified=true, mailbox_proved=$2, mailbox_proved_at=now() WHERE id=$1', [owner.userId, address]);
+              assert.equal(await register(customerCase), 'member');
+            } finally { runtime.config.support!.addressIds = configured; }
+            const version = (await db.query("UPDATE sender_standing SET notified=notified-'pause' WHERE workspace_id=$1 RETURNING version", [acme])).rows[0].version;
+            const pause = { conversationId: customerCase, workspaceId: acme, version, reason: 'Promotions after a warning', confirm: true, idempotencyKey: unique('staff-pause') };
+            const authorize = (request: typeof pause) => {
+              runtime.config.operatorPause = {
+                approval: createHash('sha256').update(approval.id).digest('hex'),
+                target: createHash('sha256').update(`${approval.id}:${request.conversationId}:${request.version}:${request.workspaceId}`).digest('hex'),
+              };
+            };
+            refused(await call(mine.token, pauseTool, pause), 'TOOL_UNAVAILABLE');
+            authorize(pause);
+            assert.ok((await names(mine.token)).includes(pauseTool));
+            assert.ok(await wire(mine.token) <= 50_000);
+            for (const token of [customer.token, readOnly.token, second.token]) refused(await call(token, pauseTool, pause), 'TOOL_UNAVAILABLE');
+            refused(await call(mine.token, pauseTool, { ...pause, confirm: false }), 'INVALID_ARGUMENTS');
+            refused(await call(mine.token, pauseTool, { ...pause, workspace: beta }), 'INVALID_ARGUMENTS');
+            refused(await call(mine.token, pauseTool, { ...pause, conversationId: chatAgent }), 'PAUSE_NOT_AUTHORIZED');
+            refused(await call(mine.token, pauseTool, { ...pause, workspaceId: beta }), 'PAUSE_NOT_AUTHORIZED');
+            refused(await call(mine.token, pauseTool, { ...pause, version: version + 1 }), 'PAUSE_NOT_AUTHORIZED');
+            for (const mismatch of [{ ...pause, conversationId: unbound }, { ...pause, conversationId: chatAgent }, { ...pause, workspaceId: beta }]) {
+              authorize(mismatch);
+              refused(await call(mine.token, pauseTool, mismatch), 'PAUSE_TARGET_MISMATCH');
+            }
+            const stale = { ...pause, version: version + 1 };
+            authorize(stale);
+            refused(await call(mine.token, pauseTool, stale), 'STANDING_VERSION_CHANGED');
+            authorize(pause);
+            const paused = fine(await call(mine.token, pauseTool, pause));
+            assert.deepEqual(paused, { workspaceId: acme, step: 'pause', version: version + 1 });
+            assert.deepEqual(fine(await call(mine.token, pauseTool, pause)), paused);
+            refused(await call(mine.token, pauseTool, { ...pause, reason: 'A different reason' }), 'IDEMPOTENCY_CONFLICT');
+            assert.deepEqual((await db.query(`SELECT a.via,a.details->>'agentApproval' AS approval,pc.paused_at IS NOT NULL AS paused,s.pause_kind,
+                m.via AS mirror,e.actor->>'via' AS standing, j.status AS notice, t.status AS tenant
+              FROM hosted_operator_audit a JOIN provider_connections pc USING(workspace_id) JOIN sender_standing s USING(workspace_id)
+              JOIN audit_events m ON m.request_id=a.request_id AND m.actor_id=a.operator_id AND m.ticket_ref=a.ticket_ref AND m.action='operator.operator_pause'
+              JOIN standing_events e ON e.workspace_id=a.workspace_id AND e.details->>'ticketRef'=a.ticket_ref
+              JOIN jobs j ON j.type='standing.notify' AND j.payload->>'eventId'=e.id
+              JOIN jobs t ON t.id='hosted.tenantStatus:'||a.workspace_id
+              WHERE a.workspace_id=$1 AND a.ticket_ref=$2 AND a.action='operator-pause'`, [acme, customerCase])).rows,
+              [{ via: 'mcp', approval: approval.id, paused: true, pause_kind: 'full', mirror: 'mcp', standing: 'mcp', notice: 'pending', tenant: 'pending' }]);
+
             // Losing the operator role ends every approval that person gave; getting it back revives none.
             await db.query("UPDATE platform_operators SET role = 'operator:read', granted_at = clock_timestamp() WHERE user_id = $1", [operator.userId]);
             assert.equal(((await (await direct(actor, 'GET', inbox)).json()) as Json).error.code, 'OPERATOR_REQUIRED');
@@ -14404,6 +16923,8 @@ describe('Hosted MCP OAuth and tools', () => {
             const again = refused(await call(mine.token, 'supportInbox'), 'SUPPORT_AGENT_APPROVAL_REQUIRED').details[0].userCode;
             const renewed = ok(await send('POST', '/v1/operator/support-agents/approve', session(operator), { userCode: again }), 201);
             fine(await call(mine.token, 'supportInbox'));
+            refused(await call(mine.token, pauseTool, pause), 'TOOL_UNAVAILABLE');
+            delete runtime.config.operatorPause;
             error(await send('DELETE', `/v1/operator/support-agents/${renewed.id}`, session(other)), 404);
             ok(await send('DELETE', `/v1/operator/support-agents/${renewed.id}`, session(operator)));
             refused(await call(mine.token, 'supportInbox'), 'SUPPORT_AGENT_APPROVAL_REQUIRED');
@@ -19255,7 +21776,7 @@ describe('Lists, compound segments, imports and exports', () => {
     await open(async () => {
       await join(a, list, joining.id);
       const deleting = http('DELETE', `/v1/contacts/${joining.id}`, key.secret);
-      await waitingOnLock(observer, 'update "audience_contacts" set.*"deleted_at"');
+      await waitingOnLock(observer, 'update "?audience_contacts"? set.*"?deleted_at"?');
       await a.query('COMMIT'); await a.query('BEGIN');
       ok(await deleting);
     });
@@ -19300,17 +21821,17 @@ describe('Lists, compound segments, imports and exports', () => {
     let removing: Promise<Reply>, deleting: Promise<Reply>;
     await held(first, async () => {
       removing = http('DELETE', `/v1/lists/${list.id}/members/${first.id}`, key.secret);
-      await waitingOnLock(observer, 'delete from "audience_list_members"');
+      await waitingOnLock(observer, 'delete from "?audience_list_members"?');
       await assert.rejects(observer.query('SELECT 1 FROM audience_contacts WHERE id=$1 FOR UPDATE NOWAIT', [first.id]), { code: '55P03' }, 'The removal holds its contact while it waits for the membership.');
       deleting = http('DELETE', `/v1/contacts/${first.id}`, key.secret);
-      await waitingOnLock(observer, 'update "audience_contacts" set.*"deleted_at"');
+      await waitingOnLock(observer, 'update "?audience_contacts"? set.*"?deleted_at"?');
     });
     ok(await removing!); ok(await deleting!);
     await counts({ total: 1, subscribed: 1 }, 'a member removed while its contact was being deleted');
     // The deletion first: it holds the contact and waits for the membership; the removal waits for the contact, holding nothing.
     await held(second, async () => {
       deleting = http('DELETE', `/v1/contacts/${second.id}`, key.secret);
-      await waitingOnLock(observer, 'delete from "audience_list_members"');
+      await waitingOnLock(observer, 'delete from "?audience_list_members"?');
       removing = http('DELETE', `/v1/lists/${list.id}/members/${second.id}`, key.secret);
       await waitingOnLock(observer, 'audience_contacts.*for share');
     });
@@ -20635,6 +23156,7 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
         assert.deepEqual(ok(await local('GET', `${base}/audience`)), counts);
         assert.deepEqual(ok(await local('GET', display(draft))), { audience: { data: counts }, check: { data: await advisory(draft) } });
         assert.deepEqual(ok(await local('GET', display(draft, false))), { audience: { data: counts }, check: null });
+        assert.equal(ok(await local('GET', `${display(draft, false)}&readiness=true`)).sendEstimate?.recipients, counts.eligible);
         error(await request('GET', display(draft), read), 403, 'DASHBOARD_AUTH_REQUIRED');
         error(await request('GET', display(draft)), 401, 'AUTH_REQUIRED');
         const newer = ok(await local('PATCH', base, { revision: draft.revision, draft: { ...draft.draft, subject: 'New saved subject' } }));
@@ -24016,7 +26538,7 @@ describe('Billing: metering, gate and settlement', () => {
     await a.query('INSERT INTO workspaces (id, name, slug) VALUES ($1, $1, $1)', [wid]);
     await a.query(`INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES ($1,$1,$2,'ready','shared',$3,'ready')`, [wid, REGION, pool]);
     const ids = (await a.query(`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,created_at)
-      SELECT $1||'-'||i,$1,$2,'fixture','hello@billing.example','["r@example.net"]','[]','[]','Queued','{}',false,now()-make_interval(days=>CASE WHEN i<=2 THEN 70 ELSE 40 END)
+      SELECT $1||'-'||i,$1,$2,'fixture','hello@billing.example','["r@example.net"]','[]','[]','Queued','{}',false,(date_trunc('month',now() AT TIME ZONE 'UTC')-make_interval(months=>CASE WHEN i<=2 THEN 3 ELSE 2 END)+interval '14 days 12 hours') AT TIME ZONE 'UTC'
       FROM generate_series(1,4) i ORDER BY i RETURNING id`, [wid, REGION])).rows.map(r => r.id as string);
     const waiting = async () => {
       for (const until = Date.now() + 4000; ;) {
@@ -24761,6 +27283,8 @@ describe('Private attachment assets and campaign revisions', () => {
     error(await http('POST', '/v1/attachments', key.secret, { filename: 'unsafe.exe', content: bytes.toString('base64') }), 422, 'UNSUPPORTED_ATTACHMENT_TYPE');
     error(await http('POST', '/v1/attachments', key.secret, { filename: 'bad.txt', content: '!!!!' }), 422, 'INVALID_BASE64');
     error(await http('POST', '/v1/attachments', key.secret, { filename: 'inline.png', content: bytes.toString('base64'), disposition: 'inline' }), 422, 'INLINE_ATTACHMENT_INVALID');
+    // A body in another type is refused before validation (@hono/zod-openapi's mediaTypeGate): the caller's 415, never a 500.
+    for (const type of ['text/plain', 'multipart/form-data']) assert.match(error(await http('POST', '/v1/attachments', key.secret, { filename: 'typed.txt', content: 'YQ==' }, { 'content-type': type }), 415, 'UNSUPPORTED_MEDIA_TYPE').message, /application\/json/, type);
     // Only size and SES's banned extensions are checked: any type, MIME-wrapped base64, URL-safe alphabets and unpadded input all decode.
     const wrapped = ok(await http('POST', '/v1/attachments', key.secret, { filename: 'report.tar.gz', contentType: 'image/jpg', content: bytes.toString('base64').match(/.{1,4}/g)!.join('\r\n') + '\n' }), 201);
     cleanup(t, async () => { ok(await http('DELETE', `/v1/attachments/${wrapped.id}`, key.secret), [200, 404]); });
@@ -25281,6 +27805,12 @@ describe('Dashboard API capabilities', () => {
     const renderedList=renderBlockHtml(styledList);
     assert.match(renderedList,/<li style="[^"]*color:#666666;font-size:14px;">First<\/li>/);
     assert.match(renderedList,/<li style="[^"]*color:#666666;font-size:14px;color:#111111;">Second<\/li>/);
+    // A button is a full-width row: an aligned table on its own floats, and the paragraph after it wrapped beside the button.
+    for(const align of ['left','center','right']){
+      const rendered=renderBlockHtml(`<a data-button href="https://example.com/go" align="${align}">Go</a><p>Under</p>`);
+      assert.match(rendered,new RegExp(`<table role="presentation" [^>]*width="100%"[^>]*><tr><td align="${align}" [^>]*><table [^>]*><tr><td bgcolor="[^"]+" style="[^"]*"><a [^>]*>Go</a></td></tr></table></td></tr></table>\n<p `),align);
+      assert.doesNotMatch(rendered,/<table[^>]*align="left"/,align);
+    }
   });
 
   test('campaign content is block HTML: the guide, validation errors, preview rendering and text alternative are observable', async t => {
@@ -26471,12 +29001,16 @@ describe('Dashboard API capabilities', () => {
       assert.deepEqual([await growth(fresh), await audit(fresh)], [paced, { events: null, audit: null }], 'A new sender stays on the pace.');
       // An operator lifts the pace (a new standing version) while a run is between its read and its write: the run's
       // stale snapshot never puts the pace back.
-      const { PgDialect } = await import('drizzle-orm/pg-core'), dialect = new PgDialect(), execute = runtime.db.execute.bind(runtime.db);
-      const raced = t.mock.method(runtime.db, 'execute', async (query: Parameters<typeof execute>[0]) => {
-        if (dialect.sqlToQuery((query as { getSQL(): import('drizzle-orm').SQL }).getSQL()).sql.includes('updated AS (UPDATE sender_standing s SET phase=r.phase'))
-          await db.query('UPDATE sender_standing SET growth_until=NULL,growth_cap=NULL,growth_hour=NULL,growth_quality=NULL,version=version+1 WHERE workspace_id=$1', [fresh]);
-        return execute(query);
-      });
+      const rawQuery = db.query.bind(db);
+      let injected = false;
+      const raced = t.mock.method(db, 'query', (async (...args: Parameters<typeof rawQuery>) => {
+        const first = args[0], text = typeof first === 'string' ? first : (first as { text?: string } | null)?.text ?? '';
+        if (!injected && text.includes('UPDATE sender_standing s SET phase=r.phase')) {
+          injected = true;
+          await rawQuery('UPDATE sender_standing SET growth_until=NULL,growth_cap=NULL,growth_hour=NULL,growth_quality=NULL,version=version+1 WHERE workspace_id=$1', [fresh]);
+        }
+        return rawQuery(...args);
+      }) as typeof db.query);
       assert.deepEqual(await growth(fresh), skipped);
       raced.mock.restore();
       // A new sender with an operator daily-limit override skips it, on the timeline and in the operator audit, once.
@@ -26639,6 +29173,88 @@ describe('Dashboard API capabilities', () => {
         runs.push({ ...(await db.query('SELECT step,band_limit,daily_limit FROM sender_standing WHERE workspace_id=$1', [wid])).rows[0] });
       }
       assert.deepEqual(runs, [{ step: 'warn', band_limit: 30000, daily_limit: 15000 }, { step: 'ok', band_limit: 30000, daily_limit: 15000 }, { step: 'ok', band_limit: 30000, daily_limit: 15000 }]);
+    });
+  });
+
+  test('sender score: paged evidence refresh matches exact counts for simulator, multi-recipient, campaign, screen and unsubscribe rows', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db }) => {
+      const { refreshStanding } = await import('./src/standing/engine.js');
+      const wid = runtime.config.workspaceId, camp = unique('standing-camp');
+      const sharedTopic = `arn:aws:sns:${REGION}:000000000000:shared-${unique('topic')}`;
+      const byoTopic = `arn:aws:sns:${REGION}:000000000000:byo-${unique('topic')}`;
+      Object.assign(runtime.config, { multiTenant: true, hostedScreen: true });
+      await db.query("INSERT INTO provider_connections(id,workspace_id,kind,region,state,tenant_state) VALUES ($1,$1,'shared',$2,'ready','ready')", [wid, REGION]);
+      await db.query("INSERT INTO provider_feedback_history(topic_arn,kind,aws_account_id,region) VALUES ($1,'shared','000000000000',$3),($2,'byo','000000000000',$3)", [sharedTopic, byoTopic, REGION]);
+      await db.query("INSERT INTO sending_campaigns(id,workspace_id,draft,state) VALUES ($1,$2,'{}','draft')", [camp, wid]);
+      const dayAt = (daysAgo: number, secs = 60) => new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() - daysAgo, 12, 0, secs)).toISOString();
+      const addMail = async (spec: { to: string[]; cc?: string[]; bcc?: string[]; status?: string; outcomes?: number; simulated?: boolean; campaign?: boolean; kind?: 'transactional' | 'marketing'; bulk?: boolean; topic?: string | null; daysAgo?: number; secs?: number; provider?: string | null }) => {
+        const eid = unique('st-ev');
+        const snap = { kind: spec.kind ?? 'transactional', ...(spec.bulk ? { bulk: true } : {}) };
+        await db.query(
+          `INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,campaign_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,status,provider_id,event_outcomes,feedback_topic_arn,created_at)
+           VALUES ($1,$2,$3,'fixture',$4,'sender@standing-fixture.example',$5::jsonb,$6::jsonb,$7::jsonb,'Fixture',$8::jsonb,$9,$10,$11,$12,$13,$14::timestamptz)`,
+          [eid, wid, REGION, spec.campaign ? camp : null, JSON.stringify(spec.to), JSON.stringify(spec.cc ?? []), JSON.stringify(spec.bcc ?? []),
+            JSON.stringify(snap), spec.simulated ?? false, spec.status ?? 'delivered', spec.provider === undefined ? `p-${eid}` : spec.provider,
+            spec.outcomes ?? 3, spec.topic ?? null, dayAt(spec.daysAgo ?? 0, spec.secs ?? 60)]);
+      };
+      // Day 0: mix of real single/multi recipients, simulator-only (single and multi), simulated=true, BYO topic, shared topic, campaign, bulk, clicks, complaints, suppressions.
+      await addMail({ to: ['a@example.net'], status: 'delivered', outcomes: 3, secs: 1 });
+      await addMail({ to: ['bounce@simulator.amazonses.com'], status: 'bounced', outcomes: 5, secs: 2 }); // simulator-only single: excluded
+      await addMail({ to: ['bounce@simulator.amazonses.com', 'ooto@simulator.amazonses.com'], status: 'bounced', outcomes: 5, secs: 3 }); // simulator-only multi: excluded
+      await addMail({ to: ['bounce@simulator.amazonses.com', 'b@example.net'], status: 'delivered', outcomes: 3, secs: 4 }); // mixed multi (simulator first, real second): included
+      await addMail({ to: ['bounce@simulator.amazonses.com'], cc: ['c@example.net'], status: 'bounced', outcomes: 5, secs: 5 }); // simulator to, real cc: included
+      await addMail({ to: [], bcc: ['d@example.net'], status: 'complained', outcomes: 11, secs: 6 }); // real bcc: included
+      await addMail({ to: ['e@example.net'], simulated: true, status: 'delivered', outcomes: 3, secs: 7 }); // simulated: excluded
+      await addMail({ to: ['f@example.net'], topic: byoTopic, status: 'delivered', outcomes: 3, secs: 8 }); // BYO topic: excluded
+      await addMail({ to: ['g@example.net'], topic: sharedTopic, kind: 'marketing', status: 'delivered', outcomes: 35, secs: 9 }); // shared topic marketing + click: included
+      await addMail({ to: ['h@example.net'], campaign: true, kind: 'marketing', status: 'delivered', outcomes: 35, secs: 10 }); // campaign delivered + click
+      await addMail({ to: ['i@example.net'], campaign: true, kind: 'marketing', status: 'bounced', outcomes: 5, secs: 11 }); // campaign bounced
+      await addMail({ to: ['j@example.net'], campaign: true, kind: 'marketing', status: 'suppressed', provider: null, outcomes: 0, secs: 12 }); // campaign suppressed
+      await addMail({ to: ['k@example.net'], kind: 'transactional', bulk: true, status: 'delivered', outcomes: 3, secs: 13 }); // bulk transactional counts as marketing_delivered
+      // Day 2: real mail + screen verdicts + duplicate unsubscribe from one contact.
+      await addMail({ to: ['m@example.net'], daysAgo: 2, status: 'delivered', outcomes: 3, secs: 1 });
+      await db.query(`INSERT INTO hosted_screen_hourly(workspace_id,epoch,hour,screened,rejected) VALUES ($1,'-infinity',date_trunc('hour',$2::timestamptz,'UTC'),20,2),($1,'-infinity',date_trunc('hour',$3::timestamptz,'UTC'),5,1)`, [wid, dayAt(2), dayAt(4)]);
+      const [c1, c2] = [unique('ct'), unique('ct')];
+      await db.query(`INSERT INTO audience_contacts(id,workspace_id,email) VALUES ($1,$3,'u1@example.net'),($2,$3,'u2@example.net')`, [c1, c2, wid]);
+      await db.query(`INSERT INTO audience_consent_audit(id,workspace_id,contact_id,email,status,source,occurred_at) VALUES
+        ($1,$4,$5,'u1@example.net','unsubscribed','footer-confirm',$7::timestamptz),($2,$4,$5,'u1@example.net','unsubscribed','preferences',$8::timestamptz),($3,$4,$6,'u2@example.net','unsubscribed','rfc8058-post',$9::timestamptz)`,
+        [unique('aud'), unique('aud'), unique('aud'), wid, c1, c2, dayAt(2, 10), dayAt(2, 20), dayAt(5, 10)]);
+
+      const now = new Date();
+      await refreshStanding(runtime, { only: wid, now });
+      const actual = (await db.query(`SELECT (now() AT TIME ZONE 'UTC')::date - day AS age,emails,accepted,delivered,bounced,first_sends,first_bounced,complained,screened,rejected,suppressed,marketing_delivered,unsubscribed,clicked
+        FROM sender_score_daily WHERE workspace_id=$1 ORDER BY day DESC`, [wid])).rows;
+      // Cross-check directly against the reference hosted_real_cost SQL definition.
+      const ref = (await db.query(`WITH mail AS (
+          SELECT (e.created_at AT TIME ZONE 'UTC')::date AS day,
+            (e.status<>'suppressed' AND (e.provider_id IS NOT NULL OR e.status IN ('accepted','sent','delivered','bounced','complained','delayed') OR (e.event_outcomes & 1)<>0)) AS accepted,
+            (e.status='delivered' OR (e.event_outcomes & 2)<>0) AS delivered,(e.status='bounced' OR (e.event_outcomes & 4)<>0) AS bounced,
+            (e.status='complained' OR (e.event_outcomes & 8)<>0) AS complained,e.status='suppressed' AS suppressed,e.campaign_id IS NOT NULL AS first_send,
+            coalesce(e.snapshot->>'kind'='marketing' OR e.campaign_id IS NOT NULL OR e.snapshot ? 'bulk',false) AS marketing,(e.event_outcomes & 32)<>0 AS clicked
+          FROM sending_emails e WHERE e.workspace_id=$1 AND NOT e.simulated AND hosted_real_cost(e.to_addresses||e.cc_addresses||e.bcc_addresses)>0
+            AND (e.feedback_topic_arn IS NULL OR EXISTS (SELECT FROM provider_feedback_history h WHERE h.topic_arn=e.feedback_topic_arn AND h.kind='shared'))
+            AND e.created_at>=date_trunc('day',now(),'UTC')-interval '30 days'
+        ), parts AS (
+          SELECT day,count(*)::int AS emails,count(*) FILTER (WHERE accepted)::int AS accepted,count(*) FILTER (WHERE delivered)::int AS delivered,
+            count(*) FILTER (WHERE bounced)::int AS bounced,count(*) FILTER (WHERE accepted AND first_send)::int AS first_sends,count(*) FILTER (WHERE bounced AND first_send)::int AS first_bounced,
+            count(*) FILTER (WHERE complained)::int AS complained,0 AS screened,0 AS rejected,count(*) FILTER (WHERE suppressed AND first_send)::int AS suppressed,
+            count(*) FILTER (WHERE delivered AND marketing)::int AS marketing_delivered,0 AS unsubscribed,count(*) FILTER (WHERE clicked AND marketing)::int AS clicked FROM mail GROUP BY 1
+          UNION ALL SELECT (hour AT TIME ZONE 'UTC')::date,0,0,0,0,0,0,0,sum(screened)::int,sum(rejected)::int,0,0,0,0 FROM hosted_screen_hourly WHERE workspace_id=$1 AND hour>=date_trunc('day',now(),'UTC')-interval '30 days' GROUP BY 1
+          UNION ALL SELECT day,0,0,0,0,0,0,0,0,0,0,0,count(*)::int,0 FROM (SELECT DISTINCT (occurred_at AT TIME ZONE 'UTC')::date AS day,contact_id FROM audience_consent_audit
+            WHERE workspace_id=$1 AND status='unsubscribed' AND source IN ('footer-confirm','rfc8058-post','ses-subscription','preferences') AND occurred_at>=date_trunc('day',now(),'UTC')-interval '30 days') u GROUP BY 1
+        ) SELECT (now() AT TIME ZONE 'UTC')::date - day AS age,sum(emails)::int AS emails,sum(accepted)::int AS accepted,sum(delivered)::int AS delivered,sum(bounced)::int AS bounced,
+          sum(first_sends)::int AS first_sends,sum(first_bounced)::int AS first_bounced,sum(complained)::int AS complained,sum(screened)::int AS screened,sum(rejected)::int AS rejected,
+          sum(suppressed)::int AS suppressed,sum(marketing_delivered)::int AS marketing_delivered,sum(unsubscribed)::int AS unsubscribed,sum(clicked)::int AS clicked
+        FROM parts GROUP BY day ORDER BY day DESC`, [wid])).rows;
+      assert.deepEqual(actual, ref, 'Paged lock-free evidence refresh matches hosted_real_cost reference counts exactly.');
+      assert.deepEqual(actual, [
+        { age: 0, emails: 9, accepted: 8, delivered: 6, bounced: 2, first_sends: 2, first_bounced: 1, complained: 1, screened: 0, rejected: 0, suppressed: 1, marketing_delivered: 3, unsubscribed: 0, clicked: 2 },
+        { age: 2, emails: 1, accepted: 1, delivered: 1, bounced: 0, first_sends: 0, first_bounced: 0, complained: 0, screened: 20, rejected: 2, suppressed: 0, marketing_delivered: 0, unsubscribed: 1, clicked: 0 },
+        { age: 4, emails: 0, accepted: 0, delivered: 0, bounced: 0, first_sends: 0, first_bounced: 0, complained: 0, screened: 5, rejected: 1, suppressed: 0, marketing_delivered: 0, unsubscribed: 0, clicked: 0 },
+        { age: 5, emails: 0, accepted: 0, delivered: 0, bounced: 0, first_sends: 0, first_bounced: 0, complained: 0, screened: 0, rejected: 0, suppressed: 0, marketing_delivered: 0, unsubscribed: 1, clicked: 0 },
+      ]);
+      const st = (await db.query('SELECT phase,first_recipients,daily_limit,step,evidence_at IS NOT NULL AS ev,computed_at IS NOT NULL AS comp FROM sender_standing WHERE workspace_id=$1', [wid])).rows[0];
+      assert.deepEqual(st, { phase: 'calibrating', first_recipients: 9, daily_limit: 500, step: 'ok', ev: true, comp: true });
     });
   });
 
@@ -26975,6 +29591,27 @@ describe('Dashboard API capabilities', () => {
       // XX000 is every internal error: only the read-only message is transient.
       error(await refused(wrapped('XX000', 'unexpected chunk number 2 (expected 1) for toast value 16397')), 500, 'INTERNAL_ERROR');
       assert.equal(ok(await request('GET', '/v1/emails', reader.secret)).data.length >= 0, true, 'the next request succeeds');
+      // Production, 2026-12-17: a long poll that had found nothing yet answered 503 when a later read failed, and its caller
+      // lost the wait. After its first read a poll owes only what it has: it ends with that (the same cursor) and the
+      // caller polls again. The failure is still logged with its SQLSTATE.
+      const query = db.query.bind(db) as (...args: unknown[]) => Promise<unknown>;
+      let failOn: RegExp | null = null, failAt = 0;
+      t.mock.method(db, 'query', ((...args: unknown[]) => {
+        const text = typeof args[0] === 'string' ? args[0] : (args[0] as { text?: string } | undefined)?.text ?? '';
+        if (failOn?.test(text) && --failAt === 0) { failOn = null; return Promise.reject(Object.assign(new Error('Failed to acquire a connection from the pool.'), { code: '58000' })); }
+        return query(...args);
+      }) as typeof db.query);
+      const poller = ok(await local('POST', '/v1/api-keys', { name: 'Refusal poller', permissions: ['read', 'send', 'manage'] }), 201); secrets.add(poller.secret);
+      const cursor = ok(await request('GET', '/v1/inbound/events', poller.secret)).cursor;
+      const interrupted = async (statement: RegExp, nth: number) => {
+        failOn = statement; failAt = nth; logs.length = 0;
+        const page = ok(await request('GET', `/v1/inbound/events?after=${cursor}&wait=3`, poller.secret));
+        assert.equal(failOn, null, `the poll's read ${statement} failed`);
+        assert.deepEqual([page.data, page.cursor], [[], cursor]);
+        assert.equal(logs.find(line => line.code === 'LONG_POLL_READ_FAILED')?.databaseCode, '58000');
+      };
+      await interrupted(/from "mailbox_events" left join/, 2); // its second read of the events
+      await interrupted(/^SELECT permissions, domains FROM api_keys/, 1); // the key's re-check before that read
       t.mock.restoreAll();
       for (const level of ['error', 'warn', 'info'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch {} });
       // Jobs: a refusal is retried with backoff (attempt charged); a real bug still fails the job.
@@ -26991,6 +29628,26 @@ describe('Dashboard API capabilities', () => {
       assert.equal(logs.find(line => line.code === 'DATABASE_UNAVAILABLE' && line.operation === 'campaign.run')?.databaseCode, '58000');
       assert.deepEqual(await job(unique('read-only-job-'), readOnly), { status: 'pending', attempts: 1, last_error: 'DATABASE_UNAVAILABLE', later: true });
       assert.deepEqual(await job(unique('broken-job-'), wrapped('42703', 'column "missing" does not exist')), { status: 'failed', attempts: 1, last_error: 'JOB_INTERNAL_ERROR', later: true });
+      // A handler wrapped in retryDatabaseFailures (here a campaign's stats count) used to turn both into
+      // OPERATION_TEMPORARILY_UNAVAILABLE with nothing in its log line to say what failed: a refusal is DATABASE_UNAVAILABLE
+      // with its SQLSTATE like any job's, and anything else it retries logs its cause's type and Nightmail's frames.
+      const { campaignStatsJob } = await import('./src/campaigns/stats.js');
+      const counted = async (id: string, campaign: () => unknown, pass?: unknown) => {
+        await db.query("INSERT INTO jobs(id, workspace_id, type, payload, available_at) VALUES ($1, $2, 'sending.campaignStats', $3::jsonb, now() - interval '1 second')", [id, wid, JSON.stringify({ campaignId: unique('campaign_'), pass })]);
+        logs.length = 0;
+        // The campaign's row is read through this stand-in; every other statement goes to the database.
+        const reading = (rt: import('./src/core/types.js').Runtime): import('./src/core/types.js').Runtime => ({ ...rt, db: new Proxy(rt.db, { get: (target, name) => name === 'select' ? () => ({ from: () => ({ where: async () => [campaign()] }) }) : Reflect.get(target, name) }) });
+        assert.equal(await processJobs(runtime, { 'sending.campaignStats': (rt, payload, ran) => campaignStatsJob(reading(rt), payload, ran) }, 1, 1), 1);
+        const { rows: [row] } = await db.query('SELECT status, attempts, last_error, available_at > now() AS later FROM jobs WHERE id = $1', [id]);
+        const line = logs.find(entry => entry.jobId === id && entry.level !== 'info');
+        return { ...row, code: line?.code, databaseCode: line?.databaseCode, errorType: line?.errorType, statsFrame: typeof line?.stack === 'string' && line.stack.includes('src/campaigns/stats.ts') };
+      };
+      assert.deepEqual(await counted(unique('refused-stats-'), () => { throw wrapped('58000', 'Failed to acquire a connection from the pool.'); }),
+        { status: 'pending', attempts: 1, last_error: 'DATABASE_UNAVAILABLE', later: true, code: 'DATABASE_UNAVAILABLE', databaseCode: '58000', errorType: 'Error', statsFrame: true });
+      // A pass carried between runs that lost its sums fails in the count itself.
+      const reviewId = unique('review_'), computedAt = new Date().toISOString();
+      assert.deepEqual(await counted(unique('broken-stats-'), () => ({ reviewId, state: 'sent', expanded: 1, total: 1, stats: null, updatedAt: computedAt }), { reviewId, computedAt, revision: '0', ordinal: 0, groups: null }),
+        { status: 'pending', attempts: 1, last_error: 'OPERATION_TEMPORARILY_UNAVAILABLE', later: true, code: 'OPERATION_TEMPORARILY_UNAVAILABLE', databaseCode: undefined, errorType: 'TypeError', statsFrame: true });
     });
   });
 
@@ -30766,23 +33423,29 @@ describe('List hygiene', () => {
               : mx(`mx.${name}`);
             return Response.json(answer);
           });
-          const create = async (email: string) => ok(await local('POST', '/v1/contacts', { email }), 201).risk?.reason ?? null;
-          assert.deepEqual([await create('x@gone.example'), await create('abuse@nullmx.example'), await create('n@nomx.example'), await create('a@aonly.example'),
-            await create('s@servfail.example'), await create('f@fine.example'), await create('g@gmail.com')],
+          const create = async (email: string) => ok(await local('POST', '/v1/contacts', { email }), 201);
+          // Contact writes never block on inline DoH: uncached domains are queued as pending and only local risks return immediately.
+          const created = [await create('x@gone.example'), await create('abuse@nullmx.example'), await create('n@nomx.example'), await create('a@aonly.example'),
+            await create('s@servfail.example'), await create('f@fine.example'), await create('g@gmail.com')];
+          assert.equal(calls.length, 0, 'POST /v1/contacts checks cached verdicts only and queues unknown domains asynchronously.');
+          assert.deepEqual(created.map(c => c.risk?.reason ?? null), [null, 'role', null, null, null, null, null]);
+          await hygiene.resolvePendingDomains(runtime, 5_000);
+          await db.query("DELETE FROM jobs WHERE type = 'hygiene.resolveDomains'; DELETE FROM job_schedule WHERE workspace_id = 'maintenance:hygiene-domains'");
+          assert.deepEqual(await Promise.all(created.map(async c => (await db.query('SELECT risk FROM audience_contacts WHERE id = $1', [c.id])).rows[0].risk)),
             ['no_mail_domain', 'no_mail_domain', 'no_mail_domain', null, null, null, null], 'A domain that can\'t receive mail outranks a role name; a failed lookup flags nobody.');
           assert.ok(!calls.some(c => c.startsWith('gmail.com/')), 'Providers on the lists are never looked up.');
           const verdicts = Object.fromEntries((await db.query("SELECT domain, verdict || coalesce('/' || detail, '') AS v FROM hygiene_mail_domains WHERE domain LIKE '%.example'")).rows.map(r => [r.domain, r.v]));
           assert.deepEqual([verdicts['gone.example'], verdicts['nullmx.example'], verdicts['nomx.example'], verdicts['aonly.example'], verdicts['servfail.example']],
             ['no_mail/nxdomain', 'no_mail/null_mx', 'no_mail/no_mx', 'ok', 'unknown']);
-          // Cached a day: a second contact at the domain asks nothing.
+          // Cached a day: a second contact at the domain returns its cached verdict immediately and asks nothing.
           const asked = calls.length;
-          assert.equal(await create('y@gone.example'), 'no_mail_domain');
+          assert.equal((await create('y@gone.example')).risk?.reason ?? null, 'no_mail_domain');
           assert.equal(calls.length, asked);
 
           // A shared mail server does not make an unlisted domain disposable.
           await hygiene.domainRisks(runtime, await hygiene.hygieneLists(runtime.db), traps, Date.now() + 5_000);
           await hygiene.syncHygieneLists(runtime, fetcher, true);
-          assert.equal(await create('reader@trapmx1.example'), 'disposable');
+          assert.equal((await create('reader@trapmx1.example')).risk?.reason ?? null, 'disposable');
           // A day's change is bounded: a source that suddenly adds 10,000 domains (over 2% of the ~214,000 built) keeps the
           // last built lists until accepted.
           const kept = (await built()).version;
@@ -30795,7 +33458,7 @@ describe('List hygiene', () => {
           sources.mailchecker = many('d', 50000).join('\n');
           await hygiene.syncHygieneLists(runtime, fetcher, true, true);
           hygiene.forgetHygieneLists();
-          assert.equal(await create('z@newtrap.example'), null);
+          assert.equal((await create('z@newtrap.example')).risk?.reason ?? null, null);
 
           // An import: the preview counts the domains' verdicts (outranking a role name), and the commit stores them.
           const csv = ['Email', 'p@gone.example', 'abuse@nomx.example', 'q@fine.example', 'r@newtrap2.example', 'postmaster@fine.example'].join('\n');
@@ -31886,6 +34549,44 @@ test('Brand: internal names are nightmail_* tables, NIGHTMAIL_* settings and nig
   assert.ok(!hasTags([{Key:'nightmail:owner',Value:'nightmail'},{Key:'nightmail:domain-claim',Value:'other'}],want));
   assert.ok(!hasTags([{Key:'opensend:owner',Value:'bane'},{Key:'bane:domain-claim',Value:'token'}],want));
 });
+test('migrate-inbound: a rerun compares destination IDs, leaving conflicting routes alone', async t => {
+  const { migrateInbound }: { migrateInbound(args: string[]): Promise<number> } = await import(new URL('../sdk/src/migrate-inbound.ts', import.meta.url).href);
+  const keys = ['INBOUND_API_KEY', 'NIGHTMAIL_API_KEY'];
+  for (const key of keys) {
+    const previous = process.env[key];
+    process.env[key] = 'synthetic';
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  const address = 'team@example.org';
+  const route = { match: address, enabled: true, to: ['mwh_target', 'mbx_team'] };
+  const pages: Record<string, unknown[]> = {
+    '/api/e2/domains': [{ id: 'src', domain: 'example.org' }],
+    '/api/e2/email-addresses': [{ id: 'one', address, domainId: 'src', endpointId: 'hook' }],
+    '/api/e2/endpoints': [{ id: 'hook', type: 'webhook', name: 'receiver', config: { url: 'https://example.org/mail' } }],
+    '/v1/domains': [{ id: 'dom_one', name: 'example.org' }],
+    '/v1/inbound/addresses': [{ id: 'mbx_team', kind: 'inbox', address }],
+    '/v1/endpoints': [{ id: 'mwh_target', name: 'receiver', type: 'webhook', target: '••••mail' }],
+    '/v1/routing/routes': [route],
+  };
+  const writes: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (init.method !== 'GET') writes.push(path);
+    return Response.json({ data: pages[path] ?? [], config: { rules: [] } });
+  });
+  let plan: Json = {};
+  t.mock.method(console, 'log', (output: string) => { plan = JSON.parse(output); });
+  for (const flags of [[], ['--apply']]) {
+    for (const to of [['mwh_target', 'mbx_team'], ['mbx_team', 'mwh_other'], ['mbx_team'], ['mbx_team', 'mwh_target', 'con_extra']]) {
+      route.to = to;
+      const same = to.length === 2 && to.includes('mwh_target');
+      assert.equal(await migrateInbound([...flags, '--json']), same ? 0 : 1);
+      assert.equal(plan.steps.find((s: Json) => s.kind === 'route').state, same ? 'exists' : 'failed');
+    }
+  }
+  assert.equal(writes.some(path => path.startsWith('/v1/routing/routes')), false);
+});
+
 test('SDK: an Idempotency-Key and every other header are sent whether passed as Headers, [name, value] pairs or an object, beside the generated Content-Type', async () => {
   const [{ sendEmail, getEmail }, { createClient, createConfig }] = await Promise.all([import('../sdk/src/sdk.gen.js'), import('../sdk/src/client/index.js')]);
   let sent: Request | undefined;
@@ -31914,6 +34615,51 @@ test('SDK: an Idempotency-Key and every other header are sent whether passed as 
   for(const host of brand.hostedHosts) assert.ok(csp.includes(` https://support.${host} wss://support.${host}`),`connect-src names support.${host}`);
   const llms=await (await fetch(BASE+'/llms.txt')).text();
   assert.ok(llms.includes(`${brand.publicOrigin}/v1/emails/send`) && llms.includes(`$${brand.apiKeyEnv}`) && llms.includes(brand.sdkPackage));
+});
+
+test('migrate-inbound: sending-only skips receiving even on reruns and preserves MAIL FROM MX', async t => {
+  const { migrateInbound }: { migrateInbound(args: string[]): Promise<number> } = await import(new URL('../sdk/src/migrate-inbound.ts', import.meta.url).href);
+  for (const key of ['INBOUND_API_KEY', 'NIGHTMAIL_API_KEY']) {
+    const previous = process.env[key];
+    process.env[key] = 'synthetic';
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  const domain = { id: 'dom_one', name: 'example.org', dns: [
+    { type: 'MX', purpose: 'receiving', value: 'in.example.org' },
+    { type: 'MX', purpose: 'mail_from', value: 'bounce.example.org' },
+  ] };
+  const calls: string[] = [];
+  let exists = false;
+  let strict = true;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname;
+    calls.push(init.method + ' ' + path);
+    if (path === '/api/e2/domains') return Response.json({ data: [{ id: 'src', domain: domain.name, isCatchAllEnabled: true, catchAllEndpointId: 'hook' }] });
+    if (path === '/v1/domains' && init.method === 'POST') { exists = true; return Response.json(domain); }
+    if (path === '/v1/domains') return Response.json({ data: exists ? [domain] : [] });
+    if (path === '/v1/domains/dom_one') return Response.json(domain);
+    if (!strict && init.method === 'GET') return Response.json({ data: [], config: { rules: [] } });
+    throw new Error('Unexpected request ' + path);
+  });
+  t.mock.method(console, 'error', () => {});
+  assert.equal(await migrateInbound(['--sending-only', '--create-app-passwords']), 2);
+  assert.equal(calls.length, 0);
+  let plan: Json = {};
+  t.mock.method(console, 'log', (output: string) => { plan = JSON.parse(output); });
+  for (const flags of [[], ['--apply'], ['--apply'], []]) {
+    assert.equal(await migrateInbound(['--sending-only', '--json', ...flags]), 0);
+    assert.deepEqual(plan.steps.map((s: Json) => s.kind), ['domain']);
+    assert.deepEqual(plan.dns.map((r: Json) => r.purpose), exists ? ['mail_from'] : []);
+  }
+  assert.deepEqual(calls.filter(c => c.startsWith('POST')), ['POST /v1/domains']);
+  // Plain dry runs still omit DNS and per-domain manual notes (both before and after creation).
+  strict = false;
+  for (const has of [false, true]) {
+    exists = has;
+    assert.equal(await migrateInbound(['--json']), 0);
+    assert.deepEqual(plan.dns, []);
+    assert.deepEqual(plan.manual, []);
+  }
 });
 
 // PR #55 recheck P2: the overview's recovery path (listInboundWebhooks, paged) must exist wherever the overview does.
@@ -34677,7 +37423,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     const [{nodeRuntime},{createApp},{regionalByoJobs},{JobDeferred},{ensureRegionSettings},{STSClient},{SESv2Client},{SESClient},{SNSClient}]=await Promise.all([
       import('./src/adapters/node.js'),import('./src/app.js'),import('./src/ses/byo/regional.js'),import('./src/core/jobs.js'),import('./src/ses/region-state.js'),import('@aws-sdk/client-sts'),import('@aws-sdk/client-sesv2'),import('@aws-sdk/client-ses'),import('@aws-sdk/client-sns')]);
     const db=await fixtureDatabase(t), user=await sessionFixture(t), wid='ws_'+randomUUID().replaceAll('-',''), oh='us-east-2',va='us-east-1',ie='eu-west-1',west='us-west-2', account='222288884444',platform='000033334444',endpoint='https://byo-acceptance.bane.dev/v1/events/ses';
-    const instance=nodeRuntime({DATABASE_URL:FIXTURE_DATABASE_URL,BANE_ROOT_SECRET:AUTH_SECRET,ACCOUNT_ISSUER:process.env.ACCOUNT_ISSUER,ACCOUNT_CLIENT_ID:'fixture',ACCOUNT_CLIENT_PRIVATE_KEY:'unused-by-session-fixture',PUBLIC_URL:PUBLIC_ORIGIN,SES_FEEDBACK_URL:endpoint,MULTI_TENANT:'true',ACCOUNT_REQUIRED_ACR:'urn:anomaly:acr:google',DEFAULT_WORKSPACE_OWNERS:'',BANE_PLATFORM_AWS_ACCOUNT:platform,BANE_REGIONAL_SENDING:'true',BANE_BYO_V2:'true',ENABLE_LIVE_SES:'true',BANE_HOSTED_SCREEN:'false',AWS_ACCESS_KEY_ID:'v5-fixture-platform',AWS_SECRET_ACCESS_KEY:'fixture-only',S3_BUCKET:'fixture',S3_ACCESS_KEY_ID:'fixture',S3_SECRET_ACCESS_KEY:'fixture',BYO_V5_TEMPLATE_URL:'https://synthetic-template.s3.us-east-2.amazonaws.com/byo/v5.yaml'});
+    const instance=nodeRuntime({DATABASE_URL:FIXTURE_DATABASE_URL,BANE_ROOT_SECRET:AUTH_SECRET,ACCOUNT_ISSUER:process.env.ACCOUNT_ISSUER,ACCOUNT_CLIENT_ID:'fixture',ACCOUNT_CLIENT_PRIVATE_KEY:'unused-by-session-fixture',PUBLIC_URL:PUBLIC_ORIGIN,SES_FEEDBACK_URL:endpoint,MULTI_TENANT:'true',ACCOUNT_REQUIRED_ACR:'urn:anomaly:acr:google',DEFAULT_WORKSPACE_OWNERS:'',BANE_PLATFORM_AWS_ACCOUNT:platform,BANE_REGIONAL_SENDING:'true',BANE_BYO_V2:'true',ENABLE_LIVE_SES:'true',BANE_HOSTED_SCREEN:'false',AWS_ACCESS_KEY_ID:'v5-fixture-platform',AWS_SECRET_ACCESS_KEY:'fixture-only',S3_BUCKET:'fixture',S3_ACCESS_KEY_ID:'fixture',S3_SECRET_ACCESS_KEY:'fixture'});
     const runtime=instance.runtime,app=createApp();cleanup(t,instance.close);
     runtime.snsCertificateState = new SnsCertificateState();
     await db.query('INSERT INTO workspaces(id,slug,name) VALUES($1,$1,$1)',[wid]);
@@ -34776,7 +37522,10 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     assert.match(external,/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);assert.equal(params.get('param_PlatformAccount'),platform);assert.equal(params.get('param_EventsHost'),new URL(endpoint).hostname);
     const {v5Link}=await import('./src/ses/byo/regional.js'),stored=(await db.query('SELECT * FROM provider_connections WHERE id=$1',[v5.id])).rows[0];
     assert.equal(stored.stack_name,'Nightmail-'+v5.id.slice(-20));
+    assert.equal(params.get('templateURL'),`https://nightmail-byo-templates-${platform}.s3.us-east-2.amazonaws.com/byo/6.1.yaml`,'v5Link defaults to the newest published platform template.');
     assert.equal(new URLSearchParams(new URL(v5Link(runtime,stored)).hash.split('?')[1]).get('stackName'),stored.stack_name,'The link keeps the stored stack name.');
+    for(const badUrl of ['https://evil.example/byo/6.1.yaml',`https://nightmail-byo-templates-999999999999.s3.us-east-2.amazonaws.com/byo/6.1.yaml`,`https://nightmail-byo-templates-${platform}.s3.us-east-2.amazonaws.com/byo/9.9.yaml`])
+      assert.throws(()=>v5Link({...runtime,config:{...runtime.config,byoV5TemplateUrl:badUrl}},stored),{code:'BYO_NOT_CONFIGURED'});
     assert.equal(params.get('param_WorkspaceId'),wid);assert.equal(params.get('param_ResourcePrefix'),'nightmail-'+createHash('sha256').update(v5.id).digest('hex').slice(0,20));assert.equal(params.has('param_ReceiveMail'),false);assert.equal(v5.awsAccountId,null);
     await run('byo.prove');assert.equal(policies.length,3);
     await assert.rejects(setByoV2(db,[wid,'disable']),/Disconnect/);
@@ -34940,6 +37689,9 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const removed=ok(await api('DELETE',path));
       assert.deepEqual(mailFromWrites.map(w=>w.MailFromDomain),['bounce.new.example',undefined]);assert.equal(createdIdentity!.MailFromAttributes,undefined);
       assert.equal(removed.mailFromDomain,null);assert.ok(!removed.dns.some((r:Json)=>r.purpose==='mail_from'));
+      assert.ok(!removed.dns.some((r:Json)=>r.purpose==='receiving'),'Send-only v5 BYO domain omits receiving MX from readiness.');
+      const listedV5=(ok(await api('GET','/v1/domains?refresh=false&limit=10')).data as Json[]).find(d=>d.id===verify.payload.domainId);
+      assert.ok(listedV5 && !listedV5.dns.some((r:Json)=>r.purpose==='receiving'),'Send-only v5 BYO domain omits receiving MX from listDomains.');
       const used=sessionNames.slice(sessions);assert.ok(used.length>0 && used.every(name=>name==='nightmail-mailfrom'),used.join());
       ok(await api('DELETE',path));assert.equal(mailFromWrites.length,2,'Removing a MAIL FROM that is not set is a no-op.');
     });
@@ -35024,11 +37776,15 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     assert.equal((await db.query("SELECT FROM jobs WHERE workspace_id=$1 AND type='byo.prove'",[wid])).rowCount,0);
     const signedKey=generateKeyPairSync('rsa',{modulusLength:2048}).privateKey,pem=await selfSignedPem(signedKey),topic=`arn:aws:sns:us-east-2:${platform}:nightmail-byo-setup`,host='https://sns.us-east-2.amazonaws.com/';
     const answers:Json[]=[],confirmed:string[]=[];
+    let fetchCalls=0,answerMode:'ok'|'403'|'timeout'='ok';
     t.mock.method(globalThis,'fetch',async(input:RequestInfo|URL,init?:RequestInit)=>{
+      fetchCalls++;
       const u=new URL(input instanceof Request?input.url:String(input));
       if(u.pathname.endsWith('.pem'))return new Response(pem);
       if(u.hostname==='sns.us-east-2.amazonaws.com'){confirmed.push(u.searchParams.get('TopicArn')!);return new Response(null);}
       assert.equal(u.hostname,'cloudformation-custom-resource-response-useast2.s3.us-east-2.amazonaws.com');assert.equal(init?.method,'PUT');assert.equal(new Headers(init?.headers).get('content-type'),null);
+      if(answerMode==='403')return new Response(null,{status:403});
+      if(answerMode==='timeout')throw new DOMException('timed out','TimeoutError');
       answers.push(JSON.parse(new TextDecoder().decode(init!.body as Uint8Array)));return new Response(null);
     });
     // The stack as CloudFormation reports it through the role: its parameters, status and Connection resource.
@@ -35047,6 +37803,8 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       if(cmd.constructor.name==='CreateChangeSetCommand'){
         // Only Nightmail's newest published template, under its update prefix, and the customer still runs it.
         assert.equal(cmd.input.StackName,stackId);assert.ok(iamAllows(policy.Statement,'cloudformation:CreateChangeSet',stackId,{'aws:RequestedRegion':'us-east-2','cloudformation:TemplateUrl':cmd.input.TemplateURL,'cloudformation:ChangeSetName':cmd.input.ChangeSetName}));
+        assert.ok(iamAllows(policy.Statement,'s3:GetObject',`arn:aws:s3:::nightmail-byo-templates-${platform}/byo/6.1.yaml`,{'aws:RequestedRegion':'us-east-2'}));
+        assert.equal(iamAllows(policy.Statement,'s3:GetObject',`arn:aws:s3:::nightmail-byo-templates-${platform}/byo/6.0.yaml`,{'aws:RequestedRegion':'us-east-2'}),false);
         assert.equal(iamAllows(policy.Statement,'cloudformation:ExecuteChangeSet',stackId,{'aws:RequestedRegion':'us-east-2'}),false);
         changeSets.push(cmd.input);return {Id:`arn:aws:cloudformation:us-east-2:${account}:changeSet/${cmd.input.ChangeSetName}/${randomUUID()}`};
       }
@@ -35078,12 +37836,37 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       catch(e){if(!(e instanceof JobDeferred))throw e;await db.query("UPDATE jobs SET status='pending' WHERE id=$1",[j.id]);return 'deferred';}
     };
     const last=()=>answers.at(-1)!,row=async(c=cid)=>(await db.query('SELECT * FROM provider_connections WHERE id=$1',[c])).rows[0];
-    // Only the platform's setup topic, AWS-signed; its subscription is confirmed.
+    // With byoV2 off, wrong TopicArn is rejected fast; malformed bodies and Create/Update/SubscriptionConfirmation
+    // short-circuit with 202 and zero cert fetch or DB access. Verified Delete callbacks are still processed (below).
+    runtime.config.byoV2=false;
+    const savedDb=runtime.db;
+    runtime.db={execute:async()=>{throw new Error('DB must not be touched when byoV2 is off');}} as unknown as typeof runtime.db;
+    try {
+      const offRes=await app.fetch(new Request(PUBLIC_ORIGIN+'/v1/events/cloudformation',{method:'POST',headers:{'content-type':'text/plain; charset=UTF-8'},body:'not-json'}),runtime);
+      assert.equal(offRes.status,202);assert.deepEqual(await offRes.json(),{accepted:true});
+      error(await publish(request('Delete',{PhysicalResourceId:cid}),'Notification',`arn:aws:sns:us-east-2:${platform}:other`),403,'SNS_TOPIC_NOT_ALLOWED');
+      for(const reply of [
+        await publish('fixture','SubscriptionConfirmation'),
+        await publish(request('Create')),
+        await publish(request('Update',{PhysicalResourceId:cid})),
+      ]) assert.deepEqual([reply.status,reply.body],[202,{accepted:true}]);
+      assert.equal(fetchCalls,0,'No SNS cert fetch or outbound PUT on non-Delete while byoV2 is off.');
+    } finally {runtime.db=savedDb;runtime.config.byoV2=true;}
+    // L1: legacy v4 byoStackTopic skips lookup entirely when byoTemplateUrl is unset.
+    const {byoStackTopic}=await import('./src/ses/byo/connections.js');
+    assert.equal(await byoStackTopic({...runtime,db:{execute:async()=>{throw new Error('DB must not be touched without byoTemplateUrl');}} as unknown as typeof runtime.db,config:{...runtime.config,byoTemplateUrl:undefined}},`arn:aws:sns:us-east-2:${account}:bane-${'a'.repeat(20)}-feedback`),undefined);
+    // Only the platform's setup topic, pinned BEFORE verifySns cert fetch; its subscription is confirmed.
     error(await publish(request('Create'),'Notification',`arn:aws:sns:us-east-2:${platform}:other`),403,'SNS_TOPIC_NOT_ALLOWED');
+    assert.equal(fetchCalls,0,'Wrong TopicArn must be rejected before fetching SNS signing certificates.');
     ok(await publish('fixture','SubscriptionConfirmation'),202);assert.deepEqual(confirmed,[topic]);
-    // A request for no connection is answered at once; a response URL outside CloudFormation's is refused.
+    // A request for no connection is answered at once; 403/timeout on ResponseURL is swallowed (202, no 503 retry amplification).
     ok(await publish(request('Create',{ResourceProperties:{ConnectionId:'conn_'+'0'.repeat(32),TemplateVersion:'6.0'}})),202);assert.equal(last().Status,'FAILED');assert.match(last().Reason,/Connect AWS/);
     ok(await publish(request('Delete',{ResourceProperties:{ConnectionId:'conn_'+'0'.repeat(32),TemplateVersion:'6.0'},PhysicalResourceId:'conn_'+'0'.repeat(32)})),202);assert.equal(last().Status,'SUCCESS');
+    for(const mode of ['403','timeout'] as const){
+      answerMode=mode;
+      try{ok(await publish(request('Create',{ResourceProperties:{ConnectionId:'conn_'+'0'.repeat(32),TemplateVersion:'6.0'}})),202);}
+      finally{answerMode='ok';}
+    }
     error(await publish(JSON.parse(JSON.stringify(request('Create')).replace('cloudformation-custom-resource-response-useast2.s3.us-east-2.amazonaws.com','example.com'))),400,'STACK_REQUEST_INVALID');assert.equal(answers.length,2);
     // Signed but malformed: another logical resource, or an Update or Delete without its physical ID.
     error(await publish(request('Create',{LogicalResourceId:'Other'})),400,'STACK_REQUEST_INVALID');error(await publish(request('Delete')),400,'STACK_REQUEST_INVALID');
@@ -35119,10 +37902,11 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     // Update: a change set of the stack itself, from the newest template with every parameter kept; nothing runs until the customer does.
     await db.query('UPDATE provider_connections SET stack_template_version=NULL WHERE id=$1',[cid]);
     assert.equal(ok(await api(wid,'GET','/v1/connection')).connection.stack.updateAvailable,true);
-    const update=ok(await api(wid,'POST','/v1/connection/stack/update'));assert.equal(update.version,'6.0');assert.match(update.consoleUrl,/^https:\/\/us-east-2\.console\.aws\.amazon\.com\/cloudformation\/home\?region=us-east-2#\/stacks\/changesets\/changes\?stackId=/);
-    assert.equal(changeSets.length,1);assert.equal(changeSets[0].TemplateURL,`https://nightmail-byo-templates-${platform}.s3.us-east-2.amazonaws.com/byo/6.0.yaml`);assert.match(changeSets[0].ChangeSetName,/^nightmail-update-6-0-/);
+    const update=ok(await api(wid,'POST','/v1/connection/stack/update'));assert.equal(update.version,'6.1');assert.match(update.consoleUrl,/^https:\/\/us-east-2\.console\.aws\.amazon\.com\/cloudformation\/home\?region=us-east-2#\/stacks\/changesets\/changes\?stackId=/);
+    assert.equal(changeSets.length,1);assert.equal(changeSets[0].TemplateURL,`https://nightmail-byo-templates-${platform}.s3.us-east-2.amazonaws.com/byo/6.1.yaml`);assert.match(changeSets[0].ChangeSetName,/^nightmail-update-6-1-/);
     assert.deepEqual(changeSets[0].Parameters,['ExternalId','ConnectionId','WorkspaceId','ResourcePrefix'].map(ParameterKey=>({ParameterKey,UsePreviousValue:true})));assert.deepEqual(changeSets[0].Capabilities,['CAPABILITY_NAMED_IAM']);
-    await db.query("UPDATE provider_connections SET stack_template_version='6.0' WHERE id=$1",[cid]);error(await api(wid,'POST','/v1/connection/stack/update'),409,'STACK_UP_TO_DATE');
+    await db.query("UPDATE provider_connections SET stack_template_version='6.0' WHERE id=$1",[cid]);assert.equal(ok(await api(wid,'GET','/v1/connection')).connection.stack.updateAvailable,true);
+    await db.query("UPDATE provider_connections SET stack_template_version='6.1' WHERE id=$1",[cid]);error(await api(wid,'POST','/v1/connection/stack/update'),409,'STACK_UP_TO_DATE');
     // Health: hourly, per connection; a paused or sandboxed region and an unusable role are each reported, and nothing in AWS changes.
     assert.ok(await queueByoHealth(runtime)>=1);assert.equal(await queueByoHealth(runtime),0,'One check per connection per hour');
     const health=async()=>{const j=(await db.query("SELECT id,payload FROM jobs WHERE workspace_id=$1 AND type='byo.health' ORDER BY created_at DESC LIMIT 1",[wid])).rows[0];await regionalByoJobs['byo.health']!(runtime,j.payload,{workspaceId:wid,id:j.id,attempts:1});return ok(await api(wid,'GET','/v1/connection')).connection.health;};
@@ -35174,13 +37958,77 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     // A typed account must match the stack's, and the platform's own account is never connected; nor can a stack move
     // to another connection. Each is answered at once.
     const typed=ok(await api(wid2,'POST','/v1/connection',{kind:'byo',awsAccountId:other}),202),stack2=new URLSearchParams(new URL(typed.quickCreateUrl).hash.split('?')[1]).get('stackName')!;
-    for(const [inAccount,reason] of [[platform,/own AWS account/],[account,new RegExp(`chose AWS account ${other}.*stack is in ${account}`)]] as const){
-      ok(await publish(request('Create',{StackId:`arn:aws:cloudformation:us-east-2:${inAccount}:stack/${stack2}/${randomUUID()}`,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.0'}})),202);
-      assert.equal(last().Status,'FAILED');assert.match(last().Reason,reason);
-    }
+    ok(await publish(request('Create',{StackId:`arn:aws:cloudformation:us-east-2:${platform}:stack/${stack2}/${randomUUID()}`,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.0'}})),202);
+    assert.equal(last().Status,'FAILED');assert.match(last().Reason,/own AWS account/);
+    // L2: forged Create with wrong AWS account must NOT overwrite stack_error or leak requested_account.
+    await db.query("UPDATE provider_connections SET stack_error='keep-prior-error' WHERE id=$1",[typed.id]);
+    ok(await publish(request('Create',{StackId:`arn:aws:cloudformation:us-east-2:${account}:stack/${stack2}/${randomUUID()}`,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.0'}})),202);
+    assert.equal(last().Status,'FAILED');assert.equal(last().Reason,'This stack does not match the requested AWS account.');
+    assert.ok(!String(last().Reason).includes(other) && !String(last().Reason).includes(account),'Reason must not leak account IDs.');
+    assert.equal((await row(typed.id)).stack_error,'keep-prior-error','Forged wrong-account Create must not clobber stack_error.');
+    ok(await publish(request('Create',{StackId:`arn:aws:cloudformation:us-east-2:${account}:stack/Nightmail-ffffffffffffffffffff/${randomUUID()}`,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.1'}})),202);
+    assert.equal((await row(typed.id)).stack_error,'keep-prior-error','Forged wrong-account Create with wrong stack name must not clobber stack_error.');
     ok(await publish(request('Update',{PhysicalResourceId:cid,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.0'},OldResourceProperties:{ConnectionId:cid}})),202);assert.equal(last().Status,'FAILED');assert.match(last().Reason,/can't move/);
     assert.equal((await db.query("SELECT FROM jobs WHERE type='byo.stack' AND workspace_id=$1",[wid2])).rowCount,0);
     assert.equal((await row(typed.id)).aws_account_id,null);
+    // Kill-switch check: with byoV2=false, a verified Delete for an existing stack still processes, fences, and answers
+    // SUCCESS immediately (without stalling in DELETE_FAILED while byo.disconnect is paused).
+    const offStackId=`arn:aws:cloudformation:us-east-2:${account}:stack/${stack2}/${randomUUID()}`;
+    const offRole=`arn:aws:iam::${account}:role/${stack2}`;
+    await db.query("UPDATE provider_connections SET aws_account_id=$2,requested_account=$2,role_arn=$3,stack_id=$4,state='ready' WHERE id=$1",[typed.id,account,offRole,offStackId]);
+    await db.query("INSERT INTO provider_connection_regions(connection_id,region,managed_tenant,tenant_state,scan_revision,scan_state,sending_state,ownership_journal) VALUES($1,'us-east-2',false,'ready',1,'ready_to_import','ready',$2::jsonb) ON CONFLICT(connection_id,region) DO UPDATE SET sending_state='ready',ownership_journal=$2::jsonb",[typed.id,JSON.stringify([{kind:'set',resource:leftover,state:'created'}])]);
+    const typedParams=new URLSearchParams(new URL(typed.quickCreateUrl).hash.split('?')[1]);
+    t.mock.method(STSClient.prototype,'send',async function(this:InstanceType<typeof STSClient>,cmd:any){
+      const i=cmd.input;
+      if(i.RoleArn===`arn:aws:iam::${platform}:role/nightmail-byo-broker`)return {Credentials:{AccessKeyId:'stack-fixture-broker',SecretAccessKey:'fixture-only',SessionToken:'broker',Expiration:new Date(Date.now()+3600000)}};
+      if(i.RoleArn!==offRole || i.ExternalId!==typedParams.get('param_ExternalId'))throw denial();
+      return {AssumedRoleUser:{Arn:`arn:aws:sts::${account}:assumed-role/${stack2}/${i.RoleSessionName}`},Credentials:{AccessKeyId:'stack-fixture-customer',SecretAccessKey:'fixture-only',SessionToken:i.Policy,Expiration:new Date(Date.now()+900000)}};
+    });
+    t.mock.method(CloudFormationClient.prototype,'send',async function(cmd:any){
+      if(cmd.constructor.name==='DescribeStackResourceCommand')return {StackResourceDetail:{StackId:offStackId,LogicalResourceId:'Connection',PhysicalResourceId:typed.id,ResourceType:'Custom::NightmailConnection',ResourceStatus:'DELETE_IN_PROGRESS'}};
+      return {Stacks:[{StackId:offStackId,StackStatus:'DELETE_IN_PROGRESS',Parameters:[],Outputs:[{OutputKey:'TemplateVersion',OutputValue:'6.1'}]}]};
+    });
+    runtime.config.byoV2=false;
+    try {
+      const forgedOff=await app.fetch(new Request(PUBLIC_ORIGIN+'/v1/events/cloudformation',{method:'POST',headers:{'content-type':'text/plain; charset=UTF-8'},body:JSON.stringify({Type:'Notification',MessageId:randomUUID(),TopicArn:topic,Message:request('Delete',{StackId:offStackId,PhysicalResourceId:typed.id,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.1'}}),Timestamp:new Date().toISOString(),SignatureVersion:'2',SigningCertURL:host+snsCertName(),Signature:'invalid'})}),runtime);
+      assert.equal(forgedOff.status,403,'Unsigned Delete while byoV2 is off is still rejected by verifySns.');
+      const beforeOff=answers.length;
+      ok(await publish(request('Delete',{StackId:offStackId,PhysicalResourceId:typed.id,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.1'}})),202);
+      assert.equal(await run(),'done','Verified Delete answers immediately when byoV2 is off.');
+      assert.equal(answers.length,beforeOff+1);assert.equal(last().Status,'SUCCESS');assert.match(last().Reason,/stopped using this account/);
+      assert.equal((await row(typed.id)).state,'disconnecting');assert.ok((await row(typed.id)).stack_deleted_at);
+    } finally {runtime.config.byoV2=true;}
+    // Per-connection, per-account, and isolated unknown-connection SNS rate limits.
+    const {CFN_CONN_RATE_LIMIT,CFN_ACCOUNT_RATE_LIMIT,CFN_UNKNOWN_RATE_LIMIT}=await import('./src/ses/byo/regional.js');
+    const wid3='ws_'+randomUUID().replaceAll('-','');
+    await db.query('INSERT INTO workspaces(id,slug,name,byo_v2_enabled) VALUES($1,$1,$1,true)',[wid3]);
+    cleanup(t,async()=>{await db.query('DELETE FROM jobs WHERE workspace_id=$1',[wid3]);await db.query('DELETE FROM api_request_budgets WHERE workspace_id=$1',[wid3]);await db.query('DELETE FROM ses_installation_settings WHERE workspace_id=$1',[wid3]);await db.query('DELETE FROM workspaces WHERE id=$1',[wid3]);});
+    await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'owner')",[unique('member'),wid3,user.userId]);
+    await ensureRegionSettings(runtime.db,{...runtime.config,workspaceId:wid3});
+    const otherConn=ok(await api(wid3,'POST','/v1/connection',{kind:'byo',awsAccountId:other}),202),stack3=new URLSearchParams(new URL(otherConn.quickCreateUrl).hash.split('?')[1]).get('stackName')!;
+    try {
+      // Exhaust unknown/mismatched bucket: unknown & mismatched-account floods silently drop with 202 (zero S3 PUT),
+      // without starving or 429ing a known connection's matching-account callback.
+      await db.query("INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES('global','sns:cfn:unknown',date_trunc('minute',now()),$1) ON CONFLICT(workspace_id,key_id) DO UPDATE SET used=$1,window_start=date_trunc('minute',now())",[CFN_UNKNOWN_RATE_LIMIT]);
+      const preDrop=answers.length;
+      ok(await publish(request('Create',{ResourceProperties:{ConnectionId:'conn_'+'0'.repeat(32),TemplateVersion:'6.1'}})),202);
+      ok(await publish(request('Create',{StackId:`arn:aws:cloudformation:us-east-2:${account}:stack/${stack3}/${randomUUID()}`,ResourceProperties:{ConnectionId:otherConn.id,TemplateVersion:'6.1'}})),202);
+      assert.equal(answers.length,preDrop,'Exhausted unknown budget drops unknown and mismatched-account notifications without outbound PUTs.');
+      // Matching-account notification on otherConn still goes through (202, not 429)!
+      ok(await publish(request('Delete',{StackId:`arn:aws:cloudformation:us-east-2:${other}:stack/${stack3}/${randomUUID()}`,PhysicalResourceId:otherConn.id,ResourceProperties:{ConnectionId:otherConn.id,TemplateVersion:'6.1'}})),202);
+      assert.equal(answers.length,preDrop+1,'Unknown flood must not starve a known connection.');
+      // Exhaust per-connection bucket on typed.id: typed.id returns 429, while otherConn still succeeds.
+      await db.query("INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES($1,$2,date_trunc('minute',now()),$3) ON CONFLICT(workspace_id,key_id) DO UPDATE SET used=$3,window_start=date_trunc('minute',now())",[wid2,`sns:cfn:conn:${typed.id}`,CFN_CONN_RATE_LIMIT]);
+      const connLimited=await publish(request('Delete',{StackId:offStackId,PhysicalResourceId:typed.id,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.1'}}));
+      error(connLimited,429,'SNS_RATE_LIMITED');assert.equal(connLimited.headers.get('retry-after'),'60');
+      ok(await publish(request('Delete',{StackId:`arn:aws:cloudformation:us-east-2:${other}:stack/${stack3}/${randomUUID()}`,PhysicalResourceId:otherConn.id,ResourceProperties:{ConnectionId:otherConn.id,TemplateVersion:'6.1'}})),202);
+      // Exhaust per-account bucket on other: returns 429 for that account.
+      await db.query("INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES('global',$1,date_trunc('minute',now()),$2) ON CONFLICT(workspace_id,key_id) DO UPDATE SET used=$2,window_start=date_trunc('minute',now())",[`sns:cfn:acct:${other}`,CFN_ACCOUNT_RATE_LIMIT]);
+      const acctLimited=await publish(request('Delete',{StackId:`arn:aws:cloudformation:us-east-2:${other}:stack/${stack3}/${randomUUID()}`,PhysicalResourceId:otherConn.id,ResourceProperties:{ConnectionId:otherConn.id,TemplateVersion:'6.1'}}));
+      error(acctLimited,429,'SNS_RATE_LIMITED');assert.equal(acctLimited.headers.get('retry-after'),'60');
+    } finally {
+      await db.query("DELETE FROM api_request_budgets WHERE (workspace_id='global' AND key_id LIKE 'sns:cfn:%') OR (workspace_id=ANY($1) AND key_id LIKE 'sns:cfn:%')",[[wid,wid2,wid3]]);
+    }
   });
 
   test('the dashboard test email goes only to the signed-in user, whatever the request says', async t => {
@@ -35648,6 +38496,318 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.deepEqual(error(await local('POST', '/v1/endpoints', { type: 'forward', name: 'outsider', address: 'stranger@outside.example' }), 422, 'FORWARD_SENDER_REQUIRED').details, [{ reason: 'builtin_members_only' }]);
       assert.deepEqual(error(await local('POST', '/v1/endpoints', { type: 'forward', name: 'member', address: AUTH_EMAIL }), 422, 'FORWARD_SENDER_REQUIRED').details, [{ suggestedFrom: `forward@${builtin}` }]);
       runtime.config.builtinScope = 'anyone';
+    });
+  });
+
+  test('own-domain forwards: verifying an own domain heals forwards confirmed on the built-in domain without altering working dev senders, leaking into inbox Sent folders, or skipping loop guards', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, run }) => {
+      const [{ resolveForwardSender }, { sendFromDomain }, { mailboxEventJobs }] = await Promise.all([
+        import('./src/webhooks/endpoints.js'), import('./src/mailbox/send.js'), import('./src/mailbox/events.js'),
+      ]);
+      const wid = runtime.config.workspaceId;
+      const parent = `${unique('fwdp')}.email`, label = unique('fwdl'), builtin = `${label}.${parent}`;
+      const prevBuiltin = { multiTenant: runtime.config.multiTenant, builtinDomain: runtime.config.builtinDomain, builtinScope: runtime.config.builtinScope };
+      t.after(() => { Object.assign(runtime.config, prevBuiltin); });
+      Object.assign(runtime.config, { multiTenant: true, builtinDomain: parent, builtinScope: 'members' });
+      runtime.mailR2 = { write: true, name: 'fake', bucket: { put: async () => {}, get: async () => null } } as unknown as typeof runtime.mailR2;
+      const account = (await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state,receiving_state,inbound_bucket) VALUES ($1,'111122223333',$2,'ready','ready','fixture')
+        ON CONFLICT (region) DO UPDATE SET sending_state='ready',receiving_state='ready',inbound_bucket=coalesce(provider_pool_regions.inbound_bucket,'fixture') RETURNING aws_account_id`,
+        [REGION, `arn:aws:sns:${REGION}:111122223333:receiving-fixture`])).rows[0].aws_account_id;
+      await db.query(`INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES ($1,$1,$2,'ready','shared',$3,'ready') ON CONFLICT DO NOTHING`, [wid, REGION, account]);
+      // Start with only the built-in domain and its default persistent inbox (hello@) + a second built-in inbox (other@).
+      await db.query('DELETE FROM mailboxes WHERE workspace_id=$1', [wid]);
+      const builtinDomainId = unique('dom'), builtinMdom = unique('mdom');
+      const builtinIdentity = { builtin: true, proven: true, mx: null, note: null, ses: { VerificationStatus: 'SUCCESS', VerifiedForSendingStatus: true, DkimAttributes: { Status: 'SUCCESS', SigningEnabled: true, SigningAttributesOrigin: 'AWS_SES' } } };
+      await db.query('INSERT INTO builtin_domains(workspace_id,label,name) VALUES ($1,$2,$3)', [wid, label, builtin]);
+      await db.query(`INSERT INTO domain_claims(workspace_id,name,connection_id,sending_state,receiving_state,receiving_host,identity,receiving_proved_at,receiving_identity_at) VALUES ($1,$2,$1,'verified','active',$2,$3::jsonb,now(),now())`, [wid, builtin, JSON.stringify(builtinIdentity)]);
+      await db.query('INSERT INTO operation_domains(id,workspace_id,name,region) VALUES ($1,$2,$3,$4)', [builtinDomainId, wid, builtin, REGION]);
+      await db.query(`INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,receiving_host,status,catch_all,enabled_at) VALUES ($1,$2,$3,$4,$5,$4,'active','store',now())`, [builtinMdom, wid, builtinDomainId, builtin, REGION]);
+      const helloInbox = ok(await local('POST', '/v1/inboxes', { type: 'persistent', domain: builtin, localPart: 'hello', send: { enabled: true } }), 201);
+      const otherBuiltinInbox = ok(await local('POST', '/v1/inboxes', { type: 'persistent', domain: builtin, localPart: 'other', send: { enabled: true } }), 201);
+
+      // Confirm a forward to the workspace member while still only on the built-in domain: request_from is hello@<builtin>.
+      const fwd = ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'team', address: AUTH_EMAIL, from: helloInbox.id }), 201);
+      assert.equal(fwd.requestFrom, helloInbox.address);
+      await db.query("UPDATE mailbox_webhooks SET verified=true,confirmed_at=now()-interval '1 minute',proof_hash=NULL WHERE workspace_id=$1 AND id=$2", [wid, fwd.id]);
+      const hookId = fwd.id as string;
+
+      // 1. Pre-existing behaviour while still only on the built-in domain is unchanged.
+      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, helloInbox.address, helloInbox.address)).from, helloInbox.address);
+      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, otherBuiltinInbox.address, helloInbox.address)).from, helloInbox.address);
+      ok(await local('POST', '/v1/routing/routes', { match: `legacy@${builtin}`, to: ['forward:team'] }), 201);
+      assert.deepEqual(ok(await local('POST', '/v1/routing/test', { envelope: { to: [`legacy@${builtin}`] } })).recipients[0].warnings, []);
+
+      // Helper to insert a forward-eligible inbound message, queue a routed forward delivery, run it and return outcome.
+      const deliverForward = async (label: string, recipient: string) => {
+        const mid = unique('msg'), thr = unique('thr'), del = unique('mwd'), seq = Math.floor(Math.random() * 1e9);
+        await db.query(`INSERT INTO mail_threads(id,workspace_id,subject,message_count,last_message_at) VALUES($1,$2,$3,1,now())`, [thr, wid, `Subj ${label}`]);
+        await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,subject,from_address,"to",envelope_to,verdicts,text,received_at)
+          VALUES($1,$2,'inbound',$3,$4,$5,'ana@example.org',$6::jsonb,$7::jsonb,'{"forwardEligible":true,"dmarc":"PASS"}','Body',now())`,
+          [mid, wid, thr, REGION, `Subj ${label}`, JSON.stringify([{ name: null, address: recipient }]), JSON.stringify([recipient])]);
+        const payload = { id: unique('mev'), type: 'message.received', messageId: mid, data: { recipients: [recipient], junk: false } };
+        await db.query(`INSERT INTO mailbox_webhook_deliveries(id,workspace_id,webhook_id,event_seq,routed,payload,created_at,updated_at) VALUES($1,$2,$3,$4,true,$5::jsonb,clock_timestamp(),clock_timestamp())`,
+          [del, wid, hookId, seq, JSON.stringify(payload)]);
+        await mailboxEventJobs['mailbox.webhook']!(runtime, { deliveryId: del, generation: 0 }, { id: unique('job'), workspaceId: wid, attempts: 1 }).catch(() => {});
+        const delivery = (await db.query('SELECT id,status,last_error,attempt_count FROM mailbox_webhook_deliveries WHERE id=$1', [del])).rows[0];
+        const sent = (await db.query(`SELECT e.id,e.from_address,e.status,m.sender_mailbox_id,m.region FROM mail_forward_once f JOIN sending_emails e ON e.id=f.email_id
+          LEFT JOIN mail_messages m ON m.sending_email_id=e.id AND m.direction='outbound' WHERE f.workspace_id=$1 AND f.message_id=$2 AND f.endpoint=$3`, [wid, mid, hookId])).rows[0] ?? null;
+        return { mid, delivery, sent };
+      };
+
+      // 2. Verify an own domain (sending + receiving), with NO mailbox rows on it yet.
+      const own = `${unique('ownfwd')}.example`, ownDomainId = unique('dom'), ownMdom = unique('mdom');
+      const ownIdentity = { proven: true, mx: null, note: null, ses: { VerificationStatus: 'SUCCESS', VerifiedForSendingStatus: true, DkimAttributes: { SigningEnabled: true, Status: 'SUCCESS', Tokens: ['t1', 't2', 't3'], SigningAttributesOrigin: 'AWS_SES', SigningHostedZone: 'dkim.amazonses.com' } } };
+      await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state,receiving_state,receiving_host,ever_proven,identity,receiving_proved_at,receiving_identity_at)
+        VALUES ($1,$2,$2,'verified','active',$1,true,$3::jsonb,now(),now())`, [own, wid, JSON.stringify(ownIdentity)]);
+      await db.query('INSERT INTO operation_domains(id,workspace_id,name,region) VALUES ($1,$2,$3,$4)', [ownDomainId, wid, own, REGION]);
+      await db.query(`INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,receiving_host,status,catch_all,enabled_at) VALUES ($1,$2,$3,$4,$5,$4,'active','store',now())`, [ownMdom, wid, ownDomainId, own, REGION]);
+      ok(await local('POST', '/v1/routing/routes', { match: `sales@${own}`, to: ['forward:team'] }), 201);
+      ok(await local('POST', '/v1/routing/routes', { match: `*@${own}`, to: ['forward:team'] }), 201);
+
+      // (a) Bare routed address on the own domain: mailbox-less send from sales@own, resolved region stored on mail_messages.
+      assert.deepEqual(ok(await local('POST', '/v1/routing/test', { envelope: { to: [`sales@${own}`] } })).recipients[0].warnings, []);
+      const bare = await deliverForward('bare', `sales@${own}`);
+      assert.deepEqual([bare.delivery.status, bare.delivery.last_error], ['delivered', null]);
+      assert.deepEqual([bare.sent.from_address, bare.sent.sender_mailbox_id, bare.sent.region], [`sales@${own}`, null, REGION]);
+      await run('email.dispatch');
+      assert.equal((await db.query('SELECT status FROM sending_emails WHERE id=$1', [bare.sent.id])).rows[0].status, 'accepted');
+
+      // (b) Catch-all address on the own domain: sent from the addressed own-domain recipient and delivered.
+      assert.deepEqual(ok(await local('POST', '/v1/routing/test', { envelope: { to: [`random@${own}`] } })).recipients[0].warnings, []);
+      const catchAll = await deliverForward('catchall', `random@${own}`);
+      assert.deepEqual([catchAll.delivery.status, catchAll.delivery.last_error], ['delivered', null]);
+      assert.equal(catchAll.sent.from_address, `random@${own}`);
+
+      // (c) Persistent sending inbox at the routed address (route delivers ONLY to the forward, excluding the inbox):
+      // sent From that address via mailbox-less fallback; nothing filed in the inbox's Sent and no message.queued for it.
+      const sendInbox = ok(await local('POST', '/v1/inboxes', { type: 'persistent', domain: own, localPart: 'desk', send: { enabled: true } }), 201);
+      ok(await local('POST', '/v1/routing/routes', { match: sendInbox.address, to: ['forward:team'] }), 201);
+      const fromInbox = await deliverForward('send-inbox', sendInbox.address);
+      assert.deepEqual([fromInbox.delivery.status, fromInbox.delivery.last_error], ['delivered', null]);
+      assert.deepEqual([fromInbox.sent.from_address, fromInbox.sent.sender_mailbox_id], [sendInbox.address, null]);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM mailbox_messages WHERE workspace_id=$1 AND mailbox_id=$2', [wid, sendInbox.id])).rows[0].n, 0, 'Nothing filed in inbox Sent.');
+      assert.equal((await db.query("SELECT count(*)::int AS n FROM mailbox_events WHERE workspace_id=$1 AND mailbox_id=$2 AND type='message.queued'", [wid, sendInbox.id])).rows[0].n, 0, 'No message.queued emitted for inbox.');
+
+      // (d) Closer pending claim on a subdomain (sub.own under verified own) is NOT chosen for mailbox-less send;
+      // routing/test and rules/test both warn with FORWARD_SENDER_REQUIRED and delivery fails with FORWARD_SENDER_REQUIRED.
+      const sub = `sub.${own}`, subDomainId = unique('dom'), subMdom = unique('mdom');
+      await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state,receiving_state,receiving_host,ever_proven) VALUES ($1,$2,$2,'pending','active',$1,true)`, [sub, wid]);
+      await db.query('INSERT INTO operation_domains(id,workspace_id,name,region) VALUES ($1,$2,$3,$4)', [subDomainId, wid, sub, REGION]);
+      await db.query(`INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,receiving_host,status,catch_all,enabled_at) VALUES ($1,$2,$3,$4,$5,$4,'active','store',now())`, [subMdom, wid, subDomainId, sub, REGION]);
+      ok(await local('POST', '/v1/routing/routes', { match: `sales@${sub}`, to: ['forward:team'] }), 201);
+      const subRouteWarn = ok(await local('POST', '/v1/routing/test', { envelope: { to: [`sales@${sub}`] } })).recipients[0].warnings as string[];
+      assert.equal(subRouteWarn.length, 1);
+      assert.match(subRouteWarn[0]!, /FORWARD_SENDER_REQUIRED/);
+      const subRulesWarn = ok(await local('POST', '/v1/rules/test', { mime: `From: Ana <ana@example.org>\r\nTo: sales@${sub}\r\nSubject: Sub\r\n\r\nHi` })).recipients[0].warnings as string[];
+      assert.equal(subRulesWarn.length, 1);
+      assert.match(subRulesWarn[0]!, /FORWARD_SENDER_REQUIRED/);
+      const subFail = await deliverForward('sub-pending', `sales@${sub}`);
+      assert.deepEqual([subFail.delivery.status, subFail.delivery.last_error], ['failed', 'FORWARD_SENDER_REQUIRED']);
+
+      // (e) Redelivering a delivery that previously failed with OWN_DOMAIN_VERIFIED re-sends it from the own domain.
+      const priorMid = unique('msg'), priorThr = unique('thr'), priorDel = unique('mwd');
+      await db.query('INSERT INTO mail_threads(id,workspace_id,subject,message_count,last_message_at) VALUES($1,$2,$3,1,now())', [priorThr, wid, 'Prior failed']);
+      await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,subject,from_address,"to",envelope_to,verdicts,text,received_at)
+        VALUES($1,$2,'inbound',$3,$4,'Prior failed','ana@example.org',$5::jsonb,$6::jsonb,'{"forwardEligible":true,"dmarc":"PASS"}','Retry me',now())`,
+        [priorMid, wid, priorThr, REGION, JSON.stringify([{ name: null, address: `sales@${own}` }]), JSON.stringify([`sales@${own}`])]);
+      await db.query(`INSERT INTO mailbox_webhook_deliveries(id,workspace_id,webhook_id,event_seq,routed,status,attempt_count,last_error,payload,created_at,updated_at)
+        VALUES($1,$2,$3,$4,true,'failed',1,'OWN_DOMAIN_VERIFIED',$5::jsonb,clock_timestamp(),clock_timestamp())`,
+        [priorDel, wid, hookId, Math.floor(Math.random() * 1e9), JSON.stringify({ id: unique('mev'), type: 'message.received', messageId: priorMid, data: { recipients: [`sales@${own}`], junk: false } })]);
+      assert.deepEqual(ok(await local('POST', `/v1/inbound/messages/${priorMid}/redeliver`, {}), 202), { queued: 1 });
+      const redeliverJob = (await db.query(`SELECT id,payload FROM jobs WHERE workspace_id=$1 AND type='mailbox.webhook' AND payload->>'deliveryId'=$2 ORDER BY created_at DESC LIMIT 1`, [wid, priorDel])).rows[0];
+      await mailboxEventJobs['mailbox.webhook']!(runtime, redeliverJob.payload, { id: redeliverJob.id, workspaceId: wid, attempts: 1 });
+      assert.deepEqual((await db.query('SELECT status,last_error FROM mailbox_webhook_deliveries WHERE id=$1', [priorDel])).rows[0], { status: 'delivered', last_error: null });
+      assert.equal((await db.query('SELECT e.from_address FROM mail_forward_once f JOIN sending_emails e ON e.id=f.email_id WHERE f.message_id=$1 AND f.endpoint=$2', [priorMid, hookId])).rows[0].from_address, `sales@${own}`);
+
+      // (f) No usable sender on retired built-in route: routing/test warns, delivery fails with FORWARD_SENDER_REQUIRED,
+      // and GET /v1/endpoints/team surfaces it in nextStep.
+      const testWarn = ok(await local('POST', '/v1/routing/test', { envelope: { to: [`legacy@${builtin}`] } })).recipients[0].warnings as string[];
+      assert.equal(testWarn.length, 1);
+      assert.match(testWarn[0]!, /FORWARD_SENDER_REQUIRED/);
+      assert.match(testWarn[0]!, new RegExp(own.replace(/\./g, '\\.')));
+      const noSender = await deliverForward('no-sender', `legacy@${builtin}`);
+      assert.deepEqual([noSender.delivery.status, noSender.delivery.last_error], ['failed', 'FORWARD_SENDER_REQUIRED']);
+      assert.equal(noSender.sent, null);
+      assert.match(ok(await local('GET', '/v1/endpoints/team')).nextStep, /FORWARD_SENDER_REQUIRED/);
+
+      // (g) Mailbox-less sends enforce the same per-thread (10/10m) and per-recipient (20/hr) reply-loop guards.
+      const loopThr = unique('thr'), loopFrom = `relay-loop@${own}`, loopTo = 'loop-target@example.net';
+      await db.query('INSERT INTO mail_threads(id,workspace_id,subject,message_count,last_message_at) VALUES($1,$2,$3,1,now())', [loopThr, wid, 'Loop']);
+      const sendLoop = (threadId: string | undefined, to: string) => runtime.db.transaction(tx => sendFromDomain(runtime, tx, {
+        asWorkspace: true, actor: { workspaceId: wid, keyId: 'relay:' + hookId, permissions: ['send'], domains: [] }, scope: { workspaceId: wid },
+        from: loopFrom, to: [to], cc: [], bcc: [], replyTo: [], subject: 'Re: Loop', text: 'Reply',
+        screen: false, threadId, inReplyTo: null, references: [], headers: [], attachments: [],
+      }));
+      await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,subject,from_address,"to",envelope_to,verdicts,text,created_at,received_at)
+        SELECT 'msg_loop_t_'||g,$1,'outbound',$2,$3,'Re: Loop',$4,$5::jsonb,$6::jsonb,'{}','r',now()-interval '1 minute',now()-interval '1 minute' FROM generate_series(1,10) g`,
+        [wid, loopThr, REGION, loopFrom, JSON.stringify([{ name: null, address: loopTo }]), JSON.stringify([loopTo])]);
+      await assert.rejects(() => sendLoop(loopThr, loopTo), { code: 'THREAD_LOOP_SUSPECTED' });
+      await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,subject,from_address,"to",envelope_to,verdicts,text,created_at,received_at)
+        SELECT 'msg_loop_r_'||g,$1,'outbound',$2,$3,'Re: Loop',$4,$5::jsonb,$6::jsonb,'{}','r',now()-interval '20 minutes',now()-interval '20 minutes' FROM generate_series(1,10) g`,
+        [wid, loopThr, REGION, loopFrom, JSON.stringify([{ name: null, address: loopTo }]), JSON.stringify([loopTo])]);
+      await assert.rejects(() => sendLoop(undefined, loopTo), { code: 'RECIPIENT_SEND_LIMIT' });
+
+      // (h) Byte-identical From preservation for forwards that already work on dev, once permanent addresses exist on own:
+      const ops = ok(await local('POST', '/v1/inbound/addresses', { address: `ops@${own}` }), 201);
+      // Distinct created_at inside the single-transaction fixture so permanentSenders' ORDER BY created_at, id is deterministic.
+      await db.query("UPDATE mailboxes SET created_at=now()-interval '1 minute' WHERE id=$1", [ops.id]);
+      const fwdAddr = ok(await local('POST', '/v1/inbound/addresses', { address: `forward@${own}` }), 201);
+      // Preverified forward (request_from = null) on bare route & catch-all still uses oldest permanent address ops@own.
+      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, `sales@${own}`, null)).from, ops.address);
+      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, `random@${own}`, null)).from, ops.address);
+      // Forward whose request_from mailbox was deleted still falls back to ops@own.
+      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, `sales@${own}`, `deleted@${own}`)).from, ops.address);
+      // Forward with request_from = forward@own whose route address has a sending persistent inbox still uses forward@own.
+      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, sendInbox.address, fwdAddr.address)).from, fwdAddr.address);
+      // And legacy@<builtin> now falls back to ops@own, clears the warning, redelivers cleanly, and clears GET nextStep.
+      assert.deepEqual(ok(await local('POST', '/v1/routing/test', { envelope: { to: [`legacy@${builtin}`] } })).recipients[0].warnings, []);
+      assert.deepEqual(ok(await local('POST', `/v1/inbound/messages/${noSender.mid}/redeliver`, {}), 202), { queued: 1 });
+      const retryJob = (await db.query(`SELECT id,payload FROM jobs WHERE workspace_id=$1 AND type='mailbox.webhook' AND payload->>'deliveryId'=$2 ORDER BY created_at DESC LIMIT 1`, [wid, noSender.delivery.id])).rows[0];
+      await mailboxEventJobs['mailbox.webhook']!(runtime, retryJob.payload, { id: retryJob.id, workspaceId: wid, attempts: 1 });
+      assert.deepEqual((await db.query('SELECT status,last_error FROM mailbox_webhook_deliveries WHERE id=$1', [noSender.delivery.id])).rows[0], { status: 'delivered', last_error: null });
+      assert.equal((await db.query('SELECT e.from_address FROM mail_forward_once f JOIN sending_emails e ON e.id=f.email_id WHERE f.message_id=$1 AND f.endpoint=$2', [noSender.mid, hookId])).rows[0].from_address, ops.address);
+      assert.doesNotMatch(ok(await local('GET', '/v1/endpoints/team')).nextStep, /Last forward failed/);
+    });
+  });
+
+  test('own-domain forwards: forwarded copies bypass mailbox reply-loop limits without consuming ordinary send budgets, while FORWARDS_PER_HOUR, loop headers, ordinary sends and relayed replies stay enforced', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => {
+      const [{ sendFromDomain, sendFromMailbox }, { mailboxEventJobs }, { forwardEligibility }] = await Promise.all([
+        import('./src/mailbox/send.js'), import('./src/mailbox/events.js'), import('./src/mailbox/ingest/pipeline.js'),
+      ]);
+      const wid = runtime.config.workspaceId;
+      const parent = `${unique('capf')}.email`, label = unique('capl'), builtin = `${label}.${parent}`;
+      const prev = { multiTenant: runtime.config.multiTenant, builtinDomain: runtime.config.builtinDomain, builtinScope: runtime.config.builtinScope };
+      t.after(() => { Object.assign(runtime.config, prev); });
+      Object.assign(runtime.config, { multiTenant: true, builtinDomain: parent, builtinScope: 'anyone' });
+      runtime.mailR2 = { write: true, name: 'fake', bucket: { put: async () => {}, get: async () => null } } as unknown as typeof runtime.mailR2;
+      const account = (await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state,receiving_state,inbound_bucket) VALUES ($1,'111122223333',$2,'ready','ready','fixture')
+        ON CONFLICT (region) DO UPDATE SET sending_state='ready',receiving_state='ready',inbound_bucket=coalesce(provider_pool_regions.inbound_bucket,'fixture') RETURNING aws_account_id`,
+        [REGION, `arn:aws:sns:${REGION}:111122223333:receiving-fixture`])).rows[0].aws_account_id;
+      await db.query(`INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES ($1,$1,$2,'ready','shared',$3,'ready') ON CONFLICT DO NOTHING`, [wid, REGION, account]);
+      await db.query('DELETE FROM mailboxes WHERE workspace_id=$1', [wid]);
+      const own = `${unique('capown')}.example`, ownDomainId = unique('dom'), ownMdom = unique('mdom');
+      const ownIdentity = { proven: true, mx: null, note: null, ses: { VerificationStatus: 'SUCCESS', VerifiedForSendingStatus: true, DkimAttributes: { SigningEnabled: true, Status: 'SUCCESS', Tokens: ['t1', 't2', 't3'], SigningAttributesOrigin: 'AWS_SES', SigningHostedZone: 'dkim.amazonses.com' } } };
+      await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state,receiving_state,receiving_host,ever_proven,identity,receiving_proved_at,receiving_identity_at)
+        VALUES ($1,$2,$2,'verified','active',$1,true,$3::jsonb,now(),now())`, [own, wid, JSON.stringify(ownIdentity)]);
+      await db.query('INSERT INTO operation_domains(id,workspace_id,name,region) VALUES ($1,$2,$3,$4)', [ownDomainId, wid, own, REGION]);
+      await db.query(`INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,receiving_host,status,catch_all,enabled_at) VALUES ($1,$2,$3,$4,$5,$4,'active','store',now())`, [ownMdom, wid, ownDomainId, own, REGION]);
+
+      // Helper to deliver one forwarded copy to endpoint `hookId` for inbound `recipient`.
+      const deliver = async (hookId: string, recipient: string, tag: string, eligible = true) => {
+        const mid = unique('msg'), thr = unique('thr'), del = unique('mwd'), seq = Math.floor(Math.random() * 1e9);
+        await db.query('INSERT INTO mail_threads(id,workspace_id,subject,message_count,last_message_at) VALUES($1,$2,$3,1,now())', [thr, wid, `Msg ${tag}`]);
+        await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,subject,from_address,"to",envelope_to,verdicts,text,received_at)
+          VALUES($1,$2,'inbound',$3,$4,$5,'sender@example.org',$6::jsonb,$7::jsonb,$8::jsonb,'Body',now())`,
+          [mid, wid, thr, REGION, `Msg ${tag}`, JSON.stringify([{ name: null, address: recipient }]), JSON.stringify([recipient]), JSON.stringify({ forwardEligible: eligible, dmarc: 'PASS' })]);
+        await db.query(`INSERT INTO mailbox_webhook_deliveries(id,workspace_id,webhook_id,event_seq,routed,payload,created_at,updated_at) VALUES($1,$2,$3,$4,true,$5::jsonb,clock_timestamp(),clock_timestamp())`,
+          [del, wid, hookId, seq, JSON.stringify({ id: unique('mev'), type: 'message.received', messageId: mid, data: { recipients: [recipient], junk: false } })]);
+        await mailboxEventJobs['mailbox.webhook']!(runtime, { deliveryId: del, generation: 0 }, { id: unique('job'), workspaceId: wid, attempts: 1 }).catch(() => {});
+        return { mid, delivery: (await db.query('SELECT status,last_error FROM mailbox_webhook_deliveries WHERE id=$1', [del])).rows[0] };
+      };
+
+      // 1. Mailbox-less forward delivers >20 copies to the same recipient within an hour.
+      const domainHook = unique('con');
+      const { encrypt } = await import('./src/webhooks/crypto.js');
+      const target = 'confirmed@outside.example';
+      await db.query(`INSERT INTO mailbox_webhooks(id,workspace_id,type,key,name,event_types,encrypted_target,verified,confirmed_at,request_from)
+        VALUES($1,$2,'forward','domfwd','domfwd','[]',$3,true,now()-interval '1 minute',NULL)`,
+        [domainHook, wid, await encrypt(runtime, target, `${wid}:endpoint:${domainHook}`)]);
+      for (let i = 0; i < 22; i++) {
+        const res = await deliver(domainHook, `sales@${own}`, `ml-${i}`);
+        assert.deepEqual(res.delivery, { status: 'delivered', last_error: null }, `mailbox-less copy ${i + 1}`);
+      }
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM mail_forward_once WHERE workspace_id=$1 AND endpoint=$2', [wid, domainHook])).rows[0].n, 22);
+
+      // 2. Mailbox-backed forward delivers >20 copies to the same recipient within an hour, and does NOT consume the
+      // mailbox's ordinary 20/hr send budget (nor do ordinary sends count against forwards).
+      const ops = ok(await local('POST', '/v1/inbound/addresses', { address: `ops@${own}` }), 201);
+      const boxHook = unique('con');
+      await db.query(`INSERT INTO mailbox_webhooks(id,workspace_id,type,key,name,event_types,encrypted_target,verified,confirmed_at,request_from)
+        VALUES($1,$2,'forward','boxfwd','boxfwd','[]',$3,true,now()-interval '1 minute',$4)`,
+        [boxHook, wid, await encrypt(runtime, target, `${wid}:endpoint:${boxHook}`), ops.address]);
+      for (let i = 0; i < 22; i++) {
+        const res = await deliver(boxHook, ops.address, `mb-${i}`);
+        assert.deepEqual(res.delivery, { status: 'delivered', last_error: null }, `mailbox-backed copy ${i + 1}`);
+      }
+      // Ordinary send from ops@own to the same recipient still succeeds (22 forwarded copies did not consume its 20/hr cap).
+      const firstOrdinary = ok(await local('POST', '/v1/inbound/threads', { addressId: ops.id, to: [target], subject: 'Ordinary 1', text: 'Hi' }, 'live', { 'idempotency-key': unique('idem') }), 202);
+      // Seed 19 more ordinary outbound messages from ops@own to target -> 20 total ordinary sends in the last hour.
+      await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,domain_id,sender_mailbox_id,subject,from_address,"to",envelope_to,verdicts,text,created_at,received_at)
+        SELECT 'msg_ord_'||g,$1,'outbound',$2,$3,$4,$5,'Ord',$6,$7::jsonb,$8::jsonb,'{}','hi',now()-interval '20 minutes',now()-interval '20 minutes' FROM generate_series(1,19) g`,
+        [wid, firstOrdinary.threadId, REGION, ownMdom, ops.id, ops.address, JSON.stringify([{ name: null, address: target }]), JSON.stringify([target])]);
+      // 21st ordinary send is stopped at 20/hr.
+      error(await local('POST', '/v1/inbound/threads', { addressId: ops.id, to: [target], subject: 'Ordinary 21', text: 'Hi' }, 'live', { 'idempotency-key': unique('idem') }), 429, 'RECIPIENT_SEND_LIMIT');
+      // Another forwarded copy from ops@own to target STILL succeeds despite the 20 ordinary sends!
+      assert.deepEqual((await deliver(boxHook, ops.address, 'mb-after-ordinary')).delivery, { status: 'delivered', last_error: null });
+
+      // 3. Thread limit (10/10m): exempted for forwardedCopy on both paths, still enforced for ordinary mailbox sends
+      // and relayed replies (both mailbox-backed and mailbox-less).
+      const thr = unique('thr');
+      await db.query('INSERT INTO mail_threads(id,workspace_id,subject,message_count,last_message_at) VALUES($1,$2,$3,1,now())', [thr, wid, 'Busy thread']);
+      const [opsRow] = (await db.query('SELECT * FROM mailboxes WHERE id=$1', [ops.id])).rows;
+      const boxObj = { id: opsRow.id, workspaceId: opsRow.workspace_id, key: opsRow.key, domainId: opsRow.domain_id, address: opsRow.address, displayName: opsRow.display_name, rules: opsRow.rules, metadata: opsRow.metadata, origin: opsRow.origin, sendLimits: opsRow.send_limits, requireDmarc: opsRow.require_dmarc, expiresAt: opsRow.expires_at, kind: opsRow.kind, retentionMode: opsRow.retention_mode, deleteAfter: opsRow.delete_after, createdAt: opsRow.created_at, updatedAt: opsRow.updated_at };
+      await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,domain_id,sender_mailbox_id,subject,from_address,"to",envelope_to,verdicts,text,created_at,received_at)
+        SELECT 'msg_thr_box_'||g,$1,'outbound',$2,$3,$4,$5,'T',$6,$7::jsonb,$8::jsonb,'{}','hi',now()-interval '1 minute',now()-interval '1 minute' FROM generate_series(1,10) g`,
+        [wid, thr, REGION, ownMdom, ops.id, ops.address, JSON.stringify([{ name: null, address: 'peer@example.net' }]), JSON.stringify(['peer@example.net'])]);
+      // Ordinary / relayed reply on mailbox-backed path is stopped at 10/10m.
+      await assert.rejects(() => runtime.db.transaction(tx => sendFromMailbox(runtime, tx, {
+        asWorkspace: true, actor: { workspaceId: wid, keyId: 'relay:' + boxHook, permissions: ['send'], domains: [] }, scope: { workspaceId: wid },
+        mailbox: boxObj, from: ops.address, to: ['other-peer@example.net'], cc: [], bcc: [], replyTo: [], subject: 'Re: Busy', text: 'hi',
+        screen: false, threadId: thr, inReplyTo: null, references: [], headers: [], attachments: [],
+      })), { code: 'THREAD_LOOP_SUSPECTED' });
+      // Forwarded copy on the same thread succeeds (>10 in 10 minutes).
+      await runtime.db.transaction(tx => sendFromMailbox(runtime, tx, {
+        asWorkspace: true, forwardedCopy: true, actor: { workspaceId: wid, keyId: 'forward:' + boxHook, permissions: ['send'], domains: [] }, scope: { workspaceId: wid },
+        mailbox: boxObj, from: ops.address, to: [target], cc: [], bcc: [], replyTo: [], subject: 'Fwd: Busy', text: 'hi',
+        screen: false, threadId: thr, inReplyTo: null, references: [], headers: [], attachments: [],
+      }));
+      // Mailbox-less relayed reply is NOT tripped by the 22 prior forwarded copies from sales@own to target,
+      // and IS still stopped at 10/10m per thread and 20/hr per recipient for non-forwarded sends.
+      await runtime.db.transaction(tx => sendFromDomain(runtime, tx, {
+        asWorkspace: true, actor: { workspaceId: wid, keyId: 'relay:' + domainHook, permissions: ['send'], domains: [] }, scope: { workspaceId: wid },
+        from: `sales@${own}`, to: [target], cc: [], bcc: [], replyTo: [], subject: 'Re: Sales', text: 'hi',
+        screen: false, inReplyTo: null, references: [], headers: [], attachments: [],
+      }));
+      const domThr = unique('thr');
+      await db.query('INSERT INTO mail_threads(id,workspace_id,subject,message_count,last_message_at) VALUES($1,$2,$3,1,now())', [domThr, wid, 'Dom thread']);
+      await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,subject,from_address,"to",envelope_to,verdicts,text,created_at,received_at)
+        SELECT 'msg_thr_dom_'||g,$1,'outbound',$2,$3,'T',$4,$5::jsonb,$6::jsonb,'{}','hi',now()-interval '1 minute',now()-interval '1 minute' FROM generate_series(1,10) g`,
+        [wid, domThr, REGION, `sales@${own}`, JSON.stringify([{ name: null, address: 'dom-peer@example.net' }]), JSON.stringify(['dom-peer@example.net'])]);
+      await assert.rejects(() => runtime.db.transaction(tx => sendFromDomain(runtime, tx, {
+        asWorkspace: true, actor: { workspaceId: wid, keyId: 'relay:' + domainHook, permissions: ['send'], domains: [] }, scope: { workspaceId: wid },
+        from: `sales@${own}`, to: ['dom-other@example.net'], cc: [], bcc: [], replyTo: [], subject: 'Re: Dom', text: 'hi',
+        screen: false, threadId: domThr, inReplyTo: null, references: [], headers: [], attachments: [],
+      })), { code: 'THREAD_LOOP_SUSPECTED' });
+      // Forwarded copy on the same mailbox-less thread succeeds.
+      await runtime.db.transaction(tx => sendFromDomain(runtime, tx, {
+        asWorkspace: true, forwardedCopy: true, actor: { workspaceId: wid, keyId: 'forward:' + domainHook, permissions: ['send'], domains: [] }, scope: { workspaceId: wid },
+        from: `sales@${own}`, to: [target], cc: [], bcc: [], replyTo: [], subject: 'Fwd: Dom', text: 'hi',
+        screen: false, threadId: domThr, inReplyTo: null, references: [], headers: [], attachments: [],
+      }));
+      await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,subject,from_address,"to",envelope_to,verdicts,text,created_at,received_at)
+        SELECT 'msg_rec_dom_'||g,$1,'outbound',$2,$3,'T',$4,$5::jsonb,$6::jsonb,'{}','hi',now()-interval '20 minutes',now()-interval '20 minutes' FROM generate_series(1,10) g`,
+        [wid, domThr, REGION, `sales@${own}`, JSON.stringify([{ name: null, address: 'dom-peer@example.net' }]), JSON.stringify(['dom-peer@example.net'])]);
+      await assert.rejects(() => runtime.db.transaction(tx => sendFromDomain(runtime, tx, {
+        asWorkspace: true, actor: { workspaceId: wid, keyId: 'relay:' + domainHook, permissions: ['send'], domains: [] }, scope: { workspaceId: wid },
+        from: `sales@${own}`, to: ['dom-peer@example.net'], cc: [], bcc: [], replyTo: [], subject: 'Re: Dom 21', text: 'hi',
+        screen: false, inReplyTo: null, references: [], headers: [], attachments: [],
+      })), { code: 'RECIPIENT_SEND_LIMIT' });
+
+      // 4. The forward's own 1,000/hour cap (FORWARDS_PER_HOUR) still stops it at 1,000.
+      await db.query(`INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES($1,$2,date_trunc('hour',now()),999)
+        ON CONFLICT(workspace_id,key_id) DO UPDATE SET used=excluded.used,window_start=excluded.window_start`, [wid, 'forward-hourly:' + domainHook]);
+      assert.deepEqual((await deliver(domainHook, `sales@${own}`, 'at-1000')).delivery, { status: 'delivered', last_error: null });
+      const over = await deliver(domainHook, `sales@${own}`, 'over-1000');
+      assert.deepEqual(over.delivery, { status: 'pending', last_error: 'FORWARD_LIMIT' });
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM mail_forward_once WHERE workspace_id=$1 AND message_id=$2', [wid, over.mid])).rows[0].n, 0);
+
+      // 5. Loop headers (X-Nightmail-Loop / Auto-Submitted) are still never forwarded.
+      const clean = { spam: false, status: 'received', automated: false, verdicts: { virus: 'PASS', dmarc: 'PASS' }, sesMessageId: 'ses-ok' };
+      assert.equal(forwardEligibility(clean, ['from', 'subject', 'x-nightmail-loop']), false);
+      assert.equal(forwardEligibility({ ...clean, automated: true }, ['from', 'subject', 'auto-submitted']), false);
+      const blocked = await deliver(boxHook, ops.address, 'loop-blocked', false);
+      assert.deepEqual(blocked.delivery, { status: 'failed', last_error: 'FORWARD_BLOCKED' });
     });
   });
 
@@ -38871,6 +42031,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           assert.equal(said(()=>check(html))?.code,'CONTENT_IMAGE_ONLY',html);
         assert.deepEqual(said(()=>assertKeptImages(`<div hidden><img ${hero} width="${huge}" height="0"></div><p>${some(40)}</p>`)),{code:'CONTENT_IMAGE_ONLY',
           message:'This message has 40 words beside its images, which are too large for any amount of text. Use smaller images.',details:[{words:40,wordsNeeded:null}]});
+        // A negative size declares nothing: a hidden picture, or a background, with a negative side never subtracts from the
+        // pictures beside it, so a full-width hero with no words is still refused.
+        const shown=`<img ${hero} width="600" height="400">`,backdrop='background-image:url(https://x.invalid/bg.png)';
+        for (const hidden of [`<div hidden><img ${hero} width="-1000px" height="1000"></div>`,`<div hidden><img ${hero} style="width:-500px;height:1000px"></div>`,`<div hidden><img ${hero} width="-50%" height="1000"></div>`,
+          `<div hidden><div style="${backdrop};width:-5000px;height:1000px"></div></div>`,`<div style="${backdrop};width:-5000px;height:1000px"></div>`,`<table><tr><td background="https://x.invalid/bg.png" style="height:-1000px;width:5000px"></td></tr></table>`])
+          assert.equal(said(()=>assertKeptImages(hidden+shown))?.code,'CONTENT_IMAGE_ONLY',hidden);
       }
       // Nothing in the delivered copy reorders boxes: no dir or direction on tables, rows, cells or anything else, no
       // override element, no float, position, transform, flex, grid or writing mode.
@@ -39016,6 +42182,292 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.equal(sharedFormatRefusal({mime:'x'},policy(config,fresh))?.code,'SEALED_MAIL_UNAVAILABLE');
     assert.equal(sharedFormatRefusal({mime:'x'},policy(config,trusted)),undefined);
     assert.equal(sharedFormatRefusal({raw:'x',mime:'x'},policy(config,{...fresh,shared:false})),undefined);
+    // Split local contentRules from external classifierMode.
+    assert.deepEqual(policy(config,{...fresh,probation:true,screen:true},{classifierMode:'bypass_hosted'}),{shared:true,hosted:true,trusted:false,rules:'probation',screened:true,required:false});
+    assert.deepEqual(policy(config,{...fresh,probation:true},{classifierMode:'bypass_hosted'}),{shared:true,hosted:true,trusted:false,rules:'probation',screened:false,required:false});
+    assert.deepEqual(policy(config,{...fresh,probation:true,screen:true},{classifierMode:'bypass_all'}),{shared:true,hosted:true,trusted:false,rules:'probation',screened:false,required:false});
+    assert.deepEqual(policy(config,{...fresh,shared:false,screen:true},{classifierMode:'bypass_all'}),{shared:false,hosted:false,trusted:false,rules:null,screened:false,required:false});
+    assert.deepEqual(policy(config,{...fresh,probation:true},{classifierMode:'flag'}),{shared:true,hosted:true,trusted:false,rules:'probation',screened:true,required:false});
+    assert.deepEqual(policy(config,{...fresh,probation:true},{contentRules:'standard_only'}),{shared:true,hosted:true,trusted:false,rules:'standard',screened:true,required:true});
+    assert.deepEqual(policy(config,{...fresh,probation:true},{contentRules:'off'}),{shared:true,hosted:true,trusted:false,rules:null,screened:true,required:true});
+  });
+
+  test('break-glass control plane: runtime_overrides API/CLI, bypass_all preserving local rules, release-held safety, secondary failover, campaign budget refund/deadline, and screen-unavailable alert', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => t.test('synthetic transports', async t => {
+      const { clearRuntimeOverridesCache, loadRuntimeOverrides, getStandingAutoPauseMode, peekRuntimeOverrides, claimRuntimeOverridesRefresh, releaseRuntimeOverridesRefresh } = await import('./src/operator/overrides.js');
+      const { resetClassifierBreaker, screenSnapshot, screenWindow, screenInput } = await import('./src/screening/classifier.js');
+      const { originRequest } = await import('./src/adapters/origin-edge.js');
+      const { runOverrideCli } = await import('./scripts/override.js');
+      const { healthTick, readHealth } = await import('./src/operator/health/routes.js');
+      const { runDispatcher } = await import('./src/sending/dispatcher.js');
+      const { initialGate } = await import('./src/sending/quota.js');
+      const { SESv2Client, GetAccountCommand } = await import('@aws-sdk/client-sesv2');
+      const { sql } = await import('drizzle-orm');
+      t.after(() => { clearRuntimeOverridesCache(runtime); resetClassifierBreaker(); });
+
+      const wid = runtime.config.workspaceId, acct = '112223330099';
+      const primaryUrl = 'https://primary-bg.synthetic.invalid/v1/systemone';
+      const secondaryUrl = 'https://secondary-bg.synthetic.invalid/v1/systemone';
+      const topic = `arn:aws:sns:${REGION}:${acct}:fixture`;
+      Object.assign(runtime.config, {
+        multiTenant: true, hostedScreen: true, liveEnabled: true,
+        aws: { accessKeyId: 'fixture', secretAccessKey: 'fixture' },
+        screen: {
+          mode: 'reject',
+          jevf: { endpoint: primaryUrl, apiKey: 'primary-key', model: 'jevf-p', threshold: 0.7, deadlineMs: 4000, maxConcurrency: 8 },
+          secondary: { endpoint: secondaryUrl, apiKey: 'secondary-key', model: 'jevf-s' },
+        },
+      });
+      await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,feedback_topic_arn) VALUES($1,$2,'ready',$3)`, [REGION, acct, topic]);
+      await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state) VALUES($1,$1,'shared','ready',$2,$3,'ready')`, [wid, REGION, acct]);
+      await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES('bg.invalid',$1,$1,'verified')`, [wid]);
+      const key = ok(await local('POST', '/v1/api-keys', { name: 'bg-send', permissions: ['send', 'read', 'manage'] }), 201);
+      const auth = { authorization: `Bearer ${key.secret}` };
+
+      // 0. HTTP operator RBAC + CRUD (GET/POST/DELETE /v1/operator/overrides) + idempotency.
+      error(await local('GET', '/v1/operator/overrides'), 403, 'OPERATOR_REQUIRED');
+      await db.query(`INSERT INTO platform_operators(user_id,role,reason) VALUES($1,'operator:read','break-glass fixture') ON CONFLICT (user_id) DO UPDATE SET role='operator:read'`, [manager!.userId]);
+      assert.deepEqual(ok(await local('GET', '/v1/operator/overrides')), { data: [] });
+      error(await local('POST', '/v1/operator/overrides', { key: 'standing.auto_pause', value: 'monitor_only', minutes: 10, reason: 'Read-only operator must fail' }), 403, 'OPERATOR_REQUIRED');
+      await db.query(`UPDATE platform_operators SET role='operator' WHERE user_id=$1`, [manager!.userId]);
+      const created = ok(await local('POST', '/v1/operator/overrides', { key: 'standing.auto_pause', value: 'monitor_only', minutes: 10, reason: 'Staff HTTP override set drill', ticketRef: 'INC-1' }, undefined, { 'Idempotency-Key': 'bg-ovr-1' }), 201);
+      const replayed = ok(await local('POST', '/v1/operator/overrides', { key: 'standing.auto_pause', value: 'monitor_only', minutes: 10, reason: 'Staff HTTP override set drill', ticketRef: 'INC-1' }, undefined, { 'Idempotency-Key': 'bg-ovr-1' }), 201);
+      assert.equal(replayed.id, created.id);
+      assert.equal(ok(await local('GET', '/v1/operator/overrides')).data.length, 1);
+      const ended = ok(await local('DELETE', `/v1/operator/overrides/${created.id}`, { reason: 'End staff HTTP override drill' }));
+      assert.equal(ended.active, false);
+      assert.equal(ok(await local('GET', '/v1/operator/overrides')).data.length, 0);
+
+      // 1. CLI set/list/end + origin.read_sample_rate wiring + audit via='script' + TTL CHECK constraint.
+      const lines: string[] = [];
+      await assert.rejects(() => runOverrideCli(db, ['set', 'origin.read_sample_rate', '0.5', '--minutes', '1441', '--reason', 'Too long TTL test']), /1440/);
+      const rateRow = await runOverrideCli(db, ['set', 'origin.read_sample_rate', '0', '--minutes', '10', '--reason', 'Kill canary reads during drill'], l => lines.push(l)) as Json;
+      assert.equal(rateRow.key, 'origin.read_sample_rate');
+      const prevPublicUrl = runtime.config.publicUrl;
+      runtime.config.publicUrl = 'https://canary-bg.example';
+      await loadRuntimeOverrides(runtime, { force: true });
+      const fakeEnv = { PUBLIC_URL: 'https://canary-bg.example', NIGHTMAIL_ORIGIN_TRAFFIC: 'canary', NIGHTMAIL_ORIGIN_SAMPLE_RATE: '1', NIGHTMAIL_ORIGIN_URL: 'http://127.0.0.1:8789', NIGHTMAIL_ORIGIN_TOKEN: 'a'.repeat(64), NIGHTMAIL_ORIGIN_VPC: { fetch: async () => new Response() } };
+      const sampleReq = new Request(`https://canary-bg.example/v1/emails/email_${'a'.repeat(32)}`, { headers: { authorization: `Bearer ${key.secret}`, 'cf-connecting-ip': '203.0.113.10' } });
+      assert.equal(originRequest(fakeEnv, sampleReq, new URL(sampleReq.url), sampleReq.headers), undefined, 'origin.read_sample_rate=0 kills canary routing');
+      await runOverrideCli(db, ['end', rateRow.id, '--reason', 'Restore canary reads after drill'], () => {});
+      await loadRuntimeOverrides(runtime, { force: true });
+      assert.ok(originRequest(fakeEnv, sampleReq, new URL(sampleReq.url), sampleReq.headers) !== undefined, 'ending override restores NIGHTMAIL_ORIGIN_SAMPLE_RATE');
+      runtime.config.publicUrl = prevPublicUrl;
+      const auditCount = (await db.query(`SELECT count(*)::int AS n FROM hosted_operator_audit WHERE workspace_id='platform' AND via='script' AND action IN ('runtime-override-set','runtime-override-end')`)).rows[0].n;
+      assert.equal(auditCount, 2);
+
+      // 2. Standing auto_pause override.
+      assert.equal(getStandingAutoPauseMode(runtime, wid), 'on');
+      const standRow = await runOverrideCli(db, ['set', 'standing.auto_pause', 'monitor_only', '--minutes', '15', '--reason', 'Pause auto-pause during calibration'], () => {}) as Json;
+      await loadRuntimeOverrides(runtime, { force: true });
+      assert.equal(getStandingAutoPauseMode(runtime, wid), 'monitor_only');
+      await runOverrideCli(db, ['end', standRow.id, '--reason', 'Re-enable standing auto-pause'], () => {});
+
+      // 3. Health: screen-unavailable alert on >=5 outage failures, 0 ok, >=2 workspaces; NOT on 1 workspace or when ok>0; active override warning vs critical.
+      await db.query(`DELETE FROM content_screen_calls`);
+      await db.query(`DELETE FROM health_alerts`);
+      for (let i = 0; i < 5; i++) {
+        await db.query(`INSERT INTO content_screen_calls(created_at, outcome, workspace_id) VALUES (now(), 'http_503', $1)`, [wid]);
+      }
+      await healthTick(runtime, { queues: [] }, { force: true, post: async () => {} });
+      assert.equal((await db.query(`SELECT 1 FROM health_alerts WHERE key='screen-unavailable'`)).rowCount, 0, 'Single workspace must not fire screen-unavailable');
+      await db.query(`INSERT INTO content_screen_calls(created_at, outcome, workspace_id) VALUES (now(), 'timeout', 'ws_other_bg')`);
+      await healthTick(runtime, { queues: [] }, { force: true, post: async () => {} });
+      assert.equal((await db.query(`SELECT severity FROM health_alerts WHERE key='screen-unavailable'`)).rows[0]?.severity, 'critical');
+      await db.query(`INSERT INTO content_screen_calls(created_at, outcome, workspace_id) VALUES (now(), 'ok', $1)`, [wid]);
+      await db.query(`UPDATE health_alerts SET seen_at=now()-interval '4 minutes' WHERE key='screen-unavailable'`);
+      await healthTick(runtime, { queues: [] }, { force: true, post: async () => {} });
+      assert.equal((await db.query(`SELECT 1 FROM health_alerts WHERE key='screen-unavailable'`)).rowCount, 0, 'An ok call clears screen-unavailable');
+      // screenSettingIssues also triggers critical screen-unavailable.
+      runtime.config.screenSettingIssues = ['JEVF_DEADLINE_MS'];
+      await healthTick(runtime, { queues: [] }, { force: true, post: async () => {} });
+      assert.equal((await db.query(`SELECT severity FROM health_alerts WHERE key='screen-unavailable'`)).rows[0]?.severity, 'critical');
+      delete runtime.config.screenSettingIssues;
+
+      // 4. Secondary classifier failover (3 consecutive failures open circuit for 30s -> routes to secondary; pin back to primary reverses it).
+      const hits: string[] = [];
+      let primaryStatus = 503;
+      const seenDeadlines: number[] = [];
+      const origTimeout = AbortSignal.timeout;
+      t.mock.method(AbortSignal, 'timeout', (ms: number) => { seenDeadlines.push(ms); return origTimeout.call(AbortSignal, ms); });
+      t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => {
+        const u = String(url);
+        hits.push(u);
+        if (u === primaryUrl) {
+          if (primaryStatus !== 200) return new Response(null, { status: primaryStatus });
+          return Response.json({ model: 'jevf-p', answers: { harm: { noul: 0.01 } } });
+        }
+        return Response.json({ model: 'jevf-s', answers: { harm: { noul: 0.02 } } });
+      });
+      const mkSnap = (text: string) => ({ testCampaignId: null, from: 'a@bg.invalid', to: ['r@example.invalid'], cc: [], bcc: [], replyTo: [], region: REGION, kind: 'transactional' as const, subject: 'S', text, attachments: [], tracking: false, headers: [] });
+      for (let i = 0; i < 3; i++) await assert.rejects(() => screenSnapshot(runtime, mkSnap(`fail-${i}`), true), { code: 'CONTENT_SCREEN_UNAVAILABLE' });
+      const routed = await screenSnapshot(runtime, mkSnap('failover-ok'), true);
+      assert.equal(routed?.model, 'jevf-s', '4th call routes to secondary while breaker is open');
+      const pinPrimary = await runOverrideCli(db, ['set', 'screen.classifier_target', 'primary', '--minutes', '5', '--reason', 'Force primary during failover test'], () => {}) as Json;
+      await loadRuntimeOverrides(runtime, { force: true });
+      primaryStatus = 200;
+      const pinned = await screenSnapshot(runtime, mkSnap('pinned-primary'), true);
+      assert.equal(pinned?.model, 'jevf-p', 'screen.classifier_target=primary overrides open breaker');
+      await runOverrideCli(db, ['end', pinPrimary.id, '--reason', 'Return to auto failover target'], () => {});
+      await loadRuntimeOverrides(runtime, { force: true });
+
+      // 5. Campaign screenWindow honors `until` (> 500ms) and refunds screen_budget on CONTENT_SCREEN_UNAVAILABLE.
+      const input = await screenInput(runtime, { ...mkSnap('campaign window check'), kind: 'marketing' });
+      let charged = 0, refunded = 0;
+      seenDeadlines.length = 0;
+      primaryStatus = 503;
+      const origSec = runtime.config.screen!.secondary;
+      runtime.config.screen!.secondary = undefined;
+      await assert.rejects(() => screenWindow(runtime, input, 0, { workspaceId: wid, campaignId: 'cmp_1', kind: 'marketing' }, undefined, async () => { charged++; }, Date.now() + 8000, async () => { refunded++; }), { code: 'CONTENT_SCREEN_UNAVAILABLE' });
+      assert.deepEqual([charged, refunded], [1, 1], 'Budget refunded on CONTENT_SCREEN_UNAVAILABLE');
+      assert.ok(seenDeadlines.some(ms => ms > 1000 && ms <= 4000), `Expected JEVF_DEADLINE_MS-bounded deadline, got ${seenDeadlines}`);
+      runtime.config.screen!.secondary = origSec;
+
+      // 6. bypass_all skips JevF even for explicit screen: true (and when config.screen is undefined) while keeping local contentRules intact, and stamps audited skipped verdict without counting hosted_screen_hourly.
+      const bypass = await runOverrideCli(db, ['set', 'screen.classifier', 'bypass_all', '--minutes', '10', '--reason', 'Emergency outage bypass drill'], () => {}) as Json;
+      await loadRuntimeOverrides(runtime, { force: true });
+      const healthPage = await readHealth(runtime);
+      assert.equal(healthPage.overrides?.find(o => o.id === bypass.id)?.severity, 'critical');
+      await healthTick(runtime, { queues: [] }, { force: true, post: async () => {} });
+      assert.equal((await db.query(`SELECT severity FROM health_alerts WHERE key='runtime-override'`)).rows[0]?.severity, 'critical');
+      // Keep a local warning override test too.
+      const warnOvr = await runOverrideCli(db, ['set', 'origin.read_sample_rate', '0.2', '--minutes', '10', '--reason', 'Check warning severity on non-bypass override'], () => {}) as Json;
+      assert.equal((await readHealth(runtime)).overrides?.find(o => o.id === warnOvr.id)?.severity, 'warning');
+      await runOverrideCli(db, ['end', warnOvr.id, '--reason', 'Done checking warning severity'], () => {});
+      const savedScreen = runtime.config.screen;
+      runtime.config.screen = undefined;
+      hits.length = 0;
+      // Probation HTML with script/hidden bidi stays sanitized via local contentRules even during bypass_all.
+      const bypassedSend = ok(await local('POST', '/v1/emails/send', { from: 'a@bg.invalid', to: 'r@example.invalid', subject: 'Hi', text: 'Safe text', html: '<p>Safe text</p><script>alert(1)</script>', screen: true }, 'live', auth), 202);
+      assert.equal(hits.length, 0, 'No JevF fetch during bypass_all even with screen: true');
+      assert.deepEqual(bypassedSend.screen, { status: 'skipped' });
+      const byRow = (await db.query(`SELECT screened, snapshot->'screenVerdict' AS v, snapshot->>'html' AS html FROM sending_emails WHERE id=$1`, [bypassedSend.id])).rows[0];
+      assert.equal(byRow.screened, true);
+      assert.equal(byRow.v.status, 'skipped');
+      assert.equal(byRow.v.reason, `override:${bypass.id}`);
+      assert.equal(byRow.v.rules, 'probation', 'Local probation contentRules stayed active during bypass_all');
+      assert.ok(!String(byRow.html ?? '').includes('<script'), 'Probation HTML sanitization stripped script tag during bypass_all');
+      assert.equal((await db.query(`SELECT coalesce(sum(screened),0)::int AS n FROM hosted_screen_hourly WHERE workspace_id=$1`, [wid])).rows[0].n, 0, 'Bypassed send never increments hosted_screen_hourly');
+      // End bypass and verify dispatch still sends the audited-skipped row (and rejects bare legacy skipped).
+      runtime.config.screen = savedScreen;
+      await runOverrideCli(db, ['end', bypass.id, '--reason', 'End emergency bypass drill'], () => {});
+      await loadRuntimeOverrides(runtime, { force: true });
+
+      // 7. release-held only releases queued/scheduled NOT screened AND attempt_started_at IS NULL; never touches acceptance_unknown or attempt_started_at IS NOT NULL; never increments hosted_screen_hourly.
+      const baseSnap = JSON.stringify({ kind: 'transactional', from: 'a@bg.invalid', to: ['rel@example.invalid'], cc: [], bcc: [], replyTo: [], region: REGION, subject: 'Held', text: 'Body', attachments: [], tracking: false, headers: [] });
+      await db.query(`INSERT INTO sending_emails(id,workspace_id,actor_key_id,region,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,screened,status,attempt_started_at)
+        VALUES
+          ('em_bg_ok',$1,$2,$3,'a@bg.invalid','["rel@example.invalid"]','[]','[]','Held',$4::jsonb,false,false,'queued',NULL),
+          ('em_bg_sched',$1,$2,$3,'a@bg.invalid','["rel@example.invalid"]','[]','[]','Held',$4::jsonb,false,false,'scheduled',NULL),
+          ('em_bg_mkt',$1,$2,$3,'a@bg.invalid','["rel@example.invalid"]','[]','[]','Held',$5::jsonb,false,false,'queued',NULL),
+          ('em_bg_unk',$1,$2,$3,'a@bg.invalid','["rel@example.invalid"]','[]','[]','Held',$4::jsonb,false,false,'acceptance_unknown',NULL),
+          ('em_bg_att',$1,$2,$3,'a@bg.invalid','["rel@example.invalid"]','[]','[]','Held',$4::jsonb,false,false,'queued',now())`,
+        [wid, key.id, REGION, baseSnap, baseSnap.replace('"transactional"', '"marketing"')]);
+      const rel = await runOverrideCli(db, ['release-held', '--workspace', wid, '--kind', 'transactional', '--limit', '10', '--reason', 'Release held transactional mail after outage'], () => {}) as Json;
+      assert.deepEqual(rel.ids.sort(), ['em_bg_ok', 'em_bg_sched']);
+      const states = Object.fromEntries((await db.query(`SELECT id, status, screened, snapshot->'screenVerdict'->>'status' AS vs, snapshot->'screenVerdict'->>'reason' AS vr FROM sending_emails WHERE id LIKE 'em_bg_%'`)).rows.map(r => [r.id, r]));
+      assert.equal(states.em_bg_ok.screened, true);
+      assert.equal(states.em_bg_ok.vs, 'skipped');
+      assert.match(states.em_bg_ok.vr, /^override:rel_/);
+      assert.equal(states.em_bg_sched.screened, true);
+      assert.equal(states.em_bg_mkt.screened, false, 'kind filter respected');
+      assert.equal(states.em_bg_unk.screened, false, 'acceptance_unknown untouched');
+      assert.equal(states.em_bg_att.screened, false, 'attempt_started_at IS NOT NULL untouched');
+      assert.equal((await db.query(`SELECT coalesce(sum(screened),0)::int AS n FROM hosted_screen_hourly WHERE workspace_id=$1`, [wid])).rows[0].n, 0, 'release-held never increments hosted_screen_hourly');
+
+      // Dispatcher sends the audited-skipped rows (em_bg_ok and bypassedSend) with zero JevF calls and preserves TenantName/EmailTags/ConfigurationSetName.
+      const sentIds: string[] = [];
+      t.mock.method(SESv2Client.prototype, 'send', async (cmd: any) => {
+        if (cmd instanceof GetAccountCommand) return { SendingEnabled: true, SendQuota: { MaxSendRate: 200, Max24HourSend: 100000, SentLast24Hours: 0 } };
+        sentIds.push(cmd.input.EmailTags.find((x: Json) => x.Name === 'bane_email_id').Value);
+        assert.ok(cmd.input.TenantName, 'TenantName preserved');
+        return { MessageId: randomUUID() };
+      });
+      hits.length = 0;
+      await runDispatcher(runtime, { region: REGION, accountId: acct, gate: initialGate() });
+      assert.equal(hits.length, 0);
+      assert.ok(sentIds.includes('em_bg_ok') && sentIds.includes(bypassedSend.id), `Expected released & bypassed rows to send, got ${sentIds}`);
+
+      // Also verify HTTP release-held endpoint (including empty batch) and API-key 403.
+      const httpRel = ok(await local('POST', '/v1/operator/screen/release-held', { workspaceId: wid, kind: 'marketing', limit: 10, reason: 'Release remaining marketing held mail' }));
+      assert.deepEqual(httpRel.ids, ['em_bg_mkt']);
+      const denied = await fetch(new Request(`${PUBLIC_ORIGIN}/v1/operator/overrides`, { headers: auth }));
+      assert.equal(denied.status, 403);
+
+      // 8. A Worker request's pool has one connection: under a transaction, runtime.db waits for itself. Here runtime.db
+      // throws while the transaction is open, so a read that reaches for it shows up as trapped (the loader swallows it).
+      const poolScope = {};
+      let txOpen = false, trapped = 0, poolCalls = 0;
+      const realDb = runtime.db;
+      const trap = new Proxy(realDb, { get(target, prop) {
+        if (txOpen) { trapped++; throw new Error('POOL_REENTRANCY_DEADLOCK'); }
+        const value = Reflect.get(target, prop, target);
+        return prop === 'execute' ? (...args: unknown[]) => { poolCalls++; return (value as (...a: unknown[]) => unknown).apply(target, args); } : typeof value === 'function' ? value.bind(target) : value;
+      } });
+      const pooled = { ...runtime, jwksCacheScope: poolScope, db: trap };
+      t.after(() => clearRuntimeOverridesCache(pooled));
+      const counting = <T extends object>(tx: T, count: () => void) => new Proxy(tx, { get(target, prop) {
+        const value = Reflect.get(target, prop, target);
+        return prop === 'execute' ? (...args: unknown[]) => { count(); return (value as (...a: unknown[]) => unknown).apply(target, args); } : typeof value === 'function' ? value.bind(target) : value;
+      } });
+      const pausedRow = await runOverrideCli(db, ['set', 'standing.auto_pause', 'monitor_only', '--minutes', '5', '--reason', 'Single-connection pool reentrancy drill'], () => {}) as Json;
+      const cachedIds = () => peekRuntimeOverrides(pooled).map(o => o.id);
+      // a. With { db: tx } the read goes through the transaction, never the pool, and warms the isolate cache: the next
+      //    read inside the same transaction touches neither.
+      clearRuntimeOverridesCache(pooled);
+      await realDb.transaction(async tx => {
+        let txCalls = 0;
+        const counted = counting(tx, () => txCalls++);
+        txOpen = true;
+        try {
+          assert.deepEqual((await loadRuntimeOverrides(pooled, { db: counted, force: true })).map(o => o.id), [pausedRow.id]);
+          assert.ok(txCalls > 0, 'The forced read ran on the transaction');
+          const warm = txCalls;
+          assert.deepEqual((await loadRuntimeOverrides(pooled, { db: counted })).map(o => o.id), [pausedRow.id]);
+          assert.equal(txCalls, warm, 'A warm cache reads no transaction');
+        } finally { txOpen = false; }
+      });
+      assert.equal(trapped, 0, 'runtime.db was never touched while the transaction held the connection');
+      assert.deepEqual(cachedIds(), [pausedRow.id]);
+      // b. A failed read inside the caller's transaction (runtime_overrides not on its search_path: 42P01) rolls back to
+      //    its savepoint, so the transaction stays usable (no 25P02); that transaction is not asked again, and the isolate
+      //    does not back off: runtime.db outside the transaction still reads.
+      clearRuntimeOverridesCache(pooled);
+      await realDb.transaction(async tx => {
+        let txCalls = 0;
+        const counted = counting(tx, () => txCalls++);
+        const prevSearchPath = (await tx.execute<{ p: string }>(sql`SELECT current_setting('search_path') AS p`)).rows[0]!.p;
+        await tx.execute(sql`SELECT set_config('search_path', 'pg_catalog', true)`);
+        txOpen = true;
+        try {
+          assert.deepEqual(await loadRuntimeOverrides(pooled, { db: counted }), [], 'A cold cache fails closed');
+          const failed = txCalls;
+          assert.ok(failed > 0);
+          assert.equal((await tx.execute<{ one: number }>(sql`SELECT 1 AS one`)).rows[0]?.one, 1, 'The savepoint kept the transaction usable');
+          assert.deepEqual(await loadRuntimeOverrides(pooled, { db: counted }), []);
+          assert.equal(txCalls, failed, 'A transaction whose read failed is not asked again');
+        } finally {
+          txOpen = false;
+          await tx.execute(sql`SELECT set_config('search_path', ${prevSearchPath}, true)`);
+        }
+      });
+      assert.equal(trapped, 0);
+      const before = poolCalls;
+      assert.deepEqual((await loadRuntimeOverrides(pooled)).map(o => o.id), [pausedRow.id], 'A transaction failure does not back off the isolate');
+      assert.equal(poolCalls, before + 1);
+      // c. Only the lease's owner releases the refresh slot.
+      const leaseScope = {};
+      const lease = claimRuntimeOverridesRefresh(leaseScope);
+      assert.ok(lease > 0);
+      assert.equal(claimRuntimeOverridesRefresh(leaseScope), 0, 'One refresh per scope at a time');
+      releaseRuntimeOverridesRefresh(leaseScope, lease + 1);
+      assert.equal(claimRuntimeOverridesRefresh(leaseScope), 0, 'Another token does not release the lease');
+      releaseRuntimeOverridesRefresh(leaseScope, lease);
+      const next = claimRuntimeOverridesRefresh(leaseScope);
+      assert.ok(next > lease, 'The owner released it');
+      releaseRuntimeOverridesRefresh(leaseScope, next);
+      await runOverrideCli(db, ['end', pausedRow.id, '--reason', 'End single-connection pool reentrancy drill'], () => {});
+    }));
   });
 
   test('probation mail is delivered as the copy the screen read',async t=>{
@@ -39117,6 +42569,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const wid=runtime.config.workspaceId,acct='112223330041',origin='https://screen.synthetic.invalid',gatewayToken=randomUUID()+randomUUID();
       runtime.config.hostedSendCaps.firstWeek=10000;
       const key=ok(await local('POST','/v1/api-keys',{name:'mail app',permissions:['send'],domains:['app.invalid']}),201);secrets.add(key.secret);
+      const every=ok(await local('POST','/v1/api-keys',{name:'every domain',permissions:['send']}),201);secrets.add(every.secret);
       Object.assign(runtime.config,{multiTenant:true,hostedScreen:true,liveEnabled:true,mailGatewayToken:gatewayToken,aws:{accessKeyId:'fixture',secretAccessKey:'fixture'},screen:{ mode: 'reject', jevf: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } }});
       await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,feedback_topic_arn) VALUES($1,$2,'ready',$3)`,[REGION,acct,`arn:aws:sns:${REGION}:${acct}:fixture`]);
       await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state) VALUES($1,$1,'shared','ready',$2,$3,'ready')`,[wid,REGION,acct]);
@@ -39130,14 +42583,14 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       for (const level of ['info','warn','error'] as const) t.mock.method(console,level,(line:string)=>{try{lines.push(JSON.parse(String(line)));}catch{/* not a log line */}});
       // The gateway's signed submission, with a message as mail apps write one: text, or HTML with its pictures beside it.
       const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
-      const submit=async(subject:string,files:string[][],html=false)=>{
+      const submit=async(subject:string,files:string[][],html=false,as={kid:key.id as string,from:'person@app.invalid'})=>{
         const words='Here is the file from this morning, with the numbers from last week and my notes from the call. Tell me if anything is missing.';
         const body=html?['Content-Type: multipart/related; type="text/html"; boundary="rel"','','--rel','Content-Type: text/html; charset=utf-8','',`<p>${words}</p><p>Person<br><img src="cid:logo@app.invalid" width="120" height="40" alt="App"></p>`]
           :['Content-Type: multipart/mixed; boundary="mix"','','--mix','Content-Type: text/plain; charset=utf-8','',words];
         const sep=html?'--rel':'--mix';
-        const raw=['From: Person <person@app.invalid>','To: reader@example.net',`Subject: ${subject}`,'MIME-Version: 1.0',...body,...files.flatMap(([bytes,...headers])=>[sep,...headers!,'Content-Transfer-Encoding: base64','',Buffer.from(bytes!,'latin1').toString('base64').replace(/.{76}/g,'$&\r\n')]),`${sep}--`,''].join('\r\n');
-        const rpc=JSON.stringify({op:'submit',kid:key.id,from:'person@app.invalid',to:['reader@example.net'],content:Buffer.from(raw).toString('base64')});
-        const ts=String(Math.floor(Date.now()/1000)),digest=hash(rpc),scope=hash(key.id.toLowerCase());
+        const raw=[`From: Person <${as.from}>`,'To: reader@example.net',`Subject: ${subject}`,'MIME-Version: 1.0',...body,...files.flatMap(([bytes,...headers])=>[sep,...headers!,'Content-Transfer-Encoding: base64','',Buffer.from(bytes!,'latin1').toString('base64').replace(/.{76}/g,'$&\r\n')]),`${sep}--`,''].join('\r\n');
+        const rpc=JSON.stringify({op:'submit',kid:as.kid,from:as.from,to:['reader@example.net'],content:Buffer.from(raw).toString('base64')});
+        const ts=String(Math.floor(Date.now()/1000)),digest=hash(rpc),scope=hash(as.kid.toLowerCase());
         const res=await fetch(new Request(`${PUBLIC_ORIGIN}/internal/v1/mail`,{method:'POST',body:rpc,headers:{'content-type':'application/json','x-bane-content':digest,'x-bane-timestamp':ts,'x-bane-scope':scope,
           'x-bane-signature':createHmac('sha256',gatewayToken).update(['POST','/internal/v1/mail',ts,digest,scope].join('\n')).digest('hex')}}));
         return {status:res.status,body:await res.json() as Json,requestId:res.headers.get('x-request-id')};
@@ -39179,6 +42632,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual([logged?.principal,logged?.attachment],['gateway',{declaredType:'application/pdf',detectedType:'program',extension:'pdf'}]);
       assert.ok(!lines.some(l=>JSON.stringify(l).includes('invoice.pdf')),'The log names types, never a file.');
       // A program named as one stays refused before it is stored, as SES refuses it, with words that name it too.
+      // A key that only sends, for every domain, sends from the workspace's verified domains, and from no other.
+      const anyDomain=await submit('every domain',[],false,{kid:every.id,from:'person@app.invalid'});
+      assert.equal(anyDomain.status,200,JSON.stringify(anyDomain.body));
+      const unowned=await submit('unowned domain',[],false,{kid:every.id,from:'person@unowned.invalid'});
+      assert.deepEqual([unowned.status,unowned.body.error?.code],[403,'SENDER_DOMAIN_NOT_VERIFIED']);
       const exe=await submit('exe',[[pe,'Content-Type: application/x-msdownload; name="setup.exe"','Content-Disposition: attachment; filename="setup.exe"']]);
       assert.deepEqual([exe.status,exe.body.error?.code],[422,'UNSUPPORTED_ATTACHMENT_TYPE']);
       assert.match(exe.body.error.message,/setup\.exe/);
@@ -39247,6 +42705,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           const sent=delivered.get(`${name} ${subject}`)!;
           assert.equal(sent.html,screenedHtml(html),`${name} ${subject}: the screened copy`);
           assert.ok(!/@media|<style/.test(sent.html!),`${name} ${subject}: no responsive or dark-mode rules`);
+          assert.ok(!/name="(?:supported-)?color-scheme"/i.test(sent.html!),`${name} ${subject}: no dark-mode meta without its style sheet`);
         }
         assert.ok(!screened.get(`${name} hybridOutlook`)!.includes('Tap the button above'),'The mobile-only block is left out of the copy and so of its screen.');
       }
@@ -39461,8 +42920,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual([await status(bound), delivered.size - before, screened.length - start], [['accepted', 'accepted', 'accepted'], 3, 0]);
       (globalThis.fetch as unknown as { mock: { restore(): void } }).mock.restore();
 
-      // Retries never re-bill or skip: every request is charged before it is made, a failed one included, and an
-      // interrupted copy resumes at its next window.
+      // Retries never re-bill or skip: each request reserves budget before it is made and refunds on
+      // CONTENT_SCREEN_UNAVAILABLE, and an interrupted copy resumes at its next window.
       const paragraphs = (n: number) => Array.from({ length: n }, (_, i) => `<p>Section ${i}: what changed this month in sync, search and sharing, and how to try it from your dashboard.</p>`).join('');
       const flaky = await campaign('Flaky', `<h1>Hello {{first_name}}</h1>${paragraphs(70)}`, names(3));
       let calls = 0;
@@ -39475,7 +42934,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const rows = await verdicts(flaky), requests = rows.reduce((n, r) => n + r.requests, 0);
       assert.ok(rows.every(r => r.judged && r.windows === r.requests) && requests > 4, `${requests} requests over ${rows.length} copies`);
       assert.ok(rows.every(r => r.model === 'fixture' && r.threshold === 0.7), 'Every window of a copy keeps the one deciding model and cutoff.');
-      assert.equal((await charged(flaky)).charged, calls, 'Every request was charged, failed ones included.');
+      assert.equal((await charged(flaky)).charged, requests, 'Only answered requests remain charged; CONTENT_SCREEN_UNAVAILABLE calls are refunded.');
       assert.equal(calls, requests + Math.floor(calls / 3), 'Each window was asked until it succeeded, and never again.');
       (globalThis.fetch as unknown as { mock: { restore(): void } }).mock.restore();
       start = screened.length; assert.equal((await dispatch()).sent, 3); assert.equal(screened.length, start);
@@ -39609,26 +43068,6 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
     return sent;
   }
-  const shadowSettings = (deadlineMs = 5000, model = 'jevf') => ({ apiKey: 'jevf-fixture-key', endpoint: JEVF_URL, model, threshold: 0.50, deadlineMs, maxConcurrency: 8 });
-  // The second classifier's queue as Cloudflare runs it under the wrangler config: messages wait, a consumer invocation
-  // takes at most four, two invocations run at once, and a batch that is not acknowledged is delivered again, twice at most.
-  function jevfQueue(consume: (messages: { body: unknown; attempts: number }[]) => Promise<boolean>, size = 4, concurrency = 2, retries = 2) {
-    const waiting: { body: unknown; attempts: number }[] = [], sends: { body: string; contentType: 'text' }[][] = [], idle: (() => void)[] = [];
-    let active = 0, dropped = 0;
-    const pump = () => {
-      while (active < concurrency && waiting.length) {
-        const batch = waiting.splice(0, size); active++;
-        void consume(batch).catch(() => false).then(done => {
-          active--;
-          if (!done) for (const message of batch) { if (message.attempts > retries) dropped++; else waiting.push({ ...message, attempts: message.attempts + 1 }); }
-          pump();
-          if (!active && !waiting.length) for (const resolve of idle.splice(0)) resolve();
-        });
-      }
-    };
-    return { sends, get dropped() { return dropped; }, settled: () => active || waiting.length ? new Promise<void>(resolve => { idle.push(resolve); }) : Promise.resolve(),
-      queue: { sendBatch: async (messages: { body: string; contentType: 'text' }[]) => { sends.push(messages); for (const message of messages) waiting.push({ body: message.body, attempts: 1 }); pump(); } } };
-  }
 
   test('outbound harm gate: JevF alone at 0.50 with the exact wire question, and no second classifier even with TypeSafe configured', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => t.test('decisions at send time', async t => {
@@ -39639,13 +43078,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const env = { BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN, TYPESAFE_API_KEY: 'jev-fixture-key', JEV_ENDPOINT: 'https://api.typesafe.ai/v1/systemone',
         JEV_MODEL: 'jev-latest', JEV_SCREEN_THRESHOLD: '0.70', JEV_SCREEN_PRIMARY: 'jev', JEVF_API_KEY: 'jevf-fixture-key', JEVF_ENDPOINT: SCREEN_URL,
         JEVF_MODEL: 'jevf', JEVF_SCREEN_THRESHOLD: '0.50', JEVF_DEADLINE_MS: '5000', JEVF_MAX_CONCURRENCY: '3' };
-      const { screen, shadow, screenSettingIssues } = loadConfig(env);
-      assert.deepEqual([shadow, screenSettingIssues], [undefined, undefined], 'No new comparisons, and no setting left the provider unconfigured.');
+      const { screen, screenSettingIssues } = loadConfig(env);
+      assert.equal(screenSettingIssues, undefined, 'No setting left the provider unconfigured.');
       assert.deepEqual(screen, { mode: 'reject', jevf: { apiKey: 'jevf-fixture-key', endpoint: SCREEN_URL, model: 'jevf', threshold: 0.50, deadlineMs: 5000, maxConcurrency: 3 } }, 'One classifier, one policy.');
-      Object.assign(runtime.config, { screen, shadow });
-      assert.equal(runtime.config.shadow, undefined);
-      const shadows: unknown[] = [];
-      runtime.shadow = items => shadows.push(...items);
+      Object.assign(runtime.config, { screen });
       const expectedQuestions = { harm: {
         type: 'noul',
         instructions: "You screen outgoing email for a sending platform. Flag only mail that would deceive or harm the person receiving it. Cold sales emails and promotions are allowed. Sign-in links, verification codes and account notices from the service the recipient uses are allowed. A notification that merely quotes someone else's message is allowed.",
@@ -39695,7 +43131,6 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await runDispatcher(runtime, { region: REGION, accountId: acct, gate: initialGate(), lanes: 1 })).sent, 5);
       // No comparison rows and no handoff: the screen makes its request once and nothing repeats it.
       assert.ok(sent.every(item => item.url === SCREEN_URL), 'Only the JevF endpoint was attempted.');
-      assert.deepEqual([shadows.length, runtime.config.shadow], [0, undefined], 'A new decision produces no comparison.');
       assert.equal((await db.query('SELECT count(*)::int AS n FROM screen_comparisons WHERE workspace_id=$1', [wid])).rows[0].n, 0);
       assert.ok(!JSON.stringify(logs.filter(l => l.code === 'CONTENT_SCREEN_CALL')).includes('Private fixture'));
     }));
@@ -39757,8 +43192,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const acct = '112223330029', { wid, delivered } = await hostedScreenFixture(t, runtime, db, acct, 'outage-hold.invalid');
       const config = loadConfig({ BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN, TYPESAFE_API_KEY: 'fixture', JEV_ENDPOINT: 'https://api.typesafe.ai/v1/systemone',
         JEVF_API_KEY: 'jevf-fixture-key', JEVF_ENDPOINT: SCREEN_URL, JEVF_MODEL: 'jevf' });
-      runtime.config.screen = config.screen; runtime.config.shadow = config.shadow;
-      assert.equal(runtime.config.shadow, undefined);
+      runtime.config.screen = config.screen;
       const key = ok(await local('POST', '/v1/api-keys', { name: 'outage-hold', permissions: ['send', 'read'] }), 201);
       const hook = ok(await local('POST', '/v1/webhooks', { url: 'https://example.com/hooks/outage-reject', eventTypes: ['email.rejected'] }), 201);
       const auth = { authorization: `Bearer ${key.secret}` }, logs: Json[] = [];
@@ -39879,10 +43313,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const { screenHeldMail } = await import('./src/sending/held-screen.js'), { runDispatcher } = await import('./src/sending/dispatcher.js'), { initialGate } = await import('./src/sending/quota.js');
       const screen = runtime.config.screen; runtime.config.screen = undefined;
       // The real mailbox send a forward's rule makes: its own key, the forwarded body and loop header, screen: true.
-      const queued = await queueMailboxEmail(runtime, runtime.db, await lockSendScope(runtime.db, wid), { workspaceId: wid, keyId: 'forward:fixture', permissions: ['send'], domains: [] }, {
-        from: 'forwarder@forward.invalid', fromName: 'Sender via forwarder', to: ['reader@example.net'], cc: [], bcc: [], replyTo: [], region: REGION,
-        subject: 'Fwd: Receipt', text: 'Forwarded body', attachments: [], headers: [{ Name: 'X-Nightmail-Loop', Value: 'v1.1.fixture' }], screen: true,
-      }, null);
+      const pass = async (text: string, keyId = 'forward:fixture') => {
+        const send = (held: Parameters<typeof queueMailboxEmail>[2], prescreen?: Parameters<typeof queueMailboxEmail>[6]) => queueMailboxEmail(runtime, runtime.db, held, { workspaceId: wid, keyId, permissions: ['send'], domains: [] }, {
+          from: 'forwarder@forward.invalid', fromName: 'Sender via forwarder', to: ['reader@example.net'], cc: [], bcc: [], replyTo: [], region: REGION,
+          subject: 'Fwd: Receipt', text, attachments: [], headers: [{ Name: 'X-Nightmail-Loop', Value: 'v1.1.fixture' }], screen: true,
+        }, null, prescreen);
+        const verdicts = new Map(); // Asked before the locks, as every mailbox send is.
+        if (runtime.config.screen) await send('none', { verdicts, collect: true });
+        return send(await lockSendScope(runtime.db, wid), { verdicts });
+      };
+      const queued = await pass('Forwarded body');
       // Dispatch rechecks the forward's confirmed endpoint and the original inbound message at claim time.
       await db.query("INSERT INTO mailbox_webhooks(id,workspace_id,type,key,encrypted_target,event_types,verified) VALUES('fixture',$1,'forward','fixture','synthetic-target','[]',true)", [wid]);
       await db.query("INSERT INTO mail_threads(id,workspace_id) VALUES('forward-thread',$1)", [wid]);
@@ -39898,122 +43338,85 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await dispatch()).sent, 1);
       assert.equal(delivered.has('reader@example.net'), true);
       assert.equal((await row()).screened, true);
+
+      // Someone else wrote a forward: spam in one is refused, held or not, and neither verdict is the workspace's standing.
+      const counted = async () => (await db.query('SELECT coalesce(sum(screened),0)::int AS screened,coalesce(sum(rejected),0)::int AS rejected FROM hosted_screen_hourly WHERE workspace_id=$1', [wid])).rows[0];
+      const refused = (keyId?: string) => assert.rejects(pass('SampleMarker prize inside.', keyId), (e: Json) => e.code === 'CONTENT_REJECTED_SPAM');
+      runtime.config.screen = undefined;
+      const spam = await pass('SampleMarker prize inside.');
+      runtime.config.screen = screen;
+      assert.equal((await screenHeldMail(runtime)).rejected, 1);
+      assert.equal((await db.query('SELECT error_code FROM sending_emails WHERE id=$1', [spam.emailId])).rows[0].error_code, 'CONTENT_REJECTED_SPAM');
+      await refused(); await pass('Another forwarded body');
+      assert.deepEqual(await counted(), { screened: 0, rejected: 0 });
+      await refused('key_fixture'); await pass('Written here', 'key_fixture');
+      assert.deepEqual(await counted(), { screened: 2, rejected: 1 }, "The workspace's own mail counts as before.");
     }));
   });
-  test('second classifier breaker: failures in a row open it, nothing is asked while it is open, one probe closes it or opens it for twice as long; a 429 pauses for its Retry-After; a refusal of an over-long request is an answer; one line per failure class', async t => {
-    const { ShadowRunner } = await import('./src/screening/shadow.js');
-    const logs: Json[] = []; for (const level of ['warn', 'info'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch { /* not a log line */ } });
-    const rows: Json[] = [], sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms)), fine = () => jevfAnswers(0.2);
-    let calls = 0, answer: (init: RequestInit) => Response | Promise<Response> = fine;
-    t.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, init: RequestInit) => { calls++; return answer(init); });
-    const runner = new ShadowRunner({ ...shadowSettings(300), maxConcurrency: 1 }, async batch => { rows.push(...batch); }, { failuresToOpen: 3, openMs: 400 });
-    let made = 0;
-    const item = (request = true) => ({ id: `pair-${++made}`, at: Date.now(), workspaceId: 'ws_fixture', kind: 'email' as const, emailId: `email-${made}`, digest: 'd'.repeat(64), window: 0, windows: 1, threshold: 0.7,
-      jev: { outcome: 'ok', httpStatus: 200, ms: 5, score: 0.2, model: 'jev' }, ...(request ? { request: { state: { email: { subject: 'Private subject', body: 'Private body' } }, questions: { harm: {} } } } : {}) });
-    const feed = async (count: number, request = true) => { const from = rows.length; runner.accept(Array.from({ length: count }, () => item(request))); await runner.settled(); return rows.slice(from).map(row => row.jevf_outcome); };
-    const failing = () => new Response(null, { status: 500 });
+  test('hosted screen: a mailbox send asks the classifier before its transaction, never under its locks, and takes a verdict only for exactly the content it queues', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => t.test('classifier', async t => {
+      const acct = '112223330048', { wid } = await hostedScreenFixture(t, runtime, db, acct, 'prelock.invalid');
+      await db.query('UPDATE provider_pool_regions SET inbound_bucket=$3 WHERE region=$1 AND aws_account_id=$2', [REGION, acct, 'fixture']);
+      const { createMailbox } = await import('./src/mailbox/store.js'), md = unique('mdom'), od = unique('domain');
+      await db.query("INSERT INTO operation_domains(id,workspace_id,name,region) VALUES($1,$2,'prelock.invalid',$3)", [od, wid, REGION]);
+      await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status) VALUES($1,$2,$3,'prelock.invalid',$4,'active')", [md, wid, od, REGION]);
+      const box = await createMailbox(runtime.db, { workspaceId: wid }, { domainId: md, domainName: 'prelock.invalid', address: 'desk@prelock.invalid', origin: 'api' });
+      // How deep in the request's own transactions each question to the classifier is asked: 0 is before any.
+      const owner = runtime.db as unknown as { transaction: (work: (db: unknown) => Promise<unknown>) => Promise<unknown> }, begin = owner.transaction.bind(owner);
+      let depth = 0, down = false, meanwhile: (() => Promise<unknown>) | null = null;
+      t.mock.method(owner, 'transaction', async (work: (db: unknown) => Promise<unknown>) => { depth++; try { return await begin(work); } finally { depth--; } });
+      const asked: { depth: number; subject: string }[] = [];
+      (globalThis.fetch as unknown as { mock: { mockImplementation(fn: unknown): void } }).mock.mockImplementation(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const { subject, body } = JSON.parse(String(init?.body)).state.email as { subject: string; body: string };
+        asked.push({ depth, subject });
+        const change = meanwhile; meanwhile = null; await change?.();
+        if (down) return new Response(null, { status: 503 });
+        return Response.json({ answers: { harm: { noul: /samplemarker/i.test(`${subject}\n${body}`) ? 0.99 : 0.01 } } });
+      });
+      const thread = (subject: string, text: string) => local('POST', '/v1/inbound/threads', { addressId: box.id, to: ['reader@example.net'], subject, text });
+      const queued = async (messageId: string) => (await db.query(`SELECT e.screened, e.status, e.snapshot->'screenVerdict'->>'status' AS verdict FROM mail_messages m JOIN sending_emails e ON e.workspace_id=m.workspace_id AND e.id=m.sending_email_id WHERE m.id=$1`, [messageId])).rows[0];
+      const emails = async () => (await db.query('SELECT count(*)::int AS n FROM sending_emails WHERE workspace_id=$1', [wid])).rows[0].n;
 
-    // Three failures in a row open it; what was waiting, and what comes while it is open, is skipped without a request.
-    answer = failing;
-    assert.deepEqual(await feed(5), ['http_500', 'http_500', 'http_500', 'skipped_breaker', 'skipped_breaker']); assert.deepEqual([calls, runner.open], [3, true]);
-    assert.deepEqual(await feed(2), ['skipped_breaker', 'skipped_breaker']); assert.equal(calls, 3);
-    // After its pause one request is let through. It fails: open again, for twice as long.
-    await sleep(450); assert.deepEqual(await feed(3), ['http_500', 'skipped_breaker', 'skipped_breaker']); assert.equal(calls, 4);
-    await sleep(450); assert.deepEqual(await feed(1), ['skipped_breaker'], 'still open after the first pause\'s length'); assert.equal(calls, 4);
-    // The next one let through is answered: closed, and requests go again.
-    await sleep(450); answer = fine; assert.deepEqual(await feed(3), ['ok', 'ok', 'ok']); assert.deepEqual([calls, runner.open], [7, false]);
-
-    // A 429 pauses everything for its Retry-After, and is not a failure.
-    answer = () => new Response(null, { status: 429, headers: { 'retry-after': '1' } });
-    assert.deepEqual(await feed(3), ['rate_limited', 'skipped_rate_limited', 'skipped_rate_limited']);
-    answer = fine; assert.deepEqual(await feed(1), ['skipped_rate_limited']); assert.deepEqual([calls, runner.open], [8, false]);
-    await sleep(1100); assert.deepEqual(await feed(1), ['ok']); // The second after the 429 was answered has passed.
-
-    // An over-long request is refused (413, or a 400 that says so): recorded as that, and however many, never a failure.
-    answer = () => new Response('{"error":{"message":"input exceeds the 4096 token limit of this preview"}}', { status: 400 });
-    assert.deepEqual(await feed(4), Array(4).fill('refused_too_large')); assert.equal(runner.open, false);
-    answer = () => new Response(null, { status: 413 }); assert.deepEqual(await feed(1), ['refused_too_large']);
-    // Another 400, an answer without a score, a request that hangs to the deadline, and one kept without its text.
-    answer = () => new Response('{"error":"unknown model"}', { status: 400 }); assert.deepEqual(await feed(1), ['http_400']);
-    answer = () => Response.json({ answers: { harm: { noul: 7 } } }); assert.deepEqual(await feed(1), ['invalid']);
-    answer = fine; assert.deepEqual(await feed(1), ['ok']);
-    answer = init => new Promise<never>((_, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason)));
-    const hung = Date.now(); assert.deepEqual(await feed(1), ['timeout']); assert.ok(Date.now() - hung >= 250 && rows.at(-1)!.jevf_ms >= 250);
-    answer = fine; const before = calls; assert.deepEqual(await feed(1, false), ['skipped_backlog']); assert.equal(calls, before);
-
-    assert.equal(new Set(rows.map(row => row.pair_id)).size, made, 'Every request has its row, once.');
-    assert.deepEqual(logs.filter(l => l.code === 'SCREEN_SHADOW_BREAKER').map(l => [l.level, l.state, l.again ?? false, l.pauseMs]), [['warn', 'opened', false, 400], ['warn', 'opened', true, 800], ['info', 'closed', false, undefined]]);
-    // One line a minute per failure class, however many it stands for.
-    assert.deepEqual(['SCREEN_SHADOW_ERROR', 'SCREEN_SHADOW_RATE_LIMITED', 'SCREEN_SHADOW_TIMEOUT'].map(code => logs.filter(l => l.code === code).length), [1, 1, 1]);
-    const written = JSON.stringify([rows, logs]);
-    for (const secret of ['Private', 'jevf-fixture-key']) assert.ok(!written.includes(secret), secret);
+      // A clean message: asked once, before the transaction, and queued with that verdict.
+      const clean = ok(await thread('Your order', 'It ships on Tuesday.'), 202);
+      assert.deepEqual(asked, [{ depth: 0, subject: 'Your order' }]);
+      assert.deepEqual(await queued(clean.id), { screened: true, status: 'queued', verdict: 'passed' });
+      // Spam is refused at once, as before, and queues nothing; the classifier was asked before the locks.
+      const before = await emails();
+      error(await thread('Win big', 'SampleMarker prize inside.'), 422, 'CONTENT_REJECTED_SPAM');
+      assert.deepEqual(asked.slice(1), [{ depth: 0, subject: 'Win big' }]);
+      assert.equal(await emails(), before);
+      // No answer: accepted and held unscreened, and nothing under the locks asks again.
+      down = true;
+      const outage = ok(await thread('Outage', 'Your code is ready.'), 202);
+      down = false;
+      assert.deepEqual(asked.slice(2), [{ depth: 0, subject: 'Outage' }]);
+      assert.deepEqual(await queued(outage.id), { screened: false, status: 'queued', verdict: null });
+      // The content changed between the question and the locks (the address's name, in its From): that verdict is not
+      // the queued content's, so the message is held for the sweep, and the classifier isn't asked under the locks.
+      meanwhile = () => db.query('UPDATE mailboxes SET display_name=$2 WHERE id=$1', [box.id, 'Renamed desk']);
+      const changed = ok(await thread('Changed', 'Your receipt is attached.'), 202);
+      assert.deepEqual(asked.slice(3), [{ depth: 0, subject: 'Changed' }]);
+      assert.deepEqual(await queued(changed.id), { screened: false, status: 'queued', verdict: null });
+      // Unchanged since, the same address's next message is judged as it is queued.
+      const after = ok(await thread('After', 'Your receipt is attached.'), 202);
+      assert.deepEqual(asked.slice(4), [{ depth: 0, subject: 'After' }]);
+      assert.deepEqual(await queued(after.id), { screened: true, status: 'queued', verdict: 'passed' });
+      // A tracked send (sendEmail with replyAddressId) asks before its transaction too.
+      await db.query("UPDATE domain_claims SET receiving_state='active',receiving_host=name,receiving_proved_at=now(),receiving_identity_at=now() WHERE workspace_id=$1 AND name='prelock.invalid'", [wid]);
+      const tracked = ok(await local('POST', '/v1/emails/send', { from: 'desk@prelock.invalid', to: 'reader@example.net', subject: 'Tracked', text: 'Your invoice is ready.', replyAddressId: box.id }), 202);
+      assert.deepEqual(asked.slice(5), [{ depth: 0, subject: 'Tracked' }]);
+      assert.deepEqual((await db.query(`SELECT screened, snapshot->'screenVerdict'->>'status' AS verdict FROM sending_emails WHERE id=$1`, [tracked.id])).rows[0], { screened: true, verdict: 'passed' });
+    }));
   });
-
-  test('second classifier on Cloudflare: a run only puts messages on its queue; the consumer asks at most four at a time, writes each pair once, never asks twice for a message delivered again, and gives up after the queue\'s retries; both Worker configs bind the queue and nothing else', async t => {
-    const { enqueueShadow, consumeShadow } = await import('./src/screening/shadow.js');
-    const logs: Json[] = []; for (const level of ['warn', 'info'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch { /* not a log line */ } });
-    let calls = 0, active = 0, peak = 0, made = 0;
-    t.mock.method(globalThis, 'fetch', async () => { calls++; peak = Math.max(peak, ++active); await new Promise(resolve => setTimeout(resolve, 20)); active--; return jevfAnswers(0.2); });
-    const items = (count: number, body = 'Private body') => Array.from({ length: count }, () => ({ id: `pair-${++made}`, at: Date.now(), workspaceId: 'ws_fixture', kind: 'email' as const, emailId: `email-${made}`, digest: 'd'.repeat(64), window: 0, windows: 1, threshold: 0.7,
-      jev: { outcome: 'ok', httpStatus: 200, ms: 5, score: 0.9, model: 'jev' }, request: { state: { email: { subject: 'Private subject', body } }, questions: { harm: {} } } }));
-    // Where rows go: a pair is kept once, as the table keeps it; `fail` makes the next writes fail.
-    const rows = new Map<string, Json>(); let fail = 0, lookups = 0;
-    const store = { write: async (batch: Json[]) => { if (fail-- > 0) throw Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }); for (const row of batch) if (!rows.has(row.pair_id)) rows.set(row.pair_id, row); },
-      written: async (ids: string[]) => { lookups++; return new Set(ids.filter(id => rows.has(id))); } };
-    const outcomes = (from: number) => [...rows.values()].slice(from).map(row => row.jevf_outcome);
-
-    // What a run does: one message per request, as text, in as few sends as a queue takes (100 messages and 256 KB a
-    // send, 128 KB a message). A request too large for a message goes without its text. Nothing is asked from here.
-    const plain = jevfQueue(async () => true), many = [...items(120), ...items(40, 'x'.repeat(8000)), ...items(1, 'y'.repeat(130_000))];
-    await enqueueShadow(plain.queue, many);
-    assert.equal(plain.sends.flat().length, 161); assert.ok(plain.sends.length >= 3 && plain.sends.every(send => send.length <= 100 && send.reduce((bytes, message) => bytes + Buffer.byteLength(message.body), 0) <= 256_000));
-    assert.ok(plain.sends.flat().every(message => message.contentType === 'text' && Buffer.byteLength(message.body) <= 128_000));
-    assert.deepEqual(plain.sends.flat().map(message => JSON.parse(message.body)), many.map((item, index) => index === 160 ? { ...item, request: undefined } : item).map(item => JSON.parse(JSON.stringify(item))));
-    assert.equal(calls, 0);
-    // A send that fails loses what was not sent, with one line; it never throws where the run ended.
-    await enqueueShadow({ sendBatch: async () => { throw new TypeError('Network connection lost.'); } }, items(3));
-    assert.deepEqual(logs.filter(l => l.code === 'SCREEN_SHADOW_HANDOFF_FAILED').map(l => [l.level, l.items, l.sent]), [['warn', 3, 0]]);
-
-    // The consumer: four messages an invocation, two invocations at once. Every pair gets its row.
-    const settings = shadowSettings(2000, 'jevf-queue'), queue = jevfQueue(messages => consumeShadow(settings, store, messages));
-    await enqueueShadow(queue.queue, items(10)); await queue.settled();
-    assert.deepEqual([calls, rows.size, peak <= 8, peak >= 5, lookups, queue.dropped], [10, 10, true, true, 0, 0], `peak ${peak}`);
-    assert.deepEqual(outcomes(0), Array(10).fill('ok'));
-    // The rows of a batch cannot be written: the queue delivers it again. The second classifier is not asked again:
-    // what the first delivery learned is gone, and the row says lost.
-    let from = rows.size, asked = calls; fail = 1;
-    await enqueueShadow(queue.queue, items(4)); await queue.settled();
-    assert.deepEqual([calls - asked, outcomes(from), lookups, queue.dropped], [4, Array(4).fill('lost'), 1, 0]);
-    assert.ok([...rows.values()].slice(from).every(row => row.jev_score === 0.9 && row.jevf_score === null && row.jevf_ms === null));
-    // A message delivered again whose first delivery did write its row (only the acknowledgement was lost) adds nothing.
-    from = rows.size; asked = calls;
-    const [once] = items(1); await consumeShadow(settings, store, [{ body: JSON.stringify(once), attempts: 1 }]);
-    assert.equal(await consumeShadow(settings, store, [{ body: JSON.stringify(once), attempts: 2 }]), true);
-    assert.deepEqual([calls - asked, outcomes(from)], [1, ['ok']]);
-    // Rows that can never be written: three deliveries, one request to the second classifier, then the message is gone.
-    from = rows.size; asked = calls; fail = Number.POSITIVE_INFINITY;
-    await enqueueShadow(queue.queue, items(4)); await queue.settled(); fail = 0;
-    assert.deepEqual([calls - asked, rows.size - from, queue.dropped], [4, 0, 4]);
-    assert.equal(logs.filter(l => l.code === 'SCREEN_COMPARISONS_UNWRITTEN').length, 1 + 3);
-    // Anything that is not one of its messages is dropped, not retried.
-    assert.equal(await consumeShadow(settings, store, [{ body: 'not json', attempts: 1 }, { body: '{"id":7}', attempts: 1 }]), true); assert.equal(rows.size, from);
-    assert.ok(!JSON.stringify([[...rows.values()], logs]).includes('Private'));
-
-    // Both Worker configs: the queue is bound and consumed with no dead-letter queue, four messages an invocation (and
-    // the database's connection, of the six an invocation waits on), eight calls in all; no Durable Object is added for it.
+  test('retired second classifier queue on Cloudflare: both Worker configs still bind and consume it, and the Worker\'s queue handler acknowledges what is left on it unread, with or without the key', async t => {
     const ts = (await import('typescript')).default;
     for (const file of ['wrangler.dev.jsonc', 'wrangler.prod.jsonc']) {
       const config = ts.parseConfigFileTextToJson(file, await readFile(new URL(file, import.meta.url), 'utf8')).config;
-      const name = config.queues.producers.find((producer: Json) => producer.binding === 'JEVF_QUEUE')?.queue, consumer = config.queues.consumers.find((queue: Json) => queue.queue === name);
-      assert.ok(name && config.vars.JEVF_QUEUE_NAME === name && consumer, file);
-      assert.ok(consumer.max_batch_size <= 5 && consumer.max_batch_size * consumer.max_concurrency <= 8 && consumer.max_retries <= 3 && !('dead_letter_queue' in consumer), JSON.stringify(consumer));
-      assert.ok(!config.queues.consumers.some((queue: Json) => queue.dead_letter_queue === name));
+      const name = config.queues.producers.find((producer: Json) => producer.binding === 'JEVF_QUEUE')?.queue;
+      assert.ok(name && config.vars.JEVF_QUEUE_NAME === name && config.queues.consumers.some((queue: Json) => queue.queue === name), file);
       assert.ok(!('JEVF_API_KEY' in config.vars), 'The key is a secret, never a variable.');
-      assert.ok(!JSON.stringify([config.durable_objects, config.migrations]).includes('Shadow'));
     }
-  });
-
-  test('second classifier on Cloudflare: the Worker\'s queue handler consumes its queue, writes the rows and acknowledges; without the key it drops what is queued and asks nothing', async t => {
     // Node has no Workers host; provide only the base classes worker.ts extends.
     const { registerHooks } = await import('node:module');
     const hook = registerHooks({ resolve(specifier, context, next) {
@@ -40022,36 +43425,28 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const worker = (await import('./src/worker.js').finally(() => hook.deregister())).default as unknown as { queue(batch: unknown, env: unknown): Promise<void> };
     const db = new pg.Client({ connectionString: FIXTURE_DATABASE_URL }); await db.connect();
     const wid = unique('jevf-queue-workspace');
-    cleanup(t, async () => { await db.query('DELETE FROM screen_comparisons WHERE workspace_id=$1', [wid]).catch(() => undefined); await db.end(); });
+    cleanup(t, async () => { await db.end(); });
     for (const level of ['warn', 'info', 'error'] as const) t.mock.method(console, level, () => undefined);
-    let calls = 0; const asked: string[] = [];
-    t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL, init: RequestInit) => { calls++; assert.equal(String(url), JEVF_URL); asked.push(String(init.body)); return jevfAnswers(0.2); });
+    let calls = 0;
+    t.mock.method(globalThis, 'fetch', async () => { calls++; return jevfAnswers(0.2); });
     const env = (key?: string) => ({ PUBLIC_URL: 'https://dev.bane.mx', BANE_ROOT_SECRET: 's'.repeat(32), MULTI_TENANT: 'true', ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', DEFAULT_SES_REGION: 'us-east-2', ENABLE_LIVE_SES: 'false',
       WORK_QUEUE_NAME: 'bane-dev-work', FEEDBACK_QUEUE_NAME: 'bane-dev-feedback', JEVF_QUEUE_NAME: 'fixture-jevf', JEVF_ENDPOINT: JEVF_URL, ...(key ? { JEVF_API_KEY: key } : {}),
-      HYPERDRIVE: { connectionString: FIXTURE_DATABASE_URL }, ATTACHMENTS: { async put() {}, async get() { return null; }, async delete() {} }, WAKE_QUEUE: { async send() {} },
+      HYPERDRIVE: { connectionString: 'postgres://unreachable.invalid/never' }, ATTACHMENTS: { async put() {}, async get() { return null; }, async delete() {} }, WAKE_QUEUE: { async send() {} },
       FEEDBACK_QUEUE: { async send() {}, async sendBatch() {} }, JEVF_QUEUE: { async sendBatch() {} }, ADMISSION: { async limit() { return { success: true }; } } });
-    let made = 0;
     const batch = (count: number, attempts = 1) => {
       const state = { acked: 0, retried: 0 };
-      return { state, queue: 'fixture-jevf', ackAll() { state.acked++; }, retryAll() { state.retried++; }, messages: Array.from({ length: count }, () => ({ attempts, timestamp: new Date(), ack() {}, retry() {},
-        body: JSON.stringify({ id: `${wid}-${++made}`, at: Date.now(), workspaceId: wid, kind: 'email', emailId: `email-${made}`, digest: 'd'.repeat(64), window: 0, windows: 1, threshold: 0.7,
+      return { state, queue: 'fixture-jevf', ackAll() { state.acked++; }, retryAll() { state.retried++; }, messages: Array.from({ length: count }, (_, i) => ({ attempts, timestamp: new Date(), ack() {}, retry() {},
+        body: JSON.stringify({ id: `${wid}-${i}`, at: Date.now(), workspaceId: wid, kind: 'email', emailId: `email-${i}`, digest: 'd'.repeat(64), window: 0, windows: 1, threshold: 0.7,
           jev: { outcome: 'ok', httpStatus: 200, ms: 5, score: 0.9, model: 'jev' }, request: { state: { email: { subject: 'Private subject', body: 'Private body' } }, questions: { harm: {} } } }) })) };
     };
-    const stored = async () => (await db.query('SELECT pair_id,jev_score,jev_flagged,jevf_outcome,jevf_score,jevf_flagged,jevf_model FROM screen_comparisons WHERE workspace_id=$1 ORDER BY created_at,id', [wid])).rows;
-    // Without the key: acknowledged, so the queue empties, with no request and no row.
-    const dropped = batch(2); await worker.queue(dropped, env());
-    assert.deepEqual([dropped.state, calls, (await stored()).length], [{ acked: 1, retried: 0 }, 0, 0]);
-    // With it: each message's request goes to the second classifier under its key's model, and its row is written.
-    const first = batch(3); await worker.queue(first, env('jevf-fixture-key'));
-    assert.deepEqual([first.state, calls], [{ acked: 1, retried: 0 }, 3]);
-    assert.equal(asked.length, 3);
-    for (const body of asked) assert.deepEqual(JSON.parse(body), { model: 'jevf', state: { email: { subject: 'Private subject', body: 'Private body' } }, questions: { harm: {} } });
-    const firstRows = await stored(); assert.equal(firstRows.length, 3);
-    for (const row of firstRows) assert.deepEqual([row.jev_score, row.jev_flagged, row.jevf_outcome, row.jevf_score, row.jevf_flagged, row.jevf_model], [0.9, true, 'ok', 0.2, false, 'jevf']);
-    // The same messages delivered again: no request, no second row. A message delivered again that never had a row: lost.
-    await worker.queue({ ...first, messages: first.messages.map(message => ({ ...message, attempts: 2 })) }, env('jevf-fixture-key'));
-    const again = batch(1, 2); await worker.queue(again, env('jevf-fixture-key'));
-    assert.deepEqual([calls, again.state, (await stored()).map(row => row.jevf_outcome)], [3, { acked: 1, retried: 0 }, ['ok', 'ok', 'ok', 'lost']]);
+    // Leftover messages, first delivery or again, with or without the key: acknowledged so the queue empties, with no
+    // request and no row. The env's database is unreachable: the drain never opens a connection.
+    for (const [key, attempts] of [[undefined, 1], ['jevf-fixture-key', 1], ['jevf-fixture-key', 3]] as const) {
+      const leftover = batch(3, attempts); await worker.queue(leftover, env(key));
+      assert.deepEqual(leftover.state, { acked: 1, retried: 0 }, `${key ?? 'no key'}, attempt ${attempts}`);
+    }
+    assert.equal(calls, 0);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM screen_comparisons WHERE workspace_id=$1', [wid])).rows[0].n, 0);
   });
 
   test('screen comparisons: the historical table still reads as written, and retention keeps its rows for 90 days', async t => {
@@ -41230,7 +44625,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
       // The operator API: staff operators only. An owner, an API key and an operator's session without a staff sign-in
       // are refused; operator:read reads. No answer carries a signal's value or a refused sign-in's stored key.
-      await signIn('sub-refused', 'abusefixture+three@gmail.com', '198.51.100.3'); await h.hourly();
+      // The refused sign-in is A's mailbox under a third alias, from another network and client: the mailbox alone joins it.
+      await signIn('sub-refused', 'abusefixture+three@gmail.com', '198.18.5.3', undefined, 'curl/8.1'); await h.hourly();
       const list = '/v1/operator/abuse/clusters', one = `${list}/${first.id}`;
       error(await local('GET', list), 403, 'OPERATOR_REQUIRED'); error(await local('GET', one), 403, 'OPERATOR_REQUIRED');
       const key = ok(await local('POST', '/v1/api-keys', { name: 'Not an operator', permissions: ['manage'] }), 201); secrets.add(key.secret);
@@ -41255,6 +44651,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const keyOf = (userId: string) => detail.accounts.find((account: Json) => account.userId === userId).key as string;
       assert.deepEqual([edge(keyOf(a), wid).strength, edge(keyOf(a), keyOf(b)).kinds.map((kind: Json) => kind.kind).sort(), edge(keyOf(a), keyOf(b)).strength, edge(wid, wsC).strength, edge(wid, wsE).strength],
         ['owner', ['email_alias', 'net'], 'strong', 'strong', 'strong']);
+      const refused = edge(keyOf(a), detail.accounts.find((account: Json) => account.kind === 'refused').key);
+      assert.deepEqual([refused.strength, refused.kinds], ['strong', [{ kind: 'email_alias', shared: 1 }]]);
       const answers = JSON.stringify([listed, detail]);
       assert.ok(!values.some(value => answers.includes(value)) && !answers.includes('att_') && !/198\.51|fp_abuse|gmail/.test(answers.replaceAll(AUTH_EMAIL, '')));
       // Every read left a staff-only record: who, which cluster, when. Nothing of what was shown, and no workspace's Activity lists it.
@@ -41845,6 +45243,226 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       } finally { globalThis.fetch = fetchBefore; runtime.config.abuseSlackWebhookUrl = undefined; }
     });
   });
+  test('abuse monitoring: new senders are observed, never acted on: off without the private lines; each new Hosted workspace\'s first mail is judged after every email and read once; the first match is recorded with counts alone; later days are compared with a limit nobody applies; no alert, no standing, limit or send changes; operators read the list; an erasure removes it', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => {
+      const h = await abuseHarness(runtime, db), { abuse, mail } = h, { loadConfig } = await import('./src/config.js');
+      const { linesDigest, meetsRule, parseSenderObservationLines } = await import('./src/operator/abuse/sender-observation-lines.js');
+      // Lines made up for this test.
+      const lines = { emails: 1200, accountDays: 20, recipientsPerDay: 7, FIRST_CONTACT_TRANSACTIONAL: { people: 6, peoplePerEmail: 0.6, marketingUnder: 0.5, plainText: 0.7, unsubscribeUnder: 0.4 },
+        NEW_ACCOUNT_BROADCAST: { accountDays: 9, people: 4, peoplePerEmail: 0.5, marketing: 0.75 } };
+      const settings = (value: string | undefined, extra: Json = { MULTI_TENANT: 'true', ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google' }) => loadConfig({ PUBLIC_URL: 'https://abuse.example', BANE_ROOT_SECRET: 'local-fixture-'.repeat(4), ...extra, ...(value === undefined ? {} : { NIGHTMAIL_SENDER_OBSERVATIONS: value }) }).senderObservations;
+      assert.deepEqual([settings(undefined), settings('{"emails":5}'), settings('nope'), settings(JSON.stringify(lines), {}), settings(JSON.stringify(lines))], [null, null, null, null, lines]);
+      assert.equal(parseSenderObservationLines(JSON.stringify({ ...lines, extra: 1 })), null);
+      const digest = linesDigest(lines);
+      assert.deepEqual([linesDigest(parseSenderObservationLines(JSON.stringify(Object.fromEntries(Object.entries(lines).reverse())))!), linesDigest({ ...lines, recipientsPerDay: 8 }), linesDigest({ ...lines, emails: 1201 }) === digest], [digest, digest, false]);
+      // Both sides of each line: "under" excludes its value, the others include it, and a rule that isn't named never matches.
+      const direct = { emails: 10, people: 6, marketing: 4, plain: 7, unsubscribe: 3 }, wide = { emails: 8, people: 4, marketing: 6, plain: 0, unsubscribe: 8 };
+      assert.deepEqual([direct, { ...direct, people: 5 }, { ...direct, marketing: 5 }, { ...direct, plain: 6 }, { ...direct, unsubscribe: 4 }, { ...direct, emails: 11 }].map(c => meetsRule(lines, 'FIRST_CONTACT_TRANSACTIONAL', c, 15)), [true, false, false, false, false, false]);
+      assert.deepEqual([meetsRule(lines, 'NEW_ACCOUNT_BROADCAST', wide, 8.9), meetsRule(lines, 'NEW_ACCOUNT_BROADCAST', wide, 9), meetsRule(lines, 'NEW_ACCOUNT_BROADCAST', { ...wide, marketing: 5 }, 1), meetsRule({ emails: 1, accountDays: 1 }, 'NEW_ACCOUNT_BROADCAST', wide, 1)], [true, false, false, false]);
+
+      // Monitoring started a month ago here; nothing from before it is ever read.
+      await db.query(`UPDATE abuse_state SET active_since=now()-interval '30 days' WHERE id='monitor'`);
+      // New workspaces: one writing plain mail to a new person each time, one sending receipts, one sending marketing. Not
+      // read: an older account, one that isn't on Hosted sending, one excluded, one of staff's own.
+      const make = async (name: string, days: number, hosted = true) => {
+        const id = await h.workspace(name);
+        await db.query(`UPDATE workspaces SET created_at=now()-$2*interval '1 day' WHERE id=$1`, [id, days]);
+        if (hosted) await db.query(`INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES ($1,$1,$2,'ready','shared','111122223333','ready')`, [id, REGION]);
+        return id;
+      };
+      const plain = 'A short note in plain text, as one person writes to another.', at = (days: number, minutes: number) => `now()-interval '${days} days'+interval '${minutes} minutes'`;
+      const send = (workspace: string, person: string, minutes: number, more: Json = {}, days = 5) => mail({ workspace, from: `hello@${workspace}.example.net`, to: [person], subject: 'A quick question', text: plain, accepted: null, created: at(days, minutes), ...more });
+      const letters = await make('letters', 6), receipts = await make('receipts', 6), marketer = await make('marketer', 6), older = await make('older', 21), own = await make('own-account', 6, false), left = await make('left-out', 6), staff = await make('staff', 6);
+      // The first two emails go to one person, so the sixth new person is the seventh email.
+      const people = ['ada', 'ada', 'bo', 'cy', 'di', 'ed', 'fay', 'gus', 'hal'].map(name => `${name}@recipient-fixture.example`);
+      for (const workspace of [letters, older, own, left, staff]) for (const [i, person] of people.entries()) await send(workspace, person, i, { snapshot: { screenVerdict: { status: 'passed', spam: 0.2 } } });
+      for (const [i, person] of people.entries()) await send(receipts, person, i, { html: h.offer(i) });
+      for (const [i, person] of people.slice(1, 7).entries()) await send(marketer, person, i, { html: h.offer(i), snapshot: { kind: 'marketing', headers: [{ Name: 'List-Unsubscribe', Value: '<https://example.net/u>' }] } });
+      await h.command('--workspace', left, '--exclude', '--reason', 'Synthetic agreement', '--source', 'agreement');
+      await db.query('UPDATE workspaces SET exempt_hosted_quotas=true WHERE id=$1', [staff]);
+
+      // Off: no job, no read, nothing stored.
+      const stage = () => abuse.runAbuseStage(runtime, 'senders');
+      const observed = async () => (await db.query(`SELECT workspace_id AS w,rule,email_count AS n,evidence,per_day,later_recipients::int AS later,over_recipients::int AS over,over_days AS days,met_at,counted_through::text AS through FROM sender_observations ORDER BY rule,workspace_id`)).rows as Json[];
+      const jobs = async () => (await db.query(`SELECT id FROM jobs WHERE id LIKE 'abuse.stage.%' ORDER BY id`)).rows.map((row: Json) => row.id);
+      await h.hourly();
+      assert.deepEqual([(await stage()).items, await observed(), (await db.query('SELECT count(*)::int AS n FROM sender_observation_reads')).rows[0].n, (await jobs()).includes('abuse.stage.senders')], [0, [], 0, false]);
+
+      // On: a job of its own, one pass. Whatever sending depends on is as it was.
+      const state = async () => (await db.query(`SELECT (SELECT json_agg(s ORDER BY workspace_id) FROM sender_standing s) AS standing,(SELECT json_agg(p ORDER BY id) FROM provider_connections p) AS connections,
+        (SELECT json_agg(w ORDER BY id) FROM (SELECT id,send_cap_override,pending_cap_override FROM workspaces) w) AS caps,(SELECT json_agg(e ORDER BY id) FROM (SELECT id,status,lease_until,updated_at FROM sending_emails) e) AS mail,(SELECT count(*)::int FROM abuse_alerts) AS alerts,(SELECT count(*)::int FROM standing_events) AS events`)).rows[0];
+      const before = await state();
+      runtime.config.senderObservations = lines;
+      await h.hourly();
+      assert.ok((await jobs()).includes('abuse.stage.senders'));
+      const run = await stage();
+      assert.deepEqual([run.items, run.added, run.cut], [3, 2, undefined]);
+      const [first, second, ...none] = await observed();
+      assert.deepEqual([first!.w, first!.rule, first!.n, second!.w, second!.rule, second!.n, none], [letters, 'FIRST_CONTACT_TRANSACTIONAL', 7, marketer, 'NEW_ACCOUNT_BROADCAST', 4, []]);
+      assert.deepEqual(first!.evidence, { people: 6, marketing: 0, plainText: 1, unsubscribe: 0, accountDays: 1, score: 0.2, senderHosts: 1, hostsPerDomain: 1, domainDays: null, silent: 0, otherWorkspaces: 0, card: false, listProbes: 0 });
+      assert.deepEqual([second!.evidence.people, second!.evidence.marketing, second!.evidence.plainText, second!.evidence.unsubscribe, second!.evidence.score], [4, 1, 0, 1, null]);
+      assert.deepEqual(await state(), before, 'No standing, limit, hold, queued mail or alert changed.');
+      const held = JSON.stringify((await db.query('SELECT * FROM sender_observations')).rows) + JSON.stringify((await db.query('SELECT * FROM sender_observation_reads')).rows);
+      for (const secret of ['recipient-fixture', 'example.net', 'quick question', 'short note', '0.6', '0.75']) assert.ok(!held.includes(secret), `${secret} is stored`);
+
+      // Read once: a workspace is visited again only for mail past where it was read, and mail of the last two minutes waits.
+      assert.equal((await stage()).items, 0);
+      await send(receipts, 'ivy@recipient-fixture.example', -1, { html: h.offer(9) }, 0);
+      assert.equal((await stage()).items, 0, 'Too recent to be sure nothing before it is still to appear.');
+      await send(receipts, 'jo@recipient-fixture.example', 20, { html: h.offer(10) });
+      assert.equal((await stage()).items, 1);
+      assert.deepEqual((await db.query('SELECT emails,plain,lines,done FROM sender_observation_reads WHERE workspace_id=$1', [receipts])).rows, [{ emails: 10, plain: 0, lines: digest, done: false }]);
+
+      // Longer than one read: the same email is found however the reads fall, and nothing past the setting's window counts.
+      const long = await make('long', 6), beyond = await make('beyond', 6);
+      const bulk = (workspace: string, from: number, to: number, person: string) => db.query(`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,status,snapshot,simulated,created_at)
+        SELECT $1||'-'||i,$1,$2,'key_fixture','hello@bulk.example.net',jsonb_build_array(${person}),'[]','[]','A quick question','queued',jsonb_build_object('kind','transactional','text','Hello'),false,now()-interval '5 days'+i*interval '1 second' FROM generate_series($3::int,$4::int) i`, [workspace, REGION, from, to]);
+      await bulk(long, 1, 400, `'one@bulk.example'`); await bulk(long, 401, 1150, `'p'||i||'@bulk.example'`);
+      await bulk(beyond, 1, 1199, `'one@bulk.example'`); await bulk(beyond, 1200, 6000, `'p'||i||'@bulk.example'`);
+      assert.deepEqual([(await stage()).items, (await observed()).filter(row => [long, beyond].includes(row.w)).map(row => [row.w, row.n, row.evidence.people])], [2, [[long, 998, 599]]], '(1 + 598) of 998 is the first at 0.6.');
+      assert.deepEqual((await db.query('SELECT emails,done FROM sender_observation_reads WHERE workspace_id=$1', [beyond])).rows, [{ emails: 1200, done: true }]);
+
+      // Later days: whole UTC days after the match, from the meter's recipients, beside a limit of 7 a day. Today isn't over.
+      const used = (workspace: string, ago: number, quantity: number, hour = 3) => db.query(`INSERT INTO billing_usage_hourly AS u (workspace_id,hour,meter,quantity) VALUES ($1,(((now()-interval '5 days'+interval '6 minutes') AT TIME ZONE 'UTC')::date+$2::int)::timestamp AT TIME ZONE 'UTC'+$4::int*interval '1 hour','send',$3)
+        ON CONFLICT (workspace_id,hour,meter,rate_version) DO UPDATE SET quantity=excluded.quantity`, [workspace, ago, quantity, hour]);
+      for (const [ago, quantity, hour] of [[0, 90, 23], [1, 4, 1], [1, 6, 22], [2, 7, 5], [3, 30, 0]] as const) await used(letters, ago, quantity, hour);
+      await db.query('UPDATE sender_observations SET counted_through=NULL');
+      await stage();
+      const compared = async () => { const row = (await observed()).find(row => row.w === letters)!; return [row.per_day, row.later, row.over, row.days]; };
+      assert.deepEqual(await compared(), [7, 47, 26, 2], '3 past it on the first day, none on the second, 23 on the third.');
+      await used(letters, 3, 300); await stage();
+      assert.deepEqual(await compared(), [7, 47, 26, 2], 'A day is counted once it has ended, not again.');
+      runtime.config.senderObservations = { ...lines, recipientsPerDay: 20 };
+      assert.deepEqual([(await stage()).items, await compared()], [0, [20, 347, 310, 1]], 'Another limit is compared without reading any mail again.');
+
+      // Other lines: what is still new is read again from its start; what was recorded stays as it was.
+      const kept = await observed();
+      runtime.config.senderObservations = { ...lines, recipientsPerDay: 20, FIRST_CONTACT_TRANSACTIONAL: { ...lines.FIRST_CONTACT_TRANSACTIONAL, people: 3, plainText: 0 } };
+      assert.ok((await stage()).items >= 4);
+      const after = await observed();
+      assert.deepEqual(after.filter(row => kept.some(k => k.w === row.w && k.rule === row.rule)), kept);
+      assert.deepEqual(after.filter(row => !kept.some(k => k.w === row.w && k.rule === row.rule)).map(row => [row.w, row.n]), [[receipts, 4]]);
+
+      // The list, for staff operators only, and no way to act on it. The read is recorded for staff.
+      const path = '/v1/operator/abuse/senders';
+      error(await local('GET', path), 403, 'OPERATOR_REQUIRED');
+      const { setOperator } = await import('./scripts/set-operator.js');
+      await setOperator(db, [AUTH_SUBJECT, 'operator:read', '--reason', 'Synthetic abuse reader']);
+      await db.query('UPDATE nightmail_sessions SET staff=true WHERE user_id=$1', [manager!.userId]);
+      const list = ok(await local('GET', path)), row = list.data.find((item: Json) => item.workspaceId === letters);
+      assert.deepEqual([list.observing, list.data.length, row.workspaceName, row.rule, row.emails, row.evidence.people, row.perDay, row.laterRecipients, row.overRecipients, row.overDays], [true, 4, letters, 'FIRST_CONTACT_TRANSACTIONAL', 7, 6, 20, 347, 310, 1]);
+      assert.deepEqual((await db.query(`SELECT action,internal,workspace_id FROM audit_events WHERE action LIKE 'abuse.%'`)).rows, [{ action: 'abuse.senders', internal: true, workspace_id: null }]);
+      assert.equal((await local('POST', path, {})).status, 404);
+
+      // A request to see or erase what is held covers it.
+      assert.deepEqual((await h.command('--workspace', letters)).held.map((item: Json) => [item.kind, item.values]), [['sender_observation', 1]]);
+      assert.deepEqual((await h.command('--workspace', letters, '--erase')).held, []);
+      assert.deepEqual([(await observed()).some(item => item.w === letters), (await stage()).items, (await observed()).some(item => item.w === letters)], [false, 0, false], 'Mail from before the erasure is never read again.');
+      // The counts can't depend on when the job ran. The lines at the top again, so what is still new is read afresh.
+      runtime.config.senderObservations = lines;
+      await stage();
+      const reads = async (workspace: string) => (await db.query('SELECT emails,marketing,plain,done FROM sender_observation_reads WHERE workspace_id=$1', [workspace])).rows[0] as Json | undefined;
+      const found = async (workspace: string) => (await observed()).filter(row => row.w === workspace).map(row => [row.rule, row.n, row.evidence, row.met_at.toISOString()]);
+      const person = (n: number) => `p${n}@recipient-fixture.example`, marketing = { snapshot: { kind: 'marketing' } };
+      // The same mail read in one go: what the job would have made of it had it never run before.
+      const atOnce = async (workspace: string) => { for (const table of ['sender_observation_reads', 'sender_observations']) await db.query(`DELETE FROM ${table} WHERE workspace_id=$1`, [workspace]); await stage(); return [await reads(workspace), await found(workspace)]; };
+
+      // Scheduled mail, through the real send, cancel and release: ten emails, every second one marketing.
+      const planned = runtime.config.workspaceId, { jobHandlers } = await import('./src/sending/jobs.js'), { MAX_ATTEMPTS } = await import('./src/core/jobs.js');
+      await db.query(`UPDATE workspaces SET created_at=now()-interval '6 days' WHERE id=$1`, [planned]);
+      await db.query('DELETE FROM platform_operators'); // Its owner became staff above, and staff's own is never read.
+      const connect = () => db.query(`INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES ($1,$1,$2,'ready','shared','111122223333','ready')`, [planned, REGION]);
+      // The fixture's own workspace sends through the simulator; the job sees it as a Hosted one.
+      const simulated = async (work: () => Promise<void>) => {
+        await db.query('DELETE FROM provider_connections WHERE workspace_id=$1', [planned]);
+        Object.assign(runtime.config, { multiTenant: false, liveEnabled: false });
+        await work();
+        Object.assign(runtime.config, { multiTenant: true, liveEnabled: true });
+        await connect();
+      };
+      const release = async (id: string, on = runtime, attempts = 1) => jobHandlers['sending.release']!(on, (await db.query('SELECT payload FROM jobs WHERE id=$1', [`release:${id}`])).rows[0].payload, { id: `release:${id}`, attempts, workspaceId: planned });
+      const ids: string[] = [];
+      await simulated(async () => { for (let i = 0; i < 10; i++) ids.push(ok(await local('POST', '/v1/emails/send', { from: 'sender@example.com', to: person(i), region: REGION, subject: 'A note', text: 'Hello', scheduledAt: new Date(Date.now() + 3_600_000).toISOString() }), 202).id); });
+      await db.query(`UPDATE sending_emails SET created_at=created_at-interval '5 days',simulated=false,snapshot=CASE WHEN id=ANY($2) THEN snapshot||'{"kind":"marketing"}' ELSE snapshot END WHERE id=ANY($1)`, [ids, ids.filter((_, i) => i % 2)]);
+      await db.query(`UPDATE sending_email_events SET created_at=created_at-interval '5 days' WHERE email_id=ANY($1)`, [ids]);
+      assert.deepEqual([(await stage()).items, await reads(planned)], [0, undefined], 'A workspace whose only new mail is still scheduled is not visited.');
+      // One keeps waiting, one is refused at its release, one is canceled, and seven go a day later.
+      await simulated(async () => {
+        await elapse(db, ids.slice(1, 9), 3_601_000);
+        for (const id of ids.slice(1, 8)) await release(id);
+        let tries = 0;
+        const refusing = { ...runtime, db: new Proxy(runtime.db, { get: (target, name) => { if (name === 'transaction' && !tries++) return () => Promise.reject(new Error('Simulated refusal')); const value = Reflect.get(target, name); return typeof value === 'function' ? value.bind(target) : value; } }) };
+        await release(ids[8]!, refusing, MAX_ATTEMPTS);
+        ok(await local('POST', `/v1/emails/${ids[9]}/cancel`));
+      });
+      await db.query(`UPDATE sending_emails SET created_at=created_at-interval '4 days' WHERE id=ANY($1)`, [ids.slice(1, 8)]);
+      // An ordinary email the dispatcher deferred, then canceled with its account: it has a scheduled_at too, and counts.
+      await db.query(`UPDATE sending_emails SET scheduled_at=created_at+interval '1 hour' WHERE id=$1`, [await send(planned, person(10), 200, { status: 'canceled', provider: null }, 4)]);
+      await stage();
+      const released = [await reads(planned), await found(planned)], statuses = (await db.query('SELECT status,count(*)::int AS n FROM sending_emails WHERE workspace_id=$1 GROUP BY status ORDER BY status', [planned])).rows.map((row: Json) => [row.status, row.n]);
+      assert.deepEqual([statuses, ...released], [[['canceled', 2], ['queued', 7], ['rejected', 1], ['scheduled', 1]], { emails: 8, marketing: 4, plain: 8, done: false }, []], 'A scheduled email counts once, when it is released, and never if it isn\'t: half is marketing, so no rule is met.');
+      assert.deepEqual([await atOnce(planned), (await reads(planned))?.emails], [released, 8], 'Read after each change or at the end, the counts are the same.');
+
+      // Mail behind more scheduled emails than are looked at is still read, once.
+      const behind = await make('behind', 6);
+      const schedule = (workspace: string, from: number, to: number) => db.query(`WITH e AS (INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,status,snapshot,simulated,scheduled_at,created_at)
+        SELECT $1||'-later-'||i,$1,$2,'key_fixture','hello@bulk.example.net',jsonb_build_array('later'||i||'@bulk.example'),'[]','[]','A quick question','scheduled','{"kind":"transactional","text":"Hello"}',false,now()+interval '1 day',now()-interval '4 days'+i*interval '1 second' FROM generate_series($3::int,$4::int) i RETURNING id,workspace_id,created_at)
+        INSERT INTO sending_email_events(id,workspace_id,email_id,type,simulated,created_at) SELECT 'evt-'||id,workspace_id,id,'scheduled',false,created_at FROM e`, [workspace, REGION, from, to]);
+      for (let i = 0; i < 8; i++) await send(behind, person(i), i);
+      await schedule(behind, 1, 150);
+      assert.deepEqual([(await stage()).items, (await reads(behind))?.emails, (await found(behind)).map(row => row[1])], [1, 8, [6]], 'The sent mail behind them counts, the scheduled mail doesn\'t.');
+      await schedule(behind, 151, 160);
+      assert.equal((await stage()).items, 0, 'More of it scheduled is nothing to visit it for.');
+
+      // What is recorded describes the mail up to the match, however much more had been sent when the job ran.
+      const steps = await make('steps', 6);
+      for (let i = 0; i < 6; i++) await send(steps, person(i), i, { snapshot: { screenVerdict: { status: 'passed', spam: 0.1 } } });
+      await stage();
+      for (let i = 6; i < 9; i++) await send(steps, person(i), i, { from: `hello@later${i}.example.net`, snapshot: { screenVerdict: { status: 'passed', spam: 0.7 } } });
+      await stage();
+      const inSteps = [await reads(steps), await found(steps)];
+      assert.deepEqual(await atOnce(steps), inSteps, 'Read in two steps or in one, the same observation.');
+
+      // Something else moves first: between the page that lists a workspace and the lock its mail is read under.
+      const { PgDialect } = await import('drizzle-orm/pg-core'), dialect = new PgDialect();
+      const pass = <T extends object>(target: T, name: PropertyKey) => { const value = Reflect.get(target, name); return typeof value === 'function' ? value.bind(target) : value; };
+      const meanwhile = async (workspace: string, change: () => Promise<unknown>) => {
+        let fired = false;
+        await abuse.runAbuseStage({ ...runtime, db: new Proxy(runtime.db, { get: (base, name) => name !== 'transaction' ? pass(base, name)
+          : (work: (tx: import('./src/core/types.js').DbExecutor) => Promise<unknown>) => base.transaction(tx => work(new Proxy(tx, { get: (inner, method) => method !== 'execute' ? pass(inner, method)
+            : async (query: import('drizzle-orm').SQL) => {
+              const { sql: text, params } = dialect.sqlToQuery(query.getSQL());
+              if (!fired && text.includes('pg_advisory_xact_lock(hashtextextended(') && params.includes(`abuse:workspace:${workspace}`)) { fired = true; await change(); }
+              return inner.execute(query);
+            } }))) }) }, 'senders');
+        if (!fired) throw new Error('The workspace was never locked.');
+      };
+      const erased = await make('erased', 6), unread = await make('unread', 6), moved = await make('moved', 6);
+      for (const workspace of [erased, moved]) for (let i = 0; i < 3; i++) await send(workspace, person(i), i, marketing);
+      await stage();
+      await send(erased, person(3), 3, marketing);
+      await meanwhile(erased, () => h.command('--workspace', erased, '--erase'));
+      assert.deepEqual([await reads(erased), await found(erased)], [undefined, []], 'An erasure that came first is not undone.');
+      for (let i = 0; i < 6; i++) await send(unread, person(i), i);
+      await meanwhile(unread, () => h.command('--workspace', unread, '--erase'));
+      assert.deepEqual([await reads(unread), await found(unread)], [undefined, []], 'Nor when it had never been read.');
+      await send(moved, person(3), 3, marketing);
+      await meanwhile(moved, () => db.query(`UPDATE sender_observation_reads SET emails=1,through_id='another' WHERE workspace_id=$1`, [moved]));
+      assert.deepEqual([(await reads(moved))?.emails, await found(moved)], [1, []], 'A position that changed is left for the next pass.');
+
+      // Monitoring starts again later: what was counted from the old start is not carried into the new one.
+      const restarted = await make('restarted', 6);
+      for (let i = 0; i < 3; i++) await send(restarted, person(i), i, marketing);
+      await stage();
+      runtime.config.abuseMonitoring = { since: '2021-01-01T00:00:00.000Z' };
+      await h.hourly();
+      await db.query(`UPDATE abuse_state SET active_since=${at(5, 10)} WHERE id='monitor'`);
+      for (let i = 0; i < 4; i++) await send(restarted, person(i), 20 + i, i ? {} : marketing);
+      await stage();
+      assert.deepEqual([await reads(restarted), await found(restarted)], [{ emails: 4, marketing: 1, plain: 4, done: false }, []], 'One of the four since is marketing, so no rule is met.');
+    });
+  });
+
   test('abuse monitoring: mail that reaches no one outside its workspace (Nightmail\'s own test and setup emails, campaign tests, mail to its own members) is never fingerprinted and the built-in domain is nobody\'s sending domain, so new workspaces do not cluster on onboarding; a value that became common links nobody, even through a link written while it was rare; a waitlist refusal counts only when it repeats', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
       const h = await abuseHarness(runtime, db), { mail, payment, signIn, signals } = h;
@@ -44604,7 +48222,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const box = ok(await local('POST', '/v1/inbound/addresses', { address: 'alerts@relay.example', aliases: ['ops@relay.example'] }), 201);
       const addressKey = await key({ access: { type: 'addresses', addressIds: [box.id], mail: ['send'] } });
 
-      // Sign-in: only SMTP, only as apikey, and only a key that can send and nothing else, limited to domains or addresses.
+      // Sign-in: only SMTP, only as apikey, and only a key that can send and nothing else, for its domains or addresses.
       const signedIn = await login(smtp.secret);
       assert.equal(signedIn.status, 200, JSON.stringify(signedIn.body));
       assert.deepEqual(signedIn.body, { kid: smtp.id, inbox: smtp.id, workspace: wid, account: 'unsponsored', addresses: [], domains: ['relay.example'], anySender: false, folders: [], expiresInMs: null });
@@ -44624,11 +48242,14 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       ok(await local('PATCH', `/v1/api-keys/${smtp.id}`, { expiresAt: null }));
       assert.equal((await login(smtp.secret)).status, 200);
       const refused = [await login(smtp.secret, 'imap'), await login(smtp.secret, 'smtp', 'alerts@relay.example'), await login(addressKey.secret, 'imap')];
-      for (const permissions of [['read', 'send'], ['send', 'manage']]) refused.push(await login((await key({ permissions, domains: ['relay.example'] })).secret));
-      refused.push(await login((await key({ permissions: ['send'] })).secret)); // Not limited to any domain.
+      for (const permissions of [['read', 'send'], ['send', 'manage']]) for (const domains of [['relay.example'], []]) refused.push(await login((await key({ permissions, domains })).secret));
       refused.push(await login((await key({ access: { type: 'addresses', addressIds: [box.id], mail: ['read', 'send'] } })).secret));
       refused.push(await login(`nm_${'0'.repeat(64)}`));
       assert.deepEqual(refused.map(r => [r.status, r.body.error.code]), Array(refused.length).fill([403, 'PROTOCOL_DENIED']));
+      // A key that only sends, for every domain, signs in too: the gateway leaves its senders to submission (anySender),
+      // which sends what sendEmail with that key would.
+      const every = await key({ permissions: ['send'], domains: [] });
+      assert.deepEqual((await login(every.secret)).body, { kid: every.id, inbox: every.id, workspace: wid, account: 'unsponsored', addresses: [], domains: [], anySender: true, folders: [], expiresInMs: null });
       // It has no mailbox: every IMAP operation refuses its ID.
       for (const op of [{ op: 'snapshot', kid: smtp.id, path: 'INBOX' }, { op: 'edit', kid: smtp.id, action: 'create', folder: 'x', path: 'x', sub: null }])
         assert.equal((await gateway(op)).status, 403, op.op);
@@ -44653,6 +48274,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       error(await request('POST', '/v1/emails/send', smtp.secret, { from: 'app@relay.example', to: 'blocked@example.net', subject: 'Blocked', text: 'Synthetic relay message.' }), 422, 'RECIPIENT_INELIGIBLE');
       const fromAddress = await submit(addressKey.id, 'ops@relay.example', ['reader@example.net'], ['From: Alerts <ops@relay.example>', 'To: reader@example.net', 'Subject: Address key']);
       assert.equal(fromAddress.status, 200, JSON.stringify(fromAddress.body));
+      const fromEvery = await submit(every.id, 'app@relay.example', ['reader@example.net'], ['From: app@relay.example', 'To: reader@example.net', 'Subject: Every domain']);
+      assert.equal(fromEvery.status, 200, JSON.stringify(fromEvery.body));
+      assert.deepEqual([(await row(fromEvery.body.id)).actor_key_id, (await row(fromEvery.body.id)).from_address], [every.id, 'app@relay.example']);
+      // Signed mail goes out as written, its Sender included: from a key for every domain, that Sender stays on the From's host.
+      const signed = (from: string) => submit(every.id, 'app@relay.example', ['reader@example.net'], ['From: app@relay.example', `Sender: ${from}`, 'To: reader@example.net', 'Subject: Signed', 'MIME-Version: 1.0',
+        'Content-Type: multipart/signed; protocol="application/pgp-signature"; micalg=pgp-sha256; boundary=s'], ['--s', 'Content-Type: text/plain', '', 'Signed text.', '--s',
+        'Content-Type: application/pgp-signature; name="signature.asc"', '', '-----BEGIN PGP SIGNATURE-----', 'fixture', '-----END PGP SIGNATURE-----', '--s--'].join('\r\n'));
+      for (const other of ['ceo@other.example', 'ceo@child.relay.example']) assert.deepEqual(await refusal(signed(other)), [403, 'SENDER_NOT_OWNED'], other);
+      const signedOwn = await signed('ops@relay.example');
+      assert.equal(signedOwn.status, 200, JSON.stringify(signedOwn.body));
       await run('email.dispatch');
       const outcome = async (id: string) => { const r = await row(id); return { status: r.status, suppression: r.suppression_reason, events: page(await local('GET', `/v1/emails/${id}/events`)).map(e => e.type) }; };
       assert.deepEqual(await outcome(relayed.body.id), await outcome(direct.id));
@@ -48856,6 +52487,29 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(await f.inboxes(p.id), []);
       assert.deepEqual(await deliveryRows(), before);
       assert.deepEqual((await f.rpc(p)).body, { recorded: 1, queued: 0 }, 'A receipt in any state counts.');
+      // Hosted, the content classifier reads our own mail server's mail too: clean mail is delivered as received, flagged mail
+      // is spam and never forwarded, and its line names IDs, the score and the threshold only.
+      const prior = { screen: runtime.config.screen, hostedScreen: runtime.config.hostedScreen }, real = globalThis.fetch, warned: Json[] = [];
+      let score = 0.1, asked = 0;
+      Object.assign(runtime.config, { hostedScreen: true, screen: { mode: 'reject', jevf: { endpoint: 'https://screen.fixture.invalid/v1', apiKey: 'fixture', model: 'fixture', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } } });
+      // Swapped by hand: a second mock of the fixture's own fetch mock would put the fixture's back once the test ends.
+      const realWarn = console.warn;
+      globalThis.fetch = (async (url: any, init: any) => String(url).startsWith('https://screen.fixture.invalid/') ? (asked++, Response.json({ answers: { harm: { noul: score } } })) : real(url, init)) as typeof globalThis.fetch;
+      console.warn = (line: string) => { try { warned.push(JSON.parse(line)); } catch {} };
+      try {
+        for (const [answer, spam] of [[0.1, false], [0.95, true]] as const) {
+          score = answer;
+          const screened = f.stage(mxMessage(to, 'Confirm your bank password.\r\n'), [to]);
+          assert.deepEqual((await f.rpc(screened)).body, { recorded: 1, queued: 1 });
+          await f.ingest(screened.id);
+          const [m] = await f.messages(screened.id);
+          assert.deepEqual([m.spam, m.verdicts.spam, spam ? m.verdicts.forwardEligible : false, (await f.inboxes(screened.id)).length], [spam, spam ? 'FAIL' : 'PASS', false, 1], String(answer));
+        }
+        assert.equal(asked, 2);
+        const flagged = warned.filter(l => l.code === 'INBOUND_SCREEN_SPAM');
+        assert.deepEqual(flagged.map(l => [l.workspaceId, l.ownMx, l.score, l.threshold]), [[f.wid, true, 0.95, 0.7]]);
+        assert.doesNotMatch(JSON.stringify(flagged), /@|Hello|bank|Confirm/);
+      } finally { globalThis.fetch = real; console.warn = realWarn; Object.assign(runtime.config, prior); await (await import('./src/screening/calls.js')).flushScreenCalls(runtime.db); }
     });
   });
   // Node job hints: doubles replace driver I/O, including operations whose promises never settle.
@@ -50570,6 +54224,115 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
     });
   });
+  test('own MX: a stalled or transient S3 HEAD is retried once within the budget, while 404 and 403 are not retried', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, fetch }) => {
+      const f = await mxFixture(t, runtime, db, fetch), to = `inbox@${f.host}`, lines: Json[] = [];
+      for (const level of ['info', 'warn', 'error'] as const) t.mock.method(console, level, (line: string) => { try { lines.push(JSON.parse(line)); } catch {} });
+      const stall = (signal: AbortSignal) => new Promise((_, reject) => {
+        if (signal.aborted) { reject(Object.assign(new Error('aborted'), { name: 'AbortError' })); return; }
+        signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+      });
+      const headsFor = (key: string) => f.sent.filter(s => s.name === 'HeadObjectCommand' && s.input.Key === 'staging/' + key);
+
+      // Commit: first HEAD stalls (aborted at ~800 ms), second succeeds within the budget.
+      const p1 = f.stage(mxMessage(to), [to]);
+      const signals1: AbortSignal[] = [];
+      f.s3.onCheck = signal => { signals1.push(signal); if (signals1.length === 1) return stall(signal); };
+      const t1 = performance.now();
+      assert.deepEqual(await f.rpc(p1), { status: 200, body: { recorded: 1, queued: 1 } });
+      const d1 = performance.now() - t1;
+      assert.ok(d1 >= 650 && d1 < 2_200, `commit retry duration ${d1.toFixed(0)} ms`);
+      assert.equal(headsFor(p1.id).length, 2);
+      assert.deepEqual(signals1.map(s => s.aborted), [true, false]);
+      assert.equal(lines.filter(l => l.code === 'MX_COMMIT' && l.result === 'recorded').at(-1)?.head_tries, 2);
+
+      // Probe: first HEAD stalls, second succeeds.
+      const probeKey = `mx-probe-${Buffer.from(randomBytes(8)).toString('hex')}`, probeBytes = Buffer.from(probeKey);
+      const probeBodyObj: Json = { op: 'probe', key: probeKey, size: probeBytes.length, sha256: mxHash(probeBytes) }, probeBody = JSON.stringify(probeBodyObj);
+      f.staged.set('staging/' + probeKey, probeBytes); f.modified.set('staging/' + probeKey, new Date()); f.metadata.set('staging/' + probeKey, { 'commit-sha256': mxHash(probeBody) });
+      const probe = () => f.rpc(probeBodyObj, '@mx-probe');
+      const probeLinesBefore = lines.filter(l => l.event === 'probe').length;
+      const signals2: AbortSignal[] = [];
+      f.s3.onCheck = signal => { signals2.push(signal); if (signals2.length === 1) return stall(signal); };
+      const t2 = performance.now();
+      assert.deepEqual(await probe(), { status: 200, body: { probed: true } });
+      const d2 = performance.now() - t2;
+      assert.ok(d2 >= 650 && d2 < 2_200, `probe retry duration ${d2.toFixed(0)} ms`);
+      assert.deepEqual(signals2.map(s => s.aborted), [true, false]);
+      assert.equal(lines.filter(l => l.event === 'probe').length, probeLinesBefore, 'recovered probe emits no failure line');
+
+      // Probe: retryable 503 and fetch TypeError each recover on the second attempt.
+      for (const err of [Object.assign(new Error('unavailable'), { name: 'ServiceUnavailable', $metadata: { httpStatusCode: 503 } }), new TypeError('fetch failed')]) {
+        const before = headsFor(probeKey).length;
+        let calls = 0;
+        f.s3.onCheck = () => { if (++calls === 1) throw err; };
+        assert.deepEqual(await probe(), { status: 200, body: { probed: true } });
+        assert.equal(headsFor(probeKey).length - before, 2);
+      }
+
+      // Probe: both HEAD attempts stall -> 503 MX_OBJECT_UNAVAILABLE within the 3 s budget, with per-attempt steps logged.
+      const beforeBothProbe = headsFor(probeKey).length;
+      f.s3.onCheck = stall;
+      const t3 = performance.now();
+      const bothProbe = await probe();
+      const d3 = performance.now() - t3;
+      assert.deepEqual([bothProbe.status, bothProbe.body.error?.code], [503, 'MX_OBJECT_UNAVAILABLE']);
+      assert.ok(d3 >= 2_500 && d3 < 4_500, `both-stall probe duration ${d3.toFixed(0)} ms`);
+      assert.equal(headsFor(probeKey).length - beforeBothProbe, 2);
+      const probeFailSteps = lines.filter(l => l.event === 'probe' && l.code === 'MX_OBJECT_UNAVAILABLE').at(-1)?.steps;
+      assert.equal(probeFailSteps?.at, 'head');
+      assert.equal(probeFailSteps?.headTries, 2);
+      assert.ok(Array.isArray(probeFailSteps?.headAttemptsMs) && probeFailSteps.headAttemptsMs.length === 2, JSON.stringify(probeFailSteps));
+      assert.ok(probeFailSteps.headAttemptsMs[0] >= 650 && probeFailSteps.headAttemptsMs[0] < 1_500, JSON.stringify(probeFailSteps));
+      assert.ok(probeFailSteps.headAttemptsMs[1] >= 1_500, JSON.stringify(probeFailSteps));
+
+      // Commit: both HEAD attempts stall -> 503 MX_OBJECT_UNAVAILABLE within the 3 s budget, with per-attempt steps logged.
+      const p2 = f.stage(mxMessage(to), [to]);
+      f.s3.onCheck = stall;
+      const t4 = performance.now();
+      const bothCommit = await f.rpc(p2);
+      const d4 = performance.now() - t4;
+      assert.deepEqual([bothCommit.status, bothCommit.body.error?.code], [503, 'MX_OBJECT_UNAVAILABLE']);
+      assert.ok(d4 >= 2_500 && d4 < 4_500, `both-stall commit duration ${d4.toFixed(0)} ms`);
+      assert.equal(headsFor(p2.id).length, 2);
+      const commitFailSteps = lines.filter(l => l.event === 'request' && l.code === 'MX_OBJECT_UNAVAILABLE').at(-1)?.steps;
+      assert.equal(commitFailSteps?.at, 'head');
+      assert.equal(commitFailSteps?.headTries, 2);
+      assert.ok(Array.isArray(commitFailSteps?.headAttemptsMs) && commitFailSteps.headAttemptsMs.length === 2, JSON.stringify(commitFailSteps));
+
+      // Definite 404 is never retried (commit and probe).
+      f.s3.onCheck = () => { throw Object.assign(new Error('missing'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } }); };
+      const p3 = f.stage(mxMessage(to), [to]);
+      assert.deepEqual((await f.rpc(p3)).status, 409);
+      assert.equal(headsFor(p3.id).length, 1, '404 commit is not retried');
+      const before404Probe = headsFor(probeKey).length;
+      assert.deepEqual((await probe()).status, 409);
+      assert.equal(headsFor(probeKey).length - before404Probe, 1, '404 probe is not retried');
+
+      // Non-retryable 403 is not retried and logs headTries: 1.
+      const before403 = headsFor(probeKey).length;
+      f.s3.onCheck = () => { throw Object.assign(new Error('denied'), { name: 'AccessDenied', $metadata: { httpStatusCode: 403 } }); };
+      assert.deepEqual((await probe()).status, 503);
+      assert.equal(headsFor(probeKey).length - before403, 1, '403 is not retried');
+      const deniedSteps = lines.filter(l => l.event === 'probe' && l.code === 'MX_OBJECT_UNAVAILABLE').at(-1)?.steps;
+      assert.equal(deniedSteps?.headTries, 1);
+      assert.ok(Array.isArray(deniedSteps?.headAttemptsMs) && deniedSteps.headAttemptsMs.length === 1, JSON.stringify(deniedSteps));
+
+      // Tight remaining budget (< 1050 ms): single attempt uses remaining budget and never exceeds the deadline.
+      const beforeTight = headsFor(probeKey).length;
+      f.s3.onCheck = stall;
+      const nowTight = Date.now(), t5 = performance.now();
+      const tight = await f.post(probeBody, mxHeaders(probeBody, '@mx-probe', f.key, nowTight, mxPath, nowTight + 2_200));
+      const d5 = performance.now() - t5;
+      assert.deepEqual([tight.status, tight.body.error?.code], [503, 'MX_OBJECT_UNAVAILABLE']);
+      assert.ok(d5 >= 450 && d5 < 1_500, `tight-budget probe duration ${d5.toFixed(0)} ms`);
+      assert.equal(headsFor(probeKey).length - beforeTight, 1, 'no retry when remaining budget is too small');
+      const tightSteps = lines.filter(l => l.event === 'probe' && l.code === 'MX_OBJECT_UNAVAILABLE').at(-1)?.steps;
+      assert.equal(tightSteps?.headTries, 1);
+      assert.ok(Array.isArray(tightSteps?.headAttemptsMs) && tightSteps.headAttemptsMs.length === 1, JSON.stringify(tightSteps));
+      f.s3.onCheck = undefined;
+    });
+  });
   test('own MX: the null sender, a message with no From value, unfinished authentication and the longest request are recorded', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
       const f = await mxFixture(t, runtime, db, fetch), to = `inbox@${f.host}`;
@@ -51225,44 +54988,40 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.equal(pattern(drawn), pattern(drawn));
     assert.notEqual(pattern(), pattern());
   });
-  test('own MX: this build ignores the receiving MX switch: on behaves exactly as off, is logged once as RECEIVING_MX_IGNORED and shown on the Health page, and a stage config asking for it fails the pre-merge check', async t => {
+  test('own MX: receiving MX switch enables enrollment when inbound auth and hostname are valid, and reports invalid otherwise', async t => {
     // A fresh copy of the module: its once-per-process log and Health list start empty.
     const { loadConfig, disabledSettings, receivingMxStageProblems, RECEIVING_MX_SUPPORTED } = await import(`./src/config.js?receiving-mx=${randomUUID()}`) as typeof import('./src/config.js');
     const ts = (await import('typescript')).default, lines: Json[] = [];
     t.mock.method(console, 'error', (line: string) => { try { lines.push(JSON.parse(line)); } catch {} });
-    assert.equal(RECEIVING_MX_SUPPORTED, false);
+    assert.equal(RECEIVING_MX_SUPPORTED, true);
     const base = { MULTI_TENANT: 'true', ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', PUBLIC_URL: PUBLIC_ORIGIN, BANE_ROOT_SECRET: AUTH_SECRET, MX_INBOUND_TOKEN: randomUUID(),
       NIGHTMAIL_MX_INBOUND_REGION: 'us-east-2', NIGHTMAIL_RECEIVING_MX_HOST: 'Inbound.MX.example' };
-    // Off, with its hostname set, as every stage has it: nothing to report.
+    // Off, with its hostname set: no global enrollment, per-workspace opt-in still sees ownMxHost.
     const off = loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX: 'off' });
     assert.equal(off.receivingMx, undefined);
-    // The hostname a workspace an operator opted in uses (workspaces.own_mx_enabled): only while our own inbound mail server is configured.
     assert.equal(off.ownMxHost, 'inbound.mx.example');
     assert.deepEqual([loadConfig({ ...base, NIGHTMAIL_MX_INBOUND_REGION: undefined }).ownMxHost, loadConfig({ ...base, MULTI_TENANT: 'false' }).ownMxHost,
       loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX_HOST: undefined }).ownMxHost], [undefined, undefined, undefined]);
     assert.deepEqual([disabledSettings(), lines], [[], []]);
-    // On, under any of its names, with or without the rest: exactly as off, one line for the process, and Health says why.
-    for (const input of [{ NIGHTMAIL_RECEIVING_MX: 'on' }, { BANE_RECEIVING_MX: 'on' }, { MX_RECEIVING_MX: 'on' }, { NIGHTMAIL_RECEIVING_MX: 'on', NIGHTMAIL_MX_INBOUND_REGION: undefined }])
-      assert.deepEqual(loadConfig({ ...base, ...input }), loadConfig({ ...base, ...Object.fromEntries(Object.entries(input).map(([key, value]) => [key, value === 'on' ? 'off' : value])) }), JSON.stringify(input));
-    assert.deepEqual(lines.map(l => [l.code, l.reason]), [['RECEIVING_MX_IGNORED', 'unsupported']]);
-    assert.doesNotMatch(JSON.stringify(lines), /example/i);
-    assert.deepEqual(disabledSettings(), [{ feature: 'receivingMx', settings: ['NIGHTMAIL_RECEIVING_MX', 'NIGHTMAIL_RECEIVING_MX_HOST'], reason: 'unsupported' }]);
-    // On with a hostname that isn't one: Health says both.
+    // On, under any of its names with valid inbound config: lowercased receivingMx enabled, nothing logged.
+    for (const input of [{ NIGHTMAIL_RECEIVING_MX: 'on' }, { BANE_RECEIVING_MX: 'on' }, { MX_RECEIVING_MX: 'on' }])
+      assert.equal(loadConfig({ ...base, ...input }).receivingMx, 'inbound.mx.example', JSON.stringify(input));
+    assert.deepEqual([disabledSettings(), lines], [[], []]);
+    // On without mxInbound or with an invalid hostname: stays off and reports invalid on Health.
+    assert.equal(loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX: 'on', NIGHTMAIL_MX_INBOUND_REGION: undefined }).receivingMx, undefined);
     assert.deepEqual((({ receivingMx, ownMxHost }) => [receivingMx, ownMxHost])(loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX: 'on', NIGHTMAIL_RECEIVING_MX_HOST: 'inbound mx' })), [undefined, undefined]);
-    assert.deepEqual(disabledSettings().map(s => [s.feature, s.reason]), [['receivingMx', 'invalid'], ['receivingMx', 'unsupported']]);
+    assert.deepEqual(disabledSettings(), [{ feature: 'receivingMx', settings: ['NIGHTMAIL_RECEIVING_MX', 'NIGHTMAIL_RECEIVING_MX_HOST'], reason: 'invalid' }]);
+    assert.doesNotMatch(JSON.stringify(lines), /example/i);
     // Values that aren't on or off are not valid, and off.
     for (const value of ['true', '']) assert.equal(loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX: value }).receivingMx, undefined, JSON.stringify(value));
-    // The pre-merge check: every deployed stage keeps it off; asking for it, under any name or in a named environment, fails.
+    // The pre-merge check permits NIGHTMAIL_RECEIVING_MX=on now that this build supports it.
     for (const name of ['wrangler.dev.jsonc', 'wrangler.prod.jsonc'])
       assert.deepEqual(receivingMxStageProblems(ts.parseConfigFileTextToJson(name, await readFile(new URL(`./${name}`, import.meta.url), 'utf8')).config), [], name);
-    for (const name of ['NIGHTMAIL_RECEIVING_MX', 'BANE_RECEIVING_MX', 'MX_RECEIVING_MX']) assert.deepEqual(receivingMxStageProblems({ vars: { [name]: 'on' } }), ['vars'], name);
-    assert.deepEqual(receivingMxStageProblems({ vars: { NIGHTMAIL_RECEIVING_MX: 'off' }, env: { staging: { vars: { NIGHTMAIL_RECEIVING_MX: 'on' } }, quiet: {} } }), ['env.staging.vars']);
-    assert.deepEqual(receivingMxStageProblems({ vars: { NIGHTMAIL_RECEIVING_MX: 'off', BANE_RECEIVING_MX: 'on' } }), [], 'The current name wins, as the runtime reads it.');
   });
   test('own MX: a domain added while the receiving MX switch is on is shown and checked against our hostname for good; one added before, or while it is off, keeps Amazon SES', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => {
       const { wid } = await noticeFixture(runtime, db), own = 'inbound.mx-fixture.example', ses = `inbound-smtp.${REGION}.amazonaws.com`, lines: Json[] = [];
-      const [{ SESv2Client }, { checkMx }, { productName }] = await Promise.all([import('@aws-sdk/client-sesv2'), import('./src/mailbox/dns.js'), import('./src/brand.js')]);
+      const [{ SESv2Client }, { checkMx, onlyMatchesHost }, { productName }, { transitionMxHost }] = await Promise.all([import('@aws-sdk/client-sesv2'), import('./src/mailbox/dns.js'), import('./src/brand.js'), import('./src/domains/hosted.js')]);
       Object.assign(runtime.config, { liveEnabled: true, aws: { accessKeyId: 'fixture', secretAccessKey: 'fixture' } });
       t.mock.method(SESv2Client.prototype, 'send', async () => ({ DkimAttributes: { Tokens: ['tokena', 'tokenb', 'tokenc'], SigningHostedZone: 'dkim.amazonses.com', Status: 'PENDING' } }));
       // Public DNS: MX records only where this test sets them.
@@ -51330,6 +55089,31 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(await check([`10 ${ses}.`], null), ['active', ses, ['Amazon SES']]);
       assert.deepEqual(await check([`10 ${own}.`], null), ['conflict', ses, [own]]);
       assert.deepEqual(await check(['10 inbound-smtp.eu-west-1.amazonaws.com.'], null), ['wrong_region', ses, ['Amazon SES']]);
+      // A domain on Amazon SES moving to our hostname (transitionMxHost) receives on either record or both, still expects
+      // SES's, and points at ours alone only with that one record; another provider beside ours is still a split.
+      const moving = async (records: string[], transition: string | null) => {
+        const host = `${unique('mx-move')}.example`; mx.set(host, records);
+        const report = await checkMx(host, REGION, null, undefined, transition);
+        return [report.state, report.expected.value, report.providers, onlyMatchesHost(report, own)];
+      };
+      assert.deepEqual(await moving([`10 ${ses}.`], own), ['active', ses, ['Amazon SES'], false]);
+      assert.deepEqual(await moving([`10 ${ses}.`, `20 ${own}.`], own), ['active', ses, ['Amazon SES', productName], false]);
+      assert.deepEqual(await moving([`10 ${own}.`, '20 aspmx.l.google.com.'], own), ['mixed', ses, [productName, 'Google Workspace'], false]);
+      assert.deepEqual(await moving([`10 ${own}.`], own), ['active', ses, [productName], true]);
+      assert.deepEqual(await moving([`10 ${own}.`, `20 ${own}.`], own), ['active', ses, [productName], false]);
+      assert.deepEqual(await moving(['10 aspmx.l.google.com.'], own), ['conflict', ses, ['Google Workspace'], false]);
+      assert.deepEqual(await moving([], own), ['missing', ses, [], false]);
+      // Without a transition our hostname alone is another provider's, exactly as before.
+      assert.deepEqual(await moving([`10 ${own}.`], null), ['conflict', ses, [own], false]);
+      // Only a shared-pool domain on Amazon SES, in our mail server's region, with the switch on, may move.
+      const mover = { mx_host: null, region: REGION, claim_scope: 'exclusive', connection: { kind: 'shared' }, identity: null } as any, on = { receivingMx: own, mxInbound: { region: REGION } } as any;
+      assert.equal(transitionMxHost(on, mover), own);
+      // The adopted platform domain, proven by the operator's attestation rather than a TXT record, receives on either too.
+      assert.equal(transitionMxHost(on, { ...mover, identity: { adopted: { arn: 'a', fingerprint: 'f' } } }), own);
+      for (const [why, config, row] of [['switch off', { ...on, receivingMx: undefined }, mover], ['another region', on, { ...mover, region: 'eu-west-1' }], ['BYO', on, { ...mover, connection: { kind: 'byo' } }],
+        ['sending-only connection', on, { ...mover, connection: { kind: 'shared', legacy: false } }], ['account-wide import', on, { ...mover, claim_scope: 'account' }],
+        ['built-in', on, { ...mover, identity: { builtin: true } }], ['on our hostname', on, { ...mover, mx_host: own }]])
+        assert.equal(transitionMxHost(config, row), null, why);
 
       // Off again: the domain added while it was on keeps our record; one added now gets Amazon SES's.
       runtime.config.receivingMx = undefined;
@@ -51834,6 +55618,66 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal(calls.filter(op=>op==='CreateEmailIdentityCommand').length,1);
     });
   });
+  test('own MX: a domain on Amazon SES keeps receiving on either record while the switch is on, and adopts our hostname once it is its only MX and its ownership is proven', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, fetch, local }) => {
+      const own = 'inbound.mx-fixture.example', ses = `inbound-smtp.${REGION}.amazonaws.com`, lines: Json[] = [];
+      const f = await mxFixture(t, runtime, db, fetch), { wid } = f, { domainMx } = await import('./src/domains/hosted.js');
+      const mx = new Map<string, string[]>(), txt = new Map<string, string>(), txtLookups = new Set<string>(), networkGuard = globalThis.fetch;
+      t.after(() => { globalThis.fetch = networkGuard; });
+      globalThis.fetch = async (input: RequestInfo | URL) => {
+        const url = new URL(String(input)); assert.ok(['cloudflare-dns.com', 'dns.google'].includes(url.hostname));
+        const name = url.searchParams.get('name')!, type = url.searchParams.get('type'), records = type === 'MX' ? mx.get(name) : undefined, proof = type === 'TXT' ? txt.get(name) : undefined;
+        if (type === 'TXT') txtLookups.add(name);
+        return Response.json(records ? { Status: 0, Answer: records.map(data => ({ name, type: 15, data })) } : proof ? { Status: 0, Answer: [{ name: name + '.', type: 16, data: `"${proof}"` }] } : { Status: 3 });
+      };
+      t.mock.method(console, 'info', (line: string) => { try { lines.push(JSON.parse(line)); } catch {} });
+      // A verified domain receiving through Amazon SES on its own name, in our mail server's region.
+      const name = `${unique('mx-move')}.example`;
+      await f.domain(name);
+      await db.query(`UPDATE domain_claims SET identity='{"ses":{"VerificationStatus":"SUCCESS"},"proven":true,"mx":null,"note":null}' WHERE workspace_id=$1 AND name=$2`, [wid, name]);
+      const { rows: [{ token, id }] } = await db.query('SELECT dc.token,d.id FROM domain_claims dc JOIN operation_domains d USING(workspace_id,name) WHERE dc.workspace_id=$1 AND dc.name=$2', [wid, name]);
+      txt.set(`_nightmail.${name}`, token);
+      const check = async (records: string[]) => {
+        mx.set(name, records);
+        await domainMx(runtime, { domainId: id, token }, { id: unique('job'), workspaceId: wid, attempts: 1 } as any);
+        const { rows: [r] } = await db.query(`SELECT dc.mx_host,dc.receiving_state,m.status,m.mx->>'state' AS state,m.mx#>>'{expected,value}' AS expected,dc.identity#>>'{mx,expected,value}' AS claim_expected
+          FROM domain_claims dc JOIN mailbox_domains m ON m.workspace_id=dc.workspace_id AND m.domain_id=$3 AND m.parent_id IS NULL WHERE dc.workspace_id=$1 AND dc.name=$2`, [wid, name, id]);
+        return [r.mx_host, r.receiving_state, r.status, r.state, r.expected, r.claim_expected];
+      };
+      runtime.config.receivingMx = undefined;
+      assert.deepEqual(await check([`10 ${ses}.`]), [null, 'active', 'active', 'active', ses, ses], 'switch off: SES as before');
+      runtime.config.receivingMx = own;
+      assert.deepEqual(await check([`10 ${ses}.`]), [null, 'active', 'active', 'active', ses, ses], 'SES alone');
+      assert.deepEqual(await check([`10 ${ses}.`, `20 ${own}.`]), [null, 'active', 'active', 'active', ses, ses], 'both: receiving, still on SES');
+      assert.deepEqual(await check([`10 ${own}.`, '20 aspmx.l.google.com.']), [null, 'active', 'active', 'mixed', ses, ses], 'ours beside another provider: a split, still routing');
+      txt.delete(`_nightmail.${name}`);
+      assert.deepEqual((await check([`10 ${own}.`])).slice(0, 4), [null, 'active', 'active', 'active'], 'ours alone without fresh ownership proof: receiving, not adopted');
+      assert.equal(lines.filter(l => l.code === 'RECEIVING_MX_PROMOTED').length, 0);
+      // "Check MX now" answers as domain.mx checks it: our hostname alone is receiving, not another provider's.
+      const checked = ok(await local('POST', `/v1/inbound/domains/${id}/check`));
+      assert.deepEqual([checked.mx.state, checked.mx.expected.value, checked.hosts.map((h: Json) => h.mx?.state)], ['active', ses, ['active']]);
+      txt.set(`_nightmail.${name}`, token);
+      assert.deepEqual(await check([`10 ${own}.`]), [own, 'active', 'active', 'active', own, own], 'ours alone: adopted');
+      assert.deepEqual(lines.filter(l => l.code === 'RECEIVING_MX_PROMOTED').map(({ level, code, domainId }) => ({ level, code, domainId })), [{ level: 'info', code: 'RECEIVING_MX_PROMOTED', domainId: id }]);
+      assert.doesNotMatch(JSON.stringify(lines.filter(l => l.code === 'RECEIVING_MX_PROMOTED')), /example/);
+      // From here it is checked as a domain on our hostname: still receiving, and the switch no longer matters.
+      runtime.config.receivingMx = undefined;
+      assert.deepEqual(await check([`10 ${own}.`]), [own, 'active', 'active', 'active', own, own], 'pinned');
+      // An adopted claim (the platform domain) has no ownership TXT: our hostname alone is accepted, but never adopted, so
+      // its checks never look for a TXT record it cannot have.
+      runtime.config.receivingMx = own;
+      const adopted = `${unique('mx-adopted')}.example`;
+      await f.domain(adopted);
+      await db.query(`UPDATE domain_claims SET identity='{"ses":{"VerificationStatus":"SUCCESS"},"proven":true,"mx":null,"note":null,"adopted":{"arn":"a","fingerprint":"f"}}' WHERE workspace_id=$1 AND name=$2`, [wid, adopted]);
+      const { rows: [claim] } = await db.query('SELECT dc.token,d.id FROM domain_claims dc JOIN operation_domains d USING(workspace_id,name) WHERE dc.workspace_id=$1 AND dc.name=$2', [wid, adopted]);
+      mx.set(adopted, [`10 ${own}.`]); txtLookups.clear();
+      await domainMx(runtime, { domainId: claim.id, token: claim.token }, { id: unique('job'), workspaceId: wid, attempts: 1 } as any);
+      const { rows: [seen] } = await db.query(`SELECT dc.mx_host,m.mx->>'state' AS state FROM domain_claims dc JOIN mailbox_domains m ON m.workspace_id=dc.workspace_id AND m.domain_id=$3 AND m.parent_id IS NULL WHERE dc.workspace_id=$1 AND dc.name=$2`, [wid, adopted, claim.id]);
+      assert.deepEqual([seen.mx_host, seen.state, [...txtLookups].filter(n => !n.startsWith('_dmarc.'))], [null, 'active', []]);
+      assert.equal(lines.filter(l => l.code === 'RECEIVING_MX_PROMOTED').length, 1);
+      assert.ok(!lines.some(l => l.reason === 'txt_unproved'));
+    });
+  });
   test('own MX: a commit accounts for the secondary recipient or leaves the whole envelope to retry', async t => {
     await simulatedSesFixture(t, async ({runtime,db,fetch}) => {
       const f=await mxFixture(t,runtime,db,fetch,'us-west-2'), other='us-east-2';
@@ -52021,13 +55865,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await db.query('INSERT INTO domain_claims(name,workspace_id,connection_id) VALUES($1,$2,$2)', [only, other]);
       await db.query('INSERT INTO builtin_domains(workspace_id,label,name) VALUES($1,$2,$3)', [other, label, builtin]);
       await db.query('INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,receiving_host) VALUES($1,$2,$3,$4,$5,$6,$4)', [unique('mdom'), other, unique('dom'), builtin, f.region, 'active']);
-      // A name some account only sends with: nobody receives its mail, in any workspace, until one claims it.
-      const sends = `${unique('mx-sends')}.example`, both = `${unique('mx-both')}.example`;
+      // A name some account only sends with (account-scoped or BYO): nobody receives its mail on own MX until a shared workspace claims it.
+      const sends = `${unique('mx-sends')}.example`, both = `${unique('mx-both')}.example`, byoWs = unique('ws-mx-byo'), byoHost = `${unique('mx-byo')}.example`;
+      await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [byoWs]);
+      await db.query("INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state,template_version,external_id,role_arn,platform_principal_arn) VALUES($1,$1,$2,'ready','byo','444455556666','ready','v5',gen_random_uuid(),'fixture-role','fixture-platform')", [byoWs, f.region]);
+      await db.query("INSERT INTO domain_claims(name,workspace_id,connection_id,claim_scope) VALUES($1,$2,$2,'exclusive')", [byoHost, byoWs]);
       for (const name of [sends, both]) await db.query("INSERT INTO domain_claims(name,workspace_id,connection_id,claim_scope) VALUES($1,$2,$2,'account')", [name, f.wid]);
       await db.query('INSERT INTO domain_claims(name,workspace_id,connection_id) VALUES($1,$2,$2)', [both, other]);
       for (const host of [f.host, f.host.toUpperCase(), waiting, only, both]) assert.deepEqual(await claimed(host), { claimed: true }, host);
       // Built-in domains are off: a name of one is like any name nobody has, whatever rows it has.
-      for (const host of ['unclaimed.invalid', `sub.${f.host}`, 'example', parent, builtin, sends]) assert.deepEqual(await claimed(host), { claimed: false }, host);
+      for (const host of ['unclaimed.invalid', `sub.${f.host}`, 'example', parent, builtin, sends, byoHost]) assert.deepEqual(await claimed(host), { claimed: false }, host);
       // On: some of their mail is dropped, so the server asks first.
       runtime.config.builtinDomain = parent;
       assert.deepEqual([await claimed(builtin), await claimed(builtin.toUpperCase()), await claimed(parent)], [{ claimed: true, ask: true }, { claimed: true, ask: true }, { claimed: false }]);
@@ -52790,10 +56637,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.equal(selfHosted.loadConfig({ ...hosted, MULTI_TENANT: 'false', NIGHTMAIL_MX_HEALTH_TOPIC: arn }).mxHealthTopic, undefined);
     assert.deepEqual(warnings(), [['NIGHTMAIL_MX_HEALTH_TOPIC']], 'An otherwise valid topic on self-hosted logs once.');
     assert.deepEqual(selfHosted.disabledSettings(), [{ feature: 'mxHealth', settings: ['NIGHTMAIL_MX_HEALTH_TOPIC'], reason: 'invalid' }]);
-    // Host diagnostics can be enabled without enrolling a domain, even if enrollment was explicitly requested.
+    // Host diagnostics and receiving MX enrollment both activate cleanly when configured together.
     const both = loadConfig({ ...hosted, NIGHTMAIL_MX_HEALTH_TOPIC: arn, NIGHTMAIL_RECEIVING_MX: 'on',
       NIGHTMAIL_RECEIVING_MX_HOST: 'inbound.mx.example', MX_INBOUND_TOKEN: randomUUID(), NIGHTMAIL_MX_INBOUND_REGION: 'us-east-2' });
-    assert.deepEqual([both.mxHealthTopic, both.mxInbound?.region, both.receivingMx], [arn, 'us-east-2', undefined]);
+    assert.deepEqual([both.mxHealthTopic, both.mxInbound?.region, both.receivingMx], [arn, 'us-east-2', 'inbound.mx.example']);
     await simulatedSesFixture(t, async ({ runtime, local }) => {
       runtime.config.mxHealthTopic = both.mxHealthTopic;
       const { healthTick } = await import('./src/operator/health/routes.js');
@@ -52802,7 +56649,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(health.mx.hosts.map((host: Json) => host.slot), ['A', 'B']);
       assert.deepEqual(health.settings.find((s: Json) => s.feature === 'mxHealth'),
         { feature: 'mxHealth', settings: ['NIGHTMAIL_MX_HEALTH_TOPIC'], reason: 'invalid' });
-      assert.ok(health.settings.some((s: Json) => s.feature === 'receivingMx' && s.reason === 'unsupported'));
+      assert.ok(!health.settings.some((s: Json) => s.feature === 'receivingMx'));
     });
     // The dedicated events hostname routes POST through the same signed receiver.
     const { registerHooks } = await import('node:module');
@@ -53067,8 +56914,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         switch(cmd.constructor.name){
           case 'ListObjectsV2Command': assert.equal(i.Prefix,'staging/');assert.ok(i.MaxKeys<=1000);page++;return i.StartAfter?{Contents:[listed('spoof')]}:{Contents:[listed('orphan')],IsTruncated:true};
           case 'HeadObjectCommand': if(mid==='denied')throw Object.assign(Error(),{name:'AccessDenied'});if(mid==='unavailable')throw Error('synthetic temporary outage');return {ContentLength:raw.get(mid)!.length,ETag:'"fixture"'};
-          // The reply path's header probe of mail that would be quarantined as spam reads the first 64 KiB (pipeline.ts planIngest).
-          case 'GetObjectCommand': if(i.Range==='bytes=0-65535')return {Body:{transformToByteArray:async()=>raw.get(mid)!}};if(i.Range)assert.equal(i.Range,'bytes=0-16383');assert.equal(i.IfMatch,'"fixture"');await onGet?.(mid);return {Body:{transformToByteArray:async()=>raw.get(mid)!}};
+          // The reply path's header probe of mail that would be quarantined as spam reads the first 64 KiB, and the content
+          // classifier the first 256 KiB (pipeline.ts planIngest).
+          case 'GetObjectCommand': if(i.Range==='bytes=0-65535')return {Body:{transformToByteArray:async()=>raw.get(mid)!}};
+            if(i.Range==='bytes=0-262143'){screenReads.push(mid);return {Body:{transformToByteArray:async()=>new Uint8Array(raw.get(mid)!.subarray(0,262144))}};}if(i.Range)assert.equal(i.Range,'bytes=0-16383');assert.equal(i.IfMatch,'"fixture"');await onGet?.(mid);return {Body:{transformToByteArray:async()=>raw.get(mid)!}};
           case 'CopyObjectCommand': if(i.Key.startsWith('quarantine/')){if(quarantineDenied)throw Object.assign(Error(),{name:'AccessDenied'});if(i.Key.endsWith('spoof'))assert.equal(i.CopySourceIfMatch,'"fixture"');quarantined.push(i.Key);}if(i.CopySource.endsWith('/large')){assert.equal(i.CopySourceIfMatch,'"large"');assert.equal(i.TaggingDirective,'REPLACE');assert.equal(i.Tagging,'bane-kind=raw');largeReads.push('copy');}return {};
           case 'PutObjectTaggingCommand':await onTag?.();parts.push({tagged:i.Key,tags:i.Tagging});return {};
           case 'CreateMultipartUploadCommand':assert.equal(i.Tagging,'bane-kind=raw');return {UploadId:'upload'};
@@ -53080,6 +56929,22 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           default:throw Error(cmd.constructor.name);
         }
       });
+      // The content classifier (Hosted): every request is answered with `answer`, a harm score, an HTTP status or 'hang' (until the deadline).
+      const screenReads:string[]=[],screenAsked:Json[]=[];
+      const screening=async<T,>(answer:number|{status:number}|'hang',work:()=>Promise<T>,mode:'reject'|'flag'='reject')=>{
+        const prior={screen:runtime.config.screen,hostedScreen:runtime.config.hostedScreen},real=globalThis.fetch;
+        Object.assign(runtime.config,{hostedScreen:true,screen:{mode,jevf:{endpoint:'https://screen.fixture.invalid/v1',apiKey:'fixture',model:'fixture',threshold:0.7,deadlineMs:500,maxConcurrency:8}}});
+        // Swapped by hand: a second mock of the fixture's own fetch mock would put the fixture's back once the test ends.
+        globalThis.fetch=(async(url:any,init:any)=>{
+          if(!String(url).startsWith('https://screen.fixture.invalid/'))return real(url,init);
+          screenAsked.push(JSON.parse(init.body));
+          if(answer==='hang')return new Promise((_,reject)=>init.signal.addEventListener('abort',()=>reject(init.signal.reason)));
+          if(typeof answer==='object')return new Response('',{status:answer.status});
+          return Response.json({model:'fixture',answers:{harm:{noul:answer}}});
+        }) as typeof fetch;
+        // Its classifier requests are written now (as a job drain writes them), not by a later test's drain.
+        try{return await work();}finally{globalThis.fetch=real;Object.assign(runtime.config,prior);await (await import('./src/screening/calls.js')).flushScreenCalls(runtime.db);}
+      };
       await t.test('inbound staging sweep resumes, recovers only an object-bound SES trace, and quarantines ambiguity',async()=>{
         const {JobDeferred}=await import('./src/core/jobs.js');
         const trace=(id:string)=>`Received: from mx.invalid\r\n by inbound-smtp.${REGION}.amazonaws.com with SMTP id ${id}  \r\n for blind@receive.example; ${old.toUTCString()}\r\n`;
@@ -53105,6 +56970,59 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.equal((await db.query("SELECT FROM mail_receipts WHERE workspace_id=$1 AND status='failed' AND processed_at IS NOT NULL AND error IN ('MAILBOX_VIRUS_QUARANTINED','MAILBOX_SPAM_QUARANTINED')",[wid])).rowCount,8);
         await recoverMailReceipts(runtime);await run('mailbox.ingest',{sesMessageId:'unsafe-GRAY'});assert.equal(quarantined.filter(k=>k==='quarantine/unsafe-GRAY').length,1);
         assert.equal((await db.query("SELECT FROM mail_messages WHERE workspace_id=$1 AND ses_message_id LIKE ANY(ARRAY['unsafe-%','spam-%'])",[wid])).rowCount,0);ok(await local('PATCH','/v1/inbound/policy',{spam:'store'},'live'));
+      });
+      await t.test('content classifier: Hosted mail SES passed is screened from its first bytes, flagged mail is spam, and an outage delivers it',async()=>{
+        const mime=(mid:string,body:string,type='text/plain')=>[`From: Pat Sender <pat@example.net>`,'To: a@receive.example','Subject: Account notice',`Message-ID: <${mid}@example.net>`,`Date: ${new Date().toUTCString()}`,
+          'MIME-Version: 1.0',`Content-Type: ${type}; charset=utf-8`,'',body].join('\r\n');
+        const take=async(mid:string,body:string,o:{type?:string;scans?:Json}={})=>{
+          raw.set(mid,Buffer.from(mime(mid,body,o.type)));await submit(mid,['a@receive.example'],'Account notice',{...cleanScans,...o.scans});
+          await run('mailbox.ingest',{sesMessageId:mid});
+          const m=(await db.query('SELECT id,spam,verdicts,size_bytes FROM mail_messages WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0];
+          const receipt=(await db.query('SELECT status,error FROM mail_receipts WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0];
+          return {m,receipt};
+        };
+        // Without a Hosted classifier nothing is read or asked.
+        const plain=await take('screen-off','Hello there.');
+        assert.deepEqual([plain.m.spam,plain.m.verdicts.spam,screenReads,screenAsked.length],[false,'PASS',[],0]);
+        // Clean: delivered as SES judged it, and forwardable.
+        const clean=await screening(0.1,()=>take('screen-clean','Your order shipped today.'));
+        assert.deepEqual([clean.m.spam,clean.m.verdicts.spam,clean.m.verdicts.forwardEligible,screenReads,screenAsked.length],[false,'PASS',true,['screen-clean'],1]);
+        assert.deepEqual(screenAsked[0].state.email,{from:'Pat Sender <pat@example.net>',kind:'inbound',subject:'Account notice',body:'Your order shipped today.'});
+        // Flagged, the spam policy stores it: spam (its inboxes' Junk), marked as SES's spam verdict marks it, and never forwarded.
+        const flagged=await screening(0.95,()=>take('screen-flagged','Confirm your bank password at once.'));
+        assert.deepEqual([flagged.m.spam,flagged.m.verdicts.spam,flagged.m.verdicts.forwardEligible,flagged.receipt.status],[true,'FAIL',false,'processed']);
+        // Flag mode screens without acting.
+        const shadow=await screening(0.95,()=>take('screen-shadow','Confirm your bank password at once.'),'flag');
+        assert.deepEqual([shadow.m.spam,shadow.m.verdicts.spam],[false,'PASS']);
+        // Already spam by SES: the classifier isn't asked or read.
+        const asked=screenAsked.length,read=screenReads.length;
+        const known=await screening(0.95,()=>take('screen-known','Confirm your bank password at once.',{scans:{spamVerdict:{status:'FAIL'}}}));
+        assert.deepEqual([known.m.spam,screenAsked.length,screenReads.length],[true,asked,read]);
+        // An outage, an error status, a bad answer or a timeout delivers the message as SES judged it, in one attempt.
+        for(const [mid,answer] of [['screen-500',{status:500}],['screen-invalid',7],['screen-hang','hang']] as const){
+          const out=await screening(answer,()=>take(mid,'Confirm your bank password at once.'));
+          assert.deepEqual([out.m?.spam,out.m?.verdicts.spam,out.receipt.status],[false,'PASS','processed'],mid);
+        }
+        // Long mail is never refused: 1 MiB of HTML after 200 KiB of text is read from its first 256 KiB, in at most two requests.
+        const html='<html><body>'+'<p>Confirm your bank password at https://login.bank.invalid/verify now.</p>\r\n'.repeat(14_000)+'</body></html>';
+        const long=['--b','Content-Type: text/plain; charset=utf-8','',('Confirm your bank password now. '.repeat(64)+'\r\n').repeat(100),'--b','Content-Type: text/html; charset=utf-8','',html,'--b--',''].join('\r\n');
+        const before=screenAsked.length;
+        const big=await screening(0.95,()=>take('screen-long',long,{type:'multipart/alternative; boundary="b"'}));
+        const requests=screenAsked.slice(before);
+        assert.ok(big.m.size_bytes>1024*1024,'the whole message is stored');
+        assert.deepEqual([big.m.spam,big.m.verdicts.spam,big.receipt.status,requests.length>=1&&requests.length<=2],[true,'FAIL','processed',true]);
+        for(const r of requests)assert.ok(Buffer.byteLength(r.state.email.body)<=8000,'a window fits one request');
+        // Quarantine policy: a flagged message goes to quarantine/ and stores nothing.
+        ok(await local('PATCH','/v1/inbound/policy',{spam:'quarantine'},'live'));
+        try{
+          const held=await screening(0.95,()=>take('screen-quarantined','Confirm your bank password at once.'));
+          assert.deepEqual([held.m,held.receipt,quarantined.includes('quarantine/screen-quarantined')],[undefined,{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'},true]);
+          const down=await screening({status:503},()=>take('screen-quarantine-down','Confirm your bank password at once.'));
+          assert.deepEqual([down.m?.spam,down.receipt.status],[false,'processed']);
+        }finally{ok(await local('PATCH','/v1/inbound/policy',{spam:'store'},'live'));}
+        // Each request is kept as a content_screen_calls row: answered, failed and timed out alike.
+        const calls=(await db.query("SELECT outcome,count(*)::int AS n FROM content_screen_calls WHERE workspace_id=$1 AND kind='inbound' GROUP BY 1 ORDER BY 1",[wid])).rows;
+        assert.deepEqual(calls.map((r:Json)=>r.outcome),['http_500','http_503','invalid','ok','timeout']);
       });
       await t.test('noisy workspace budgets do not suppress a neighbor and never fetch over-budget MIME',async()=>{
         assert.deepEqual((await db.query('SELECT * FROM mail_receive_policy($1)',[wid+'-no-row'])).rows,[{messages:50000,bytes:'21474836480',backlog:20000}]);
@@ -54235,7 +58153,237 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           runtime.config.screen = undefined;
           assert.deepEqual(await judged('no-classifier', rule('score', '0.9')), { labels: ['look'], warnings: ['Decision unavailable.'] });
         } finally { stub.mock.restore(); runtime.config.screen = prior; await call('PUT', path, {}); }
-      });      await t.test('rituals: chat credentials are pinned and write-only; durable posts disable mentions',async()=>{
+      });
+      await t.test('rules: evaluateDecisions runs live AI dry-runs on messageId and mime with per-workspace rate limits', async it => {
+        const { RULE_TEST_AI_PER_MINUTE, RULE_TEST_AI_PER_DAY } = await import('./src/rituals/routes.js');
+        const path = '/v1/rules', prior = runtime.config.screen;
+        const screenCfg = { mode: 'reject' as const, jevf: { apiKey: 'synthetic', endpoint: 'https://jev.invalid/fixture', model: 'synthetic', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } };
+        const aiSource = `export default function route(email, ctx) {
+  const r = decisions(email, {
+    refund: "Is the sender asking for a refund?",
+    urgent: { prompt: "Does this need a reply today?", type: "boolean", threshold: 0.8 },
+  })
+  if (r.refund >= 0.7) label("refund")
+  if (r.urgent) endpoints["support-hook"]({ subject: "urgent" })
+}`;
+        const plainSource = `export default function route(email) { if (email.subject.includes("plain")) label("plain") }`;
+        const mime = `From: buyer@example.net\r\nTo: ${box.address}\r\nSubject: Broken item\r\n\r\nCan I get a refund today?`;
+        let calls = 0, scoreUrgent = 0.15, scoreRefund = 0.12;
+        const stub = it.mock.method(globalThis, 'fetch', async (_input: RequestInfo | URL, init?: RequestInit) => {
+          calls++;
+          const body = JSON.parse(String(init?.body)) as { questions: Record<string, { instructions: string }> };
+          const answers = Object.fromEntries(
+            Object.entries(body.questions).map(([id, q]) => [
+              id,
+              { type: 'noul', noul: q.instructions.includes('refund') ? scoreRefund : scoreUrgent },
+            ]),
+          );
+          return Response.json({ answers });
+        });
+        const otherWid = unique('ws');
+        let otherKeyId: string | null = null;
+        let readKeyId: string | null = null;
+        const clearBudgets = async (w: string) => {
+          await db.query("DELETE FROM api_request_budgets WHERE workspace_id=$1 AND key_id IN ('rule-test-ai:min','rule-test-ai:day')", [w]);
+        };
+        const budgetUsed = async (w: string, key: string) =>
+          Number((await db.query('SELECT used FROM api_request_budgets WHERE workspace_id=$1 AND key_id=$2', [w, key])).rows[0]?.used ?? 0);
+        const msgCount = async () =>
+          Number((await db.query('SELECT count(*)::int AS n FROM mail_messages WHERE workspace_id=$1', [wid])).rows[0].n);
+        const deliveryCount = async () =>
+          Number((await db.query('SELECT count(*)::int AS n FROM mailbox_webhook_deliveries WHERE webhook_id=$1', [hook.id])).rows[0].n);
+        try {
+          runtime.config.screen = screenCfg;
+          await clearBudgets(wid);
+          await call('PUT', path, { rules: [{ key: 'asks', source: aiSource }], attachments: [{ rule: 'asks', target: box.id }], evaluateDomains: ['receive.example'] });
+
+          // Regression guard: omitted / false evaluateDecisions never calls the classifier or charges budget.
+          await call('POST', path + '/test', { mime });
+          await call('POST', path + '/test', { mime, evaluateDecisions: false });
+          assert.equal(calls, 0);
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 0);
+
+          // Mutual exclusion: scores + evaluateDecisions: true -> 422 INVALID_TEST.
+          error(await local('POST', path + '/test', { mime, evaluateDecisions: true, scores: { 'Is the sender asking for a refund?': 0.5 } }), 422, 'INVALID_TEST');
+          error(await local('POST', path + '/test', { mime, evaluateDecisions: true, scores: {} }), 422, 'INVALID_TEST');
+          assert.equal(calls, 0);
+
+          // Oversized multi-byte UTF-8 MIME (> 256 KiB bytes) is refused before calling the classifier.
+          const bigUtf8 = `From: a@example.net\r\nTo: ${box.address}\r\nSubject: big\r\n\r\n` + 'é'.repeat(140 * 1024);
+          error(await local('POST', path + '/test', { mime: bigUtf8, evaluateDecisions: true }), 422, 'INVALID_MIME');
+          assert.equal(calls, 0);
+
+          // Pasted MIME with evaluateDecisions: true evaluates live, returns raw decisionScores, and stores nothing.
+          scoreUrgent = 0.91; scoreRefund = 0.88;
+          const msgsBeforeMime = await msgCount(), deliveriesBeforeMime = await deliveryCount();
+          const liveMime = await call('POST', path + '/test', { mime, evaluateDecisions: true });
+          assert.equal(calls, 1);
+          assert.deepEqual(liveMime.trace[0].scores, { refund: 0.88, urgent: true });
+          assert.deepEqual(liveMime.decisionScores, { 'Does this need a reply today?': 0.91, 'Is the sender asking for a refund?': 0.88 });
+          assert.ok(liveMime.recipients[0].labels.includes('refund'));
+          assert.equal(await msgCount(), msgsBeforeMime);
+          assert.equal(await deliveryCount(), deliveriesBeforeMime);
+
+          // Stored messageId: ingest with low scores (0.15 / 0.12), then update stub to high scores (0.94 / 0.86).
+          scoreUrgent = 0.15; scoreRefund = 0.12;
+          const stored = await ingest('live-dry-stored', [box.address]);
+          const callsAfterIngest = calls;
+          const replayDefault = await call('POST', path + '/test', { messageId: stored.id });
+          assert.equal(calls, callsAfterIngest);
+          assert.deepEqual(replayDefault.trace[0].scores, { refund: 0.12, urgent: false });
+          assert.equal(replayDefault.decisionScores, undefined);
+
+          scoreUrgent = 0.94; scoreRefund = 0.86;
+          const msgsBeforeStored = await msgCount(), deliveriesBeforeStored = await deliveryCount();
+          const liveStored = await call('POST', path + '/test', { messageId: stored.id, evaluateDecisions: true });
+          assert.equal(calls, callsAfterIngest + 1);
+          assert.deepEqual(liveStored.trace[0].scores, { refund: 0.86, urgent: true });
+          assert.deepEqual(liveStored.decisionScores, { 'Does this need a reply today?': 0.94, 'Is the sender asking for a refund?': 0.86 });
+          assert.ok(liveStored.recipients[0].labels.includes('refund'));
+          assert.equal(await msgCount(), msgsBeforeStored);
+          assert.equal(await deliveryCount(), deliveriesBeforeStored);
+          // Stored verdicts.ritualScores remains untouched.
+          const persisted = (await db.query('SELECT verdicts FROM mail_messages WHERE id=$1', [stored.id])).rows[0].verdicts;
+          assert.deepEqual(persisted.ritualScores, { 'Does this need a reply today?': 0.15, 'Is the sender asking for a refund?': 0.12 });
+
+          // Domain not opted in: does NOT call classifier, does NOT charge budget, warns clearly.
+          await call('PUT', path, { rules: [{ key: 'asks', source: aiSource }], attachments: [{ rule: 'asks', target: box.id }], evaluateDomains: [] });
+          await clearBudgets(wid);
+          const callsBeforeUnopted = calls;
+          const unopted = await call('POST', path + '/test', { mime, evaluateDecisions: true });
+          assert.equal(calls, callsBeforeUnopted);
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 0);
+          assert.ok(unopted.recipients[0].warnings.some((w: string) => w.includes('not opted in')));
+
+          // Stored messageId on a non-opted-in domain is skipped without calling classifier or charging budget.
+          const unoptedStored = await call('POST', path + '/test', { messageId: stored.id, evaluateDecisions: true });
+          assert.equal(calls, callsBeforeUnopted);
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 0);
+          assert.ok(unoptedStored.recipients[0].warnings.some((w: string) => w.includes('not opted in')));
+
+          // A read-only API key cannot evaluate live AI on a stored messageId (even with draft evaluateDomains).
+          const readKey = await call('POST', '/v1/api-keys', { name: 'dry-run-read', permissions: ['read'] }, 201);
+          readKeyId = readKey.id;
+          const bypass = await request('POST', path + '/test', readKey.secret, {
+            messageId: stored.id,
+            evaluateDecisions: true,
+            config: { rules: [{ key: 'asks', source: aiSource }], attachments: [{ rule: 'asks', target: box.id }], evaluateDomains: ['receive.example'] },
+          });
+          error(bypass, 403, 'PERMISSION_DENIED');
+          error(await request('POST', path + '/test', readKey.secret, { mime, evaluateDecisions: true }), 403, 'PERMISSION_DENIED');
+          assert.equal(calls, callsBeforeUnopted);
+
+          // Unconfigured classifier -> 503 AI_DECISIONS_UNAVAILABLE without burning budget.
+          await call('PUT', path, { rules: [{ key: 'asks', source: aiSource }], attachments: [{ rule: 'asks', target: box.id }], evaluateDomains: ['receive.example'] });
+          await clearBudgets(wid);
+          runtime.config.screen = undefined;
+          error(await local('POST', path + '/test', { mime, evaluateDecisions: true }), 503, 'AI_DECISIONS_UNAVAILABLE');
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 0);
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:day'), 0);
+
+          // Non-AI rule (prompts.length === 0) returns 200 without classifier or budget charge (even when screen is unset).
+          await call('PUT', path, { rules: [{ key: 'plain', source: plainSource }], attachments: [{ rule: 'plain', target: box.id }], evaluateDomains: ['receive.example'] });
+          const plainRes = await call('POST', path + '/test', { mime: `From: a@example.net\r\nTo: ${box.address}\r\nSubject: plain\r\n\r\nhi`, evaluateDecisions: true });
+          assert.ok(plainRes.recipients[0].labels.includes('plain'));
+          assert.equal(plainRes.decisionScores, undefined);
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 0);
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:day'), 0);
+
+          // >10 distinct prompts in a stored plan: warns, skips classifier, does not charge budget.
+          runtime.config.screen = screenCfg;
+          const q = (start: number, count: number) => Array.from({ length: count }, (_, i) => `q${start + i}:"question ${start + i}?"`).join(',');
+          await call('PUT', path, {
+            rules: [
+              { key: 'p1', source: `export default function route(email){decisions(email,{${q(0, 6)}})}` },
+              { key: 'p2', source: `export default function route(email){decisions(email,{${q(6, 5)}})}` },
+            ],
+            attachments: [{ rule: 'p1', target: box.id, continue: true }, { rule: 'p2', target: box.id }],
+            evaluateDomains: [],
+          });
+          await db.query(`UPDATE mail_ritual_configs SET programs = jsonb_set(programs, '{evaluateDomains}', '["receive.example"]'::jsonb) WHERE workspace_id=$1`, [wid]);
+          const callsBeforeTooMany = calls;
+          const tooMany = await call('POST', path + '/test', { mime, evaluateDecisions: true });
+          assert.equal(calls, callsBeforeTooMany);
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 0);
+          assert.ok(tooMany.recipients[0].warnings.some((w: string) => w.includes('at most 10 distinct decision questions')));
+
+          // Prepare a second isolated workspace to prove rate limits are strictly per-workspace.
+          await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [otherWid]);
+          const otherDom = unique('mdom');
+          await db.query('INSERT INTO mailbox_regions(workspace_id,region,bucket,topic_arn) VALUES($1,$2,$3,$4)', [otherWid, REGION, bucket, topic]);
+          await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,catch_all) VALUES($1,$2,$1,'other-ai.example',$3,'active','store')", [otherDom, otherWid, REGION]);
+          const otherKey = await call('POST', '/v1/api-keys', { name: 'other-ws-ai-test', permissions: ['read', 'send', 'manage'] }, 201);
+          otherKeyId = otherKey.id;
+          await db.query('UPDATE api_keys SET workspace_id=$1 WHERE id=$2', [otherWid, otherKeyId]);
+          const otherBox = ok(await request('POST', '/v1/inbound/addresses', otherKey.secret, { address: 'hi@other-ai.example', key: 'hi' }), 201);
+          const otherAiSource = `export default function route(email){const r=decisions(email,{refund:"Is the sender asking for a refund?"});if(r.refund>=0.7)label("refund")}`;
+          ok(await request('PUT', path, otherKey.secret, { rules: [{ key: 'asks', source: otherAiSource }], attachments: [{ rule: 'asks', target: otherBox.id }], evaluateDomains: ['other-ai.example'] }));
+          const otherMime = `From: buyer@example.net\r\nTo: ${otherBox.address}\r\nSubject: Refund\r\n\r\nRefund please`;
+
+          // Per-workspace minute cap (20/min): 20 succeed, 21st returns 429 RULE_TEST_AI_RATE_LIMITED with Retry-After and rolls back day charge.
+          await call('PUT', path, { rules: [{ key: 'asks', source: aiSource }], attachments: [{ rule: 'asks', target: box.id }], evaluateDomains: ['receive.example'] });
+          await clearBudgets(wid);
+          calls = 0;
+          for (let i = 0; i < RULE_TEST_AI_PER_MINUTE; i++) {
+            await call('POST', path + '/test', { mime, evaluateDecisions: true });
+          }
+          // Guard against at most one wall-clock minute rollover mid-loop (bounded so a broken budget fails immediately).
+          assert.ok(await budgetUsed(wid, 'rule-test-ai:min') >= 1, 'live evaluation must increment minute budget');
+          for (let extra = 0; extra < RULE_TEST_AI_PER_MINUTE && await budgetUsed(wid, 'rule-test-ai:min') < RULE_TEST_AI_PER_MINUTE; extra++) {
+            await call('POST', path + '/test', { mime, evaluateDecisions: true });
+          }
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), RULE_TEST_AI_PER_MINUTE);
+          const callsAtMinCap = calls;
+          const dayAtMinCap = await budgetUsed(wid, 'rule-test-ai:day');
+          const minLimited = await local('POST', path + '/test', { mime, evaluateDecisions: true });
+          error(minLimited, 429, 'RULE_TEST_AI_RATE_LIMITED');
+          assert.equal(minLimited.body.error.retryable, true);
+          assert.match(minLimited.body.error.message, /20\/min/);
+          const minRetry = Number(minLimited.headers.get('retry-after'));
+          assert.ok(Number.isInteger(minRetry) && minRetry >= 1 && minRetry <= 60, `retry-after=${minRetry}`);
+          assert.equal(calls, callsAtMinCap, 'capped request must not call classifier');
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:day'), dayAtMinCap, 'minute refusal must not consume day quota');
+
+          // Other workspace is unaffected by wid's minute cap.
+          const otherRes1 = ok(await request('POST', path + '/test', otherKey.secret, { mime: otherMime, evaluateDecisions: true }));
+          assert.equal(otherRes1.decisionScores['Is the sender asking for a refund?'], 0.86);
+
+          // Per-workspace UTC day cap (500/day): returns 429 RULE_TEST_AI_RATE_LIMITED with Retry-After and does not touch minute counter.
+          await clearBudgets(wid);
+          await db.query(
+            "INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES($1,'rule-test-ai:day',date_trunc('day',now(),'UTC'),$2)",
+            [wid, RULE_TEST_AI_PER_DAY],
+          );
+          const callsAtDayCap = calls;
+          const dayLimited = await local('POST', path + '/test', { mime, evaluateDecisions: true });
+          error(dayLimited, 429, 'RULE_TEST_AI_RATE_LIMITED');
+          assert.equal(dayLimited.body.error.retryable, true);
+          assert.match(dayLimited.body.error.message, /500\/day/);
+          const dayRetry = Number(dayLimited.headers.get('retry-after'));
+          assert.ok(Number.isInteger(dayRetry) && dayRetry >= 1 && dayRetry <= 86400, `retry-after=${dayRetry}`);
+          assert.equal(calls, callsAtDayCap, 'day-capped request must not call classifier');
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 0, 'day refusal must not consume minute quota');
+
+          // Non-AI rule still succeeds even while AI budget is exhausted.
+          await call('POST', path + '/test', {
+            mime,
+            evaluateDecisions: true,
+            config: { rules: [{ key: 'plain', source: plainSource }], attachments: [{ rule: 'plain', target: box.id }], evaluateDomains: ['receive.example'] },
+          });
+          // Other workspace is unaffected by wid's day cap.
+          ok(await request('POST', path + '/test', otherKey.secret, { mime: otherMime, evaluateDecisions: true }));
+        } finally {
+          stub.mock.restore();
+          runtime.config.screen = prior;
+          await clearBudgets(wid);
+          if (readKeyId) await db.query('DELETE FROM api_keys WHERE id=$1', [readKeyId]);
+          if (otherKeyId) await db.query('DELETE FROM api_keys WHERE id=$1', [otherKeyId]);
+          await db.query('DELETE FROM api_request_budgets WHERE workspace_id=$1', [otherWid]);
+          await db.query('DELETE FROM workspaces WHERE id=$1', [otherWid]).catch(() => undefined);
+          await call('PUT', path, {});
+        }
+      });
+      await t.test('rituals: chat credentials are pinned and write-only; durable posts disable mentions',async()=>{
         const {renderChat}=await import('./src/webhooks/endpoints.js');assert.deepEqual(renderChat('discord',{content:'# Notice\n- [site](https://example.invalid)'}),{content:'\\# Notice\n\\- \\[site\\]\\(https://example.invalid\\)',allowed_mentions:{parse:[]},flags:4});
         const path='/v1/rules',dest='/v1/endpoints';error(await local('POST',dest,{type:'slack',name:'bad',url:'https://other.example.org/services/T/B/fake'}),422,'INVALID_CONNECTOR');const value='https://discord.com/api/webhooks/123/synthetic';const d=await call('POST',dest,{type:'discord',name:'triage',url:value},201);assert.equal(d.status,'ready');assert.equal(d.call,'endpoints.triage');assert.ok(!JSON.stringify(d).includes('/api/webhooks/'));error(await local('POST',dest,{type:'slack',name:'triage',url:'https://hooks.slack.com/services/T/B/x'}),409,'ENDPOINT_NAME_TAKEN');error(await local('POST',dest,{type:'webhook',name:'support-hook',url:'https://example.com/x'}),409,'ENDPOINT_NAME_TAKEN');const row=(await db.query("SELECT id AS hook_id,encrypted_target AS encrypted_value FROM mailbox_webhooks WHERE workspace_id=$1 AND key=$2 AND type='discord'",[wid,'triage'])).rows[0];
           const bad=error(await local('PUT',path,{rituals:[{key:'notify',source:'export default function route(email,ctx){endpoints.triage({text:"x"});endpoints.triag({content:"x"})}'}]}),422,'UNKNOWN_ENDPOINT');assert.equal(bad.details.length,2);assert.match(bad.details[0].message,/discord endpoint: call it as endpoints\.triage\(\{ content \}\)/);assert.match(bad.details[1].hint,/Did you mean endpoints\.triage\?/);
@@ -54254,6 +58402,13 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           // A delivered post resets the endpoint's breaker: the 429 above and the two timeouts below are not three failures in a row.
           runtime.webhookFetch=async()=>({status:200});await attempt(await deliveryFor('chat-recovered'),1);
           runtime.webhookFetch=timeout;await assert.rejects(attempt(first,2),{code:'ACTION_UNKNOWN',retryable:false});assert.equal(await state(first),'unknown');
+          // A read that fails before the post (here the endpoint's own row) sent nothing: retried as such, never an unknown outcome that fails this non-replaying endpoint for good.
+          {const unsent=await deliveryFor('chat-unsent'),{PgDialect}=await import('drizzle-orm/pg-core'),dialect=new PgDialect(),execute=runtime.db.execute,before=runtime.webhookFetch;let posts=0,failed=0;
+            runtime.db.execute=(async function(this:typeof runtime.db,statement:Parameters<typeof execute>[0]){if(!failed&&/SELECT type,encrypted_target,request_from\b/.test(dialect.sqlToQuery((statement as {getSQL():import('drizzle-orm').SQL}).getSQL()).sql)){failed++;throw Object.assign(new Error('terminating connection'),{code:'57P01'})}return execute.call(this,statement)}) as typeof execute;
+            try{runtime.webhookFetch=async()=>{posts++;return {status:200}};
+              await assert.rejects(attempt(unsent,1),{code:'WEBHOOK_NETWORK_ERROR',retryable:true});assert.deepEqual([failed,posts,await state(unsent)],[1,0,'retry']);
+              await attempt(unsent,2);assert.deepEqual([posts,await state(unsent)],[1,'delivered']);
+            }finally{runtime.db.execute=execute;runtime.webhookFetch=before}}
           assert.deepEqual((await call('PATCH','/v1/endpoints/triage',{retryOnTimeout:true})).policy,{perMinute:30,retryOnTimeout:true,idempotent:false});error(await local('PATCH','/v1/endpoints/triage',{idempotent:true}),422,'UNSUPPORTED_IDEMPOTENCY');
           const second=await deliveryFor('chat-timeout');await assert.rejects(attempt(second,1),(e:unknown)=>e instanceof ActionRetry&&e.code==='ACTION_UNKNOWN');runtime.webhookFetch=async()=>({status:200});await attempt(second,2);assert.equal(await state(second),'delivered');
           const routed=await deliveryFor('route-policy');await db.query("UPDATE mailbox_webhook_deliveries SET routed=true,payload=payload-'ritualAction' WHERE id=$1",[routed]);
@@ -54261,6 +58416,37 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           await db.query("UPDATE api_request_budgets SET used=30,window_start=date_trunc('minute',now()) WHERE workspace_id=$1 AND key_id=$2",[wid,'ritual:'+row.hook_id]);
           await assert.rejects(attempt(routed,2),(await import('./src/core/jobs.js')).JobDeferred);
         }finally{runtime.webhookFetch=prev;await call('PUT',path,{})}
+      });
+      await t.test('rules: each call to one webhook has its own Webhook-Id, the same on every retry', async () => {
+        const { mailboxEventJobs } = await import('./src/mailbox/events.js'), { verifyWebhook } = await import('../sdk/src/webhooks.js');
+        const hook = await call('POST', '/v1/inbound/webhooks', { key: 'perrecipient', url: 'https://hooks.example.org/per-recipient', eventTypes: [] }, 201);
+        const alias = 'per-recipient@receive.example', sharedRoute = await route(alias, [box.id]), previous = runtime.webhookFetch;
+        try {
+          await call('PUT', '/v1/rules', { rules: [{ key: 'per-recipient', source: 'export default function route(email, ctx) { endpoints.perrecipient() }' }], attachments: [{ rule: 'per-recipient', target: box.id }] });
+          const mail = await ingest('rule-per-recipient', [box.address, alias]);
+          const calls = (await db.query("SELECT id,payload FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND payload->>'messageId'=$2 ORDER BY id", [hook.id, mail.id])).rows as Json[];
+          assert.deepEqual(calls.map(c => c.payload.data.recipients).sort(), [[box.address], [alias]].sort());
+          const ids: string[] = [];
+          let status = 503;
+          runtime.webhookFetch = async (_url, init) => {
+            const headers = new Headers(init.headers);
+            assert.equal(await verifyWebhook(String(init.body), headers, hook.secret), true);
+            assert.equal(headers.get('idempotency-key'), headers.get('webhook-id'));
+            ids.push(headers.get('webhook-id')!);
+            return { status };
+          };
+          const attempt = (id: string, attempts: number) => mailboxEventJobs['mailbox.webhook']!(runtime, { deliveryId: id }, { id, workspaceId: wid, attempts });
+          await assert.rejects(attempt(calls[0]!.id, 1));
+          status = 204;
+          await attempt(calls[0]!.id, 2);
+          await attempt(calls[1]!.id, 1);
+          assert.deepEqual(ids, [calls[0]!.id, calls[0]!.id, calls[1]!.id]);
+        } finally {
+          runtime.webhookFetch = previous;
+          await call('PUT', '/v1/rules', {});
+          await call('DELETE', '/v1/routing/routes/' + sharedRoute.id);
+          await call('DELETE', '/v1/inbound/webhooks/' + hook.id);
+        }
       });
       await t.test('rituals: forwards wait for recipient verification, rewrite From via the inbox and suppress loops and repeats',async()=>{
         const {mailboxEventJobs}=await import('./src/mailbox/events.js');const root='/v1/rules',dest='/v1/endpoints',address='teammate@example.net';
@@ -54295,7 +58481,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const allowed=await page('POST',`/v1/forwarding/confirm/${token}`,'choice=allow',{origin:'null','sec-fetch-site':'same-origin'});assert.equal(allowed.status,200);assert.match(await allowed.text(),/Forwarding allowed/);assert.equal((await page('POST',`/v1/forwarding/confirm/${token}`,'choice=decline')).status,410);assert.equal((await call('GET',`${dest}/team`)).status,'ready');
         const hookId=(await db.query("SELECT id AS hook_id FROM mailbox_webhooks WHERE workspace_id=$1 AND key=$2 AND type='forward' AND verified",[wid,'team'])).rows[0].hook_id;await call('PUT',root,config);
         const send=async(mid:string)=>{const row=(await db.query("SELECT id FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND payload->>'messageId'=$2",[hookId,mid])).rows[0];await mailboxEventJobs['mailbox.webhook'](runtime,{deliveryId:row.id},{id:row.id,workspaceId:wid,attempts:1});return row.id};
-        const m=await ingest('forward-handler',[box.address]);await send(m.id);await send(m.id);const rows=(await db.query("SELECT from_address,from_name,text FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Fwd: Test forward-handler'",[wid])).rows;assert.equal(rows.length,1);assert.equal(rows[0].from_address,box.address);assert.match(rows[0].from_name,/ via /);
+        const m=await ingest('forward-handler',[box.address]);await send(m.id);await send(m.id);const rows=(await db.query("SELECT from_address,from_name,text FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Test forward-handler'",[wid])).rows;assert.equal(rows.length,1);assert.equal(rows[0].from_address,box.address);assert.equal(rows[0].from_name,'a at example.org');
         await (await import('./src/sending/dispatcher.js')).dispatchDue(runtime,REGION);
         assert.equal((await db.query('SELECT e.status FROM sending_emails e JOIN mail_forward_once f ON f.email_id=e.id WHERE f.message_id=$1 AND f.endpoint=$2',[m.id,hookId])).rows[0].status,'accepted');
         // No daily forwarding budget: a forward is a send and its admission applies the workspace's limits. 1,000 forwards
@@ -54377,7 +58563,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
             assert.deepEqual((await db.query('SELECT status,last_error FROM mailbox_webhook_deliveries WHERE id=$1',[d.id])).rows[0],{status,last_error:error},mid);
           }
           assert.equal('forwardEligible' in (await verdicts())['fwd-old']!,false,'A refused forward stores no verdict.');
-          const forwarded=(await db.query("SELECT headers FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Fwd: Test fwd-hops-24'",[wid])).rows[0];
+          const forwarded=(await db.query("SELECT headers FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Test fwd-hops-24'",[wid])).rows[0];
           assert.ok(forwarded?.headers.some((h:Json)=>h.name==='X-Nightmail-Loop' && h.value.startsWith('v1.1.')),'A forward carries X-Nightmail-Loop.');
         }finally{await call('PUT','/v1/rules',{});}
       });
@@ -54433,11 +58619,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.deepEqual(await forwardDelivery(hookId,m.id),{status:'delivered',last_error:null,routed:true});
         const [sent,...more]=await dispatchedForward(it,m.id,hookId);assert.ok(sent,'The forward reached SES.');assert.equal(more.length,0);
         // DMARC: From is the workspace's own receiving address, which its domain signs; the sender is named, and replies reach them.
-        assert.equal(sent.FromEmailAddress,'"ana at example.org via support" <support@receive.example>');
+        assert.equal(sent.FromEmailAddress,'"ana at example.org" <support@receive.example>');
         assert.deepEqual(sent.ReplyToAddresses,['ana.replies@example.org']);
         const bytes=Buffer.from(sent.Content.Raw.Data);forwarded.mime=bytes.toString('latin1');
         const wire=(await parseInboundMime(bytes))!,header=(name:string)=>wire.headers.filter(h=>h.key===name).map(h=>h.value);
-        assert.deepEqual([wire.from?.address,wire.replyTo?.map(a=>a.address),wire.subject],['support@receive.example',['ana.replies@example.org'],'Fwd: Quarterly report']);
+        assert.deepEqual([wire.from?.address,wire.replyTo?.map(a=>a.address),wire.subject],['support@receive.example',['ana.replies@example.org'],'Quarterly report']);
         assert.deepEqual(header('auto-submitted'),['auto-generated']);assert.match(header('x-nightmail-loop')[0]!,/^v1\.1\./);
         for(const name of ['sender','resent-from','resent-sender'])assert.deepEqual(header(name),[],name);
         // HTML through the allow-list every received HTML passes: formatting, links and the inline image stay, scripts don't.
@@ -54447,7 +58633,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const files=Object.fromEntries(wire.attachments.map(a=>[a.filename,a]));
         assert.deepEqual([Buffer.from(files['report.pdf']!.content as ArrayBuffer),files['report.pdf']!.mimeType],[pdf,'application/pdf']);
         assert.deepEqual([Buffer.from(files['logo.png']!.content as ArrayBuffer),files['logo.png']!.contentId,files['logo.png']!.mimeType],[png,'<logo@example.org>','image/png']);
-        assert.equal((await db.query("SELECT attachment_count FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Fwd: Quarterly report'",[wid])).rows[0].attachment_count,2);
+        assert.equal((await db.query("SELECT attachment_count FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Quarterly report'",[wid])).rows[0].attachment_count,2);
       });
       await t.test('forwards: mail flows once the recipient allows it: a route names a pending forward, nothing reaches them before Allow or from before it, the link is single-use and its own, and a decline or the stop link ends it at once',async it=>{
         const {mailboxEventJobs}=await import('./src/mailbox/events.js'),{forwardStopUrl}=await import('./src/webhooks/endpoints.js');
@@ -54480,7 +58666,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           return {sending,release:()=>release()};
         };
         const deliveries=async(hookId:string,messageId:string)=>(await db.query("SELECT status,last_error FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND payload->>'messageId'=$2",[hookId,messageId])).rows;
-        const forwardedTo=async(address:string)=>(await db.query(`SELECT subject FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject LIKE 'Fwd:%' AND "to" @> $2::jsonb ORDER BY created_at`,[wid,JSON.stringify([{address}])])).rows.map((r:Json)=>r.subject);
+        const forwardedTo=async(address:string)=>(await db.query(`SELECT m.subject FROM mail_messages m JOIN mail_forward_once f ON f.workspace_id=m.workspace_id AND f.email_id=m.sending_email_id WHERE m.workspace_id=$1 AND m.direction='outbound' AND m."to" @> $2::jsonb ORDER BY m.created_at`,[wid,JSON.stringify([{address}])])).rows.map((r:Json)=>r.subject);
         const status=async(name:string)=>(await call('GET',`/v1/endpoints/${name}`)).status;
 
         // 1. Before Allow: a route names the forward while it waits. Mail to the address is received and kept as any other
@@ -54512,7 +58698,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const slow=await mail('fwd-slow-ingest','later@receive.example');
         await db.query("UPDATE mail_messages SET received_at=(SELECT confirmed_at FROM mailbox_webhooks WHERE id=$2)-interval '1 second' WHERE id=$1",[slow.id,hookId]);
         assert.equal((await forwardDelivery(hookId,slow.id)).last_error,'FORWARD_BEFORE_ALLOW');
-        assert.deepEqual(await forwardedTo('later@example.net'),['Fwd: fwd-after-allow']);
+        assert.deepEqual(await forwardedTo('later@example.net'),['fwd-after-allow']);
 
         // 3. The link works once, for its own forward only, and not after it lapsed or once its forward is gone.
         assert.equal((await choose(token,'allow')).status,410,'Used once.');
@@ -54583,7 +58769,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.deepEqual(await forwardDelivery(hookId,queued.id),{status:'failed',last_error:'CONNECTOR_UNAVAILABLE',routed:true});
         const afterStop=await mail('fwd-after-stop','later@receive.example');
         assert.deepEqual(await forwardDelivery(hookId,afterStop.id),{status:'failed',last_error:'CONNECTOR_UNAVAILABLE',routed:true});
-        assert.deepEqual(await forwardedTo('later@example.net'),['Fwd: fwd-after-allow']);
+        assert.deepEqual(await forwardedTo('later@example.net'),['fwd-after-allow']);
         assert.deepEqual([...await forwardedTo('nope@example.net'),...await forwardedTo('gone@example.net'),...await forwardedTo('lapsed@example.net')],[]);
         // Rules may name a waiting forward too, never a declined one.
         await call('POST','/v1/endpoints',{type:'forward',name:'ruled',address:'ruled@example.net',from:box.id},201);
@@ -54686,7 +58872,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const m=await receive('fwd-screened',['screened@receive.example'],mime);assert.equal(m.attachment_count,3);
         const prior=runtime.config.hostedScreen;runtime.config.hostedScreen=true;
         try{assert.deepEqual(await forwardDelivery(hookId,m.id),{status:'delivered',last_error:null,routed:true});}finally{runtime.config.hostedScreen=prior;}
-        const sent=(await db.query("SELECT id,text FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Fwd: Screened files'",[wid])).rows[0];
+        const sent=(await db.query("SELECT id,text FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Screened files'",[wid])).rows[0];
         assert.deepEqual((await db.query('SELECT filename,content_type FROM mail_attachments WHERE message_id=$1',[sent.id])).rows,[{filename:'photo.png',content_type:'image/png'}]);
         assert.deepEqual(/Not attached: (.+) \(over the 100-file/.exec(sent.text)![1]!.split(', ').sort(),['fake.pdf','page.html']);
       });
@@ -54739,7 +58925,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           const before=await take('rtf-off',[biz],customer('rtf-off'),from('ana@example.org'));
           assert.deepEqual(await forwardDelivery(hook,before.id),{status:'delivered',last_error:null,routed:true});
           const plain=await sentRow((await db.query('SELECT email_id FROM mail_forward_once WHERE message_id=$1',[before.id])).rows[0].email_id);
-          assert.deepEqual([plain.from_address,plain.subject,addresses(plain.reply_to),header(plain,'X-Auto-Response-Suppress')],['support@receive.example','Fwd: Quote',['ana@example.org'],[]]);
+          assert.deepEqual([plain.from_address,plain.from_name,plain.subject,addresses(plain.reply_to),header(plain,'X-Auto-Response-Suppress')],['support@receive.example','Ana Buyer','Quote',['ana@example.org'],[]]);
           await take('rtf-off-reply',[biz],reply('rtf-off-reply',{irt:'rtf-off@example.org'}));
           assert.deepEqual([(await db.query('SELECT count(*)::int AS n FROM mail_forward_copies WHERE workspace_id=$1',[wid])).rows[0].n,await decided('rtf-off-reply')],[0,undefined]);
           await db.query("UPDATE mailbox_webhooks SET relay_replies_enabled=false,relay_replies_status='off' WHERE id=$1",[hook]);
@@ -54784,11 +58970,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           // original subject, no Reply-To, the copy's own ID first in References, and who a reply reaches.
           const {m:first,copy}=await forwardOf('rtf-one',hook,{cc:'Ben <ben@example.org>',extra:['Disposition-Notification-To: ana@example.org','Return-Receipt-To: ana@example.org']});
           const sent=await sentRow(copy.email_id);
-          assert.deepEqual([sent.from_address,sent.from_name,sent.subject,sent.reply_to,addresses(sent.to),sent.sender_mailbox_id],[biz,'Ana Buyer via marketing','Quote',[],[owner],box.id]);
+          assert.deepEqual([sent.from_address,sent.from_name,sent.subject,sent.reply_to,addresses(sent.to),sent.sender_mailbox_id],[biz,'Ana Buyer','Quote',[],[owner],box.id]);
           assert.match(copy.copy_id,/^copy-[0-9a-f]{32}@receive\.example$/);assert.ok(header(sent,'References')[0]!.startsWith(`<${copy.copy_id}>`));
           assert.deepEqual([header(sent,'Auto-Submitted'),header(sent,'X-Auto-Response-Suppress'),header(sent,'Disposition-Notification-To'),header(sent,'Return-Receipt-To')],[['auto-generated'],['All'],[],[]]);
           assert.match(header(sent,'X-Nightmail-Loop')[0]!,/^v1\.1\./);
-          assert.match(sent.text,/^Reply or Reply all goes to everyone on this email: ana@example\.org, ben@example\.org\.\n\nPlease send a quote\.\s+--\nForwarded by marketing@receive\.example\. Reply or Reply all goes to everyone on this email: ana@example\.org, ben@example\.org\.\nStop these forwards: \S+\/v1\/forwarding\/stop\/\S+$/);
+          assert.match(sent.text,/^Please send a quote\.\s+--\nForwarded by marketing@receive\.example\. Reply or Reply all goes to everyone on this email: ana@example\.org, ben@example\.org\.\nStop these forwards: \S+\/v1\/forwarding\/stop\/\S+$/);
           assert.deepEqual([copy.recipient,copy.business_address,copy.snapshot.from,copy.snapshot.cc,copy.snapshot.bccOnly,copy.snapshot.messageId,copy.is_setup_test,copy.thread_id],[owner,biz,'ana@example.org',['ben@example.org'],false,'rtf-one@example.org',false,first.thread_id]);
           await dispatchDue(runtime,REGION);
           const copyId=wire((await db.query('SELECT ses_message_id FROM mail_forward_copies WHERE copy_id=$1',[copy.copy_id])).rows[0].ses_message_id);
@@ -54797,7 +58983,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           // only IDs the other side has seen. The footer and stop link are gone from the quote, the recipient's address is the
           // business one inside the quote only, and their own text is as written.
           const stop=/Stop these forwards: (\S+)/.exec(sent.text)![1]!;
-          const body=['Sure, 40 each. Write to me at rae@inbox.example if urgent.','','On Thu, 3 Dec 2026, Ana Buyer via marketing <marketing@receive.example> wrote:','> Please send a quote. Copy rae@inbox.example.','>','> --',
+          const body=['Sure, 40 each. Write to me at rae@inbox.example if urgent.','','On Thu, 3 Dec 2026, Ana Buyer <marketing@receive.example> wrote:','> Please send a quote. Copy rae@inbox.example.','>','> --',
             '> Forwarded by marketing@receive.example. Reply or Reply all goes to everyone on this email: ana@example.org, ben@example.org.',`> Stop these forwards: ${stop}`].join('\r\n');
           const answer=await take('rtf-answer',[biz],reply('rtf-answer',{irt:copyId,refs:[copy.copy_id,copyId],body}));
           assert.deepEqual(pick(await decided('rtf-answer')),['relay',null,null]);
@@ -54924,6 +59110,14 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
               await take(mid,[biz],reply(mid,{irt:copyId,...o}),{scans:{...spam,...scans}});
               assert.deepEqual([await receiptOf(mid),await decided(mid)],[{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'},undefined],mid);
             }
+            // The content classifier flags them both: the recipient's authenticated reply to a copy is still neither quarantined nor
+            // marked spam, and the same reply to no copy is quarantined.
+            await screening(0.95,async()=>{
+              const lifted=await take('rtf-screened',[biz],reply('rtf-screened',{irt:copyId}));
+              assert.deepEqual([(await receiptOf('rtf-screened')).status,lifted.spam,lifted.verdicts.spam,pick(await decided('rtf-screened'))],['processed',false,'PASS',['relay',null,null]]);
+              await take('rtf-screened-other',[biz],reply('rtf-screened-other',{irt:'nothing@example.org'}));
+              assert.deepEqual(await receiptOf('rtf-screened-other'),{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'});
+            });
             // A virus is never let through, and never reaches the reply path: no decision, so no notice.
             await take('rtf-virus',[biz],reply('rtf-virus',{irt:copyId}),{scans:{virusVerdict:{status:'FAIL'}}});
             assert.deepEqual([await receiptOf('rtf-virus'),await decided('rtf-virus')],[{status:'failed',error:'MAILBOX_VIRUS_QUARANTINED'},undefined]);
@@ -54989,7 +59183,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           assert.equal((await act('rtf-late')).outcome,'noticed:FORWARD_OFF');
           const after=await take('rtf-after',[biz],customer('rtf-after',{from:'hal@example.org'}),from('hal@example.org'));
           assert.deepEqual(await forwardDelivery(hook,after.id),{status:'delivered',last_error:null,routed:true});
-          assert.equal((await sentRow((await db.query('SELECT email_id FROM mail_forward_once WHERE message_id=$1',[after.id])).rows[0].email_id)).subject,'Fwd: Quote');
+          const plainAfter=await sentRow((await db.query('SELECT email_id FROM mail_forward_once WHERE message_id=$1',[after.id])).rows[0].email_id);assert.deepEqual([plainAfter.from_address,plainAfter.subject,addresses(plainAfter.reply_to)],['support@receive.example','Quote',['hal@example.org']]);
         }finally{await flag(false);}
       });
       await t.test('delivery: an endpoint paused between the claim and the fence parks the delivery and posts nothing until resumed',async()=>{
@@ -55295,6 +59489,19 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.equal((await db.query('SELECT FROM mail_unrouted WHERE message_id=$1', [m.id])).rowCount, 1);
       });
       await t.test('routing: deleting a referenced destination returns 409 unless detached', async () => {
+        // A webhook as an inbox: kept, with its route, without ?detach=true; taken off the route with it; one no route
+        // delivers to deletes without it.
+        const gate = await call('POST', '/v1/inbound/webhooks', { url: 'https://hooks.example.org/gate', key: 'gate-hook' }, 201);
+        const gated = await route('gate@receive.example', ['webhook:gate-hook'], 'gate');
+        for (const query of ['', '?detach=false']) error(await local('DELETE', `/v1/inbound/webhooks/${gate.id}${query}`), 409, 'REFERENCED');
+        assert.deepEqual([(await call('GET', '/v1/routing/routes/' + gated.id)).to, (await call('GET', `/v1/inbound/webhooks/${gate.id}`)).id], [[gate.id], gate.id]);
+        await call('DELETE', `/v1/inbound/webhooks/${gate.id}?detach=true`);
+        assert.deepEqual((await call('GET', '/v1/routing/routes/' + gated.id)).to, []);
+        error(await local('GET', `/v1/inbound/webhooks/${gate.id}`), 404, 'NOT_FOUND');
+        const loose = await call('POST', '/v1/inbound/webhooks', { url: 'https://hooks.example.org/loose' }, 201);
+        await call('DELETE', `/v1/inbound/webhooks/${loose.id}`);
+        error(await local('GET', `/v1/inbound/webhooks/${loose.id}`), 404, 'NOT_FOUND');
+        await call('DELETE', '/v1/routing/routes/' + gated.id);
         error(await local('DELETE', '/v1/inbound/addresses/' + box.id), 409, 'REFERENCED');
         const { version } = await call('GET', '/v1/routing');
         await call('DELETE', '/v1/inbound/addresses/' + box.id + '?detach=true');
@@ -55362,8 +59569,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const prefix=setupResources(connection,'byo').topicName.slice(0,-9),stack='Nightmail-'+connection.slice(-20);
     assert.match(prefix,/^nightmail-[0-9a-f]{20}$/);
     const params:Record<string,string>={PlatformAccount:platform,'AWS::AccountId':account,ResourcePrefix:prefix,ConnectionId:connection,WorkspaceId:wid,EventsHost:'events.nightmail.dev','AWS::StackName':stack,'AWS::Region':'us-east-2',ExternalId:'external'};
-    const cfn=await byoTemplate('byo-templates/6.0.yaml',params,[region]);
-    // Every parameter is plain, so a quick-create link can fill it in; production access requests are on by default.
+    const allRegions=String((await byoTemplate('byo-templates/6.0.yaml',params,[region])).Parameters.AccountRequestRegions.Default).split(',');
+    assert.equal(allRegions.length,32,'Commercial region list has all 32 regions.');
+    const cfn=await byoTemplate('byo-templates/6.0.yaml',params,allRegions);
+    // Every parameter is plain, so a quick-create link can fill it in; production access requests are on by default in 6.0.
     for(const [name,p] of Object.entries(cfn.Parameters as Json))assert.equal(p.NoEcho,undefined,name);
     assert.equal(cfn.Parameters.EnableAccountRequests.Default,'true');assert.equal(cfn.Outputs.TemplateVersion.Value,'6.0');
     const role=cfn.Resources.Role.Properties;
@@ -55436,10 +59645,55 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       ['ses:UntagResource',sets[0]!,{...mine,'aws:TagKeys':['nightmail:installation-id']}],['sns:UntagResource',topic,{...mine,'aws:TagKeys':['nightmail:owner']}],
       ['ses:CreateEmailTemplate',ses+`template/${prefix}-receipt`,tagging]);
     for(const [action,resource,context] of refused)assert.equal(iamAllows(all,action,resource,{'aws:RequestedRegion':region,...context}),false,`${action} ${resource} ${JSON.stringify(context??{})}`);
+    // 6.1: full 32-region inline policy budget, opt-in AccountRequests, narrow S3 template read, ChangeSetName condition,
+    // RetagOwnDomains UUIDv4 claim rotation, feedback forwarding attributes, nightmail-* templates, and dropped unused grants.
+    const cfn61=await byoTemplate('byo-templates/6.1.yaml',params,allRegions);
+    assert.equal(cfn61.Metadata.TemplateVersion,'6.1');assert.equal(cfn61.Outputs.TemplateVersion.Value,'6.1');
+    assert.equal(cfn61.Parameters.EnableAccountRequests.Default,'false');
+    const role61=cfn61.Resources.Role.Properties;
+    // 6.1 pins trust strictly to role/nightmail-byo-broker (unlike 6.0's nightmail-byo-* wildcard).
+    const trust61=role61.AssumeRolePolicyDocument.Statement.map((s:Json)=>({...s,Resource:'*'}));
+    const enter61=(ctx:Record<string,string>)=>['sts:AssumeRole','sts:SetSourceIdentity'].every(action=>iamAllows(trust61,action,'*',ctx));
+    assert.ok(enter61(broker),'6.1 trusts exact role/nightmail-byo-broker.');
+    assert.ok(enter({...broker,'aws:PrincipalArn':`arn:aws:iam::${platform}:role/nightmail-byo-other`}),'6.0 kept wildcard trust.');
+    assert.equal(enter61({...broker,'aws:PrincipalArn':`arn:aws:iam::${platform}:role/nightmail-byo-other`}),false,'6.1 rejects any other nightmail-byo-* role.');
+    assert.equal(enter61({...broker,'aws:PrincipalArn':`arn:aws:iam::${platform}:role/nightmail-byo-broker-2`}),false,'6.1 rejects prefix extensions of nightmail-byo-broker.');
+    assert.equal(enter61({...broker,'aws:PrincipalArn':'arn:aws:iam::111122223333:role/nightmail-byo-broker'}),false,'6.1 rejects broker in another account.');
+    const sending61=role61.Policies.find((p:Json)=>p.PolicyName==='Sending').PolicyDocument,requests61=role61.Policies.find((p:Json)=>Array.isArray(p)&&p[1]?.PolicyName==='AccountRequests')[1].PolicyDocument;
+    assert.ok(JSON.stringify(sending61).length+JSON.stringify(requests61).length<=10240,'6.1 inline policies must stay under 10,240 chars with all 32 regions.');
+    assert.ok(JSON.stringify(sending61).length+JSON.stringify(requests61).length<JSON.stringify(sending).length+JSON.stringify(requests).length,'6.1 frees inline policy headroom compared to 6.0.');
+    const all61=[...sending61.Statement,...requests61.Statement] as IamStatement[];
+    const stackArn61=`arn:aws:cloudformation:us-east-2:${account}:stack/${stack}/guid`;
+    const nextClaim=randomUUID();
+    const retagNext={...own,'aws:RequestTag/nightmail:owner':'nightmail','aws:RequestTag/nightmail:installation-id':connection,'aws:RequestTag/nightmail:purpose':'domain-identity','aws:RequestTag/nightmail:domain-claim':nextClaim,'aws:TagKeys':tagKeys};
+    for(const [action,resource,ctx] of [
+      ['s3:GetObject',`arn:aws:s3:::nightmail-byo-templates-${platform}/byo/6.1.yaml`,{'aws:RequestedRegion':'us-east-2'}],
+      ['cloudformation:DescribeChangeSet',stackArn61,{'aws:RequestedRegion':'us-east-2','cloudformation:ChangeSetName':'nightmail-update-6-2'}],
+      ['cloudformation:DeleteChangeSet',stackArn61,{'aws:RequestedRegion':'us-east-2','cloudformation:ChangeSetName':'nightmail-update-6-2'}],
+      ['ses:PutEmailIdentityFeedbackAttributes',domain,own],
+      ['ses:TagResource',domain,retagNext],
+      ['ses:GetEmailTemplate',ses+'template/nightmail-pilot',{}],
+      ['ses:GetEmailTemplate',ses+'template/bane-pilot',{}],
+    ] as Call[])assert.ok(iamAllows(all61,action,resource,{'aws:RequestedRegion':region,...ctx}),`6.1 allow ${action} ${resource}`);
+    assert.equal(iamAllows([...all61,{Effect:'Allow',Action:'s3:GetObject',Resource:'*'}],'s3:GetObject','arn:aws:s3:::customer-bucket/secret',{'aws:RequestedRegion':'us-east-2'}),false,'6.1 explicitly denies s3:GetObject outside platform byo/*.yaml even if a bucket policy grants it.');
+    for(const [action,resource,ctx] of [
+      ['servicequotas:RequestServiceQuotaIncrease',`arn:aws:servicequotas:${region}:${account}:ses/L-804C8AE8`,{'servicequotas:service':'ses'}],
+      ['servicequotas:GetServiceQuota',`arn:aws:servicequotas:${region}:${account}:ses/L-804C8AE8`,{'servicequotas:service':'ses'}],
+      ['ses:CreateContactList',ses+`contact-list/${prefix}-subscribers`,tagging],
+      ['s3:GetObject',`arn:aws:s3:::nightmail-byo-templates-${platform}/byo/6.1.yaml`,{'aws:RequestedRegion':'us-east-1'}],
+      ['s3:GetObject',`arn:aws:s3:::nightmail-byo-templates-${platform}/other/6.1.yaml`,{'aws:RequestedRegion':'us-east-2'}],
+      ['s3:GetObject',`arn:aws:s3:::nightmail-byo-templates-${platform}/byo/6.1.txt`,{'aws:RequestedRegion':'us-east-2'}],
+      ['s3:GetObject','arn:aws:s3:::customer-bucket/byo/6.1.yaml',{'aws:RequestedRegion':'us-east-2'}],
+      ['cloudformation:DescribeChangeSet',stackArn61,{'aws:RequestedRegion':'us-east-2','cloudformation:ChangeSetName':'customer-change'}],
+      ['cloudformation:DeleteChangeSet',stackArn61,{'aws:RequestedRegion':'us-east-2','cloudformation:ChangeSetName':'customer-change'}],
+      ['cloudformation:DeleteChangeSet',stackArn61,{'aws:RequestedRegion':'us-east-2'}],
+      ['ses:TagResource',domain,{...retagNext,'aws:RequestTag/nightmail:domain-claim':'not-a-uuid'}],
+      ['ses:GetEmailTemplate',ses+'template/customer-private',{}],
+    ] as Call[])assert.equal(iamAllows(all61,action,resource,{'aws:RequestedRegion':region,...ctx}),false,`6.1 deny ${action} ${resource}`);
   });
 
   test('BYO contract: every session the code asks for is allowed by every supported role template',async()=>{
-    const {byoSessionStatements,BYO_TEMPLATE_VERSIONS,byoTemplateUrl}=await import('./src/ses/byo/permissions.js'),{setupResources}=await import('./src/ses/setup.js'),templateUrl=byoTemplateUrl('009882681002','6.0');
+    const {byoSessionStatements,BYO_TEMPLATE_VERSIONS,BYO_TEMPLATE_SHA256,byoTemplateUrl}=await import('./src/ses/byo/permissions.js'),{setupResources}=await import('./src/ses/setup.js'),templateUrl=byoTemplateUrl('009882681002','6.1');
     const account='123456789012',connection=`conn_${'ab'.repeat(16)}`,region='eu-west-1',claim=randomUUID(),prefix=setupResources(connection,'byo').topicName.slice(0,-9);
     const params:Record<string,string>={PlatformAccount:'009882681002','AWS::AccountId':account,'AWS::Region':'us-east-2',ResourcePrefix:prefix,ConnectionId:connection,WorkspaceId:`ws_${'cd'.repeat(16)}`,EventsHost:'events.nightmail.dev','AWS::StackName':'Nightmail-'+connection.slice(-20),ExternalId:'external'};
     // A pattern in a session policy stands for the resources it names: check one of each.
@@ -55448,24 +59702,40 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const feedback=(kind:'Resource'|'Request')=>({[`aws:${kind}Tag/nightmail:owner`]:'nightmail',[`aws:${kind}Tag/nightmail:installation-id`]:connection,[`aws:${kind}Tag/nightmail:purpose`]:'ses-feedback'});
     const own=Object.fromEntries(Object.entries(tags).map(([k,v])=>['aws:ResourceTag/nightmail:'+k,v])),create={...Object.fromEntries(Object.entries(tags).map(([k,v])=>['aws:RequestTag/nightmail:'+k,v])),'aws:TagKeys':Object.keys(tags).map(k=>'nightmail:'+k)};
     // The request facts AWS adds: tags of the identity and the request for domain calls, and the subscription endpoint.
-    const context=(action:string,resource:string)=>({'aws:RequestedRegion':region,'ses:ApiVersion':'2','ses:OpenTrackingEnabled':'true','ses:ClickTrackingEnabled':'true','cloudformation:TemplateUrl':templateUrl,'cloudformation:ChangeSetName':'nightmail-update-6-0-x',
+    const context=(action:string,resource:string,reqRegion:string)=>({'aws:RequestedRegion':reqRegion,'ses:ApiVersion':'2','ses:OpenTrackingEnabled':'true','ses:ClickTrackingEnabled':'true','cloudformation:TemplateUrl':templateUrl,'cloudformation:ChangeSetName':'nightmail-update-6-1-x',
       ...(action==='sns:Subscribe'?{'sns:Protocol':'https','sns:Endpoint':'https://events.nightmail.dev/v1/events/ses'}:{}),
       ...(resource.includes(':identity/')?{...(action==='ses:CreateEmailIdentity'?{}:own),...(['ses:CreateEmailIdentity','ses:TagResource'].includes(action)?create:{})}
         // Nightmail's own configuration sets and topic carry this connection's tags from creation on.
         :resource!=='*'?{...feedback('Resource'),...(['ses:CreateConfigurationSet','sns:CreateTopic','ses:TagResource','sns:TagResource'].includes(action)?{...feedback('Request'),'aws:TagKeys':['nightmail:owner','nightmail:installation-id','nightmail:purpose']}:{})}:{})});
     const purposes=['scan','provision','cleanup','send','template','quota','verify','read','delete','mailfrom','stack','account','update'] as const,templates=await byoTemplates();
-    // The code knows exactly the published versions.
+    // The code knows exactly the published versions and their SHA-256 digests.
     assert.deepEqual(templates,BYO_TEMPLATE_VERSIONS.map(v=>`byo-templates/${v}.yaml`));
+    for(const v of BYO_TEMPLATE_VERSIONS){
+      const raw=await readFile(new URL(`./byo-templates/${v}.yaml`,import.meta.url));
+      assert.equal(createHash('sha256').update(raw).digest('hex'),BYO_TEMPLATE_SHA256[v],`SHA-256 mismatch for ${v}.yaml`);
+    }
     let checked=0;
     for(const file of templates){
-      const role=byoRoleStatements(await byoTemplate(file,params,[region]));
-      for(const purpose of purposes)for(const s of byoSessionStatements(purpose,{region,account,connectionId:connection,domain:'example.com',template:'bane-pilot',stack:params['AWS::StackName'],templateUrl,changeSet:'nightmail-update-6-0-x'}))
+      const parsed=await byoTemplate(file,params,[region]);
+      const fullRegions=String(parsed.Parameters.AccountRequestRegions.Default).split(',');
+      const full=await byoTemplate(file,params,fullRegions);
+      const role=byoRoleStatements(full);
+      const totalChars=full.Resources.Role.Properties.Policies.map((p:Json)=>Array.isArray(p)?p[1]:p).reduce((n:number,p:Json)=>n+JSON.stringify(p.PolicyDocument).length,0);
+      assert.ok(totalChars<=10240,`${file}: ${totalChars} exceeds 10,240 inline policy quota with all ${fullRegions.length} regions`);
+      for(const purpose of purposes)for(const s of byoSessionStatements(purpose,{region,account,connectionId:connection,domain:'example.com',template:'bane-pilot',stack:params['AWS::StackName'],templateUrl,changeSet:'nightmail-update-6-1-x'}))
         for(const action of s.Action)for(const resource of [s.Resource].flat().map(sample)){
-          // The current customer role does not grant this optional setting. Domain creation fails soft on its refusal.
-          const expected=!(file==='byo-templates/6.0.yaml' && purpose==='verify' && action==='ses:PutEmailIdentityFeedbackAttributes');
-          checked++;assert.equal(iamAllows(role,action,resource,context(action,resource)),expected,`${file}: ${purpose} session's ${action} on ${resource}`);
+          const reqRegion=s.Condition?.StringEquals?.['aws:RequestedRegion']??region;
+          // 6.0 is immutable: it lacks feedback-forwarding writes (fails soft) and S3 read on ChangeSet templates (manual console fallback).
+          const expected=!(file==='byo-templates/6.0.yaml' && ((purpose==='verify' && action==='ses:PutEmailIdentityFeedbackAttributes') || (purpose==='update' && action==='s3:GetObject')));
+          checked++;assert.equal(iamAllows(role,action,resource,context(action,resource,reqRegion)),expected,`${file}: ${purpose} session's ${action} on ${resource}`);
         }
+      // nightmail-* template prefix is supported starting in 6.1.
+      for(const s of byoSessionStatements('template',{region,account,connectionId:connection,template:'nightmail-pilot'}))
+        for(const action of s.Action)for(const resource of [s.Resource].flat())
+          assert.equal(iamAllows(role,action,resource,context(action,resource,region)),file!=='byo-templates/6.0.yaml',`${file}: nightmail-* template ${action}`);
     }
+    assert.throws(()=>byoSessionStatements('template',{region,account,connectionId:connection,template:'other-pilot'}),{code:'TEMPLATE_SCOPE_REQUIRED'});
+    assert.throws(()=>byoSessionStatements('update',{region:'us-east-2',account,connectionId:connection,stack:params['AWS::StackName'],templateUrl:'https://evil.example/byo/6.1.yaml',changeSet:'nightmail-update-6-1-x'}),{code:'BYO_SESSION_SCOPE_REQUIRED'});
     assert.ok(checked>=50*templates.length,'Every purpose contributes its calls.');
   });
 
@@ -56778,8 +61048,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const {processJobs,WEBHOOK_ATTEMPTS}=await import('./src/core/jobs.js'),{operationJobs}=await import('./src/webhooks/operations.js');
       await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP');
       const hook=ok(await local('POST','/v1/webhooks',{url:'https://example.com/fixture'}),201), delivery=ok(await local('POST',`/v1/webhooks/${hook.id}/test`),202);
-      // A plain 500: a 502, 503 or 504 would open the endpoint's breaker and defer attempts without counting them.
-      runtime.webhookFetch=async()=>({status:500}); let horizon=0;
+      // 408 is retried without tripping the endpoint's 429/5xx circuit breaker, so every attempt counts toward the horizon.
+      runtime.webhookFetch=async()=>({status:408}); let horizon=0;
       for(let i=1;i<=WEBHOOK_ATTEMPTS;i++) {
         await db.query("UPDATE jobs SET available_at=now() WHERE payload->>'deliveryId'=$1",[delivery.id]);
         const start=Date.now();assert.equal(await processJobs(runtime,operationJobs,1,1),1);
@@ -56945,9 +61215,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         error(await local('POST', '/v1/endpoints/ops-test/test'), 500, 'INTERNAL_ERROR');
         error(await local('POST', '/v1/endpoints/hook-test/test'), 500, 'INTERNAL_ERROR');
 
-        // Three timeouts trip the circuit breaker; the next test reports WEBHOOK_COOLING_DOWN rather than NETWORK_ERROR.
+        // Three transport failures (ECONNREFUSED above + two timeouts) trip the breaker; the next test reports WEBHOOK_COOLING_DOWN.
         runtime.webhookFetch = async () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); };
-        for (let i = 0; i < 3; i++) assert.deepEqual(ok(await local('POST', '/v1/endpoints/ops-test/test')), { ok: false, status: null, error: 'NETWORK_ERROR' });
+        for (let i = 0; i < 2; i++) assert.deepEqual(ok(await local('POST', '/v1/endpoints/ops-test/test')), { ok: false, status: null, error: 'NETWORK_ERROR' });
         assert.deepEqual(ok(await local('POST', '/v1/endpoints/ops-test/test')), { ok: false, status: null, error: 'WEBHOOK_COOLING_DOWN' });
 
         // Server-side 5xx ApiErrors (such as decrypt failure) propagate instead of turning into 200 responses.
@@ -59057,15 +63327,26 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const timer = t.mock.method(globalThis, 'setTimeout', ((cb: (...args: any[]) => void, ms?: number, ...args: any[]) =>
         ms === 1000 || ms === 2500 ? timeout(() => { now += ms; nextQueryMs = afterTickMs; afterTickMs = 0; cb(...args); }, 0) : timeout(cb, ms, ...args)) as typeof setTimeout);
       const wire = t.mock.method(db, 'query', ((...args: unknown[]) => { now += nextQueryMs; nextQueryMs = 0; return Reflect.apply(query, db, args); }) as typeof db.query);
+      // The request lines say the same: the poll's sleep is pollWaitMs, not durationMs, so an idle poll is a routine success
+      // (sampled like one, never `slow`) and the nightly report's p95 measures the work, not the wait.
+      const lines: Json[] = [];
+      for (const level of ['error', 'info', 'warn'] as const) t.mock.method(console, level, (line: string) => { try { lines.push(JSON.parse(String(line))); } catch { /* not a log line */ } });
+      const logged = (reply: Reply) => lines.find(l => l.event === 'request' && l.requestId === reply.headers.get('x-request-id'));
       try {
-        const start = now;
-        assert.deepEqual(ok(await local('GET', `/v1/inboxes/${box.id}/messages?wait=30`)).data, []);
+        const start = now, keep = t.mock.method(Math, 'random', () => 0); // Keep the sampled success line.
+        const idle = await local('GET', `/v1/inboxes/${box.id}/messages?wait=30`);
+        keep.mock.restore();
+        assert.deepEqual(ok(idle).data, []);
         assert.equal(now - start, 30_085);
+        const line = logged(idle)!;
+        assert.deepEqual([line.route, line.durationMs, line.pollWaitMs, line.slow, line.sampleRate], ['/v1/inboxes/:id/messages', 85, 30_000, undefined, 0.1]);
         assert.equal(ok(await local('GET', `/v1/rules/version?after=${version}&wait=25`)).changed, false);
         const mcp = ok(await request('POST', '/mcp?codemode=true', box.credential.secret, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'waitForMessage', arguments: { inboxId: box.id } } }, { accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25' })).result;
         assert.deepEqual(mcp.structuredContent.data, []);
         afterTickMs = 31_000; // The event read after the first sleep takes the poll past its deadline.
-        assert.deepEqual(ok(await local('GET', '/v1/inbound/events?after=0&wait=30&types=message.received')).data, []);
+        const late = await local('GET', '/v1/inbound/events?after=0&wait=30&types=message.received');
+        assert.deepEqual(ok(late).data, []);
+        assert.deepEqual([logged(late)!.durationMs >= 31_000, logged(late)!.pollWaitMs, logged(late)!.slow], [true, 1000, true], 'A slow read during a poll is still a slow request.');
         nextQueryMs = 31_000;
         ok(await local('GET', '/v1/me'));
       } finally { timer.mock.restore(); wire.mock.restore(); clock.mock.restore(); }
@@ -59145,6 +63426,123 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const folded = (await db.query(`SELECT kind,key,n::int,errors::int,slowest,hour=date_trunc('hour',now())-interval '4 hours' AS hour FROM health_hours WHERE key ILIKE '%'||$1||'%' ORDER BY 1,2`, [tag])).rows;
       assert.deepEqual([folded, (await db.query(`SELECT count(*)::int AS n FROM health_minutes WHERE key ILIKE '%'||$1||'%'`, [tag])).rows[0].n, (await histOf('health_hours')).at(-1)],
         [[{ kind: 'error', key: code, n: 6, errors: 0, slowest: 0, hour: true }, { kind: 'route', key: slowRoute, n: 86, errors: 0, slowest: 45_000, hour: true }, { kind: 'route', key: failing, n: 60, errors: 60, slowest: 3, hour: true }], 0, 4]);
+    });
+  });
+
+  test('mail-behind health: directMail probe excludes workspace-paced, paused and paused-sender rows while counting eligible direct mail', async t => {
+    await simulatedSesFixture(t, async ({ runtime }) => {
+      const { measure, emptyMemory } = await import('./src/operator/health/routes.js');
+      const { sql } = await import('drizzle-orm');
+      const rollback = Symbol('rollback');
+      const wGrowth = unique('dm-growth'), wSender = unique('dm-sender'), wPaused = unique('dm-paused');
+      const wBurst = unique('dm-burst'), wMktHeld = unique('dm-mktheld'), wEligible = unique('dm-ok');
+      const pausedSender = unique('snd-paused'), activeSender = unique('snd-active');
+      await runtime.db.transaction(async tx => {
+          // Clear any queued direct rows left by earlier tests inside this rollback-only transaction.
+          await tx.execute(sql`UPDATE sending_emails SET status='canceled' WHERE status='queued' AND campaign_id IS NULL`);
+          for (const wid of [wGrowth, wSender, wPaused, wBurst, wMktHeld, wEligible]) {
+            await tx.execute(sql`INSERT INTO workspaces(id,name,slug) VALUES(${wid},${wid},${wid})`);
+          }
+          for (const wid of [wGrowth, wSender, wBurst, wMktHeld, wEligible]) {
+            await tx.execute(sql`INSERT INTO provider_connections(id,workspace_id,kind,region,state,tenant_state,aws_account_id) VALUES(${wid},${wid},'shared',${REGION},'ready','ready','000000000000')`);
+          }
+          await tx.execute(sql`INSERT INTO provider_connections(id,workspace_id,kind,region,state,tenant_state,aws_account_id,paused_at,pause_reason)
+            VALUES(${wPaused},${wPaused},'shared',${REGION},'ready','ready','000000000000',now(),'standing pause')`);
+
+          const queueEmail = (wid: string, minutesAgo: number, opts: { kind?: 'transactional' | 'marketing'; senderId?: string | null; errorCode?: string | null; updatedMinutesAgo?: number } = {}) =>
+            tx.execute(sql`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,campaign_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,status,sender_id,error_code,created_at,updated_at)
+              VALUES(${unique('dm-em')},${wid},${REGION},'fixture',NULL,'hi@example.com','["r@example.com"]','[]','[]','Probe',${JSON.stringify({ kind: opts.kind ?? 'transactional' })}::jsonb,false,'queued',${opts.senderId ?? null},${opts.errorCode ?? null},now()-make_interval(mins=>${minutesAgo}),now()-make_interval(mins=>${opts.updatedMinutesAgo ?? minutesAgo}))`);
+
+          // 1. Workspace at its rolling hosted_growth cap (used >= cap), scheduled_at = NULL, error_code = NULL.
+          await tx.execute(sql`INSERT INTO sender_standing(workspace_id,phase,first_recipients,score,target,quality,band_limit,daily_limit,step,computed_at,growth_cap,growth_until)
+            VALUES(${wGrowth},'graded',100,97,92,97,NULL,NULL,'ok',now(),1000,now()+interval '2 days')`);
+          await tx.execute(sql`INSERT INTO hosted_growth_minutes(growth_key,minute,used) VALUES(${wGrowth},date_trunc('minute',now())-interval '20 minutes',1000)`);
+          await queueEmail(wGrowth, 40);
+
+          // 2. Paused child sender holds an old queued email (root sender is auto-created by workspaces_root_sender trigger).
+          const rootSender = (await tx.execute<{ id: string }>(sql`SELECT id FROM senders WHERE workspace_id=${wSender} AND parent_id IS NULL`)).rows[0]!.id;
+          await tx.execute(sql`INSERT INTO senders(id,workspace_id,parent_id,name,status,daily_limit) VALUES(${pausedSender},${wSender},${rootSender},'Paused','paused',500),(${activeSender},${wSender},${rootSender},'Active','active',500)`);
+          await queueEmail(wSender, 45, { senderId: pausedSender });
+
+          // 3. Paused workspace connection holds an old queued email.
+          await queueEmail(wPaused, 50);
+
+          // 4. Marketing-held workspace holds a marketing direct email.
+          await tx.execute(sql`UPDATE provider_connections SET marketing_held_at=now() WHERE workspace_id=${wMktHeld}`);
+          await queueEmail(wMktHeld, 55, { kind: 'marketing' });
+
+          // 5. Pool-paced workspace whose marketing minute bucket is full (split_tx = true).
+          await tx.execute(sql`INSERT INTO sender_standing(workspace_id,phase,first_recipients,score,target,quality,band_limit,daily_limit,step,computed_at)
+            VALUES(${wBurst},'graded',500,98,92,98,NULL,NULL,'ok',now())`);
+          await tx.execute(sql`INSERT INTO hosted_burst_windows(workspace_id,scope,minute,used)
+            VALUES(${wBurst},'',date_trunc('minute',now()),hosted_minute_cap(${wBurst}))`);
+          await queueEmail(wBurst, 42, { kind: 'marketing' });
+
+          const hostedRt = { db: tx as unknown as typeof runtime.db, config: { ...runtime.config, multiTenant: true } };
+          const selfRt = { db: tx as unknown as typeof runtime.db, config: { ...runtime.config, multiTenant: false } };
+
+          const allExcluded = (await measure(hostedRt, [], emptyMemory())).directMail;
+          assert.deepEqual(allExcluded, { due: 0, oldestSeconds: 0, workspaces: 0, capped: false });
+
+          // Self-hosted ignores hosted-only growth/burst/connection exclusions, still skips paused child sender.
+          const selfRes = (await measure(selfRt, [], emptyMemory())).directMail!;
+          assert.equal(selfRes.due, 4);
+          assert.equal(selfRes.workspaces, 4);
+
+          // Unpaced workspace with a 15-min-old email alongside all excluded rows -> only it is counted with its own age.
+          await queueEmail(wEligible, 15);
+          const oneEligible = (await measure(hostedRt, [], emptyMemory())).directMail!;
+          assert.equal(oneEligible.due, 1);
+          assert.equal(oneEligible.workspaces, 1);
+          assert.equal(oneEligible.capped, false);
+          assert.ok(oneEligible.oldestSeconds >= 840 && oneEligible.oldestSeconds <= 960, `expected ~900s, got ${oneEligible.oldestSeconds}`);
+
+          // Transactional email in the marketing-burst-capped split_tx workspace is NOT over-excluded.
+          await queueEmail(wBurst, 20, { kind: 'transactional' });
+          const splitRes = (await measure(hostedRt, [], emptyMemory())).directMail!;
+          assert.equal(splitRes.due, 2);
+          assert.equal(splitRes.workspaces, 2);
+          assert.ok(splitRes.oldestSeconds >= 1140 && splitRes.oldestSeconds <= 1260, `expected ~1200s, got ${splitRes.oldestSeconds}`);
+
+          // Active child sender is counted; stale HOSTED_BURST_LIMIT (40 min old, no active burst window) is counted.
+          await queueEmail(wSender, 25, { senderId: activeSender });
+          await queueEmail(wEligible, 35, { errorCode: 'HOSTED_BURST_LIMIT', updatedMinutesAgo: 35 });
+          const staleBurst = (await measure(hostedRt, [], emptyMemory())).directMail!;
+          assert.equal(staleBurst.due, 4);
+          assert.equal(staleBurst.workspaces, 3);
+          assert.ok(staleBurst.oldestSeconds >= 2040 && staleBurst.oldestSeconds <= 2160, `expected ~2100s, got ${staleBurst.oldestSeconds}`);
+
+          // Recent HOSTED_BURST_LIMIT (deferred this minute) IS excluded.
+          await queueEmail(wEligible, 48, { errorCode: 'HOSTED_BURST_LIMIT', updatedMinutesAgo: 0 });
+          const recentBurst = (await measure(hostedRt, [], emptyMemory())).directMail!;
+          assert.equal(recentBurst.due, 4);
+          assert.ok(recentBurst.oldestSeconds < 2500, `recent HOSTED_BURST_LIMIT should be excluded, got ${recentBurst.oldestSeconds}`);
+
+          // BYO: sponsor holds apply only to shared connections; healthy BYO stuck mail IS counted,
+          // while customer-side AWS pause/quota/throttle/auth errors and blocking health issues are excluded.
+          const wByoOk = unique('dm-byo-ok'), wByoErr = unique('dm-byo-err'), wByoUnreach = unique('dm-byo-role'), wByoRegPause = unique('dm-byo-reg');
+          await tx.execute(sql`UPDATE workspaces SET quota_sponsor=${wPaused} WHERE id=${wPaused}`);
+          for (const wid of [wByoOk, wByoErr, wByoUnreach, wByoRegPause]) {
+            await tx.execute(sql`INSERT INTO workspaces(id,name,slug,quota_sponsor) VALUES(${wid},${wid},${wid},${wPaused})`);
+          }
+          assert.equal((await tx.execute<{ h: string | null }>(sql`SELECT hosted_sponsor_hold(${wByoOk}) AS h`)).rows[0]?.h, 'pause', 'Fixture sponsor actually triggers hosted_sponsor_hold.');
+          await tx.execute(sql`INSERT INTO provider_connections(id,workspace_id,kind,region,state,tenant_state,aws_account_id,template_version,external_id,role_arn,platform_principal_arn,health) VALUES
+            (${wByoOk},${wByoOk},'byo',${REGION},'ready','ready','100000000001','v5',gen_random_uuid(),'fixture-role','fixture-platform',${JSON.stringify({ checkedAt: new Date().toISOString(), issues: [{ code: 'PRODUCTION_ACCESS_LOST', region: REGION, message: 'sandbox' }, { code: 'SENDING_PAUSED', region: 'eu-west-1', message: 'other region' }] })}::jsonb),
+            (${wByoErr},${wByoErr},'byo',${REGION},'ready','ready','100000000002','v5',gen_random_uuid(),'fixture-role','fixture-platform',NULL),
+            (${wByoUnreach},${wByoUnreach},'byo',${REGION},'ready','ready','100000000003','v5',gen_random_uuid(),'fixture-role','fixture-platform',${JSON.stringify({ checkedAt: new Date().toISOString(), issues: [{ code: 'ROLE_UNREACHABLE', message: 'role gone' }] })}::jsonb),
+            (${wByoRegPause},${wByoRegPause},'byo',${REGION},'ready','ready','100000000004','v5',gen_random_uuid(),'fixture-role','fixture-platform',${JSON.stringify({ checkedAt: new Date().toISOString(), issues: [{ code: 'SENDING_PAUSED', region: REGION, message: 'paused' }] })}::jsonb)`);
+          await queueEmail(wByoOk, 30);
+          for (const code of ['SES_ACCOUNT_SENDING_PAUSED', 'SES_DAILY_QUOTA_EXHAUSTED', 'SES_THROTTLED', 'SES_CREDENTIALS_INVALID', 'AWS_ACCESS_DENIED']) {
+            await queueEmail(wByoErr, 60, { errorCode: code });
+          }
+          await queueEmail(wByoUnreach, 60);
+          await queueEmail(wByoRegPause, 60);
+          const withByo = (await measure(hostedRt, [], emptyMemory())).directMail!;
+          assert.equal(withByo.due, 5, 'Healthy BYO row is counted even under a paused sponsor; broken/throttled BYO rows are excluded.');
+          assert.equal(withByo.workspaces, 4);
+          assert.ok(withByo.oldestSeconds < 2500, `Excluded 60m BYO rows must not inflate oldestSeconds, got ${withByo.oldestSeconds}`);
+          throw rollback;
+      }).catch((err: unknown) => { if (err !== rollback) throw err; });
     });
   });
 
@@ -59674,6 +64072,20 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const marketingTo=(to:string,key?:string)=>local('POST','/v1/emails/send',{from,to,subject:'Links',html:'<p>Hello</p>',text:'Hello',kind:'marketing'},'live',key ? {'Idempotency-Key':key} : {});
       // Own link hosts off: no link record to add.
       assert.deepEqual((await withLinkRecords(runtime,wid,[{name:domain,dns:[]}] as any[]))[0].dns,[]);
+      // A draft that fits today's remaining share (3 <= 6) carries no linkAllowance on sendEstimate.
+      const fitsDraft = ok(await local('POST','/v1/campaigns',{name:unique('link-fits'),from,subject:'Links',html:'<p>Fixture.</p>',audience:{listId:list.id}}),201);
+      ok(await local('GET',`/v1/campaigns/${fitsDraft.id}/audience`));
+      assert.equal('linkAllowance' in ok(await local('GET',`/v1/campaigns/${fitsDraft.id}`)).sendEstimate, false);
+      // A draft far above the warm-up curve caps its linkAllowance walk at 60 days; absent when linkWarmup is off.
+      const { linkWarmupWalk } = await import('./src/domains/link-domains.js');
+      assert.equal(linkWarmupWalk(runtime.config.linkWarmup!, 0, 6, 40).days, 3);
+      assert.equal(linkWarmupWalk(runtime.config.linkWarmup!, 0, 6, 5000).days, 60);
+      await db.query('UPDATE sending_campaigns SET audience_estimate=5000 WHERE id=$1',[fitsDraft.id]);
+      assert.deepEqual(ok(await local('GET',`/v1/campaigns/${fitsDraft.id}`)).sendEstimate.linkAllowance, { today: 6, left: 6, next: 12, days: 60 });
+      const savedWarmup = runtime.config.linkWarmup;
+      runtime.config.linkWarmup = undefined;
+      assert.equal('linkAllowance' in ok(await local('GET',`/v1/campaigns/${fitsDraft.id}`)).sendEstimate, false);
+      runtime.config.linkWarmup = savedWarmup;
       // A campaign: its review freezes no link host, its release records its recipients, and every copy links on the link domain.
       const first=await launch();
       assert.equal((await db.query("SELECT draft ? 'linkOrigin' AS frozen FROM sending_campaign_reviews WHERE campaign_id=$1",[first.id])).rows[0].frozen,false);
@@ -59693,11 +64105,22 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await page(new Request(`https://${shared}/unsubscribe/${foreign}`,{headers:{accept:'text/html'}}))).status,404);
       // Glass's activity feed shows the workspace's use of it today.
       assert.ok((await readActivity(runtime)).events.some(e=>e.kind==='link_fallback'&&e.workspace?.id===wid&&e.subject===shared&&e.detail==='4'&&e.tone==='neutral'));
-      // Two slots of this workspace's share remain. Its campaign releases those two, then waits at its cursor.
-      const paced = await launch(), view = async () => ok(await local('GET', `/v1/campaigns/${paced.id}`)).delivery;
+      // Two slots of this workspace's share remain. Pre-launch estimate exposes the link allowance and includes the reset wait.
+      const paced = ok(await local('POST','/v1/campaigns',{name:unique('link-domain'),from,subject:'Links',html:'<p>Fixture.</p>',audience:{listId:list.id}}),201);
+      ok(await local('GET',`/v1/campaigns/${paced.id}/audience`));
+      const preEst = ok(await local('GET',`/v1/campaigns/${paced.id}`)).sendEstimate;
+      assert.deepEqual(preEst.linkAllowance, { today: 6, left: 2, next: 12, days: 2 });
+      assert.ok(preEst.seconds !== null && preEst.seconds >= 86_400, `expected multi-day estimate, got ${preEst.seconds}`);
+      // Launching releases those two, then waits at its cursor with linkDaily populated on campaign and stats views.
+      ok(await local('POST',`/v1/campaigns/${paced.id}/send`,{revision:paced.revision}),202);
+      const view = async () => ok(await local('GET', `/v1/campaigns/${paced.id}`)).delivery;
       await run('campaign.run'); await run('email.dispatch'); await run('campaign.run');
-      const heldBudget = await view();
-      assert.deepEqual([heldBudget.expanded,heldBudget.waiting.reason,heldBudget.waiting.linkHold,await used()], [2,'pacing_window','daily_budget',6]);
+      const heldFull = ok(await local('GET', `/v1/campaigns/${paced.id}`));
+      const heldBudget = heldFull.delivery;
+      assert.deepEqual([heldBudget.expanded,heldBudget.waiting.reason,heldBudget.waiting.linkHold,heldBudget.waiting.linkDaily,await used()], [2,'pacing_window','daily_budget',{ today: 6, next: 12 },6]);
+      assert.deepEqual(ok(await local('GET', `/v1/campaigns/${paced.id}/stats`)).delivery.waiting.linkDaily, { today: 6, next: 12 });
+      assert.deepEqual(heldFull.sendEstimate.linkAllowance, { today: 6, left: 0, next: 12, days: 2 });
+      assert.ok(heldFull.sendEstimate.finishAt && Date.parse(heldFull.sendEstimate.finishAt) >= Date.parse(heldBudget.waiting.until));
       assert.deepEqual(hostsOf(delivered.splice(0)), [shared,shared]);
       error(await marketingTo('link-domain-2@example.net'),429,'LINK_BUDGET_REACHED');
       assert.equal(await used(),6,'A refused admission consumes nothing.');
@@ -59711,6 +64134,87 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await db.query("INSERT INTO link_fallback_days(workspace_id,host,day,recipients) VALUES ('other_a',$1,(now() AT TIME ZONE 'UTC')::date,12),('other_b',$1,(now() AT TIME ZONE 'UTC')::date,11)",[shared]);
       error(await marketingTo('link-domain-2@example.net'),429,'LINK_BUDGET_REACHED');
       assert.equal(await used(),7);
+      // Display isolation: a workspace that has sent nothing today while others nearly exhausted the pool sees its own share
+      // (`share - mine`), never other workspaces' live consumption (`limit - used`). Enforcement (`budget.left`) keeps the pool term.
+      await db.query("DELETE FROM link_fallback_days WHERE workspace_id=$1 AND host=$2 AND day=(now() AT TIME ZONE 'UTC')::date",[wid,shared]);
+      const isoBudget = (await linkBudget(runtime.db,runtime.config,wid))!;
+      assert.deepEqual([isoBudget.left, isoBudget.ownLeft, isoBudget.share], [1, 12, 12]);
+      const isoDraft = ok(await local('POST','/v1/campaigns',{name:unique('link-iso'),from,subject:'Links',html:'<p>Fixture.</p>',audience:{listId:list.id}}),201);
+      await db.query('UPDATE sending_campaigns SET audience_estimate=10 WHERE id=$1',[isoDraft.id]);
+      assert.equal('linkAllowance' in ok(await local('GET',`/v1/campaigns/${isoDraft.id}`)).sendEstimate, false, 'Fits own share despite global pool having only 1 left.');
+      await db.query('UPDATE sending_campaigns SET audience_estimate=20 WHERE id=$1',[isoDraft.id]);
+      assert.deepEqual(ok(await local('GET',`/v1/campaigns/${isoDraft.id}`)).sendEstimate.linkAllowance, { today: 12, left: 12, next: 24, days: 2 });
+      // Sponsor-wide daily share: non-exempt workspaces with the same quota_sponsor share one share for enforcement and
+      // display; unrelated, sponsorless, and exempt workspaces are isolated (exempt still counts toward platform `used`).
+      const { linkAllowance } = await import('./src/domains/link-domains.js');
+      const sponsor = unique('link-sponsor'), otherSponsor = unique('link-other');
+      const sibling = unique('ws_sib'), exemptSib = unique('ws_exempt'), unrelated = unique('ws_unrel'), sponsorless = unique('ws_solo');
+      const prevSponsor = (await db.query('SELECT quota_sponsor FROM workspaces WHERE id=$1', [wid])).rows[0]?.quota_sponsor ?? null;
+      await db.query('UPDATE workspaces SET quota_sponsor=$1 WHERE id=$2', [sponsor, wid]);
+      await db.query('INSERT INTO workspaces(id,slug,name,quota_sponsor,exempt_hosted_quotas) VALUES ($1,$1,$1,$2,false),($3,$3,$3,$2,true),($4,$4,$4,$5,false),($6,$6,$6,NULL,false)', [sibling, sponsor, exemptSib, unrelated, otherSponsor, sponsorless]);
+      await db.query("DELETE FROM link_fallback_days WHERE host=$1 AND day=(now() AT TIME ZONE 'UTC')::date", [shared]);
+      // age=1 -> limit=24, share=12, nextShare=24.
+      await db.query("INSERT INTO link_fallback_days(workspace_id,host,day,recipients) VALUES ($1,$6,(now() AT TIME ZONE 'UTC')::date,5),($2,$6,(now() AT TIME ZONE 'UTC')::date,4),($3,$6,(now() AT TIME ZONE 'UTC')::date,5),($4,$6,(now() AT TIME ZONE 'UTC')::date,2),($5,$6,(now() AT TIME ZONE 'UTC')::date,1)", [wid, sibling, exemptSib, unrelated, sponsorless, shared]);
+      const bWid = (await linkBudget(runtime.db, runtime.config, wid))!;
+      const bSib = (await linkBudget(runtime.db, runtime.config, sibling))!;
+      const bEx = (await linkBudget(runtime.db, runtime.config, exemptSib))!;
+      const bUnrel = (await linkBudget(runtime.db, runtime.config, unrelated))!;
+      const bSolo = (await linkBudget(runtime.db, runtime.config, sponsorless))!;
+      const bAll = (await linkBudget(runtime.db, runtime.config))!;
+      assert.deepEqual([bAll.used, bAll.limit], [17, 24]);
+      assert.deepEqual([bWid.used, bWid.ownLeft, bWid.left], [17, 3, 3]);
+      assert.deepEqual([bSib.used, bSib.ownLeft, bSib.left], [17, 3, 3]);
+      assert.deepEqual([bEx.used, bEx.ownLeft, bEx.left], [17, 7, 7]);
+      assert.deepEqual([bUnrel.used, bUnrel.ownLeft, bUnrel.left], [17, 10, 7]);
+      assert.deepEqual([bSolo.used, bSolo.ownLeft, bSolo.left], [17, 11, 7]);
+      assert.deepEqual(ok(await local('GET', `/v1/campaigns/${isoDraft.id}`)).sendEstimate.linkAllowance, { today: 12, left: 3, next: 24, days: 2 });
+      // When unrelated usage nearly exhausts the global pool, display `left` still reflects only the sponsor group (3), never others.
+      await db.query("UPDATE link_fallback_days SET recipients=8 WHERE workspace_id=$1 AND host=$2 AND day=(now() AT TIME ZONE 'UTC')::date", [unrelated, shared]);
+      const bTight = (await linkBudget(runtime.db, runtime.config, wid))!;
+      assert.deepEqual([bTight.used, bTight.ownLeft, bTight.left], [23, 3, 1]);
+      assert.deepEqual(ok(await local('GET', `/v1/campaigns/${isoDraft.id}`)).sendEstimate.linkAllowance, { today: 12, left: 3, next: 24, days: 2 });
+      // Once the first workspace consumes the sponsor's full share (12), the sibling is held even with global pool headroom.
+      await db.query("DELETE FROM link_fallback_days WHERE host=$1 AND day=(now() AT TIME ZONE 'UTC')::date", [shared]);
+      await db.query("INSERT INTO link_fallback_days(workspace_id,host,day,recipients) VALUES ($1,$2,(now() AT TIME ZONE 'UTC')::date,12)", [sibling, shared]);
+      assert.equal((await linkAllowance(runtime.db, runtime.config, wid, `https://${shared}`))?.left, 0);
+      error(await marketingTo('link-domain-2@example.net'), 429, 'LINK_BUDGET_REACHED');
+      assert.deepEqual(ok(await local('GET', `/v1/campaigns/${isoDraft.id}`)).sendEstimate.linkAllowance, { today: 12, left: 0, next: 24, days: 2 });
+      assert.equal((await linkBudget(runtime.db, runtime.config, unrelated))!.ownLeft, 12);
+      assert.equal((await linkBudget(runtime.db, runtime.config, sponsorless))!.ownLeft, 12);
+      assert.equal((await linkBudget(runtime.db, runtime.config, exemptSib))!.ownLeft, 12);
+      // Restore clean state before subsequent checks (wid had 1 today, other_a=12, other_b=11).
+      await db.query("DELETE FROM link_fallback_days WHERE host=$1 AND day=(now() AT TIME ZONE 'UTC')::date", [shared]);
+      await db.query('UPDATE workspaces SET quota_sponsor=$1 WHERE id=$2', [prevSponsor, wid]);
+      await db.query('DELETE FROM workspaces WHERE id=ANY($1)', [[sibling, exemptSib, unrelated, sponsorless]]);
+      await db.query("INSERT INTO link_fallback_days(workspace_id,host,day,recipients) VALUES ('other_a',$1,(now() AT TIME ZONE 'UTC')::date,12),('other_b',$1,(now() AT TIME ZONE 'UTC')::date,11),($2,$1,(now() AT TIME ZONE 'UTC')::date,1)", [shared, wid]);
+      // Scheduled campaign two UTC days ahead walks from that start day's full share (ignoring today's usage), and its
+      // finishAt aligns with the start day's UTC reset.
+      const prevWarmup = runtime.config.linkWarmup!;
+      runtime.config.linkWarmup = { initial: 12, full: 192, days: 5, workspacePercent: 50 };
+      const todayResetMs = Date.parse(isoBudget.until);
+      const twoDaysAhead = new Date(todayResetMs + 86_400_000 + 3_600_000).toISOString();
+      const schedDraft = ok(await local('POST','/v1/campaigns',{name:unique('link-sched'),from,subject:'Links',html:'<p>Fixture.</p>',audience:{listId:list.id}}),201);
+      ok(await local('POST',`/v1/campaigns/${schedDraft.id}/schedule`,{revision:schedDraft.revision,scheduledAt:twoDaysAhead}),202);
+      // age=1 today -> age=3 two UTC days ahead: share=48, next=96. 60 recipients take 2 days (48 on day+2, 12 at day+3 00:00 UTC).
+      await db.query("UPDATE sending_campaigns SET state='scheduled',total=60,expanded=0 WHERE id=$1",[schedDraft.id]);
+      const schedEst = ok(await local('GET',`/v1/campaigns/${schedDraft.id}`)).sendEstimate;
+      assert.deepEqual(schedEst.linkAllowance, { today: 48, left: 48, next: 96, days: 2 });
+      const day3ResetMs = todayResetMs + 2 * 86_400_000;
+      assert.ok(schedEst.finishAt && Date.parse(schedEst.finishAt) >= day3ResetMs && Date.parse(schedEst.finishAt) < day3ResetMs + 60_000, `expected finish right after day+3 reset, got ${schedEst.finishAt}`);
+      // 40 recipients fit on day+2 (40 <= 48) even though 40 > today's share (12): linkAllowance omitted, finishes on day+2.
+      await db.query('UPDATE sending_campaigns SET total=40 WHERE id=$1',[schedDraft.id]);
+      const schedFits = ok(await local('GET',`/v1/campaigns/${schedDraft.id}`)).sendEstimate;
+      assert.equal('linkAllowance' in schedFits, false);
+      assert.ok(schedFits.finishAt && Date.parse(schedFits.finishAt) < day3ResetMs, `expected finish on scheduled day, got ${schedFits.finishAt}`);
+      ok(await local('POST',`/v1/campaigns/${schedDraft.id}/unschedule`));
+      // Warm-up curve cap advances past the walked days when manual pacing stretches sending into later, larger days.
+      const { sharedLinkEstimate } = await import('./src/domains/link-domains.js');
+      const { estimateFinish } = await import('./src/standing-model.js');
+      const stretched = sharedLinkEstimate(runtime.config.linkWarmup, { age: 0, used: 0, limit: 12, share: 6, nextShare: 12, left: 6, ownLeft: 6, until: isoBudget.until }, 40)!;
+      assert.equal(stretched.estimate.days, 3);
+      const stretchedEnd = estimateFinish({ recipients: 40, start: 0, ratePerSecond: 100, perDay: [1, 1, 1, 37], link: { resetAt: 86_400_000, cap: stretched.cap } })!;
+      assert.ok(stretchedEnd < 4 * 86_400_000, `expected day 3 share (48) to carry remaining 37 without clamping to day 2 (24), got ${stretchedEnd}`);
+      runtime.config.linkWarmup = prevWarmup;
       // A pause takes the workspace off at once (a paused connection: an operator's pause or the abuse path; or the standing
       // ladder's pause step), with every use asking again; a warning, or a new workspace with no standing yet, doesn't.
       const paused=/isn’t sent while this workspace’s sending is paused/;
@@ -59748,11 +64252,13 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(await review(),['not_configured',{hostname:`links.${domain}`,active:false},`https://${shared}`]);
       await db.query("INSERT INTO link_hosts(workspace_id,domain,hostname,status) VALUES ($1,$2,'links.'||$2,'active')",[wid,domain]);
       assert.deepEqual(await review(),['not_configured',{hostname:`links.${domain}`,active:true},`https://links.${domain}`]);
+      // Active own link host bypasses the shared link domain, so linkAllowance is absent even while the shared pool is full.
+      assert.equal('linkAllowance' in ok(await local('GET',`/v1/campaigns/${fitsDraft.id}`)).sendEstimate, false);
       const ownCampaign = await launch(), registered = 'link-domain.example';
       await db.query("INSERT INTO deliverability_checks(kind,subject,status,checked_at,held_at) VALUES ('dbl',$1,'listed',now(),now())",[registered]);
       await run('campaign.run');
       const heldOwn = ok(await local('GET',`/v1/campaigns/${ownCampaign.id}`)).delivery;
-      assert.deepEqual([heldOwn.expanded,heldOwn.waiting.reason,heldOwn.waiting.linkHold], [0,'link_record','blocklist']);
+      assert.deepEqual([heldOwn.expanded,heldOwn.waiting.reason,heldOwn.waiting.linkHold,'linkDaily' in heldOwn.waiting], [0,'link_record','blocklist',false]);
       error(await marketingTo('link-domain-1@example.net'),429,'LINK_DOMAIN_HELD');
       // A scheduled message is judged on release, not on its scheduling day.
       const later = ok(await local('POST','/v1/emails/send',{from,to:'link-domain-2@example.net',subject:'Scheduled',text:'Later',kind:'marketing',scheduledAt:new Date(Date.now()+3600000).toISOString()}),202);
@@ -62646,19 +67152,37 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(loadConfig({ ...base, JEVF_API_KEY: 'synthetic-jevf-key', JEVF_ENDPOINT: 'https://jev.synthetic.invalid/v1/systemone', JEVF_MODEL: 'jev-test', JEVF_SCREEN_THRESHOLD: '0.70' }).screen,
         { mode: 'reject', jevf: { apiKey: 'synthetic-jevf-key', endpoint: 'https://jev.synthetic.invalid/v1/systemone', model: 'jev-test', threshold: 0.70, deadlineMs: 5000, maxConcurrency: 8 } });
       assert.equal(loadConfig({ ...base, JEVF_API_KEY: 'synthetic-jevf-key', JEVF_ENDPOINT: 'https://jevf.example.invalid/v1/systemone' }).screen?.jevf.endpoint, 'https://jevf.example.invalid/v1/systemone', 'A self-hosted HTTPS JevF endpoint is supported.');
-      // A malformed provider or policy setting disables the provider, by its exact name, and leaves safe defaults.
+      // A malformed primary credential/endpoint disables the provider, by its exact name, and leaves safe defaults.
       for (const [override, issue] of [
         [{ JEVF_ENDPOINT: 'http://jevf.example.invalid/v1/systemone' }, 'JEVF_ENDPOINT'],
         [{ JEVF_ENDPOINT: 'https://api.typesafe.ai/v1/systemone' }, 'JEVF_ENDPOINT'],
         [{ JEVF_ENDPOINT: 'https://opencode.ai/inference/systemone/v1/systemone' }, 'JEVF_ENDPOINT'],
         [{ JEVF_ENDPOINT: 'https://user:pass@jevf.example.invalid/v1/systemone' }, 'JEVF_ENDPOINT'],
-        [{ JEVF_SCREEN_THRESHOLD: '2' }, 'JEVF_SCREEN_THRESHOLD'],
-        [{ JEV_SCREEN_MODE: 'maybe' }, 'JEV_SCREEN_MODE'],
       ] as const) {
         const broken = loadConfig({ ...base, JEVF_API_KEY: 'synthetic-jevf-key', ...override });
         assert.deepEqual([broken.screen, broken.screenSettingIssues], [undefined, [issue]], JSON.stringify(override));
         assert.deepEqual(broken.screenLimits, { messageBytes: 65536, campaignBytes: 131072 }, 'A bad setting defaults safe.');
       }
+      // A malformed non-credential classifier knob falls back to its default and records the issue without nulling config.screen.
+      for (const [override, issue, check] of [
+        [{ JEVF_SCREEN_THRESHOLD: '2' }, 'JEVF_SCREEN_THRESHOLD', (s: NonNullable<ReturnType<typeof loadConfig>['screen']>) => s.jevf.threshold === 0.50],
+        [{ JEV_SCREEN_MODE: 'maybe' }, 'JEV_SCREEN_MODE', (s: NonNullable<ReturnType<typeof loadConfig>['screen']>) => s.mode === 'reject'],
+        [{ JEVF_DEADLINE_MS: '50' }, 'JEVF_DEADLINE_MS', (s: NonNullable<ReturnType<typeof loadConfig>['screen']>) => s.jevf.deadlineMs === 5000],
+        [{ JEVF_MAX_CONCURRENCY: '0' }, 'JEVF_MAX_CONCURRENCY', (s: NonNullable<ReturnType<typeof loadConfig>['screen']>) => s.jevf.maxConcurrency === 8],
+      ] as const) {
+        const degraded = loadConfig({ ...base, JEVF_API_KEY: 'synthetic-jevf-key', ...override });
+        assert.ok(degraded.screen && check(degraded.screen), JSON.stringify(override));
+        assert.deepEqual(degraded.screenSettingIssues, [issue], JSON.stringify(override));
+        assert.deepEqual(degraded.screenLimits, { messageBytes: 65536, campaignBytes: 131072 }, 'A bad setting defaults safe.');
+      }
+      // Optional secondary classifier: defaults model to JEVF_MODEL; invalid secondary does not null primary.
+      const withSecondary = loadConfig({ ...base, JEVF_API_KEY: 'synthetic-primary', JEVF_MODEL: 'jevf-m', JEVF_SECONDARY_API_KEY: 'synthetic-secondary', JEVF_SECONDARY_ENDPOINT: 'https://backup.example.invalid/v1/systemone' });
+      assert.deepEqual(withSecondary.screen?.secondary, { apiKey: 'synthetic-secondary', endpoint: 'https://backup.example.invalid/v1/systemone', model: 'jevf-m' });
+      assert.equal(withSecondary.screenSettingIssues, undefined);
+      const badSecondary = loadConfig({ ...base, JEVF_API_KEY: 'synthetic-primary', JEVF_SECONDARY_API_KEY: 'synthetic-secondary', JEVF_SECONDARY_ENDPOINT: 'http://backup.example.invalid/v1/systemone' });
+      assert.equal(badSecondary.screen?.jevf.apiKey, 'synthetic-primary');
+      assert.equal(badSecondary.screen?.secondary, undefined);
+      assert.deepEqual(badSecondary.screenSettingIssues, ['JEVF_SECONDARY_ENDPOINT']);
       // Screened-text limits: 24 KiB per message, 48 KiB per campaign (screened once), both configurable.
       assert.deepEqual(loadConfig(base).screenLimits, { messageBytes: 65536, campaignBytes: 131072 });
       assert.deepEqual(loadConfig({ ...base, JEV_MESSAGE_LIMIT_BYTES: '16384', JEV_CAMPAIGN_LIMIT_BYTES: '65536' }).screenLimits, { messageBytes: 16384, campaignBytes: 65536 });
@@ -62759,10 +67283,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const base = { BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN, JEVF_API_KEY: 'screen-log-fixture-key' };
     const placeholders = loadConfig({ ...base, JEVF_API_KEY: '', JEVF_ENDPOINT: '', JEVF_MODEL: undefined });
     assert.deepEqual([placeholders.screen, placeholders.screenSettingIssues], [undefined, undefined], 'Blank optional settings leave screening off without a Health warning.');
-    for (const [setting, value] of [['JEVF_ENDPOINT', 'http://jevf.screen-log.invalid/v1/systemone'], ['JEVF_DEADLINE_MS', '50']] as const) {
+    for (const [setting, value, disables] of [['JEVF_ENDPOINT', 'http://jevf.screen-log.invalid/v1/systemone', true], ['JEVF_DEADLINE_MS', '50', false]] as const) {
       const first = loadConfig({ ...base, [setting]: value }), again = loadConfig({ ...base, [setting]: value });
-      assert.deepEqual([first.screen, first.screenSettingIssues], [undefined, [setting]]);
-      assert.deepEqual([again.screen, again.screenSettingIssues], [undefined, [setting]]);
+      assert.deepEqual([first.screen === undefined, first.screenSettingIssues], [disables, [setting]]);
+      assert.deepEqual([again.screen === undefined, again.screenSettingIssues], [disables, [setting]]);
     }
     const content = lines.map(line => JSON.parse(line)).filter(line => line.code === 'OPTIONAL_FEATURE_DISABLED');
     assert.deepEqual(content.map(line => [line.feature, line.settings, 'reason' in line]), [['contentScreen', ['JEVF_ENDPOINT'], false], ['contentScreen', ['JEVF_DEADLINE_MS'], false]]);
@@ -68028,6 +72552,168 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       assert.ok(until > Date.now() + 23 * 3_600_000 && until <= Date.now() + 24 * 3_600_000 + 60_000, 'It waits for the sender’s day, not the next hour.');
     });
   });
+
+  test('internal workspace sends (mailbox thread, reply, inbound forward, relay test, flow step) resolve senderId from domain_claims; paused child refuses them; child-sender key cannot escalate', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, request, run }) => {
+      runtime.config.senders = true;
+      const prevFlows = runtime.config.flows, prevFence = runtime.config.claimFence;
+      cleanup(t, async () => { runtime.config.senders = false; runtime.config.flows = prevFlows; runtime.config.claimFence = prevFence; });
+      const wid = runtime.config.workspaceId, [a, b] = [domainName('senders-int-a'), domainName('senders-int-b')];
+      for (const name of [a, b]) await db.query("INSERT INTO domain_claims(name,workspace_id,sending_state) VALUES ($1,$2,'verified')", [name, wid]);
+      const createdKey = ok(await local('POST', '/v1/api-keys', { name: unique('senders-int-key'), permissions: ['read', 'send', 'manage'] }), 201);
+      const key = createdKey.secret as string;
+      const childA = ok(await request('POST', '/v1/senders', key, { name: 'Customer A', dailyLimit: 20, domains: [a] }), 201);
+      const childB = ok(await request('POST', '/v1/senders', key, { name: 'Customer B', dailyLimit: 20, domains: [b] }), 201);
+      const childAKey = ok(await request('POST', '/v1/api-keys', key, { name: unique('senders-int-child-a'), senderId: childA.id }), 201).secret as string;
+
+      // Receiving address on childA's domain.
+      const mdom = unique('mdom'), from = `support@${a}`;
+      await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status) VALUES($1,$2,$1,$3,$4,'active')", [mdom, wid, a, REGION]);
+      await db.query("INSERT INTO mailbox_regions(workspace_id,region,bucket,topic_arn) VALUES($1,$2,'local:','fixture')", [wid, REGION]);
+      const box = ok(await request('POST', '/v1/inbound/addresses', key, { address: from }), 201);
+
+      const senderOfEmail = async (id: string) => (await db.query('SELECT sender_id FROM sending_emails WHERE workspace_id=$1 AND id=$2', [wid, id])).rows[0]?.sender_id as string | null;
+      const emailOfMsg = async (msgId: string) => (await db.query('SELECT sending_email_id FROM mail_messages WHERE workspace_id=$1 AND id=$2', [wid, msgId])).rows[0]?.sending_email_id as string;
+
+      const inMsg = async (subject: string) => {
+        const mid = unique('msg'), tid = unique('thr');
+        await db.query('INSERT INTO mail_threads(id,workspace_id) VALUES($1,$2)', [tid, wid]);
+        await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,message_id,subject,from_address,"to",envelope_to,verdicts,text,received_at)
+          VALUES($1,$2,'inbound',$3,$4,$5,$6,'ana@example.org',$7,'[]','{"forwardEligible":true}','Hello',now())`,
+          [mid, wid, tid, REGION, `${mid}@example.org`, subject, JSON.stringify([{ address: from }])]);
+        await db.query("INSERT INTO mailbox_messages(mailbox_id,message_id,workspace_id,thread_id,direction,received_at) VALUES($1,$2,$3,$4,'inbound',now())", [box.id, mid, wid, tid]);
+        return { mid, tid };
+      };
+
+      // 1. Mailbox new thread + reply to inbound message on childA's domain resolve to childA.
+      const started = ok(await request('POST', '/v1/inbound/threads', key, { addressId: box.id, to: ['outside@example.net'], subject: 'Child thread', text: 'Hello from child sender.' }), 202);
+      const threadEmailId = await emailOfMsg(started.id);
+      assert.equal(await senderOfEmail(threadEmailId), childA.id, 'mailbox thread send attributed to childA');
+      const incoming = await inMsg('Reply to me');
+      const replied = ok(await request('POST', `/v1/inbound/threads/${incoming.tid}/reply`, key, { addressId: box.id, replyToMessageId: incoming.mid, text: 'Follow-up reply.' }), 202);
+      const replyEmailId = await emailOfMsg(replied.id);
+      assert.equal(await senderOfEmail(replyEmailId), childA.id, 'mailbox reply attributed to childA');
+
+      // sendEmail with replyAddressId keeps sendThrough's explicit senderId contract: never silently resolves to childA.
+      const root = (await db.query('SELECT id FROM senders WHERE workspace_id=$1 AND parent_id IS NULL', [wid])).rows[0].id as string;
+      error(await request('POST', '/v1/emails/send', key, mail({ from, replyAddressId: box.id })), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
+      error(await request('POST', '/v1/emails/send', key, mail({ from, senderId: root, replyAddressId: box.id })), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
+      error(await request('POST', '/v1/emails/send', key, mail({ from, senderId: childA.id, replyAddressId: box.id })), 422, 'SENDER_SEND_UNSUPPORTED');
+
+      // 2. Inbound forward on childA's domain resolves to childA.
+      const [{ sendToEndpoint }, { encrypt }] = await Promise.all([import('./src/webhooks/endpoints.js'), import('./src/webhooks/crypto.js')]);
+      const hookId = 'con_' + randomUUID().replaceAll('-', ''), hookName = 'fwd-child-a';
+      await db.query(`INSERT INTO mailbox_webhooks(id,workspace_id,type,key,name,event_types,encrypted_target,verified,confirmed_at,request_from)
+        VALUES($1,$2,'forward',$3,$3,'[]',$4,true,now()-interval '1 minute',$5)`,
+        [hookId, wid, hookName, await encrypt(runtime, 'dest@outside.example', `${wid}:endpoint:${hookId}`), from]);
+      const { mid: mid1 } = await inMsg('Forward me');
+      await sendToEndpoint(runtime, wid, { type: 'forward', webhook_id: hookId, payload: { messageId: mid1, type: 'message.received', data: { recipients: [from], junk: false } } } as never);
+      const fwdEmailId = (await db.query('SELECT email_id FROM mail_forward_once WHERE workspace_id=$1 AND message_id=$2 AND endpoint=$3', [wid, mid1, hookId])).rows[0]?.email_id as string;
+      assert.equal(await senderOfEmail(fwdEmailId), childA.id, 'inbound forward attributed to childA');
+
+      // 3. Reply-through-forward setup test on childA's domain resolves to childA.
+      await db.query('UPDATE workspaces SET relay_replies_enabled=true WHERE id=$1', [wid]);
+      const rf = ok(await request('PUT', `/v1/endpoints/${hookName}/reply-forwarding`, key, { enabled: true }), 200);
+      assert.equal(rf.status, 'testing');
+      const testEmailId = (await db.query('SELECT email_id FROM mail_forward_copies WHERE workspace_id=$1 AND endpoint_id=$2 AND is_setup_test ORDER BY created_at DESC LIMIT 1', [wid, hookId])).rows[0]?.email_id as string;
+      assert.equal(await senderOfEmail(testEmailId), childA.id, 'reply-forwarding setup test attributed to childA');
+
+      // 4. Flow step send on childA's domain resolves to childA.
+      runtime.config.flows = true; runtime.config.claimFence = true;
+      const [{ admitStep }, { SendInput }] = await Promise.all([import('./src/flows/runner.js'), import('./src/sending/schemas.js')]);
+      const flowIntent = (node: string) => ({
+        workspaceId: wid, flowId: unique('flw'), enrollmentId: unique('enr'), contactId: unique('con'), node,
+        startedAt: new Date().toISOString(), actorKeyId: createdKey.id as string, postalAddress: '1 Main St',
+        request: SendInput.parse({ from: `hello@${a}`, to: ['reader@example.net'], kind: 'transactional', subject: 'Flow step', text: 'Synthetic flow mail.' }),
+      });
+      const flowAdm = await admitStep(runtime, flowIntent('step1'));
+      assert.ok('emailId' in flowAdm.outcome, JSON.stringify(flowAdm.outcome));
+      const flowEmailId = flowAdm.outcome.emailId;
+      assert.equal(await senderOfEmail(flowEmailId), childA.id, 'flow step email attributed to childA');
+
+      // 5. Pausing childA refuses mailbox, forward, and flow step sends with SENDER_PAUSED.
+      assert.equal(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { status: 'paused' })).status, 'paused');
+      error(await request('POST', '/v1/inbound/threads', key, { addressId: box.id, to: ['outside@example.net'], subject: 'Paused', text: 'Blocked.' }), 403, 'SENDER_PAUSED');
+      const { mid: midPaused } = await inMsg('Paused forward');
+      await assert.rejects(() => sendToEndpoint(runtime, wid, { type: 'forward', webhook_id: hookId, payload: { messageId: midPaused, type: 'message.received', data: { recipients: [from], junk: false } } } as never),
+        (err: unknown) => (err as { code?: string })?.code === 'SENDER_PAUSED');
+      const pausedFlow = await admitStep(runtime, flowIntent('step2'));
+      assert.ok('error' in pausedFlow.outcome && pausedFlow.outcome.error.code === 'SENDER_PAUSED', JSON.stringify(pausedFlow.outcome));
+      assert.equal(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { status: 'active' })).status, 'active');
+
+      // 6. All queued childA emails dispatch cleanly and stay attributed to childA.
+      await run('email.dispatch');
+      for (const eid of [threadEmailId, replyEmailId, fwdEmailId, testEmailId, flowEmailId]) {
+        assert.deepEqual((await db.query('SELECT status, sender_id FROM sending_emails WHERE id=$1', [eid])).rows, [{ status: 'accepted', sender_id: childA.id }], eid);
+      }
+
+      // 7. Security invariant: childA's key cannot escalate to childB's domain or mailbox routes, and resolveDomainSender never overrides actor.senderId.
+      error(await request('POST', '/v1/emails/send', childAKey, mail({ from: `hello@${b}` })), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
+      error(await request('POST', '/v1/inbound/threads', childAKey, { addressId: box.id, to: ['outside@example.net'], subject: 'Nope', text: 'Nope.' }), 403, 'ADMIN_REQUIRED');
+      const { resolveDomainSender } = await import('./src/senders/gate.js');
+      assert.equal(await resolveDomainSender(runtime, runtime.db, { workspaceId: wid, keyId: 'child-key', permissions: ['send'], domains: [], senderId: childA.id }, `hello@${b}`), childA.id);
+      // Longest-suffix match: an unassigned subdomain claim resolves to root (undefined), not its parent childA.
+      await db.query("INSERT INTO domain_claims(name,workspace_id,sending_state,sender_id) VALUES ($1,$2,'verified',NULL)", [`sub.${a}`, wid]);
+      const wsActor = { workspaceId: wid, keyId: createdKey.id as string, permissions: ['send'] as ('send')[], domains: [] };
+      assert.equal(await resolveDomainSender(runtime, runtime.db, wsActor, `hi@sub.${a}`), undefined);
+      assert.equal(await resolveDomainSender(runtime, runtime.db, wsActor, `hi@other.${a}`), childA.id);
+    });
+  });
+
+  test('moving or removing a domain while an email is queued cancels it at dispatch with SENDER_DOMAIN_NOT_ASSIGNED instead of sending or looping', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, request, run }) => {
+      runtime.config.senders = true;
+      cleanup(t, async () => { runtime.config.senders = false; });
+      const wid = runtime.config.workspaceId, [a, b, rootDom] = [domainName('senders-move-a'), domainName('senders-move-b'), domainName('senders-move-r')];
+      for (const name of [a, b, rootDom]) await db.query("INSERT INTO domain_claims(name,workspace_id,sending_state) VALUES ($1,$2,'verified')", [name, wid]);
+      const key = ok(await local('POST', '/v1/api-keys', { name: unique('senders-move-key'), permissions: ['read', 'send', 'manage'] }), 201).secret as string;
+      const childA = ok(await request('POST', '/v1/senders', key, { name: 'Customer A', dailyLimit: 10, domains: [a] }), 201);
+      const childB = ok(await request('POST', '/v1/senders', key, { name: 'Customer B', dailyLimit: 10, domains: [b] }), 201);
+      const send = async (from: string, extra: Json = {}) => ok(await request('POST', '/v1/emails/send', key, mail({ from, ...extra })), 202);
+      const emailA = (await send(`hello@${a}`, { senderId: childA.id })).id as string;
+      const emailSub = (await send(`hi@sub.${a}`, { senderId: childA.id })).id as string;
+      const emailRoot = (await send(`hello@${rootDom}`)).id as string;
+      const emailB = (await send(`hello@${b}`, { senderId: childB.id })).id as string;
+
+      // Move a from childA to childB, and assign rootDom to childB; b stays with childB.
+      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { domains: [] })).domains, []);
+      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childB.id}`, key, { domains: [a, b, rootDom] })).domains.sort(), [a, b, rootDom].sort());
+
+      await run('email.dispatch');
+      await run('email.dispatch');
+      for (const id of [emailA, emailSub, emailRoot]) {
+        const row = (await db.query('SELECT status, error_code, attempt_started_at, lease_until, dispatch_version, hosted_charged(status, provider_id, error_code) AS charged FROM sending_emails WHERE id=$1', [id])).rows[0];
+        assert.deepEqual(row, { status: 'canceled', error_code: 'SENDER_DOMAIN_NOT_ASSIGNED', attempt_started_at: null, lease_until: null, dispatch_version: 0, charged: false }, id);
+      }
+      assert.deepEqual((await db.query('SELECT status, sender_id FROM sending_emails WHERE id=$1', [emailB])).rows, [{ status: 'accepted', sender_id: childB.id }]);
+
+      // Removing a domain back to root cancels queued child mail even if NIGHTMAIL_SENDERS is switched off.
+      const emailB2 = (await send(`hello@${b}`, { senderId: childB.id })).id as string;
+      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childB.id}`, key, { domains: [a, rootDom] })).domains.sort(), [a, rootDom].sort());
+      runtime.config.senders = false;
+      try { await run('email.dispatch'); } finally { runtime.config.senders = true; }
+      assert.deepEqual((await db.query('SELECT status, error_code, dispatch_version FROM sending_emails WHERE id=$1', [emailB2])).rows,
+        [{ status: 'canceled', error_code: 'SENDER_DOMAIN_NOT_ASSIGNED', dispatch_version: 0 }]);
+    });
+  });
+
+  test('migration 633 creates domain_claims_workspace_sender cleanly and is idempotent when re-run, and prod enables NIGHTMAIL_SENDERS', async t => {
+    const source = await readFile(new URL('./migrations/633_domain_claims_sender_indexes.sql', import.meta.url), 'utf8');
+    assert.ok(source.startsWith('-- bane:no-transaction\n'), 'uses online non-transactional migration header');
+    const statements = source.split('\n').map(s => s.trim()).filter(s => s && !s.startsWith('--'));
+    assert.equal(statements.length, 1);
+    const client = new pg.Client({ connectionString: FIXTURE_DATABASE_URL });
+    await client.connect();
+    cleanup(t, () => client.end());
+    const idx = async () => (await client.query(`SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'domain_claims_workspace_sender'`)).rows;
+    assert.deepEqual(await idx(), [{ indisvalid: true }], 'index exists and is valid after migrate');
+    // Re-running CONCURRENTLY IF NOT EXISTS outside a transaction is a safe no-op.
+    await client.query(statements[0]!);
+    assert.deepEqual(await idx(), [{ indisvalid: true }], 'index remains valid after double-run');
+    const ts = (await import('typescript')).default;
+    const prod = ts.parseConfigFileTextToJson('wrangler.prod.jsonc', await readFile(new URL('./wrangler.prod.jsonc', import.meta.url), 'utf8')).config;
+    assert.equal(prod.vars.NIGHTMAIL_SENDERS, 'on');
+  });
 });
 
 describe('Senders: sends at once on Hosted', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database (API_FIXTURE_DATABASE_URL, or DATABASE_URL with a local API)' }, () => {
@@ -68211,4 +72897,397 @@ describe('Senders: sends at once on Hosted', { skip: !FIXTURE_DATABASE_URL && 'n
       await q('DELETE FROM domain_claims WHERE workspace_id=$1 AND name=$2', [w, domain]);
     }
   });
+});
+
+test('sender standing refresh yields to request locks and never blocks request paths mid-run', async t => {
+  const [{ drizzle }, { loadConfig }, { applyChange, refreshStanding, standingTick }] = await Promise.all([
+    import('drizzle-orm/node-postgres'), import('./src/config.js'), import('./src/standing/engine.js'),
+  ]);
+  const adminDb = await fixtureDatabase(t), refreshClient = await fixtureDatabase(t), reqClient = await fixtureDatabase(t), overlapClient = await fixtureDatabase(t);
+  const wid1 = unique('standing-lock-a'), wid2 = unique('standing-lock-b');
+  const clearStandingState = async () => {
+    await adminDb.query("DELETE FROM job_schedule WHERE workspace_id IN ('maintenance:standing:active','maintenance:standing')").catch(() => {});
+    await adminDb.query("DELETE FROM sending_upload_reconcile WHERE id = 'standing-evidence-after' OR id = ANY($1::text[])", [[`standing-evidence:${wid1}`, `standing-evidence:${wid2}`]]).catch(() => {});
+  };
+  await clearStandingState();
+  cleanup(t, async () => {
+    await clearStandingState();
+    for (const w of [wid1, wid2]) {
+      await adminDb.query('DELETE FROM sending_emails WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM sending_metrics_hourly WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM sending_metrics_ten_minute WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM hosted_usage_hourly WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM jobs WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM workspaces WHERE id=$1', [w]).catch(() => {});
+    }
+  });
+  for (const w of [wid1, wid2]) {
+    await adminDb.query('INSERT INTO workspaces(id,name,slug) VALUES ($1,$1,$1)', [w]);
+    await adminDb.query("INSERT INTO ses_installation_settings(workspace_id,installation_id,default_region,enabled_regions) VALUES ($1,$1,$2,jsonb_build_array($2::text))", [w, REGION]);
+    await adminDb.query("INSERT INTO provider_connections(id,workspace_id,kind,region,state,tenant_state,aws_account_id) VALUES ($1,$1,'shared',$2,'ready','ready','000000000000')", [w, REGION]);
+    await adminDb.query("INSERT INTO sender_standing(workspace_id,phase,daily_limit,band_limit,evidence_at,computed_at) VALUES ($1,'calibrating',500,500,now()-interval '2 hours',now()-interval '7 hours')", [w]);
+    await adminDb.query(
+      `INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,status,provider_id,event_outcomes,created_at)
+       SELECT $1||n,$2,$3,'fixture','sender@lock-fixture.example',jsonb_build_array('u'||n||'@example.net'),'[]','[]','Lock','{"kind":"transactional"}',false,'delivered','p-'||$1||n,3,now()-make_interval(mins=>n)
+       FROM generate_series(1,25) n`,
+      [unique('sl-'), w, REGION],
+    );
+  }
+  const config = loadConfig({
+    PUBLIC_URL: PUBLIC_ORIGIN, BANE_ROOT_SECRET: AUTH_SECRET, MULTI_TENANT: 'true',
+    ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', ACCOUNT_ISSUER: process.env.ACCOUNT_ISSUER,
+    ACCOUNT_CLIENT_ID: 'fixture', ACCOUNT_CLIENT_PRIVATE_KEY: 'unused-in-session-fixture',
+    ENABLE_LIVE_SES: 'false', DEFAULT_SES_REGION: REGION,
+  });
+  // Part A: pause refreshStanding mid-evidence-scan and prove request paths (applyChange + hosted_allowance), an
+  // overlapping unscoped refresh, and standingTick neither wait on refreshStanding nor burn standingTick's 10-minute slot.
+  const refreshPid = (await refreshClient.query('SELECT pg_backend_pid() AS pid')).rows[0].pid as number;
+  let enteredScan!: () => void, releaseScan!: () => void, paused = false;
+  const inScan = new Promise<void>(resolve => { enteredScan = resolve; });
+  const resumeScan = new Promise<void>(resolve => { releaseScan = resolve; });
+  const rawQuery = refreshClient.query.bind(refreshClient) as (...args: unknown[]) => unknown;
+  (refreshClient as unknown as { query: (...args: unknown[]) => unknown }).query = (...args: unknown[]) => {
+    const first = args[0], text = typeof first === 'string' ? first : (first as { text?: string } | null)?.text ?? '';
+    if (!paused && text.includes('WITH page AS MATERIALIZED')) {
+      paused = true;
+      const promise = Promise.resolve(rawQuery(...args));
+      return promise.then(async result => { enteredScan(); await resumeScan; return result; });
+    }
+    return rawQuery(...args);
+  };
+  const refreshRuntime = { db: drizzle(refreshClient), config, storage: {} as never } as import('./src/core/types.js').Runtime;
+  const overlapRuntime = { db: drizzle(overlapClient), config, storage: {} as never } as import('./src/core/types.js').Runtime;
+  await adminDb.query("INSERT INTO job_schedule(workspace_id,next_wake_at) VALUES ('maintenance:standing',now()-interval '1 minute') ON CONFLICT(workspace_id) DO UPDATE SET next_wake_at=excluded.next_wake_at");
+  const running = refreshStanding(refreshRuntime);
+  await inScan;
+  try {
+    // Mid-scan: refreshStanding holds zero row/table locks on sender_standing or provider_connections.
+    const heldLocks = (await adminDb.query(
+      `SELECT relation::regclass::text AS rel, mode FROM pg_locks
+       WHERE pid=$1 AND granted AND locktype='relation' AND mode IN ('RowShareLock','RowExclusiveLock','ShareUpdateExclusiveLock','ShareLock','ExclusiveLock','AccessExclusiveLock')
+         AND relation::regclass::text IN ('sender_standing','provider_connections')`,
+      [refreshPid],
+    )).rows;
+    assert.deepEqual(heldLocks, [], 'Evidence scan must hold zero locks on sender_standing or provider_connections.');
+    // Request paths complete under a tight 250 ms lock_timeout while refreshStanding is mid-scan.
+    await reqClient.query('BEGIN');
+    try {
+      await reqClient.query("SET LOCAL lock_timeout = '250ms'");
+      const allowance = await reqClient.query('SELECT allowance FROM hosted_allowance($1,1,0,500,NULL,NULL,10)', [wid1]);
+      assert.equal(allowance.rows.length, 1);
+      const applied = await applyChange(drizzle(reqClient), { workspaceId: wid1, actor: { kind: 'operator', via: 'console' }, kind: 'operator', watch: true });
+      assert.ok(applied && applied.version >= 2);
+      await reqClient.query('COMMIT');
+    } catch (error) {
+      await reqClient.query('ROLLBACK').catch(() => {});
+      throw error;
+    }
+    // An overlapping unscoped refresh returns immediately instead of piling up behind the active run.
+    const overlap = await refreshStanding(overlapRuntime);
+    assert.deepEqual(overlap, { evaluated: 0, changed: 0, skipped: true });
+    // standingTick must not advance its 10-minute maintenance:standing slot when the active lease is held.
+    await standingTick(overlapRuntime);
+    const slotStillDue = (await adminDb.query("SELECT next_wake_at <= now() AS due FROM job_schedule WHERE workspace_id='maintenance:standing'")).rows[0]?.due;
+    assert.equal(slotStillDue, true, 'standingTick must leave maintenance:standing due when active lease is held.');
+  } finally {
+    releaseScan();
+  }
+  await running;
+  assert.equal((await adminDb.query('SELECT sum(emails)::int AS n FROM sender_score_daily WHERE workspace_id=$1', [wid1])).rows[0].n, 25);
+  // Once the active lease is released, standingTick runs and advances maintenance:standing into the future.
+  await standingTick(overlapRuntime);
+  const slotAdvanced = (await adminDb.query("SELECT next_wake_at > now() + interval '5 minutes' AS future FROM job_schedule WHERE workspace_id='maintenance:standing'")).rows[0]?.future;
+  assert.equal(slotAdvanced, true, 'standingTick should advance its 10-minute slot once the active lease is free.');
+
+  // Part B: when requests hold locks on sender_standing (applyChange) or workspaces+provider_connections (operator limit),
+  // refreshStanding yields via SKIP LOCKED / lock_timeout instead of blocking or deadlocking. Delete wid2's sender_score_daily
+  // rows first so INSERT INTO sender_score_daily inserts a fresh row and genuinely takes FOR KEY SHARE on workspaces.
+  await adminDb.query('DELETE FROM sender_score_daily WHERE workspace_id=$1', [wid2]);
+  await adminDb.query('UPDATE sender_standing SET evidence_at=NULL WHERE workspace_id=ANY($1::text[])', [[wid1, wid2]]);
+  await reqClient.query('BEGIN');
+  try {
+    await reqClient.query('SELECT 1 FROM sender_standing WHERE workspace_id=$1 FOR UPDATE', [wid1]);
+    await reqClient.query("SELECT 1 FROM workspaces w JOIN provider_connections pc ON pc.workspace_id=w.id AND pc.kind='shared' WHERE w.id=$1 FOR UPDATE OF w,pc", [wid2]);
+    await refreshStanding(overlapRuntime, { only: wid1 });
+    await refreshStanding(overlapRuntime, { only: wid2 });
+    // While locks are held, both refreshes must have yielded without updating evidence_at (saving checkpoints instead).
+    const during = (await adminDb.query('SELECT workspace_id, evidence_at IS NULL AS pending FROM sender_standing WHERE workspace_id=ANY($1::text[]) ORDER BY workspace_id', [[wid1, wid2]])).rows;
+    assert.deepEqual(during, [{ workspace_id: wid1, pending: true }, { workspace_id: wid2, pending: true }]);
+    // The request holding wid2 can still advance sender_standing.sequence and commit with zero deadlock.
+    await reqClient.query('UPDATE sender_standing SET sequence=sequence+1 WHERE workspace_id=$1', [wid2]);
+    await reqClient.query('COMMIT');
+  } catch (error) {
+    await reqClient.query('ROLLBACK').catch(() => {});
+    throw error;
+  }
+  // Once the request releases its locks, the next refresh commits cleanly from checkpoints and deletes them.
+  await refreshStanding(overlapRuntime, { only: wid1 });
+  await refreshStanding(overlapRuntime, { only: wid2 });
+  const after = (await adminDb.query('SELECT workspace_id, evidence_at IS NOT NULL AS ev FROM sender_standing WHERE workspace_id=ANY($1::text[]) ORDER BY workspace_id', [[wid1, wid2]])).rows;
+  assert.deepEqual(after, [{ workspace_id: wid1, ev: true }, { workspace_id: wid2, ev: true }]);
+  assert.equal((await adminDb.query('SELECT sum(emails)::int AS n FROM sender_score_daily WHERE workspace_id=$1', [wid2])).rows[0].n, 25);
+  const leftovers = (await adminDb.query('SELECT id FROM sending_upload_reconcile WHERE id=ANY($1::text[])', [[`standing-evidence:${wid1}`, `standing-evidence:${wid2}`]])).rows;
+  assert.deepEqual(leftovers, []);
+});
+
+test('sender standing refresh pages across ties, resumes checkpoints, rotates fairly, fences screen/unsub, and yields on 57014', async t => {
+  const [{ drizzle }, { loadConfig }, { refreshStanding }] = await Promise.all([
+    import('drizzle-orm/node-postgres'), import('./src/config.js'), import('./src/standing/engine.js'),
+  ]);
+  const adminDb = await fixtureDatabase(t), workClient = await fixtureDatabase(t);
+  const widA = unique('standing-mp-a'), widB = unique('standing-mp-b'), widC = unique('standing-mp-c');
+  const byoTopic = `arn:aws:sns:${REGION}:111111111111:${unique('byo-topic')}`;
+  const sharedTopic = `arn:aws:sns:${REGION}:000000000000:${unique('shared-topic')}`;
+  const campA = unique('cmp-standing');
+  const clearState = async () => {
+    await adminDb.query("DELETE FROM job_schedule WHERE workspace_id IN ('maintenance:standing:active','maintenance:standing')").catch(() => {});
+    await adminDb.query("DELETE FROM sending_upload_reconcile WHERE id = 'standing-evidence-after' OR id = ANY($1::text[])",
+      [[`standing-evidence:${widA}`, `standing-evidence:${widB}`, `standing-evidence:${widC}`]]).catch(() => {});
+  };
+  await clearState();
+  cleanup(t, async () => {
+    await clearState();
+    await adminDb.query('DELETE FROM provider_feedback_history WHERE topic_arn=ANY($1::text[])', [[byoTopic, sharedTopic]]).catch(() => {});
+    for (const w of [widA, widB, widC]) {
+      await adminDb.query('DELETE FROM sending_emails WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM sending_campaigns WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM audience_consent_audit WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM hosted_screen_hourly WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM hosted_health_hourly WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM sending_metrics_hourly WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM sending_metrics_ten_minute WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM hosted_usage_hourly WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM jobs WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM workspaces WHERE id=$1', [w]).catch(() => {});
+    }
+  });
+  await adminDb.query("INSERT INTO provider_feedback_history(topic_arn,region,aws_account_id,kind) VALUES ($1,$2,'111111111111','byo'),($3,$2,'000000000000','shared')", [byoTopic, REGION, sharedTopic]);
+  for (const w of [widA, widB, widC]) {
+    await adminDb.query('INSERT INTO workspaces(id,name,slug) VALUES ($1,$1,$1)', [w]);
+    await adminDb.query("INSERT INTO ses_installation_settings(workspace_id,installation_id,default_region,enabled_regions) VALUES ($1,$1,$2,jsonb_build_array($2::text))", [w, REGION]);
+    await adminDb.query("INSERT INTO provider_connections(id,workspace_id,kind,region,state,tenant_state,aws_account_id) VALUES ($1,$1,'shared',$2,'ready','ready','000000000000')", [w, REGION]);
+    await adminDb.query("INSERT INTO sender_standing(workspace_id,phase,daily_limit,band_limit,evidence_at,computed_at) VALUES ($1,'calibrating',500,500,$2,now()-interval '7 hours')",
+      [w, w === widC ? new Date() : null]);
+  }
+  await adminDb.query("INSERT INTO sending_campaigns(id,workspace_id,draft) VALUES ($1,$2,'{}')", [campA, widA]);
+  // Seed widA with 56 emails spanning 3 UTC days, including a 12-row exact created_at tie straddling page boundaries,
+  // marketing/campaign/clicked/bounced/complained/suppressed/multi-recipient/simulator-only/simulated/BYO/shared rows.
+  const todayMidnight = new Date(); todayMidnight.setUTCHours(0, 0, 0, 0);
+  const ts = (dayOffset: number, minsAfterMidnight: number) => new Date(todayMidnight.getTime() - dayOffset * 86_400_000 + minsAfterMidnight * 60_000);
+  const tieTs = ts(1, 300);
+  for (let i = 1; i <= 56; i++) {
+    const dayOffset = i <= 18 ? 0 : i <= 40 ? 1 : 2;
+    const createdAt = i >= 19 && i <= 30 ? tieTs : ts(dayOffset, 10 + i);
+    const simulated = i === 3 || i === 45;
+    const to = i === 4 ? ['success@simulator.amazonses.com']
+      : i === 5 ? ['success@simulator.amazonses.com', 'real-second@example.net']
+      : i === 6 ? []
+      : [`r${i}@example.net`];
+    const cc = i === 6 ? ['cc-real@example.net'] : [];
+    const topic = i === 7 ? byoTopic : i === 8 ? sharedTopic : null;
+    const campaignId = i % 5 === 0 ? campA : null;
+    const snapshot = i % 4 === 0 ? { kind: 'marketing' } : i % 7 === 0 ? { bulk: true } : { kind: 'transactional' };
+    let status = 'delivered', providerId: string | null = `p-mp-${i}`, outcomes = 3;
+    if (i === 10 || i === 25) { status = 'suppressed'; providerId = null; outcomes = 0; }
+    else if (i === 11 || i === 35) { status = 'bounced'; outcomes = 5; }
+    else if (i === 12 || i === 40) { status = 'complained'; outcomes = 11; }
+    else if (i % 6 === 0) { outcomes = 35; } // accepted + delivered + clicked
+    await adminDb.query(
+      `INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,status,provider_id,event_outcomes,campaign_id,feedback_topic_arn,created_at)
+       VALUES ($1,$2,$3,'fixture','sender@mp.example',$4::jsonb,$5::jsonb,'[]','MP',$6::jsonb,$7,$8,$9,$10,$11,$12,$13)`,
+      [`mp-e-${String(i).padStart(3, '0')}`, widA, REGION, JSON.stringify(to), JSON.stringify(cc), JSON.stringify(snapshot), simulated, status, providerId, outcomes, campaignId, topic, createdAt],
+    );
+  }
+  // Screen and unsubscribe evidence across today and yesterday (including duplicate contact unsubscribes on same day).
+  const todayHour = new Date(todayMidnight.getTime());
+  const yestHour = new Date(todayMidnight.getTime() - 86_400_000 + 3600_000);
+  await adminDb.query("INSERT INTO hosted_screen_hourly(workspace_id,epoch,hour,screened,rejected) VALUES ($1,'-infinity',$2,14,2),($1,'-infinity',$3,20,3)", [widA, todayHour, yestHour]);
+  await adminDb.query(
+    `INSERT INTO audience_consent_audit(id,workspace_id,contact_id,email,status,source,occurred_at) VALUES
+     ($1,$5,'c1','c1@example.net','unsubscribed','footer-confirm',$6),
+     ($2,$5,'c1','c1@example.net','unsubscribed','rfc8058-post',$6),
+     ($3,$5,'c2','c2@example.net','unsubscribed','preferences',$7),
+     ($4,$5,'c3','c3@example.net','unsubscribed','api',$7)`,
+    [unique('au'), unique('au'), unique('au'), unique('au'), widA, new Date(todayMidnight.getTime() + 60_000), new Date(todayMidnight.getTime() - 43_200_000)],
+  );
+  // Seed widB (small due workspace: 4 emails).
+  await adminDb.query(
+    `INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,status,provider_id,event_outcomes,created_at)
+     SELECT $1||n,$2,$3,'fixture','b@mp.example',jsonb_build_array('b'||n||'@example.net'),'[]','[]','B','{"kind":"transactional"}',false,'delivered','pb-'||n,3,now()-make_interval(mins=>n)
+     FROM generate_series(1,4) n`,
+    [unique('mpb-'), widB, REGION],
+  );
+  // Seed widC (current evidence, crossing complaint pause threshold: 10 complaints / 200 accepted = 5%).
+  await adminDb.query("INSERT INTO hosted_health_hourly(workspace_id,epoch,hour,accepted,bounces,complaints) VALUES ($1,'-infinity',date_trunc('hour',now(),'UTC'),200,0,10)", [widC]);
+
+  const config = loadConfig({
+    PUBLIC_URL: PUBLIC_ORIGIN, BANE_ROOT_SECRET: AUTH_SECRET, MULTI_TENANT: 'true',
+    ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', ACCOUNT_ISSUER: process.env.ACCOUNT_ISSUER,
+    ACCOUNT_CLIENT_ID: 'fixture', ACCOUNT_CLIENT_PRIVATE_KEY: 'unused-in-session-fixture',
+    ENABLE_LIVE_SES: 'false', DEFAULT_SES_REGION: REGION,
+  });
+
+  // Intercept queries on workClient so we can inject 57014 timeouts deterministically at specific stages.
+  let failOnLimit16 = true, failOnLimit8 = true, failDiscovery = false, failCandidates = false;
+  let sawFallbackTimeout = false;
+  const rawWorkQuery = workClient.query.bind(workClient) as (...args: unknown[]) => unknown;
+  (workClient as unknown as { query: (...args: unknown[]) => unknown }).query = (...args: unknown[]) => {
+    const first = args[0], text = typeof first === 'string' ? first : (first as { text?: string } | null)?.text ?? '';
+    const values = Array.isArray(args[1]) ? args[1] : (first as { values?: unknown[] } | null)?.values ?? [];
+    if (text.includes("set_config('statement_timeout'") && values.includes('15000ms')) sawFallbackTimeout = true;
+    if (failOnLimit16 && text.includes('WITH page AS MATERIALIZED') && values.includes(16)) {
+      failOnLimit16 = false;
+      return Promise.reject(Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }));
+    }
+    if (failOnLimit8 && text.includes('WITH page AS MATERIALIZED') && values.includes(8)) {
+      failOnLimit8 = false;
+      return Promise.reject(Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }));
+    }
+    if (failDiscovery && text.includes('LEFT JOIN sending_upload_reconcile cp')) {
+      return Promise.reject(Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }));
+    }
+    if (failCandidates && text.includes('FROM c JOIN provider_connections pc')) {
+      return Promise.reject(Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }));
+    }
+    return rawWorkQuery(...args);
+  };
+  const runtime = { db: drizzle(workClient), config, storage: {} as never } as import('./src/core/types.js').Runtime;
+
+  // 1. Multi-page parity across ties, forced halving (16 -> 8 -> 5 = minPageRows + fallbackReadTimeoutMs), and checkpoint resume.
+  let ticks = 0;
+  let res: Awaited<ReturnType<typeof refreshStanding>> = { evaluated: 0, changed: 0, more: true };
+  while (res.more && ticks < 30) {
+    res = await refreshStanding(runtime, { only: widA, evidence: { pageRows: 16, minPageRows: 5, budgetMs: 0, sliceMs: 0, readTimeoutMs: 5000, fallbackReadTimeoutMs: 15000 } });
+    ticks++;
+    if (ticks <= 3) {
+      assert.equal(res.more, true, `Tick ${ticks} with 0 ms budget must checkpoint mid-scan.`);
+      const cpRow = (await adminDb.query('SELECT after FROM sending_upload_reconcile WHERE id=$1', [`standing-evidence:${widA}`])).rows[0];
+      assert.ok(cpRow, `Checkpoint must be persisted in sending_upload_reconcile after tick ${ticks}.`);
+      const cp = JSON.parse(cpRow.after as string) as { pageSize: number; cursor: { at: string; id: string } | null };
+      if (ticks === 1) assert.equal(cp.pageSize, 8, 'First 57014 must halve pageSize 16 -> 8 and persist it.');
+      if (ticks === 2) assert.equal(cp.pageSize, 5, 'Second 57014 must halve pageSize 8 -> 5 (minPageRows) and persist it.');
+      if (ticks === 3) {
+        assert.equal(cp.pageSize, 5);
+        assert.ok(cp.cursor, 'Tick 3 at minPageRows must succeed under fallbackReadTimeoutMs and record keyset cursor.');
+      }
+    }
+  }
+  assert.ok(ticks >= 3, `Expected >= 3 multi-page resume ticks, got ${ticks}.`);
+  assert.equal(res.more, undefined, 'widA must finish cleanly.');
+  assert.equal(sawFallbackTimeout, true, 'At minPageRows, scan must escalate to fallbackReadTimeoutMs.');
+  assert.equal((await adminDb.query('SELECT 1 FROM sending_upload_reconcile WHERE id=$1', [`standing-evidence:${widA}`])).rowCount, 0, 'Checkpoint must be deleted on commit.');
+  // Exact count parity against ground-truth hosted_real_cost(...) > 0 query across every column.
+  const actual = (await adminDb.query(
+    `SELECT to_char(day,'YYYY-MM-DD') AS day,emails,accepted,delivered,bounced,first_sends,first_bounced,complained,screened,rejected,suppressed,marketing_delivered,unsubscribed,clicked
+     FROM sender_score_daily WHERE workspace_id=$1 ORDER BY day`, [widA],
+  )).rows;
+  const expected = (await adminDb.query(
+    `WITH mail AS (
+       SELECT (e.created_at AT TIME ZONE 'UTC')::date AS day,
+         count(*)::int AS emails,
+         count(*) FILTER (WHERE e.status<>'suppressed' AND (e.provider_id IS NOT NULL OR e.status IN ('accepted','sent','delivered','bounced','complained','delayed') OR (e.event_outcomes & 1)<>0))::int AS accepted,
+         count(*) FILTER (WHERE e.status='delivered' OR (e.event_outcomes & 2)<>0)::int AS delivered,
+         count(*) FILTER (WHERE e.status='bounced' OR (e.event_outcomes & 4)<>0)::int AS bounced,
+         count(*) FILTER (WHERE e.campaign_id IS NOT NULL AND e.status<>'suppressed' AND (e.provider_id IS NOT NULL OR e.status IN ('accepted','sent','delivered','bounced','complained','delayed') OR (e.event_outcomes & 1)<>0))::int AS first_sends,
+         count(*) FILTER (WHERE e.campaign_id IS NOT NULL AND (e.status='bounced' OR (e.event_outcomes & 4)<>0))::int AS first_bounced,
+         count(*) FILTER (WHERE e.status='complained' OR (e.event_outcomes & 8)<>0)::int AS complained,
+         count(*) FILTER (WHERE e.status='suppressed' AND e.campaign_id IS NOT NULL)::int AS suppressed,
+         count(*) FILTER (WHERE (e.status='delivered' OR (e.event_outcomes & 2)<>0) AND coalesce(e.snapshot->>'kind'='marketing' OR e.campaign_id IS NOT NULL OR e.snapshot ? 'bulk', false))::int AS marketing_delivered,
+         count(*) FILTER (WHERE (e.event_outcomes & 32)<>0 AND coalesce(e.snapshot->>'kind'='marketing' OR e.campaign_id IS NOT NULL OR e.snapshot ? 'bulk', false))::int AS clicked
+       FROM sending_emails e
+       WHERE e.workspace_id=$1 AND NOT e.simulated AND hosted_real_cost(e.to_addresses || e.cc_addresses || e.bcc_addresses) > 0
+         AND (e.feedback_topic_arn IS NULL OR EXISTS (SELECT FROM provider_feedback_history h WHERE h.topic_arn=e.feedback_topic_arn AND h.kind='shared'))
+       GROUP BY 1
+     ), sc AS (
+       SELECT (v.hour AT TIME ZONE 'UTC')::date AS day, sum(v.screened)::int AS screened, sum(v.rejected)::int AS rejected
+       FROM hosted_screen_hourly v WHERE v.workspace_id=$1 GROUP BY 1
+     ), un AS (
+       SELECT day, count(*)::int AS unsubscribed FROM (
+         SELECT DISTINCT (a.occurred_at AT TIME ZONE 'UTC')::date AS day, a.contact_id
+         FROM audience_consent_audit a WHERE a.workspace_id=$1 AND a.status='unsubscribed'
+           AND a.source IN ('footer-confirm','rfc8058-post','ses-subscription','preferences')
+       ) p GROUP BY 1
+     ), all_days AS (SELECT day FROM mail UNION SELECT day FROM sc UNION SELECT day FROM un)
+     SELECT to_char(d.day,'YYYY-MM-DD') AS day,
+       coalesce(m.emails,0)::int AS emails, coalesce(m.accepted,0)::int AS accepted, coalesce(m.delivered,0)::int AS delivered,
+       coalesce(m.bounced,0)::int AS bounced, coalesce(m.first_sends,0)::int AS first_sends, coalesce(m.first_bounced,0)::int AS first_bounced,
+       coalesce(m.complained,0)::int AS complained, coalesce(s.screened,0)::int AS screened, coalesce(s.rejected,0)::int AS rejected,
+       coalesce(m.suppressed,0)::int AS suppressed, coalesce(m.marketing_delivered,0)::int AS marketing_delivered,
+       coalesce(u.unsubscribed,0)::int AS unsubscribed, coalesce(m.clicked,0)::int AS clicked
+     FROM all_days d LEFT JOIN mail m USING (day) LEFT JOIN sc s USING (day) LEFT JOIN un u USING (day) ORDER BY d.day`,
+    [widA],
+  )).rows;
+  assert.deepEqual(actual, expected, 'Multi-page evidence counts must match hosted_real_cost ground truth exactly.');
+
+  // 2. Upper fence on screen/unsub: resuming a checkpoint fenced before today's UTC midnight must not create a today row with emails = 0.
+  const yestKey = ts(1, 0).toISOString().slice(0, 10), todayKey = todayMidnight.toISOString().slice(0, 10);
+  const fencedUpper = new Date(todayMidnight.getTime() - 5_000).toISOString();
+  const fencedSince = new Date(todayMidnight.getTime() - 31 * 86_400_000).toISOString();
+  await adminDb.query('DELETE FROM sender_score_daily WHERE workspace_id=$1', [widA]);
+  await adminDb.query('UPDATE sender_standing SET evidence_at=NULL WHERE workspace_id=$1', [widA]);
+  await adminDb.query(
+    `INSERT INTO sending_upload_reconcile(id,after) VALUES ($1,$2) ON CONFLICT(id) DO UPDATE SET after=excluded.after`,
+    [`standing-evidence:${widA}`, JSON.stringify({
+      v: 1, since: fencedSince, upperAt: fencedUpper, fence: null, cursor: null,
+      mailDone: true, hasScreen: true, hasUnsub: true, pageSize: 16,
+      days: { [yestKey]: { day: yestKey, emails: 1, accepted: 1, delivered: 1, bounced: 0, first_sends: 0, first_bounced: 0, complained: 0, screened: 0, rejected: 0, suppressed: 0, marketing_delivered: 0, unsubscribed: 0, clicked: 0 } },
+      updatedAt: new Date().toISOString(),
+    })],
+  );
+  await refreshStanding(runtime, { only: widA });
+  const fencedRows = (await adminDb.query("SELECT to_char(day,'YYYY-MM-DD') AS day,emails,screened,rejected,unsubscribed FROM sender_score_daily WHERE workspace_id=$1 ORDER BY day", [widA])).rows;
+  const fencedToday = fencedRows.find(r => r.day === todayKey);
+  assert.equal(fencedToday?.screened ?? 0, 0, 'Screen rows after cp.upperAt must not bleed into today.');
+  assert.equal(fencedToday?.rejected ?? 0, 0, 'Rejected rows after cp.upperAt must not bleed into today.');
+  assert.equal(fencedToday?.unsubscribed ?? 0, 0, 'Unsubscribe rows after cp.upperAt must not bleed into today.');
+  const fencedYest = fencedRows.find(r => r.day === yestKey);
+  assert.deepEqual({ screened: fencedYest?.screened, rejected: fencedYest?.rejected, unsubscribed: fencedYest?.unsubscribed }, { screened: 20, rejected: 3, unsubscribed: 1 });
+
+  // 3. Fair rotation & no head-of-line blocking: Pass 1 pauses widC on Tick 1 before widA finishes scanning,
+  // and widA rotates behind widB on Tick 2 so widB finishes without waiting for widA.
+  await adminDb.query("UPDATE sender_standing SET evidence_at=now() WHERE workspace_id <> ALL($1::text[]) AND (evidence_at IS NULL OR evidence_at < now() - interval '1 hour')", [[widA, widB, widC]]);
+  await adminDb.query("UPDATE sender_standing SET evidence_at=NULL, computed_at=now()-interval '7 hours' WHERE workspace_id=ANY($1::text[])", [[widA, widB]]);
+  await adminDb.query('DELETE FROM sender_score_daily WHERE workspace_id=ANY($1::text[])', [[widA, widB]]);
+  await clearState();
+  const tick1 = await refreshStanding(runtime, { evidence: { pageRows: 10, minPageRows: 5, budgetMs: 0, sliceMs: 0 } });
+  assert.equal(tick1.more, true);
+  // widC must already be paused on Tick 1 (Pass 1 runs before evidence scans).
+  const widCAfter1 = (await adminDb.query("SELECT s.step, pc.paused_at IS NOT NULL AS paused FROM sender_standing s JOIN provider_connections pc ON pc.workspace_id=s.workspace_id AND pc.kind='shared' WHERE s.workspace_id=$1", [widC])).rows[0];
+  assert.deepEqual(widCAfter1, { step: 'pause', paused: true }, 'Current-evidence pause must apply on Tick 1 without waiting for widA scan.');
+  // widA scanned 1 page and rotated cursor past widA; widB has not run yet.
+  const evAfter1 = (await adminDb.query('SELECT workspace_id, evidence_at IS NOT NULL AS done FROM sender_standing WHERE workspace_id=ANY($1::text[]) ORDER BY workspace_id', [[widA, widB]])).rows;
+  assert.deepEqual(evAfter1, [{ workspace_id: widA, done: false }, { workspace_id: widB, done: false }]);
+  const tick2 = await refreshStanding(runtime, { evidence: { pageRows: 10, minPageRows: 5, budgetMs: 0, sliceMs: 0 } });
+  // On Tick 2, widB was rotated ahead of incomplete widA and completes on Tick 2!
+  const evAfter2 = (await adminDb.query('SELECT workspace_id, evidence_at IS NOT NULL AS done FROM sender_standing WHERE workspace_id=ANY($1::text[]) ORDER BY workspace_id', [[widA, widB]])).rows;
+  assert.deepEqual(evAfter2, [{ workspace_id: widA, done: false }, { workspace_id: widB, done: true }], 'widB must complete on Tick 2 ahead of rotated incomplete widA.');
+  assert.equal((await adminDb.query('SELECT sum(emails)::int AS n FROM sender_score_daily WHERE workspace_id=$1', [widB])).rows[0].n, 4);
+  // Remaining ticks complete widA cleanly with exact parity and reset rotation cursor.
+  let rotRes = tick2, rotTicks = 2;
+  while (rotRes.more && rotTicks < 20) {
+    rotRes = await refreshStanding(runtime, { evidence: { pageRows: 10, minPageRows: 5, budgetMs: 0, sliceMs: 0 } });
+    rotTicks++;
+  }
+  assert.equal(rotRes.more, undefined);
+  const actualAfterRot = (await adminDb.query(
+    `SELECT to_char(day,'YYYY-MM-DD') AS day,emails,accepted,delivered,bounced,first_sends,first_bounced,complained,screened,rejected,suppressed,marketing_delivered,unsubscribed,clicked
+     FROM sender_score_daily WHERE workspace_id=$1 ORDER BY day`, [widA],
+  )).rows;
+  assert.deepEqual(actualAfterRot, expected);
+
+  // 4. 57014 resilience in discovery and candidates: neither aborts the run; discovery timeout still lets Pass 1 pause widB.
+  await adminDb.query("INSERT INTO hosted_health_hourly(workspace_id,epoch,hour,accepted,bounces,complaints) VALUES ($1,'-infinity',date_trunc('hour',now(),'UTC'),200,0,10)", [widB]);
+  await adminDb.query('UPDATE sender_standing SET evidence_at=NULL WHERE workspace_id=$1', [widB]);
+  failDiscovery = true;
+  const discRes = await refreshStanding(runtime, { evidence: { readTimeoutMs: 500, fallbackReadTimeoutMs: 500 } });
+  failDiscovery = false;
+  assert.equal(discRes.more, true, 'Discovery 57014 must yield cleanly with more: true.');
+  const widBPaused = (await adminDb.query("SELECT step FROM sender_standing WHERE workspace_id=$1", [widB])).rows[0]?.step;
+  assert.equal(widBPaused, 'pause', 'Pass 1 pause on widB must succeed even when evidence discovery times out with 57014.');
+
+  failCandidates = true;
+  await refreshStanding(runtime, { evidence: { readTimeoutMs: 500, fallbackReadTimeoutMs: 500 } });
+  failCandidates = false;
+  const widBEvDone = (await adminDb.query('SELECT evidence_at IS NOT NULL AS done FROM sender_standing WHERE workspace_id=$1', [widB])).rows[0]?.done;
+  assert.equal(widBEvDone, true, 'Candidates 57014 must yield cleanly and still allow evidence refresh to complete.');
 });

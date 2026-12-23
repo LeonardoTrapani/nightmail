@@ -1,5 +1,5 @@
 import type { BuiltinDomain, SenderScore, StandingStep } from '../../data/types'
-import { number, shortDateTime } from '../../lib/format'
+import { number, shortDateTimeZoned } from '../../lib/format'
 import { productName } from '../../../../api/src/brand'
 import { EVALUATION, FREEZE_FLOOR, GOOD_STANDING, GRADE_BANDS, GROWTH, LADDER, LIMIT_BANDS, PACE, SCORE, burstFor, pct } from '../../../../api/src/standing-model'
 import './limits.css'
@@ -12,7 +12,7 @@ import './limits.css'
 // follows a limit that ends on its own.
 export type LimitStory = { now: string; why: string; next: { kind: 'raise' | 'keep' | 'after'; text: string } | null; pace: string | null }
 const nextLabel = { raise: 'What raises it', keep: 'What keeps it', after: 'After that' } as const
-const perDay = (daily: number, until?: string | null) => `${number(daily)} recipients a day${until ? `, until ${shortDateTime(until)} UTC` : ''}.`
+const perDay = (daily: number, until?: string | null) => `${number(daily)} recipients a day${until ? `, until ${shortDateTimeZoned(until)}` : ''}.`
 const holds: Partial<Record<StandingStep, [why: string, ends: string]>> = { warn: ['A warning about your recent mail froze it.', 'the warning clears'],
   restrict: ['Marketing is on hold, which froze it.', 'the hold ends'], pause: ['Sending is paused, which froze it.', 'the pause ends'] }
 export function limitStory(report: SenderScore | undefined, builtin?: BuiltinDomain | null): LimitStory | null {

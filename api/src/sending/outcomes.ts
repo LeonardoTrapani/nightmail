@@ -17,3 +17,22 @@ export const emailBounced = (alias = 'e') => sql`(${column(alias, 'status')} = '
 export const emailComplained = (alias = 'e') => sql`(${column(alias, 'status')} = 'complained' OR ${has(alias, EMAIL_OUTCOME_BITS.complained)})`;
 /** An outcome bit alone (opened, clicked, delayed, ...). */
 export const emailHas = (alias: string, outcome: keyof typeof EMAIL_OUTCOME_BITS) => has(alias, EMAIL_OUTCOME_BITS[outcome]);
+/**
+ * Whether an email has at least one real (non-SES-simulator) recipient: equivalent to
+ * hosted_real_cost(to_addresses || cc_addresses || bcc_addresses) > 0, but short-circuits in SQL without
+ * calling the non-inlinable SQL function or expanding JSON arrays for ordinary single- and multi-recipient mail.
+ */
+export function hasRealRecipient(alias = 'e') {
+  const to = column(alias, 'to_addresses'), cc = column(alias, 'cc_addresses'), bcc = column(alias, 'bcc_addresses');
+  return sql`CASE
+    WHEN jsonb_typeof(${to}) = 'array' AND lower(${to}->>0) NOT LIKE '%@simulator.amazonses.com' THEN true
+    WHEN jsonb_typeof(${cc}) = 'array' AND lower(${cc}->>0) NOT LIKE '%@simulator.amazonses.com' THEN true
+    WHEN jsonb_typeof(${bcc}) = 'array' AND lower(${bcc}->>0) NOT LIKE '%@simulator.amazonses.com' THEN true
+    WHEN jsonb_typeof(${to}) = 'array' AND jsonb_typeof(${cc}) = 'array' AND jsonb_typeof(${bcc}) = 'array'
+      AND jsonb_array_length(${to}) <= 1 AND jsonb_array_length(${cc}) <= 1 AND jsonb_array_length(${bcc}) <= 1 THEN false
+    ELSE EXISTS (
+      SELECT 1 FROM jsonb_array_elements_text(${to} || ${cc} || ${bcc}) a
+      WHERE lower(a) NOT LIKE '%@simulator.amazonses.com'
+    )
+  END`;
+}

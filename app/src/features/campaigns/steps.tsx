@@ -8,7 +8,7 @@ import { BackLink, Button, Icon, Input } from '../../components/ui'
 // that loads or changes never moves it. `crumb`: where back leads (Campaigns, or a newsletter).
 export function CampaignBar({ back = '/campaigns', crumb = 'Campaigns', title, status, steps, actions }: { back?: string; crumb?: ReactNode; title: ReactNode; status?: ReactNode; steps?: ReactNode; actions?: ReactNode }) {
   return <header className="studio-bar">
-    <div className="studio-bar__start"><BackLink to={back} /><span className="studio-bar__crumb" aria-hidden="true"><span className="studio-bar__crumb-text">{crumb}</span><span className="studio-bar__sep">/</span></span>{status && <span className="studio-bar__status">{status}</span>}{title}</div>
+    <div className="studio-bar__start"><BackLink to={back} />{crumb && <span className="studio-bar__crumb" aria-hidden="true"><span className="studio-bar__crumb-text">{crumb}</span><span className="studio-bar__sep">/</span></span>}{status && <span className="studio-bar__status">{status}</span>}{title}</div>
     <div className="studio-bar__steps">{steps}</div>
     <div className="studio-bar__end">{actions}</div>
   </header>

@@ -98,15 +98,22 @@ export function visibleMail(text: string | null, html: string | null, extract = 
     const seen = new Set(links.map(l => l.href));
     for (const match of visible.matchAll(PLAIN_URL)) {
       if (links.length >= 20) break;
-      let raw = match[0];
-      while (raw.length > 8) {
-        const last = raw[raw.length - 1]!;
-        if ('.,;:!?\'"'.includes(last)) { raw = raw.slice(0, -1); continue; }
-        if (last === ')' && (raw.match(/\)/g)?.length ?? 0) > (raw.match(/\(/g)?.length ?? 0)) { raw = raw.slice(0, -1); continue; }
-        if (last === ']' && (raw.match(/\]/g)?.length ?? 0) > (raw.match(/\[/g)?.length ?? 0)) { raw = raw.slice(0, -1); continue; }
-        if (last === '}' && (raw.match(/\}/g)?.length ?? 0) > (raw.match(/\{/g)?.length ?? 0)) { raw = raw.slice(0, -1); continue; }
+      let raw = match[0], end = raw.length, paren = 0, bracket = 0, brace = 0;
+      for (let i = 0; i < end; i++) {
+        const c = raw[i];
+        if (c === ')') paren++; else if (c === '(') paren--;
+        else if (c === ']') bracket++; else if (c === '[') bracket--;
+        else if (c === '}') brace++; else if (c === '{') brace--;
+      }
+      while (end > 8) {
+        const last = raw[end - 1]!;
+        if ('.,;:!?\'"'.includes(last)) { end--; continue; }
+        if (last === ')' && paren > 0) { paren--; end--; continue; }
+        if (last === ']' && bracket > 0) { bracket--; end--; continue; }
+        if (last === '}' && brace > 0) { brace--; end--; continue; }
         break;
       }
+      if (end !== raw.length) raw = raw.slice(0, end);
       try {
         const url = new URL(raw);
         if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !seen.has(url.href)) {

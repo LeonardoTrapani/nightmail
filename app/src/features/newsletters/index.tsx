@@ -5,7 +5,7 @@ import { usePrefetchQueries } from '../../data/prefetch'
 import { queries, walkSendingDomains } from '../../data/queries'
 import { campaignEditable, errorText, type Campaign, type Newsletter, type NewsletterReaders } from '../../data/types'
 import { Button, ButtonLink, DataTable, EmptyState, ErrorState, Field, Input, PageHeader, Pagination, SkeletonText, StatusBadge, type Column } from '../../components/ui'
-import { date, number, percent } from '../../lib/format'
+import { number, percent, utcDate } from '../../lib/format'
 import { useCursorPagination } from '../../lib/pagination'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { AdminOnlyPage } from '../settings/admin-only'
@@ -30,9 +30,9 @@ function weeks(readers: NewsletterReaders) {
 function Growth({ readers }: { readers: NewsletterReaders }) {
   const bars = weeks(readers), most = Math.max(1, ...bars.map(week => week.joined))
   const month = readers.daily.slice(-30).reduce((sum, n) => sum + n, 0)
-  const span = (value: number) => date(new Date(value).toISOString(), { month: 'short', timeZone: 'UTC' })
+  const span = (value: number) => utcDate(new Date(value).toISOString(), { month: 'short' })
   return <figure className="newsletter-growth">
-    <div className="newsletter-growth__bars" role="img" aria-label={`Readers who joined each week since ${day(readers.since)}`}>{bars.map(week => <span key={week.start} title={`${number(week.joined)} joined the week of ${date(week.start, { month: 'short', day: 'numeric', timeZone: 'UTC' })}`} style={{ height: `${Math.max(3, week.joined / most * 100)}%` }} />)}</div>
+    <div className="newsletter-growth__bars" role="img" aria-label={`Readers who joined each week since ${utcDate(readers.since, { month: 'short', day: 'numeric' })}`}>{bars.map(week => <span key={week.start} title={`${number(week.joined)} joined the week of ${utcDate(week.start, { month: 'short', day: 'numeric' })}`} style={{ height: `${Math.max(3, week.joined / most * 100)}%` }} />)}</div>
     <figcaption className="newsletter-growth__caption"><span>{number(month)} joined in 30 days</span><span>{span(Date.parse(readers.since))} – {span(Date.parse(readers.since) + (readers.daily.length - 1) * DAY_MS)}</span></figcaption>
   </figure>
 }

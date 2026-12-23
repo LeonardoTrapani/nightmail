@@ -19,7 +19,7 @@ import { byoEnabled } from '../ses/byo/pilot.js';
 import { claimTenantName, mxOwnerTag, POOL_INSTALLATION } from '../ses/setup.js';
 import type { SetupCheck } from './record-check.js';
 import { type MxReport, mailboxDomains } from '../db/mailbox.js';
-import { expectedMx } from '../mailbox/dns.js';
+import { expectedMx, onlyMatchesHost } from '../mailbox/dns.js';
 import { dohQuery } from './public-dns.js';
 import { type ReceivingHostRow, establishedHost, baneRecordUse, defaultReceivingHost, baneRecordIssue, type DomainObservation, hostOwners, takenIssue, type ReceivingIssue, refusedCodes, observeReceiving } from './receiving/host.js';
 import { domains, domainClaims } from '../db/operations.js';
@@ -153,7 +153,7 @@ async function ownershipTxt(domain: string, token: string) {
   return false;
 }
 const state = (verified:boolean) => verified ? 'verified' as const : 'pending' as const;
-export function readiness(row: DomainRef, mxHost: string | null, value: Partial<GetEmailIdentityCommandOutput>, hosted?: { token:string; label:ProofLabel; shared:boolean; regional?:boolean; proven:boolean; imported?:boolean; txtOwned?:boolean }, mx?:MxReport|null, note?:string|null, observation?:DmarcObservation|null): Readiness {
+export function readiness(row: DomainRef, mxHost: string | null, value: Partial<GetEmailIdentityCommandOutput>, hosted?: { token:string; label:ProofLabel; shared:boolean; regional?:boolean; proven:boolean; imported?:boolean; txtOwned?:boolean; sendOnlyByo?:boolean }, mx?:MxReport|null, note?:string|null, observation?:DmarcObservation|null): Readiness {
   const dkim = value.DkimAttributes, suffix = dkim?.SigningHostedZone;
   const signed = dkim?.Status === 'SUCCESS' && dkim.SigningEnabled === true;
   const dns: z.infer<typeof domainSchema>['dns'] = [];
@@ -179,7 +179,7 @@ export function readiness(row: DomainRef, mxHost: string | null, value: Partial<
   const ready = verified && signed;
   // A domain on its own MX hostname shows it even beside a check stored before it had one.
   const region=hosted?.shared && hosted.regional ? 'us-east-2' : row.region;
-  dns.push({...(mx?.expected && !mxHost ? mx.expected : expectedMx(mx?.expected.name ?? row.name,region,mxHost)),purpose:'receiving',status:state(mx?.state==='active'),...(note ? {note} : {})});
+  if (!hosted?.sendOnlyByo) dns.push({...(mx?.expected && !mxHost ? mx.expected : expectedMx(mx?.expected.name ?? row.name,region,mxHost)),purpose:'receiving',status:state(mx?.state==='active'),...(note ? {note} : {})});
   const dmarc=dmarcView(observation,value);
   if(dmarc?.status==='missing' && observation?.recommend) dns.push({name:`_dmarc.${row.name}`,type:'TXT',value:'v=DMARC1; p=none',purpose:'dmarc',status:'pending',note:`Recommended only if no policy exists. ${productName} does not collect aggregate reports.`});
   return { id: row.id, name: row.name, region: row.region, verificationStatus, verified, dkimStatus: dkim?.Status ?? 'NOT_STARTED', dmarc, ready, sending:state(ready),receiving:state(mx?.state==='active' && value.VerificationStatus==='SUCCESS' && (hosted?.proven ?? true)), mailFromDomain: mailFrom?.MailFromDomain ?? null, mailFromStatus: mailFrom?.MailFromDomainStatus ?? null, dnsStatus: dnsUnavailableReason ? 'unavailable' as const : 'available' as const, dnsUnavailableReason, dns };
@@ -188,8 +188,8 @@ export function readiness(row: DomainRef, mxHost: string | null, value: Partial<
 // workspace stays configured. Every other adoption is send-only.
 const platformClaim = (config:Config,wid:string,row:{name:string;identity:IdentityFacts|null;connection:Pick<ReadyConnection,'kind'> & {legacy?:boolean}}) =>
   !!row.identity?.adopted && row.connection.kind==='shared' && row.connection.legacy!==false && platformDomainOwner(config,wid) && platformHosts(config).includes(row.name);
-const claimProof = (row: {connection:Pick<ReadyConnection,'kind'> & {legacy?:boolean};token:string;proof_label:ProofLabel;identity?:IdentityFacts|null;claim_scope?:string}, proven=false) => ({ token:row.token,label:row.proof_label,shared:row.connection.kind==='shared',regional:row.connection.legacy===false,proven,imported:row.connection.kind==='byo' && row.identity?.imported===true,txtOwned:row.claim_scope==='txt' });
-type ClaimRow = DomainRef & ClaimState & ProofTimes & { setup_check?:SetupCheck|null; token:string; proof_label:ProofLabel; identity:IdentityFacts|null; connection:Pick<ReadyConnection,'kind'> & {legacy?:boolean}; created_at?:string|Date; ever_proven?:boolean; dns_first?:boolean; hosts?:ReceivingHostRow[];
+const claimProof = (row: {connection:Pick<ReadyConnection,'kind'|'template_version'> & {legacy?:boolean};token:string;proof_label:ProofLabel;identity?:IdentityFacts|null;claim_scope?:string}, proven=false) => ({ token:row.token,label:row.proof_label,shared:row.connection.kind==='shared',regional:row.connection.legacy===false,proven,imported:row.connection.kind==='byo' && row.identity?.imported===true,txtOwned:row.claim_scope==='txt',sendOnlyByo:row.connection.kind==='byo' && row.connection.template_version==='v5' });
+type ClaimRow = DomainRef & ClaimState & ProofTimes & { setup_check?:SetupCheck|null; token:string; proof_label:ProofLabel; identity:IdentityFacts|null; connection:Pick<ReadyConnection,'kind'|'template_version'> & {legacy?:boolean}; created_at?:string|Date; ever_proven?:boolean; dns_first?:boolean; hosts?:ReceivingHostRow[];
   /** The claim's own MX hostname (dns.ts expectedMx): null for Amazon SES. */
   mx_host:string|null };
 const hour=3600_000;
@@ -222,10 +222,15 @@ export async function receivingRegion(db: DbExecutor, wid: string, row: HostedDo
 /** A check of a domain on our own MX hostname found its ownership TXT proof missing: counted, with no name. */
 const txtUnproved=()=>log('info',{code:'RECEIVING_MX_CHECK',reason:'txt_unproved'});
 /** A Hosted domain's own MX hostname (mailbox/dns.ts expectedMx), by its ID: null for Amazon SES, and always self-hosted. */
-export async function claimMxHost(runtime: Pick<Runtime,'db'|'config'>, wid: string, domainId: string): Promise<string|null> {
-  if (!runtime.config.multiTenant) return null;
-  const {rows:[row]}=await runtime.db.execute<{mx_host:string|null}>(sql`SELECT dc.mx_host FROM operation_domains d JOIN domain_claims dc ON dc.workspace_id=d.workspace_id AND dc.name=d.name WHERE d.workspace_id=${wid} AND d.id=${domainId}`);
-  return row?.mx_host ?? null;
+export const claimMxHost=async(runtime: Pick<Runtime,'db'|'config'>, wid: string, domainId: string): Promise<string|null>=>(await claimMxHosts(runtime,wid,domainId)).mxHost;
+/** claimMxHost, with the own MX hostname the domain may move to (transitionMxHost), in one read. */
+export async function claimMxHosts(runtime: Pick<Runtime,'db'|'config'>, wid: string, domainId: string): Promise<{mxHost:string|null;transition:string|null}> {
+  if (!runtime.config.multiTenant) return {mxHost:null,transition:null};
+  const {rows:[row]}=await runtime.db.execute<Pick<HostedDomain,'mx_host'|'region'|'claim_scope'|'identity'> & {connection:Pick<ReadyConnection,'kind'> & {legacy?:boolean}|null}>(sql`SELECT dc.mx_host,d.region,dc.claim_scope,dc.identity,
+    CASE WHEN pc.id IS NOT NULL THEN jsonb_build_object('kind',pc.kind,'legacy',pc.legacy) END AS connection
+    FROM operation_domains d JOIN domain_claims dc ON dc.workspace_id=d.workspace_id AND dc.name=d.name
+    LEFT JOIN regional_connections pc ON pc.id=dc.connection_id AND pc.workspace_id=dc.workspace_id AND pc.region=d.region WHERE d.workspace_id=${wid} AND d.id=${domainId}`);
+  return {mxHost:row?.mx_host ?? null,transition:row?.connection ? transitionMxHost(runtime.config,{...row,connection:row.connection}) : null};
 }
 /** The readiness document is derived: SES/DNS facts give the records, the explicit states give every boolean. */
 export function derivedReadiness(row: ClaimRow, config?: Pick<Config, 'builtinScope'>): Readiness {
@@ -392,7 +397,39 @@ const receivingHostConflict=(error:unknown)=>{
   return e?.code==='23505' && ['domain_claims_receiving_host','domain_claims_routing','mailbox_domains_routing_host'].includes(e.constraint ?? '');
 };
 // Same DNS checks for "Check MX now" (domain.verify), the hourly sweep (domain.mx) and an explicit choice; see receiving-host.ts.
-const receivingMx=(db:DbExecutor,row:HostedDomain,wid:string):Promise<DomainObservation>=>observeReceiving(db,row,wid,dnsUnavailable);
+const receivingMx=(db:DbExecutor,row:HostedDomain,wid:string,config:Pick<Config,'receivingMx'|'mxInbound'>):Promise<DomainObservation>=>observeReceiving(db,row,wid,dnsUnavailable,transitionMxHost(config,row));
+/**
+ * While NIGHTMAIL_RECEIVING_MX is on: the own MX hostname a domain on Amazon SES (no mx_host) may move its receiving MX to.
+ * Only a shared-pool claim that receives through SES in our mail server's region; never BYO, an account-wide import or a
+ * built-in one. Its checks accept either record, and domain.mx adopts the hostname once every receiving host points at it
+ * alone (adoptTransitionMx). The adopted platform domain is accepted on either record for good but never adopts it: it has
+ * no ownership TXT, which a claim on our hostname must prove. Null for every other domain, which is checked as before.
+ */
+export const transitionMxHost=(config:Pick<Config,'receivingMx'|'mxInbound'>,row:Pick<HostedDomain,'mx_host'|'region'|'claim_scope'|'identity'> & {connection:Pick<ReadyConnection,'kind'> & {legacy?:boolean}})=>
+  !row.mx_host && config.receivingMx && config.mxInbound?.region===row.region && row.connection.kind==='shared' && row.connection.legacy!==false
+    && row.claim_scope!=='account' && !row.identity?.builtin ? config.receivingMx : null;
+/**
+ * A domain moving off Amazon SES whose every receiving host, as just checked, holds exactly one MX record, our own
+ * hostname, with nothing to flag, and whose ownership TXT was just proven: the claim adopts the hostname (mx_host), so
+ * its checks expect it from now on. Called under the claim lock, before the observation is saved; the observation comes
+ * back with that hostname as its expected record, or unchanged when the claim stays on SES. Mail SES still delivers while
+ * DNS caches expire keeps routing on the SES identity it was last verified with.
+ */
+async function adoptTransitionMx(db:DbExecutor,config:Pick<Config,'receivingMx'|'mxInbound'>,current:HostedDomain,observed:HostedDomain,observation:DomainObservation,proven:boolean|undefined,wid:string):Promise<DomainObservation> {
+  const moving=transitionMxHost(config,current), ownRow=current.hosts.find(h=>h.own);
+  if (!moving || moving!==transitionMxHost(config,observed) || current.identity?.adopted || proven!==true || !current.ever_proven) return observation;
+  const seen=[...(observation.own ? [observation.own] : []),...observation.hosts.values()];
+  // Every host it receives on was checked (one added since this check began was not), and each points at our hostname alone.
+  const covered=(!ownRow || hostRemoved(ownRow.status) || !!observation.own) && current.hosts.every(h=>h.own || hostRemoved(h.status) || observation.hosts.has(h.host));
+  if (!seen.length || !covered || !seen.every(o=>!o.issue && onlyMatchesHost(o.mx,moving))) return observation;
+  // Its hosts stay in the region they receive in (receivingRegion fences any other).
+  const {rowCount}=await db.execute(sql`UPDATE domain_claims dc SET mx_host=${moving} WHERE dc.workspace_id=${wid} AND dc.token=${current.token} AND dc.connection_id=${current.connection.id}
+    AND dc.mx_host IS NULL AND dc.claim_scope<>'account' AND NOT EXISTS (SELECT FROM mailbox_domains m WHERE m.workspace_id=dc.workspace_id AND (m.domain_id=${current.id} OR m.name=dc.name) AND m.region<>${config.mxInbound!.region})`);
+  if (!rowCount) return observation;
+  log('info',{code:'RECEIVING_MX_PROMOTED',domainId:current.id});
+  const moved=<T extends {mx:MxReport}>(o:T):T=>({...o,mx:{...o.mx,expected:{...o.mx.expected,value:moving}}});
+  return {own:observation.own && moved(observation.own),hosts:new Map([...observation.hosts].map(([host,o])=>[host,moved(o)]))};
+}
 export const sesFacts = (identity: Partial<GetEmailIdentityCommandOutput>): IdentityFacts['ses'] => ({ VerificationStatus: identity.VerificationStatus, VerifiedForSendingStatus: identity.VerifiedForSendingStatus, DkimAttributes: identity.DkimAttributes, MailFromAttributes: identity.MailFromAttributes });
 // Creates this claim's tagged identity, or adopts the one an earlier lost response left behind. Never adopts by name.
 async function ensureIdentity(client: Awaited<ReturnType<typeof getSes>>, name: string, token: string,installation:string|undefined,regionalByo:boolean,context:SesCallContext) {
@@ -682,7 +719,7 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
       // ones. A drifted identity stops sending and receiving at once (no grace) until the operator attests it again,
       // and a claim whose adoption never completed (sending still pending) never receives.
       const ses=sesFacts(identity);
-      const [dmarc,observation]=await Promise.all([tryObserveDmarc(row.name,identity.MailFromAttributes?.MailFromDomain),receivingMx(runtime.db,row,job.workspaceId)]);
+      const [dmarc,observation]=await Promise.all([tryObserveDmarc(row.name,identity.MailFromAttributes?.MailFromDomain),receivingMx(runtime.db,row,job.workspaceId,runtime.config)]);
       await runtime.db.transaction(async db=>{
         const current=await hostedDomain(db,job.workspaceId,row.id,true);
         if (!current?.identity?.adopted || current.token!==row.token || current.expired) return;
@@ -704,7 +741,7 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
     const dkimSuccess=identity.DkimAttributes?.Status==='SUCCESS';
     const checkHostedTxt=row.check_txt || dkimSuccess || row.identity?.proven || sends(row) || row.receiving_host!==null;
     const [positive,dmarc,observation,upgrade]=await Promise.all([shared ? (checkHostedTxt ? ownershipTxt(row.name,row.token) : false) : identityVerified,tryObserveDmarc(row.name,identity.MailFromAttributes?.MailFromDomain),
-      scopedImport || row.mx_host || row.connection.legacy===false ? undefined : receivingMx(runtime.db,row,job.workspaceId),scopedImport ? ownershipTxt(row.name,row.token).catch(()=>false) : false]); // Optional ownership lookup never blocks applying SES's sending evidence.
+      scopedImport || row.mx_host || row.connection.legacy===false ? undefined : receivingMx(runtime.db,row,job.workspaceId,runtime.config),scopedImport ? ownershipTxt(row.name,row.token).catch(()=>false) : false]); // Optional ownership lookup never blocks applying SES's sending evidence.
     const report=readiness(row,row.mx_host,identity,claimProof(row,positive));
     // The identity binds to the workspace tenant, which the tenant job owns; a verified domain waits for it here.
     if (shared && report.ready && row.connection.tenant_state!=='ready') {
@@ -778,7 +815,7 @@ export const domainMx:JobHandler=async(runtime,payload,job)=>{
   // undefined preserves the locked row's last observation and its original expiry.
   // A definitive missing/invalid/ambiguous answer must still replace it.
   // An adopted claim never publishes an ownership TXT: its proof is the operator's attestation, renewed by domain.verify.
-  const [observation,dmarc,proof]=await Promise.all([checkReceiving ? receivingMx(runtime.db,row,job.workspaceId) : undefined,tryObserveDmarc(row.name,row.identity?.ses?.MailFromAttributes?.MailFromDomain), row.connection.kind==='shared' && (!row.identity?.adopted || row.mx_host) && (checkReceiving || row.receiving_host) ? ownershipTxt(row.name,row.token) : undefined]);
+  const [observation,dmarc,proof]=await Promise.all([checkReceiving ? receivingMx(runtime.db,row,job.workspaceId,runtime.config) : undefined,tryObserveDmarc(row.name,row.identity?.ses?.MailFromAttributes?.MailFromDomain), row.connection.kind==='shared' && (!row.identity?.adopted || row.mx_host) && (checkReceiving || row.receiving_host) ? ownershipTxt(row.name,row.token) : undefined]);
   if (row.mx_host && proof===false) txtUnproved();
   if(!observation && dmarc===undefined) throw dnsUnavailable();
   // A sending promotion to Virginia doesn't move the existing Ohio ingress. Re-attest the
@@ -807,7 +844,8 @@ export const domainMx:JobHandler=async(runtime,payload,job)=>{
     if(!observation) { await db.execute(sql`UPDATE domain_claims SET identity=jsonb_set(identity,'{dmarc}',${JSON.stringify(dmarc)}::jsonb) WHERE workspace_id=${job.workspaceId} AND name=${current.name} AND token=${current.token}`); return; }
     // Without NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE nothing renews the platform attestation: receiving ends with the usual proof grace.
     const attested=!current.identity?.adopted || platformClaim(runtime.config,job.workspaceId,current);
-    await saveObservation(db,current,job.workspaceId,runtime.config,current.identity?.ses ?? {VerificationStatus:'PENDING'},observation,{sending:undefined,identityVerified:current.identity?.ses?.VerificationStatus==='SUCCESS',proven:proof??(!current.mx_host && !!current.identity?.proven && attested)},dmarc);
+    const seen=await adoptTransitionMx(db,runtime.config,current,row,observation,proof,job.workspaceId);
+    await saveObservation(db,current,job.workspaceId,runtime.config,current.identity?.ses ?? {VerificationStatus:'PENDING'},seen,{sending:undefined,identityVerified:current.identity?.ses?.VerificationStatus==='SUCCESS',proven:proof??(!current.mx_host && !!current.identity?.proven && attested)},dmarc);
   });
   // A host still waiting for its MX is looked at again soon (followMxJob), until the follow-ups run out.
   const follow=typeof payload.follow==='number' ? payload.follow : null;
@@ -843,11 +881,11 @@ async function domainRows(c: Ctx, a: Actor, q: DomainQuery): Promise<z.infer<typ
   const allowed = a.domains.length ? or(...a.domains.map(parent => or(eq(domains.name, parent), like(domains.name, `%.${parent}`)))) : undefined;
   const where = and(scoped(domains, a), allowed, q.region ? eq(domains.region, region(c.env, q.region)) : c.env.config.multiTenant ? undefined : inArray(domains.region, c.env.config.regions), q.cursor ? lt(domains.id, q.cursor) : undefined);
   if (c.env.config.multiTenant) {
-    const [rows,quota]=await Promise.all([c.env.db.select({row:domains,hosts:sql<ReceivingHostRow[]>`${domainHosts(sql`${domains}`)}`,token:domainClaims.token,proof_label:domainClaims.proofLabel,claim_scope:domainClaims.claimScope,sending_state:domainClaims.sendingState,receiving_state:domainClaims.receivingState,receiving_host:domainClaims.receivingHost,receiving_proved_at:sql<string>`domain_claims.receiving_proved_at`,receiving_identity_at:sql<string>`domain_claims.receiving_identity_at`,receiving_proof_missed_at:sql<string>`domain_claims.receiving_proof_missed_at`,lost_since:domainClaims.lostSince,receiving_lost_since:domainClaims.receivingLostSince,identity:domainClaims.identity,created_at:domainClaims.createdAt,ever_proven:domainClaims.everProven,setup_check:sql<SetupCheck|null>`domain_claims.setup_check`,mx_host:domainClaims.mxHost,kind:sql<'shared'|'byo'>`pc.kind`,legacy:sql<boolean>`pc.legacy`}).from(domains)
+    const [rows,quota]=await Promise.all([c.env.db.select({row:domains,hosts:sql<ReceivingHostRow[]>`${domainHosts(sql`${domains}`)}`,token:domainClaims.token,proof_label:domainClaims.proofLabel,claim_scope:domainClaims.claimScope,sending_state:domainClaims.sendingState,receiving_state:domainClaims.receivingState,receiving_host:domainClaims.receivingHost,receiving_proved_at:sql<string>`domain_claims.receiving_proved_at`,receiving_identity_at:sql<string>`domain_claims.receiving_identity_at`,receiving_proof_missed_at:sql<string>`domain_claims.receiving_proof_missed_at`,lost_since:domainClaims.lostSince,receiving_lost_since:domainClaims.receivingLostSince,identity:domainClaims.identity,created_at:domainClaims.createdAt,ever_proven:domainClaims.everProven,setup_check:sql<SetupCheck|null>`domain_claims.setup_check`,mx_host:domainClaims.mxHost,kind:sql<'shared'|'byo'>`pc.kind`,legacy:sql<boolean>`pc.legacy`,template_version:sql<string|null>`pc.template_version`}).from(domains)
       .innerJoin(domainClaims,and(eq(domainClaims.name,domains.name),eq(domainClaims.workspaceId,domains.workspaceId)))
       .innerJoin(sql`regional_connections pc`,sql`pc.id=${domainClaims.connectionId} AND pc.workspace_id=${domains.workspaceId} AND pc.region=${domains.region} AND ${connectionReady()}`)
       .where(where).orderBy(desc(domains.id)).limit(q.limit+1),a.domains.length || q.countedElsewhere ? undefined : domainQuota(c.env.db,a.workspaceId)]);
-    return {data:rows.slice(0,q.limit).map(r=>derivedReadiness({...r,...r.row,connection:{kind:r.kind,legacy:r.legacy}},c.env.config)),nextCursor:rows.length>q.limit?rows[q.limit-1]!.row.id:null,...quota && quota.limit !== null ? {quota:{used:quota.used,limit:quota.limit}} : {}};
+    return {data:rows.slice(0,q.limit).map(r=>derivedReadiness({...r,...r.row,connection:{kind:r.kind,legacy:r.legacy,template_version:r.template_version??undefined}},c.env.config)),nextCursor:rows.length>q.limit?rows[q.limit-1]!.row.id:null,...quota && quota.limit !== null ? {quota:{used:quota.used,limit:quota.limit}} : {}};
   }
   const rows = await c.env.db.select({row:domains,mx:mailboxDomains.mx,status:mailboxDomains.status}).from(domains).leftJoin(mailboxDomains,and(eq(mailboxDomains.workspaceId,domains.workspaceId),eq(mailboxDomains.domainId,domains.id),isNull(mailboxDomains.parentId))).where(where).orderBy(desc(domains.id)).limit(q.limit + 1);
   if (q.refresh === 'false') {

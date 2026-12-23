@@ -1,11 +1,11 @@
 import { LANGUAGES, NO_DEDICATED_IP, TYPESCRIPT_SDK, fact, formatCount, gap, nightmail, readOn, tierSizes, type Entry, type Offer, type Tier } from '../prices.ts'
 
 // Nightmail vs Mailgun (/compare/mailgun): a comparison's whole entry (prices.ts, Entry). Every figure was read on
-// Mailgun's own pages on CHECKED: the plans on its pricing page (pricing.md is its text), and each plan's overage in its
-// help centre.
-const CHECKED = '2026-11-25'
+// Mailgun's own pages: the plans on its pricing page (pricing.md is its text) and each plan's overage in its help centre,
+// on CHECKED.
+const CHECKED = '2026-12-22'
 const read = readOn(CHECKED)
-const GAPS_READ = readOn('2026-11-26')
+const GAPS_READ = readOn('2026-12-22')
 
 const MAILGUN = 'https://www.mailgun.com/pricing/'
 const PRICES = 'https://www.mailgun.com/pricing.md'
@@ -47,17 +47,18 @@ export const mailgun: Entry = {
   offer,
   model: { per: 'email' },
   sizes,
+  alternativesSizes: [10_000, 50_000, 250_000],
   // Every size Mailgun's page sells, from 10,000 (its smallest paid plan) to 2,500,000 (past it Mailgun names no price).
   steps: tierSizes(offer, 10_000, Infinity),
   lead: 'Mailgun sells a monthly allowance of email and charges for each 1,000 past it. Nightmail charges for each email.',
-  assume: 'One recipient each, nothing received, Mailgun’s cheapest plan, or a smaller one plus its overage where that costs less. List prices before tax.',
+  assume: 'One recipient each, nothing received, Mailgun’s cheapest plan, or a smaller one plus its overage where that costs less. Mailgun’s free plan, 100 emails a day, is below the smallest size here. List prices before tax.',
   rows: [
     fact('Free every month', `${formatCount(nightmail.freeSent)} sent and ${formatCount(nightmail.freeReceived)} received free every month.`, 'Mailgun’s free plan is 100 emails a day.', read(PRICES, '### Free - **Price:** $0 / month - **Included emails:** 100 emails/day'), { shared: 'free' }),
     fact('Receiving and routing on every account', 'Receiving and routing on every account.', 'Mailgun’s free plan has 1 inbound route and Basic 5; full inbound routing starts on Foundation.', read(PRICES, 'Free … - 1 inbound route … Basic … - 5 inbound routes … Foundation … - Full access to inbound routing'), 'Every account can receive email and pass it to your app'),
   ],
   // Mailgun's readers first see the API, the allowances and routing.
   panels: ['send', 'free', 'route', 'receive', 'agent', 'domain', 'campaign'],
-  // What it offers that Nightmail doesn't, read on its own pages on 26 Nov 2026 (prices.ts, Gap).
+  // What it offers that Nightmail doesn't, read on its own pages on 22 Dec 2026 (prices.ts, Gap).
   gaps: [
     gap('dedicated IPs', 'Mailgun includes one dedicated IP with its Foundation 100k and Scale plans.', /\bdedicated IPs?\b/i, GAPS_READ(MAILGUN, 'Dedicated IPs Access at 50k, included at 100K+ volumes One Dedicated IP Included'), NO_DEDICATED_IP),
     gap('send time optimization', 'Mailgun’s Scale plan includes send time optimization.', /\bsend[- ]time\b/i, GAPS_READ(MAILGUN, 'Everything on Foundation plus... SAML SSO 5,000 email validations Dedicated IP pools Send time optimization')),

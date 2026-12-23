@@ -10,7 +10,7 @@ import { Decoration, EditorView, type DecorationSet } from '@codemirror/view'
 import { HighlightStyle, syntaxHighlighting, syntaxTree } from '@codemirror/language'
 import { tags } from '@lezer/highlight'
 import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, X } from 'lucide-react'
-import { Button, ButtonLink, Checkbox, ConfirmDialog, Dialog, DropdownMenu, EmptyState, ErrorState, Field, IconButton, Input, PageHeader, SearchField, Select, Sheet, Skeleton, Textarea, useToast, type MenuItem } from '../../components/ui'
+import { Alert, Button, ButtonLink, Checkbox, ConfirmDialog, Dialog, DropdownMenu, EmptyState, ErrorState, Field, IconButton, Input, PageHeader, SearchField, Select, Sheet, Skeleton, Textarea, useToast, type MenuItem } from '../../components/ui'
 import { mergeAddresses, useAddressOptions, useResolvedAddresses } from '../../data/addresses'
 import { useDebounced } from '../../lib/pagination'
 import { isAbortError, request } from '../../data/live'
@@ -195,13 +195,14 @@ function actionWords(a: { op: string; ref?: string; value?: string }, endpoints:
   if (a.ref?.startsWith('inbox:')) return a.ref.slice(6) + ' inbox'
   return ({ label: 'Labelled ' + (a.value ?? ''), junk: 'Junk', block: 'Rejected', drop: 'Dropped', allow: 'Kept out of junk' } as Record<string, string>)[a.op] ?? a.op
 }
-type Outcome = { words: string; ai?: number; error?: string }
+type Outcome = { words: string; ai?: number; warning?: string; error?: string }
 function outcomeOf(r: DryRun | undefined, key: string, endpoints: OverviewEndpoint[]): Outcome | null {
   if (!r) return null
   const row = r.trace.find(t => t.key === key)
   if (!row) return { words: '' }
-  const ai = Object.values(row.scores).find((v): v is number => typeof v === 'number')
-  return { words: row.error ? 'Error' : row.actions.map(a => actionWords(a, endpoints)).join(', '), ai, ...(row.error ? { error: row.error } : {}) }
+  const ai = Object.values(row.scores).find((v): v is number => typeof v === 'number') ?? Object.values(r.decisionScores ?? {})[0]
+  const warning = r.recipients.flatMap(x => x.warnings ?? []).find(w => w === 'Decision unavailable.' || w.startsWith('AI decisions skipped:'))
+  return { words: row.error ? 'Error' : row.actions.map(a => actionWords(a, endpoints)).join(', '), ai, ...(warning ? { warning } : {}), ...(row.error ? { error: row.error } : {}) }
 }
 
 /** Where the rule runs: its addresses, each with the rules there in order (this one moves among them), whether the next
@@ -281,8 +282,13 @@ export function RulePage() {
   const [sharedOpen, setSharedOpen] = useState(false)
   const [trying, setTrying] = useState(routeLocation.hash === '#try')
   const [shown, setShown] = useState<string | null>(null)
-  const [results, setResults] = useState<Record<string, { src: string; result?: DryRun }>>({})
+  const [results, setResults] = useState<Record<string, { src: string; result?: DryRun; live?: boolean }>>({})
   const [clean, setClean] = useState<Record<string, string>>({})
+  const [checkedAi, setCheckedAi] = useState<boolean | null>(null)
+  const [aiPending, setAiPending] = useState(false)
+  const [aiError, setAiError] = useState<string | null>(null)
+  const aiAbort = useRef<AbortController | null>(null)
+  const autoDry = useRef<{ timer?: ReturnType<typeof setTimeout>; ac?: AbortController }>({})
   // Live: saves made elsewhere (an agent over MCP, an API key, another tab) arrive while this page is open. With no
   // local edits they land in place; with local edits they wait in incoming until you load theirs or keep yours.
   const [remote, setRemote] = useState<LiveChange | null>(null)
@@ -303,7 +309,7 @@ export function RulePage() {
     // A new rule from an address's New rule starts on that address.
     const start = r || !preset ? s.config.attachments : [...s.config.attachments, { rule: DRAFT, target: preset, continue: false }]
     setKey(r?.key ?? ''); setOpened(r?.key ?? ''); setMissing(!!wanted && !r); setSource(r?.source ?? starter()); setOrigin(r?.source ?? starter()); setEnabled(r?.enabled !== false)
-    setAtts(start); setBaseAtts(start); setLists(listsToText(s.config.senderLists)); setDomains(domainsToText(s.config.evaluateDomains)); setProblems([])
+    setAtts(start); setBaseAtts(start); setLists(listsToText(s.config.senderLists)); setDomains(domainsToText(s.config.evaluateDomains)); setProblems([]); setCheckedAi(null); setAiError(null)
   }
   useEffect(() => {
     if (!canAdminister) return
@@ -433,6 +439,7 @@ export function RulePage() {
       const lines = text.split('\n')
       const marked = r.diagnostics.map(d => (d.endLine ?? d.line) !== d.line ? d : { ...d, endColumn: Math.max(d.endColumn ?? 0, d.column + Math.max(1, /^[\w$.]*/.exec((lines[d.line - 1] ?? '').slice(d.column - 1))![0].length)) })
       setProblems(marked)
+      if (r.ok || r.decisions.length > 0) setCheckedAi(r.decisions.length > 0)
       return marked
     } catch { return [] }
   }
@@ -494,20 +501,56 @@ export function RulePage() {
     return (ours.length ? ours : all).filter(m => { const s = m.subject.replace(/^(re|fwd?):\s*/i, '').toLowerCase(); if (seen.has(s)) return false; seen.add(s); return true }).slice(0, 6)
   }, [recent.data, mine.join()]) // eslint-disable-line react-hooks/exhaustive-deps
   /** One email through the given config's version of this rule alone, on and as if on the address the email went to.
-   *  The AI is never asked: each stored email brings the answer it got when it arrived. */
-  const dryRun = (m: Received, on: Config, signal: AbortSignal) => {
+   *  Automatic typing dry-runs never ask the AI; only clicking Run AI passes evaluateDecisions: true. */
+  const dryRun = (m: Received, on: Config, signal: AbortSignal, evaluateDecisions = false) => {
     const to = ownRecipient(m) ?? m.to[0] ?? ''
-    return request<DryRun>('/v1/rules/test', { method: 'POST', signal, scope, body: { messageId: m.id, to: [to], config: { ...on, rules: on.rules.map(r => r.key === ruleKey ? { ...r, enabled: true } : r), attachments: [{ rule: ruleKey, target: to, continue: false }] } } })
+    return request<DryRun>('/v1/rules/test', { method: 'POST', signal, scope, body: { messageId: m.id, to: [to], ...(evaluateDecisions ? { evaluateDecisions: true } : {}), config: { ...on, rules: on.rules.map(r => r.key === ruleKey ? { ...r, enabled: true } : r), attachments: [{ rule: ruleKey, target: to, continue: false }] } } })
   }
   const signature = JSON.stringify([source, ruleKey, lists, emails.map(m => m.id), !!saved, trying])
   useEffect(() => {
+    aiAbort.current?.abort()
+    aiAbort.current = null
+    setAiPending(false)
+    setAiError(null)
     if (!config || !emails.length || !trying) return
     const ac = new AbortController()
     const timer = setTimeout(() => {
-      for (const m of emails) dryRun(m, config, ac.signal).then(result => setResults(x => ({ ...x, [m.id]: { src: source, result } })), () => { if (!ac.signal.aborted) setResults(x => ({ ...x, [m.id]: { src: source } })) })
+      for (const m of emails) dryRun(m, config, ac.signal, false).then(
+        result => setResults(x => x[m.id]?.src === source && x[m.id]?.live ? x : { ...x, [m.id]: { src: source, result } }),
+        () => { if (!ac.signal.aborted) setResults(x => x[m.id]?.src === source && x[m.id]?.live ? x : { ...x, [m.id]: { src: source } }) },
+      )
     }, 350)
-    return () => { clearTimeout(timer); ac.abort() }
+    autoDry.current = { timer, ac }
+    return () => { clearTimeout(timer); ac.abort(); if (autoDry.current.ac === ac) autoDry.current = {} }
   }, [signature]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => { aiAbort.current?.abort() }, [])
+  useEffect(() => { setAiError(null) }, [domains])
+  const savedHasAi = !!(opened && (overview.data?.rules.find(x => x.key === opened)?.decisions.length ?? 0) > 0)
+  const traceHasAi = emails.some(m => results[m.id]?.result?.trace.some(t => t.key === ruleKey && t.timeline.some(s => s.kind === 'decisions')))
+  const asksAi = checkedAi ?? (savedHasAi || traceHasAi)
+  async function runAi() {
+    if (!config || !emails.length) return
+    clearTimeout(autoDry.current.timer)
+    autoDry.current.ac?.abort()
+    autoDry.current = {}
+    aiAbort.current?.abort()
+    const ac = new AbortController()
+    aiAbort.current = ac
+    setAiPending(true)
+    setAiError(null)
+    try {
+      for (const m of emails) {
+        if (ac.signal.aborted) break
+        const result = await dryRun(m, config, ac.signal, true)
+        if (ac.signal.aborted) break
+        setResults(x => ({ ...x, [m.id]: { src: source, result, live: true } }))
+      }
+    } catch (e) {
+      if (!ac.signal.aborted && !isAbortError(e)) setAiError(errorText(e))
+    } finally {
+      if (aiAbort.current === ac) { aiAbort.current = null; setAiPending(false) }
+    }
+  }
   const outcome = (m: string) => outcomeOf(results[m]?.result, ruleKey, endpoints)
   const settled = emails.length > 0 && emails.every(m => results[m.id]?.src === source)
   // What the saved rule does to each email: what an edit is compared with. Kept from a run of the saved code, or, when
@@ -545,17 +588,21 @@ export function RulePage() {
   const name = opened || !saved ? <span title={opened || title}>{opened || title}{!!opened && !enabled && <span className="rule-off">Off</span>}</span>
     : <input className="rule-name" value={key} size={Math.max(8, key.length)} placeholder="new-rule" aria-label="Rule name" aria-invalid={(!!key && !keyValid) || clash || undefined} title={key && !keyValid ? 'Lowercase letters, digits and hyphens' : clash ? 'A rule named ' + key + ' exists' : undefined}
         autoFocus spellCheck={false} autoComplete="off" autoCapitalize="off" onChange={e => setKey(e.target.value.toLowerCase().replace(/[\s_]+/g, '-'))} />
-  const mail = !emails.length ? <p className="rule-mail__none">No mail yet</p> : <ul className="rule-mail" role="list" aria-label="Recent mail">{emails.map(m => {
-    const o = outcome(m.id), old = was(m.id), isOpen = shown === m.id
-    return <li key={m.id} data-acted={!!o?.words || undefined} data-changed={old !== null || undefined}>
-      <button type="button" className="rule-mail__row" aria-expanded={isOpen} onClick={() => setShown(isOpen ? null : m.id)}>
-        <span className="rule-mail__from">{cleanName(m.from.name) || <PrivateAddress value={m.from.address} />}</span>
-        <span className="rule-mail__subject">{m.subject || '(no subject)'}</span>
-        <span className="rule-mail__out">{old !== null && old !== '' && <s>{old}</s>}{o?.words}</span>
-      </button>
-      {isOpen && <p className="rule-mail__why">To <Match value={ownRecipient(m) ?? m.to[0] ?? ''} />{o?.ai !== undefined && <>. The AI was {Math.round(o.ai * 100)}% sure.</>}{o?.error && <> {o.error}</>}</p>}
-    </li>
-  })}</ul>
+  const runAiButton = asksAi && emails.length > 0 ? <Button size="sm" variant="secondary" loading={aiPending} disabled={!config || aiPending} onClick={() => void runAi()}>Run AI</Button> : null
+  const mail = !emails.length ? <p className="rule-mail__none">No mail yet</p> : <>
+    {aiError && <div className="rule-try__error"><Alert tone="danger">{aiError}</Alert></div>}
+    <ul className="rule-mail" role="list" aria-label="Recent mail">{emails.map(m => {
+      const entry = results[m.id], o = outcome(m.id), old = was(m.id), isOpen = shown === m.id
+      return <li key={m.id} data-acted={!!o?.words || undefined} data-changed={old !== null || undefined}>
+        <button type="button" className="rule-mail__row" aria-expanded={isOpen} onClick={() => setShown(isOpen ? null : m.id)}>
+          <span className="rule-mail__from">{cleanName(m.from.name) || <PrivateAddress value={m.from.address} />}</span>
+          <span className="rule-mail__subject">{m.subject || '(no subject)'}</span>
+          <span className="rule-mail__out">{old !== null && old !== '' && <s>{old}</s>}{o?.words}</span>
+        </button>
+        {isOpen && <p className="rule-mail__why">To <Match value={ownRecipient(m) ?? m.to[0] ?? ''} />{o?.ai !== undefined && !o?.warning && <>. The AI was {Math.round(o.ai * 100)}% sure{entry?.live ? ' (live)' : ''}.</>}{entry?.live && o?.warning && <> {o.warning}</>}{o?.error && <> {o.error}</>}</p>}
+      </li>
+    })}</ul>
+  </>
   return <div className="stack inbound-stack rule-page" data-landed={landed === saved?.version || undefined}>
     <PageHeader title={name} subtitle={phone ? undefined : on} backTo={LIST} actions={<>
       <Button variant="ghost" className="rule-undo" data-hidden={!dirty || undefined} disabled={!dirty || pending} onClick={() => saved && open(saved, opened)}>Undo</Button>
@@ -590,9 +637,12 @@ export function RulePage() {
       {/* Closed, one quiet line and nothing is run. Open, recent mail with what the draft does to each email: under the
           editor, which gives up the room, or in a sheet on a phone. */}
       <div className="rule-try" data-open={trying || undefined}>
-        <button type="button" className="rule-try__button" aria-expanded={trying} aria-keyshortcuts="Meta+Enter" disabled={!ready} onClick={() => setTrying(!trying)}>Try on recent mail<ChevronUp size={14} aria-hidden="true" /></button>
+        <div className="rule-try__head">
+          <button type="button" className="rule-try__button" aria-expanded={trying} aria-keyshortcuts="Meta+Enter" disabled={!ready} onClick={() => setTrying(!trying)}>Try on recent mail<ChevronUp size={14} aria-hidden="true" /></button>
+          {ready && trying && !phone && runAiButton}
+        </div>
         {ready && trying && !phone && mail}
-        {ready && phone && <Sheet open={trying} onOpenChange={setTrying} title="Recent mail"><div className="rule-sheet">{mail}</div></Sheet>}
+        {ready && phone && <Sheet open={trying} onOpenChange={setTrying} title="Recent mail"><div className="rule-sheet">{runAiButton && <div className="rule-sheet__actions">{runAiButton}</div>}{mail}</div></Sheet>}
       </div>
     </div>
     <Dialog open={runsOpen && ready} onOpenChange={setRunsOpen} title="Runs on" footer={<Button onClick={() => setRunsOpen(false)}>Done</Button>}>

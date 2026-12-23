@@ -12,6 +12,7 @@ import { chunk } from '../../lib/preloadable'
 import { useDebounced } from '../../lib/pagination'
 import { FieldSkeleton, LoadingRegion, Skeleton } from '../../components/ui'
 import { PrivateAddress } from '../../components/PrivateAddress'
+import { dateTimeZoned } from '../../lib/format'
 import { useApiDef, useApiQuery, useRequestScope, useWorkspaceAccess } from '../../data/context'
 import { isAbortError, request } from '../../data/live'
 import { invalidate, invalidateResources } from '../../data/invalidation'
@@ -125,7 +126,7 @@ export function RulesTab({ overview, refresh }: { overview: Overview; refresh: (
     toast(`${r.key} deleted`, 'success')
   }
   const last = (r: OverviewRule) => !r.enabled ? null
-    : r.lastMatchedAt ? <time dateTime={r.lastMatchedAt} title={new Date(r.lastMatchedAt).toLocaleString()}>{ago(r.lastMatchedAt)}</time>
+    : r.lastMatchedAt ? <time dateTime={r.lastMatchedAt} title={dateTimeZoned(r.lastMatchedAt)}>{ago(r.lastMatchedAt)}</time>
     : <span className="muted" title="Not in the last 1,000 emails">Not lately</span>
   const runsOn = (r: OverviewRule) => r.addresses.length ? <Addresses list={r.addresses} />
     : <Link className="rcv-add" to={`${rulePath(r.key)}#attach`} onClick={e => e.stopPropagation()}>Not attached · attach</Link>

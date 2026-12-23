@@ -2,17 +2,21 @@
 
 use std::error::Error as _;
 use std::io;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use deadpool_postgres::{Hook, HookError, Manager, ManagerConfig, Object, Pool, RecyclingMethod};
+use deadpool_postgres::{
+    Hook, HookError, Manager, ManagerConfig, Object, Pool, RecyclingMethod, Transaction,
+};
 use serde_json::Value;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, Json, ToSql, Type};
-use tokio_postgres::{Error, NoTls, Row};
+use tokio_postgres::{Error, IsolationLevel, NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use tokio_rustls::rustls::crypto::CryptoProvider;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -26,17 +30,62 @@ use crate::respond::Failure;
 
 /// node-postgres's connectionTimeoutMillis (api/src/adapters/node.ts): waiting for a connection and making one.
 const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a request waits for its statement's answer. Past it the request is answered 503 and the statement left to
-/// finish: nothing this server can send stops it without a second connection (see `abandon`). Above every statement's
-/// 5 s lock wait. TypeScript waits for as long as the statement runs.
+/// How long a read or other non-send statement waits for its answer, aligned with the edge Worker's 5 s read deadline
+/// (api/src/adapters/origin-edge.ts).
+pub(crate) const READ_STATEMENT_DEADLINE: Duration = Duration::from_secs(5);
+/// How long a send-admission statement waits for its answer. Above every statement's 5 s lock wait so a lock-timeout
+/// rollback (55P03) arrives before the client deadline reports SEND_RESULT_UNKNOWN.
 pub(crate) const STATEMENT_DEADLINE: Duration = Duration::from_secs(15);
-/// How long an abandoned statement may keep its connection out of the pool before the connection is closed regardless.
-const ABANDONED: Duration = Duration::from_secs(60);
+/// Server-side `statement_timeout` applied on direct connections (via startup `options`, not on pooler port 6432).
+/// Set below the matching client deadline so Postgres cancels slow work cleanly (57014) and the connection is recycled.
+pub(crate) const READ_STATEMENT_TIMEOUT: Duration = Duration::from_millis(4_500);
+pub(crate) const SEND_STATEMENT_TIMEOUT: Duration = Duration::from_millis(14_000);
+/// How long an abandoned statement may keep its pool slot while waiting for the empty-query fence before closing.
+const ABANDONED_READ: Duration = Duration::from_secs(2);
+const ABANDONED_SEND: Duration = Duration::from_secs(5);
 
 pub struct Statement {
     pub name: &'static str,
     pub sql: &'static str,
     pub params: &'static [Type],
+    admits_send: bool,
+}
+
+impl Statement {
+    /// A non-send statement (bounded by READ_STATEMENT_DEADLINE).
+    pub const fn read(name: &'static str, params: &'static [Type], sql: &'static str) -> Self {
+        Self {
+            name,
+            sql,
+            params,
+            admits_send: false,
+        }
+    }
+
+    /// A non-send write statement (bounded by READ_STATEMENT_DEADLINE).
+    pub const fn write(name: &'static str, params: &'static [Type], sql: &'static str) -> Self {
+        Self {
+            name,
+            sql,
+            params,
+            admits_send: false,
+        }
+    }
+
+    /// A send-admission write statement (bounded by `STATEMENT_DEADLINE`; timeout or lost
+    /// connection yields `SEND_RESULT_UNKNOWN`, never retried).
+    pub const fn send_write(
+        name: &'static str,
+        params: &'static [Type],
+        sql: &'static str,
+    ) -> Self {
+        Self {
+            name,
+            sql,
+            params,
+            admits_send: true,
+        }
+    }
 }
 
 /// The one email of an ID that a key may see: api/src/sending/schemas.ts mailWhere over api/src/campaigns/views.ts emailColumns.
@@ -46,10 +95,10 @@ macro_rules! visible_email {
             r#"  SELECT e.campaign_id IS NULL AND e.snapshot->'untrustedContent' IS DISTINCT FROM 'false'::jsonb AS untrusted_content,
     e.id AS email_id, e.region, e.campaign_id, e.from_address,
     coalesce(e.snapshot->>'fromName', CASE WHEN e.review_id IS NOT NULL THEN
-      (SELECT cr.draft->>'fromName' FROM sending_campaign_reviews cr WHERE cr.id = e.review_id) END) AS from_name,
+      (SELECT cr.draft->>'fromName' FROM sending_campaign_reviews cr WHERE cr.id = e.review_id AND cr.workspace_id = e.workspace_id) END) AS from_name,
     e.snapshot->>'kind' AS kind, e.to_addresses, e.cc_addresses, e.bcc_addresses, e.subject, e.status, e.provider_id, e.simulated,
     e.attempt_started_at::text AS attempt_started_at, e.error_code, e.suppression_reason, e.scheduled_at::text AS scheduled_at,
-    e.created_at::text AS created_at, e.updated_at::text AS updated_at
+    e.created_at::text AS created_at, e.updated_at::text AS updated_at, e.sender_id AS email_sender_id
   FROM sending_emails e
 "#,
             r#"  WHERE "#,
@@ -86,12 +135,13 @@ macro_rules! visible_email {
 }
 
 /// The key, its charge and, for a working key no approval stands behind, the email: credentialCtes and apiKeyRow of
-/// api/src/auth/keys.ts. A key made for a sender is TypeScript's to answer: this statement reads no email for it, and
-/// unlike an approval's key it is not charged either, because TypeScript charges the request itself. Parameters: the
-/// minute budget, the key's hash, this process's clock, the email's ID. The final query must not name `touched`.
+/// api/src/auth/keys.ts. Sender keys, and approval keys in the dedicated read slot, are handed back uncharged.
+/// An empty chargeable also leaves budget empty, so touched updates nothing. Parameters: the minute budget, the
+/// key's hash, this process's clock, the email's ID, reads only. The final query must not name `touched`.
 pub static KEY_GET_EMAIL: Statement = Statement {
+    admits_send: false,
     name: "key_get_email",
-    params: &[Type::INT4, Type::TEXT, Type::TEXT, Type::TEXT],
+    params: &[Type::INT4, Type::TEXT, Type::TEXT, Type::TEXT, Type::BOOL],
     sql: concat!(
         r#"WITH deadline AS MATERIALIZED (SELECT set_config('lock_timeout','5000',true) AS lock_timeout),
 credential AS MATERIALIZED (
@@ -102,6 +152,7 @@ credential AS MATERIALIZED (
   FROM deadline, api_keys k LEFT JOIN mail_grant_objects g ON g.workspace_id=k.workspace_id AND g.kind='api_key' AND g.resource=k.id
   WHERE k.hash = $2 ), chargeable AS MATERIALIZED (
       SELECT workspace_id, key_id, max_requests FROM credential WHERE NOT credential.ended AND credential.sender_id IS NULL
+        AND (NOT $5 OR credential.grant_id IS NULL)
     ), budget_charge AS (
       INSERT INTO api_request_budgets AS b(workspace_id, key_id, window_start, used)
       SELECT c.workspace_id, c.key_id, date_trunc('minute', now()), 1 FROM chargeable c
@@ -145,6 +196,7 @@ LEFT JOIN LATERAL (
 /// the issuer, multi-tenant, the allowed subjects, the email's ID, the key's permissions and domains. Never part of the
 /// statement above: that one updates api_keys, and revoking an approval locks the approval first and the key after it.
 pub static GRANT_GET_EMAIL: Statement = Statement {
+    admits_send: false,
     name: "grant_get_email",
     params: &[
         Type::TEXT,
@@ -179,6 +231,7 @@ LEFT JOIN LATERAL (
 
 /// api/src/operator/health/counters.ts WRITE_LIMITS, verbatim: what the health write runs under, transaction-local.
 pub static HEALTH_LIMITS: Statement = Statement {
+    admits_send: false,
     name: "health_limits",
     params: &[],
     sql: "SELECT set_config('lock_timeout','1000',true),set_config('statement_timeout','3000',true)",
@@ -187,6 +240,7 @@ pub static HEALTH_LIMITS: Statement = Statement {
 /// api/src/operator/health/counters.ts flushCounters, verbatim as drizzle sends it. Parameter: the batch. It writes the rows
 /// in key order, so two processes writing the same minute never deadlock.
 pub static HEALTH_MINUTES: Statement = Statement {
+    admits_send: false,
     name: "health_minutes",
     params: &[Type::JSONB],
     sql: "INSERT INTO health_minutes AS m (minute,kind,key,n,errors,ms,slowest,hist)
@@ -204,6 +258,19 @@ const SEND_NOKEY_FIXTURE: &str = include_str!("../fixtures/send/statement-nokey.
 /// A fixture's SQL: everything after its header comment line.
 fn fixture_sql(file: &'static str) -> &'static str {
     file.split_once('\n').map_or("", |(_, sql)| sql)
+}
+
+/// Strips all leading `--` comment lines and blank lines from a generated hosted fixture SQL file.
+pub(crate) fn hosted_fixture_sql(mut file: &'static str) -> &'static str {
+    while let Some((line, rest)) = file.split_once('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with("--") {
+            file = rest;
+        } else {
+            break;
+        }
+    }
+    file
 }
 
 /// S1's head: the lock deadline, the key and its charge (credentialCtes and apiKeyRow of api/src/auth/keys.ts, as getEmail
@@ -274,6 +341,7 @@ fn send_statement(
 ) -> Statement {
     let sql = format!("{head}{}{SEND_FINAL}", fixture_sql(fixture));
     Statement {
+        admits_send: true,
         name,
         // Made once per process.
         sql: Box::leak(sql.into_boxed_str()),
@@ -338,6 +406,7 @@ const SEND_NOKEY_PARAMS: &[Type] = &[
 /// (app.ts calls dispatch once per region). One statement, so one round trip, whatever the count. Its commit waits for
 /// the database's one notification lock, which every notifying transaction takes in turn: 5 s at most.
 pub static SEND_WAKE: Statement = Statement {
+    admits_send: false,
     name: "send_wake",
     params: &[Type::TEXT_ARRAY],
     sql: "WITH deadline AS MATERIALIZED (SELECT set_config('lock_timeout','5000',true) AS lock_timeout) \
@@ -347,14 +416,22 @@ pub static SEND_WAKE: Statement = Statement {
 /// Postgres's jit setting, read once at start when sends are on (admit.rs check_jit). A JIT-compiled S1 costs about 50 ms
 /// a send: it is sent unnamed, so planned (and compiled) every time.
 pub static JIT_SETTING: Statement = Statement {
+    admits_send: false,
     name: "jit_setting",
     params: &[],
     sql: "SELECT current_setting('jit') AS jit",
 };
 
+/// Transaction-local 5 s lock wait applied at the start of every `WriteTx`, matching `read_statement!`.
+pub(crate) static WRITE_LOCK_TIMEOUT: Statement = Statement::write(
+    "write_lock_timeout",
+    &[],
+    "SELECT set_config('lock_timeout','5000',true)",
+);
+
 /// Everything this server sends, for `--check-statements`.
-pub fn statements() -> [&'static Statement; 8] {
-    [
+pub fn statements() -> Vec<&'static Statement> {
+    let mut all = vec![
         &KEY_GET_EMAIL,
         &GRANT_GET_EMAIL,
         LazyLock::force(&SEND_KEY),
@@ -363,7 +440,423 @@ pub fn statements() -> [&'static Statement; 8] {
         &HEALTH_LIMITS,
         &HEALTH_MINUTES,
         &JIT_SETTING,
-    ]
+        &WRITE_LOCK_TIMEOUT,
+    ];
+    all.extend(crate::reads::statements());
+    all.extend(crate::writes::statements());
+    all.extend(crate::sends::statements());
+    all.extend(crate::dispatch::statements());
+    all
+}
+
+/// Structured Postgres error metadata for write handlers that map specific SQLSTATEs or constraints
+/// (never retains or exposes Postgres error message text).
+#[derive(Debug)]
+pub(crate) struct DbError {
+    pub(crate) failure: Box<Failure>,
+    pub(crate) sqlstate: Option<String>,
+    pub(crate) constraint: Option<String>,
+}
+
+impl DbError {
+    pub(crate) fn from_failure(failure: Failure) -> Self {
+        let sqlstate = failure.database_code.clone();
+        Self {
+            failure: Box::new(failure),
+            sqlstate,
+            constraint: None,
+        }
+    }
+
+    pub(crate) fn from_pg(error: &Error) -> Self {
+        let (sqlstate, constraint) = match error.as_db_error() {
+            Some(db) => (
+                Some(db.code().code().to_owned()),
+                db.constraint().map(str::to_owned),
+            ),
+            None => (None, None),
+        };
+        Self {
+            failure: Box::new(failure(error)),
+            sqlstate,
+            constraint,
+        }
+    }
+
+    pub(crate) fn into_failure(self) -> Failure {
+        *self.failure
+    }
+
+    pub(crate) fn code(&self) -> Option<&str> {
+        self.sqlstate.as_deref()
+    }
+
+    pub(crate) fn is_unique(&self, constraint: Option<&str>) -> bool {
+        self.code() == Some("23505")
+            && constraint.is_none_or(|name| self.constraint.as_deref() == Some(name))
+    }
+
+    pub(crate) fn is_check(&self, constraint: &str) -> bool {
+        self.code() == Some("23514") && self.constraint.as_deref() == Some(constraint)
+    }
+
+    pub(crate) fn is_lock_timeout(&self) -> bool {
+        self.code() == Some("55P03")
+    }
+}
+
+/// Checked-out pool connection reserved for one write transaction. Dropping it without calling
+/// `recycle` (after a successful `commit` or `rollback`) closes the connection so an aborted,
+/// timed-out, or uncommitted transaction never leaks back into the pool.
+pub(crate) struct WriteConn {
+    in_flight: InFlight,
+    statements: Statements,
+}
+
+impl WriteConn {
+    /// Opens a transaction and sets `lock_timeout = '5000'` transaction-locally, bounded by `deadline`.
+    pub(crate) async fn transaction(&mut self, deadline: Instant) -> Result<WriteTx<'_>, Failure> {
+        let connection = self.in_flight.0.as_mut().ok_or_else(Failure::internal)?;
+        let tx = match timeout_at(deadline, connection.transaction()).await {
+            Ok(Ok(tx)) => tx,
+            Ok(Err(error)) => return Err(failure(&error)),
+            Err(_) => return Err(unavailable()),
+        };
+        let mut wtx = WriteTx {
+            tx,
+            statements: self.statements,
+            deadline,
+            poisoned: false,
+            aborted: false,
+        };
+        wtx.query(&WRITE_LOCK_TIMEOUT, &[])
+            .await
+            .map_err(DbError::into_failure)?;
+        Ok(wtx)
+    }
+
+    /// Opens a `READ ONLY` transaction (optionally `REPEATABLE READ`) bounded by `deadline`,
+    /// setting `lock_timeout = '5000'` transaction-locally. Used by multi-statement R5c reads
+    /// (`getNewsletter` `walkingTheKey` and `getInboundThread` repeatable-read snapshot).
+    pub(crate) async fn transaction_read_only(
+        &mut self,
+        deadline: Instant,
+        repeatable_read: bool,
+    ) -> Result<WriteTx<'_>, Failure> {
+        let connection = self.in_flight.0.as_mut().ok_or_else(Failure::internal)?;
+        let mut builder = connection.build_transaction().read_only(true);
+        if repeatable_read {
+            builder = builder.isolation_level(IsolationLevel::RepeatableRead);
+        }
+        let tx = match timeout_at(deadline, builder.start()).await {
+            Ok(Ok(tx)) => tx,
+            Ok(Err(error)) => return Err(failure(&error)),
+            Err(_) => return Err(unavailable()),
+        };
+        let mut wtx = WriteTx {
+            tx,
+            statements: self.statements,
+            deadline,
+            poisoned: false,
+            aborted: false,
+        };
+        wtx.query(&WRITE_LOCK_TIMEOUT, &[])
+            .await
+            .map_err(DbError::into_failure)?;
+        Ok(wtx)
+    }
+
+    /// Returns a clean connection to the pool. Call only after `WriteTx::commit` succeeded or
+    /// `WriteTx::rollback` returned `true`.
+    pub(crate) fn recycle(self) {
+        let _ = self.in_flight.recycle();
+    }
+}
+
+/// One typed parameter bound into a [`CompiledSql`] query.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SqlParam {
+    Text(String),
+    Bool(bool),
+    Int4(i32),
+    Int8(i64),
+}
+
+impl SqlParam {
+    fn as_typed(&self) -> (&(dyn ToSql + Sync), Type) {
+        match self {
+            Self::Text(v) => (v, Type::TEXT),
+            Self::Bool(v) => (v, Type::BOOL),
+            Self::Int4(v) => (v, Type::INT4),
+            Self::Int8(v) => (v, Type::INT8),
+        }
+    }
+}
+
+/// Builds an unnamed parameterized SQL query strictly from `&'static str` SQL fragments and typed
+/// `$1..$N` placeholders (for AST-compiled segment and AudienceQL queries). Because `push` accepts
+/// only `&'static str`, caller strings can never be interpolated into SQL text.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CompiledSql {
+    sql: String,
+    params: Vec<SqlParam>,
+}
+
+impl CompiledSql {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn push(&mut self, fragment: &'static str) -> &mut Self {
+        self.sql.push_str(fragment);
+        self
+    }
+
+    pub(crate) fn bind(&mut self, value: SqlParam) -> &mut Self {
+        use std::fmt::Write as _;
+        self.params.push(value);
+        // Writing to a String does not fail.
+        write!(self.sql, "${}", self.params.len()).unwrap_or_default();
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sql(&self) -> &str {
+        &self.sql
+    }
+
+    #[cfg(test)]
+    pub(crate) fn param_count(&self) -> usize {
+        self.params.len()
+    }
+}
+
+/// Active Postgres transaction for a non-send write. Enforces `deadline` on every statement, commit,
+/// and rollback; marks itself `poisoned` on timeout or connection-level errors so the caller never
+/// recycles a dirty socket.
+pub(crate) struct WriteTx<'a> {
+    tx: Transaction<'a>,
+    statements: Statements,
+    deadline: Instant,
+    poisoned: bool,
+    /// Set when any statement on this transaction failed; cleared only when `ROLLBACK TO SAVEPOINT`
+    /// succeeds. Prevents `commit` / `commit_send` from returning `Ok(())` when Postgres replies
+    /// `ROLLBACK` to `COMMIT` on an aborted transaction (`tokio-postgres` ignores that tag).
+    aborted: bool,
+}
+
+impl WriteTx<'_> {
+    pub(crate) async fn query(
+        &mut self,
+        statement: &Statement,
+        values: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, DbError> {
+        let sent = async {
+            match self.statements {
+                Statements::Unnamed => {
+                    let typed: Vec<_> = values
+                        .iter()
+                        .copied()
+                        .zip(statement.params.iter().cloned())
+                        .collect();
+                    self.tx.query_typed(statement.sql, &typed).await
+                }
+                Statements::Prepared => {
+                    let prepared = self
+                        .tx
+                        .prepare_typed_cached(statement.sql, statement.params)
+                        .await;
+                    match prepared {
+                        Ok(prepared) => self.tx.query(&prepared, values).await,
+                        Err(error) => Err(error),
+                    }
+                }
+            }
+        };
+        let Ok(rows) = timeout_at(self.deadline, sent).await else {
+            self.poisoned = true;
+            self.aborted = true;
+            tracing::warn!(
+                code = "DATABASE_STATEMENT_DEADLINE",
+                statement = statement.name
+            );
+            return Err(DbError::from_failure(unavailable()));
+        };
+        match rows {
+            Ok(rows) => Ok(rows),
+            Err(error) => {
+                self.aborted = true;
+                let reusable = error.code().is_some_and(|code| {
+                    code != &SqlState::INVALID_SQL_STATEMENT_NAME && !code.code().starts_with("08")
+                });
+                if !reusable {
+                    self.poisoned = true;
+                }
+                Err(DbError::from_pg(&error))
+            }
+        }
+    }
+
+    /// Executes an AST-compiled [`CompiledSql`] query using Postgres's unnamed statement protocol
+    /// (never cached in the per-connection prepared-statement map) within `self.deadline`.
+    pub(crate) async fn query_compiled(
+        &mut self,
+        name: &'static str,
+        query: &CompiledSql,
+    ) -> Result<Vec<Row>, DbError> {
+        let typed: Vec<_> = query.params.iter().map(SqlParam::as_typed).collect();
+        let Ok(rows) = timeout_at(self.deadline, self.tx.query_typed(&query.sql, &typed)).await
+        else {
+            self.poisoned = true;
+            self.aborted = true;
+            tracing::warn!(code = "DATABASE_STATEMENT_DEADLINE", statement = name);
+            return Err(DbError::from_failure(unavailable()));
+        };
+        match rows {
+            Ok(rows) => Ok(rows),
+            Err(error) => {
+                self.aborted = true;
+                let reusable = error.code().is_some_and(|code| {
+                    code != &SqlState::INVALID_SQL_STATEMENT_NAME && !code.code().starts_with("08")
+                });
+                if !reusable {
+                    self.poisoned = true;
+                }
+                Err(DbError::from_pg(&error))
+            }
+        }
+    }
+
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_aborted(&self) -> bool {
+        self.aborted
+    }
+
+    pub(crate) async fn savepoint(&mut self, name: &'static str) -> Result<(), DbError> {
+        self.exec_savepoint("SAVEPOINT", name).await
+    }
+
+    pub(crate) async fn release_savepoint(&mut self, name: &'static str) -> Result<(), DbError> {
+        self.exec_savepoint("RELEASE SAVEPOINT", name).await
+    }
+
+    pub(crate) async fn rollback_savepoint(&mut self, name: &'static str) -> Result<(), DbError> {
+        self.exec_savepoint("ROLLBACK TO SAVEPOINT", name).await
+    }
+
+    async fn exec_savepoint(
+        &mut self,
+        verb: &'static str,
+        name: &'static str,
+    ) -> Result<(), DbError> {
+        if self.poisoned
+            || name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(DbError::from_failure(Failure::internal()));
+        }
+        let sql = format!("{verb} {name}");
+        let Ok(res) = timeout_at(self.deadline, self.tx.batch_execute(&sql)).await else {
+            self.poisoned = true;
+            self.aborted = true;
+            tracing::warn!(code = "DATABASE_STATEMENT_DEADLINE", statement = name);
+            return Err(DbError::from_failure(unavailable()));
+        };
+        match res {
+            Ok(()) => {
+                // Postgres only allows entering a savepoint from a non-aborted (sub)transaction, so
+                // a successful rollback to savepoint restores an active transaction state.
+                if verb == "ROLLBACK TO SAVEPOINT" {
+                    self.aborted = false;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.aborted = true;
+                let reusable = error.code().is_some_and(|code| {
+                    code != &SqlState::INVALID_SQL_STATEMENT_NAME && !code.code().starts_with("08")
+                });
+                if !reusable {
+                    self.poisoned = true;
+                }
+                Err(DbError::from_pg(&error))
+            }
+        }
+    }
+
+    /// Commits a transaction that executed send admission. Any timeout or ambiguous commit failure
+    /// (`None`, `08003`, `08006`, `08007`, `40003`, `57P01`, `57P02`, `57P03`, `XX000`) returns
+    /// `SEND_RESULT_UNKNOWN`. Refuses an already-aborted transaction (`25P02`) so Postgres's
+    /// `ROLLBACK` reply to `COMMIT` is never reported as success.
+    pub(crate) async fn commit_send(self) -> Result<(), Failure> {
+        if self.poisoned {
+            return Err(Failure::internal());
+        }
+        if self.aborted {
+            return Err(refused("25P02", ""));
+        }
+        match timeout_at(self.deadline, self.tx.commit()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                let code = error.code().map(SqlState::code);
+                if matches!(
+                    code,
+                    None | Some(
+                        "08003"
+                            | "08006"
+                            | "08007"
+                            | "40003"
+                            | "57P01"
+                            | "57P02"
+                            | "57P03"
+                            | "XX000"
+                    )
+                ) {
+                    Err(Failure {
+                        database_code: code.map(str::to_owned),
+                        ..Failure::send_result_unknown()
+                    })
+                } else {
+                    Err(failure(&error))
+                }
+            }
+            Err(_) => Err(Failure::send_result_unknown()),
+        }
+    }
+
+    /// Commits the transaction within `deadline`. Returns `Ok(())` when safe to recycle `WriteConn`.
+    /// Refuses an already-aborted transaction (`25P02`) instead of letting `COMMIT` report `Ok(())`.
+    pub(crate) async fn commit(self) -> Result<(), Failure> {
+        if self.poisoned {
+            return Err(Failure::internal());
+        }
+        if self.aborted {
+            return Err(refused("25P02", ""));
+        }
+        match timeout_at(self.deadline, self.tx.commit()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(failure(&error)),
+            Err(_) => Err(unavailable()),
+        }
+    }
+
+    /// Rolls back the transaction within `deadline` unless poisoned. Returns `true` only when the
+    /// rollback completed cleanly and the parent `WriteConn` may be recycled.
+    pub(crate) async fn rollback(self) -> bool {
+        if self.poisoned {
+            return false;
+        }
+        matches!(
+            timeout_at(self.deadline, self.tx.rollback()).await,
+            Ok(Ok(()))
+        )
+    }
 }
 
 /// What S1's one row says: the key, the decision (state.s) and the recipients the send can't go to.
@@ -386,14 +879,40 @@ pub struct Admission<'a> {
 
 pub struct Database {
     pool: Pool,
+    /// Taken once at shutdown. Late requests must not start another cleanup task.
+    abandoned: Mutex<Option<JoinSet<()>>>,
     statements: Statements,
     /// How long a request waits for a connection.
     checkout: Duration,
     /// How long a connection may idle, and be used at all from its start, before it is closed.
     idle: Duration,
     lifetime: Duration,
-    /// How long a request waits for its statement's answer.
+    /// How long a send-admission statement waits for its answer (non-send statements are capped at READ_STATEMENT_DEADLINE).
     deadline: Duration,
+    /// How long an abandoned send connection may hold its pool slot (non-send statements are capped at ABANDONED_READ).
+    abandoned_wait: Duration,
+}
+
+/// The pool's fast recycling checks only for a closed socket. Until a statement is complete,
+/// even cancellation (a disconnected probe or an aborted task) must discard the connection.
+struct InFlight(Option<Object>);
+
+impl InFlight {
+    fn recycle(mut self) -> bool {
+        if self.0.as_ref().is_none_or(|client| client.is_closed()) {
+            return false;
+        }
+        drop(self.0.take());
+        true
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0.take() {
+            drop(Object::take(connection));
+        }
+    }
 }
 
 impl Database {
@@ -430,22 +949,69 @@ impl Database {
             .pre_recycle(fresh);
         Some(Self {
             pool: pool.build().ok()?,
+            abandoned: Mutex::new(Some(JoinSet::new())),
             statements: connection.statements,
             checkout: CHECKOUT_TIMEOUT,
             idle,
             lifetime,
             deadline: STATEMENT_DEADLINE,
+            abandoned_wait: ABANDONED_SEND,
         })
     }
 
     /// Closes the idle connections past either limit, so none is held open long after its last use: in the background,
     /// for as long as the process runs.
-    pub async fn sweep_every(&self) {
+    pub async fn sweep_every(&self, mut shutdown: watch::Receiver<()>) {
         let every = (self.idle.min(self.lifetime) / 2).max(Duration::from_secs(1));
         loop {
-            tokio::time::sleep(every).await;
-            self.sweep();
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                () = tokio::time::sleep(every) => self.sweep(),
+            }
         }
+    }
+
+    /// The checkout and the read share the probe's deadline. No named statements or application tables.
+    pub async fn ready(&self, end: Instant) -> bool {
+        let Ok(Ok(connection)) = timeout_at(end, self.pool.get()).await else {
+            return false;
+        };
+        let probe = InFlight(Some(connection));
+        let Some(client) = probe.0.as_ref() else {
+            return false;
+        };
+        if let Ok(Ok(rows)) = timeout_at(end, client.query_typed("SELECT 1", &[])).await
+            && let [row] = rows.as_slice()
+            && row.len() == 1
+            && matches!(row.try_get::<_, i32>(0), Ok(1))
+            && Instant::now() < end
+        {
+            return probe.recycle();
+        }
+        false
+    }
+
+    /// Give abandoned statements the remaining request drain, not their full abandon window. Dropping
+    /// the set aborts any stragglers so the last counter write can acquire a pool slot.
+    pub async fn drain(&self, end: Instant) {
+        let Some(mut tasks) = self
+            .abandoned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        if timeout_at(end, async { while tasks.join_next().await.is_some() {} })
+            .await
+            .is_err()
+        {
+            tracing::warn!(code = "DATABASE_DRAIN_EXPIRED");
+        }
+    }
+
+    pub fn close(&self) {
+        self.pool.close();
     }
 
     fn sweep(&self) {
@@ -479,12 +1045,16 @@ impl Database {
 
     /// Unnamed: parse, bind and execute in one round trip, safe behind a transaction pooler. Prepared: prepared once on this
     /// connection with the declared types, then executed by name. Sent once, never again, whatever the outcome.
-    async fn query(
+    pub(crate) async fn query(
         &self,
         statement: &Statement,
         values: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, Failure> {
-        let connection = self.connection().await?;
+        let request = InFlight(Some(self.connection().await?));
+        let connection = request.0.as_ref().ok_or_else(Failure::internal)?;
+        // Checkout and preparation cannot enqueue mail. Once execution starts, a lost
+        // answer can follow a commit even if the client never saw a row.
+        let mut admitting = false;
         let sent = async {
             match self.statements {
                 Statements::Unnamed => {
@@ -493,6 +1063,7 @@ impl Database {
                         .copied()
                         .zip(statement.params.iter().cloned())
                         .collect();
+                    admitting = statement.admits_send;
                     connection.query_typed(statement.sql, &typed).await
                 }
                 Statements::Prepared => {
@@ -500,29 +1071,65 @@ impl Database {
                         .prepare_typed_cached(statement.sql, statement.params)
                         .await;
                     match prepared {
-                        Ok(prepared) => connection.query(&prepared, values).await,
+                        Ok(prepared) => {
+                            admitting = statement.admits_send;
+                            connection.query(&prepared, values).await
+                        }
                         Err(error) => Err(error),
                     }
                 }
             }
         };
-        let Ok(rows) = timeout(self.deadline, sent).await else {
+        let deadline = if statement.admits_send {
+            self.deadline
+        } else {
+            self.deadline.min(READ_STATEMENT_DEADLINE)
+        };
+        let Ok(rows) = timeout(deadline, sent).await else {
             tracing::warn!(
                 code = "DATABASE_STATEMENT_DEADLINE",
                 statement = statement.name
             );
-            abandon(connection);
-            return Err(unavailable());
+            self.abandon(request, admitting);
+            return Err(if admitting {
+                Failure::send_result_unknown()
+            } else {
+                unavailable()
+            });
         };
         // The server no longer knows a statement this connection's cache holds (a pooler that does not track them):
-        // every later use of the connection would fail the same way. Any other refusal of a statement sent outside a
-        // transaction (57014 cancelled, 55P03 a lock wait cut short, ...) leaves the connection as it was: Postgres ends
-        // the statement's implicit transaction with it and is ready for the next. A lost connection is never taken again.
-        let unknown = rows.as_ref().err().and_then(Error::code);
-        if unknown == Some(&SqlState::INVALID_SQL_STATEMENT_NAME) {
-            drop(Object::take(connection));
+        // every later use of the connection would fail the same way. Discard connection exceptions (08) and driver
+        // errors too. Ordinary refusals (57014 cancelled, 55P03 a lock wait cut short, ...) end the statement's
+        // implicit transaction and leave Postgres ready for the next one.
+        let reusable = match &rows {
+            Ok(_) => true,
+            Err(error) => error.code().is_some_and(|code| {
+                code != &SqlState::INVALID_SQL_STATEMENT_NAME && !code.code().starts_with("08")
+            }),
+        };
+        if reusable {
+            request.recycle();
         }
-        rows.map_err(|error| failure(&error))
+        rows.map_err(|error| {
+            let code = error.code().map(SqlState::code);
+            if admitting && matches!(code, None | Some("08003" | "08006" | "08007" | "40003")) {
+                Failure {
+                    database_code: code.map(str::to_owned),
+                    ..Failure::send_result_unknown()
+                }
+            } else {
+                failure(&error)
+            }
+        })
+    }
+
+    /// Checks out a connection for a transactional write (`WriteConn::transaction`).
+    pub(crate) async fn connect_write(&self) -> Result<WriteConn, Failure> {
+        let connection = self.connection().await?;
+        Ok(WriteConn {
+            in_flight: InFlight(Some(connection)),
+            statements: self.statements,
+        })
     }
 
     pub async fn key_get_email(
@@ -530,8 +1137,10 @@ impl Database {
         rate_limit: i32,
         key_hash: &str,
         id: &str,
+        reads_only: bool,
     ) -> Result<Option<KeyRow>, Failure> {
-        let values: [&(dyn ToSql + Sync); 4] = [&rate_limit, &key_hash, &clock::now_iso(), &id];
+        let values: [&(dyn ToSql + Sync); 5] =
+            [&rate_limit, &key_hash, &clock::now_iso(), &id, &reads_only];
         let rows = self.query(&KEY_GET_EMAIL, &values).await?;
         rows.first().map(key_row).transpose()
     }
@@ -622,7 +1231,11 @@ impl Database {
     /// statement still running, must never be in front of a request's statement on the same connection.
     pub async fn write_health(&self, rows: &[health::Row], deadline: Duration) -> bool {
         let end = Instant::now() + deadline;
-        let Ok(Ok(mut connection)) = timeout_at(end, self.pool.get()).await else {
+        let Ok(Ok(connection)) = timeout_at(end, self.pool.get()).await else {
+            return false;
+        };
+        let mut write = InFlight(Some(connection));
+        let Some(connection) = write.0.as_mut() else {
             return false;
         };
         let batch = Json(rows);
@@ -635,9 +1248,9 @@ impl Database {
         })
         .await;
         if matches!(written, Ok(Ok(()))) {
+            write.recycle();
             return true;
         }
-        drop(Object::take(connection));
         false
     }
 
@@ -660,22 +1273,44 @@ impl Database {
         }
         Ok(())
     }
-}
 
-/// A connection whose statement is still running past its deadline, which may yet commit (a send it admits stays
-/// admitted, as when a connection is lost mid-statement). Its answer is never read. The connection stays out of the pool
-/// until Postgres has answered an empty query sent behind the statement, so the pool never opens more connections than
-/// its size while abandoned statements run, and is then closed, never reused. Cancelling the statement would take a
-/// second connection, and a cancel through a transaction pooler can reach another client's statement.
-fn abandon(connection: Object) {
-    tokio::spawn(async move {
-        timeout(ABANDONED, connection.simple_query("")).await.ok();
-        drop(Object::take(connection));
-    });
+    /// A connection whose statement is still running past its deadline, which may yet commit (a send it admits stays
+    /// admitted, as when a connection is lost mid-statement). Its answer is never read. The connection stays out of the pool
+    /// briefly until Postgres answers an empty query sent behind the statement (or the bounded wait expires), so the pool
+    /// avoids immediate connection pileup without wedging slots behind a stalled read or socket, and is then closed, never
+    /// reused. Cancelling the statement would take a second connection, and a cancel through a transaction pooler can reach
+    /// another client's statement.
+    fn abandon(&self, request: InFlight, admitting: bool) {
+        let mut abandoned = self
+            .abandoned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(tasks) = abandoned.as_mut() else {
+            return;
+        };
+        while tasks.try_join_next().is_some() {}
+        let wait = if admitting {
+            self.abandoned_wait
+        } else {
+            self.abandoned_wait.min(ABANDONED_READ)
+        };
+        tasks.spawn(async move {
+            if let Some(connection) = &request.0 {
+                drop(timeout(wait, connection.simple_query("")).await);
+            }
+            drop(request);
+        });
+    }
 }
 
 /// The server's chain verified against `roots` and its host name always, no client certificate, on the crypto provider
 /// installed at start (main).
+/// Shared rustls client config trusting only built-in webpki roots (reused by direct `LISTEN` sessions).
+pub(crate) fn tls_config() -> Option<ClientConfig> {
+    let roots = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
+    tls(roots)
+}
+
 fn tls(roots: RootCertStore) -> Option<ClientConfig> {
     let provider = CryptoProvider::get_default()?.clone();
     let config = ClientConfig::builder_with_provider(provider)
@@ -686,11 +1321,11 @@ fn tls(roots: RootCertStore) -> Option<ClientConfig> {
     Some(config)
 }
 
-fn column<'a, T: FromSql<'a>>(row: &'a Row, name: &str) -> Result<T, Failure> {
+pub(crate) fn column<'a, T: FromSql<'a>>(row: &'a Row, name: &str) -> Result<T, Failure> {
     row.try_get(name).map_err(|_| Failure::internal())
 }
 
-fn list(row: &Row, name: &str) -> Result<Vec<String>, Failure> {
+pub(crate) fn list(row: &Row, name: &str) -> Result<Vec<String>, Failure> {
     let value: Value = column(row, name)?;
     let list = strings(&value).ok_or_else(Failure::internal)?;
     Ok(list.into_iter().map(str::to_owned).collect())
@@ -708,7 +1343,7 @@ fn send_row(row: &Row) -> Result<SendRow, Failure> {
     })
 }
 
-fn key_columns(row: &Row, mail: Found) -> Result<KeyRow, Failure> {
+pub(crate) fn key_columns(row: &Row, mail: Found) -> Result<KeyRow, Failure> {
     Ok(KeyRow {
         workspace_id: column(row, "workspace_id")?,
         permissions: list(row, "permissions")?,
@@ -751,6 +1386,7 @@ fn mail_row(row: &Row) -> Found {
         scheduled_at: column(row, "scheduled_at")?,
         created_at: column(row, "created_at")?,
         updated_at: column(row, "updated_at")?,
+        sender_id: column(row, "email_sender_id")?,
     }))
 }
 
@@ -788,7 +1424,16 @@ fn connection_lost(kind: io::ErrorKind) -> bool {
 fn refused(code: &str, message: &str) -> Failure {
     let transient = matches!(
         code,
-        "58000" | "53300" | "57P01" | "57P02" | "57P03" | "25006" | "53100" | "57014" | "55P03"
+        "58000"
+            | "53300"
+            | "57P01"
+            | "57P02"
+            | "57P03"
+            | "25006"
+            | "53100"
+            | "57014"
+            | "55P03"
+            | "25P04"
     );
     let mut failure =
         if transient || code.starts_with("08") || code == "XX000" && read_only_cluster(message) {
@@ -1098,7 +1743,7 @@ pub(crate) mod tests {
             (
                 &[
                     "58000", "53300", "57P01", "57P02", "57P03", "25006", "53100", "57014",
-                    "55P03", "08000", "08006", "08P01",
+                    "55P03", "25P04", "08000", "08006", "08P01",
                 ][..],
                 transient,
             ),
@@ -1301,15 +1946,14 @@ pub(crate) mod tests {
                 "the budget's upsert and touched"
             );
         }
-        // A sender's key is TypeScript's: getEmail's charge and email gates exclude it as S1's do, and every key
-        // statement returns whether the key was made for one.
+        // getEmail never charges a sender's key, and skips approval charges only in the dedicated read slot.
         assert_eq!(
             between(
                 KEY_GET_EMAIL.sql,
                 "SELECT workspace_id, key_id, max_requests FROM credential WHERE ",
                 "\n    ), budget_charge"
             ),
-            "NOT credential.ended AND credential.sender_id IS NULL"
+            "NOT credential.ended AND credential.sender_id IS NULL\n        AND (NOT $5 OR credential.grant_id IS NULL)"
         );
         assert!(KEY_GET_EMAIL.sql.contains(
             "NOT credential.ended AND budget.used <= credential.max_requests AND credential.grant_id IS NULL AND credential.sender_id IS NULL\n    AND "
@@ -1346,7 +1990,7 @@ pub(crate) mod tests {
     async fn the_check_names_the_statement_that_failed() {
         let empty = || Reply::Rows(vec![], None);
         for (replies, expected) in [
-            ((0..8).map(|_| empty()).collect(), Ok(())),
+            ((0..statements().len()).map(|_| empty()).collect(), Ok(())),
             (
                 vec![Reply::Error("42P01", "x")],
                 Err("key_get_email 42P01".to_owned()),
@@ -1461,7 +2105,7 @@ pub(crate) mod tests {
         let empty = || Reply::Rows(vec![], None);
         let (issuer, roots) = authority("test CA");
         let (chain, key) = server("localhost", &issuer);
-        let replies = (0..8).map(|_| empty()).collect();
+        let replies = (0..statements().len()).map(|_| empty()).collect();
         let (address, mut seen) = stand_in_tls(replies, chain, key).await;
         let trusted = |address| {
             let connection = connection(&tls_url(address, ""), "unnamed");
@@ -1483,7 +2127,10 @@ pub(crate) mod tests {
         // To a request, what TypeScript answers a certificate its own TLS refuses (not one of api/src/core/errors.ts's
         // transient failures): a retry does not mend it.
         let get = trusted(address);
-        let failed = get.key_get_email(1200, "hash", "em_1").await.unwrap_err();
+        let failed = get
+            .key_get_email(1200, "hash", "em_1", false)
+            .await
+            .unwrap_err();
         assert_eq!(code_of(&failed), (500, "INTERNAL_ERROR", false, None));
         assert!(seen.try_recv().is_err(), "no session");
 
@@ -1519,7 +2166,7 @@ pub(crate) mod tests {
         );
         assert_eq!(database.check().await, Err("connect -----".to_owned()));
         // As TypeScript answers "The server does not support SSL connections".
-        let failed = database.key_get_email(1200, "hash", "em_1").await;
+        let failed = database.key_get_email(1200, "hash", "em_1", false).await;
         let failed = failed.unwrap_err();
         assert_eq!(code_of(&failed), (500, "INTERNAL_ERROR", false, None));
     }
@@ -1539,7 +2186,7 @@ pub(crate) mod tests {
         let (_, roots) = authority("test CA");
         let database = Database::trusting(&connection(&tls_url(address, ""), "unnamed"), roots);
         let database = database.unwrap();
-        let failed = database.key_get_email(1200, "hash", "em_1").await;
+        let failed = database.key_get_email(1200, "hash", "em_1", false).await;
         let failed = failed.unwrap_err();
         let unavailable = (503, "DATABASE_UNAVAILABLE", true, Some("1"));
         assert_eq!(code_of(&failed), unavailable);
@@ -1566,7 +2213,7 @@ pub(crate) mod tests {
         let (address, mut seen) = stand_in(replies).await;
         let url = format!("postgres://api@{address}/test");
         let database = Database::new(&connection(&url, "prepared")).unwrap();
-        let get = || database.key_get_email(1200, "hash", "em_1");
+        let get = || database.key_get_email(1200, "hash", "em_1", false);
         assert!(get().await.unwrap().is_none());
         let prepare = seen.recv().await.unwrap();
         assert_eq!(prepare.tags, "PDS");
@@ -1576,7 +2223,7 @@ pub(crate) mod tests {
         assert!(
             prepare.parse[name_end..].starts_with(format!("\0{}\0", KEY_GET_EMAIL.sql).as_bytes())
         );
-        let mut types = vec![0, 4];
+        let mut types = vec![0, 5];
         for kind in KEY_GET_EMAIL.params {
             types.extend(kind.oid().to_be_bytes());
         }
@@ -1666,7 +2313,7 @@ pub(crate) mod tests {
         ];
         let (address, mut seen) = stand_in(replies).await;
         let database = database(address);
-        let get = || database.key_get_email(1200, "hash", "em_1");
+        let get = || database.key_get_email(1200, "hash", "em_1", false);
         let first = database.made().await;
         for code in ["55P03", "57014"] {
             let failed = get().await.unwrap_err();
@@ -1683,5 +2330,394 @@ pub(crate) mod tests {
         for _ in 0..4 {
             assert_eq!(seen.recv().await.unwrap().tags, "PBDES");
         }
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_read_releases_its_pool_slot_when_its_wait_expires() {
+        let (_release, released) = oneshot::channel();
+        let (address, _seen) = stand_in(vec![Reply::Held(released)]).await;
+        let mut database = database(address).with_deadline(Duration::from_millis(50));
+        database.abandoned_wait = Duration::from_millis(100);
+        let started = std::time::Instant::now();
+        let failed = database
+            .key_get_email(1200, "hash", "em_1", false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            code_of(&failed),
+            (503, "DATABASE_UNAVAILABLE", true, Some("1"))
+        );
+        assert_eq!(database.connections(), 1, "held during fence wait");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while database.connections() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("abandoned slot released");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn prepared_send_timeout_before_execute_stays_retryable_and_after_execute_is_unknown() {
+        let (_release_prep, released_prep) = oneshot::channel();
+        let (address, _seen) = stand_in(vec![Reply::Held(released_prep)]).await;
+        let mut database = Database::new(&Connection {
+            postgres: format!("postgres://api@{address}/test").parse().unwrap(),
+            pool: 1,
+            statements: Statements::Prepared,
+            idle: Duration::from_secs(30),
+            lifetime: Duration::from_secs(1800),
+        })
+        .unwrap()
+        .with_deadline(Duration::from_millis(50));
+        database.abandoned_wait = Duration::from_millis(50);
+        let empty_rows = serde_json::json!([]);
+        let policy = serde_json::json!({});
+        let admission = Admission {
+            path: "/v1/emails/send",
+            rows: &empty_rows,
+            policy: &policy,
+            claim: None,
+        };
+        let prep = database
+            .send_admission(1200, "hash", &admission)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            code_of(&prep),
+            (503, "DATABASE_UNAVAILABLE", true, Some("1"))
+        );
+
+        let (_release_exec, released_exec) = oneshot::channel();
+        let (address, _seen) =
+            stand_in(vec![Reply::Rows(vec![], None), Reply::Held(released_exec)]).await;
+        let mut database = Database::new(&Connection {
+            postgres: format!("postgres://api@{address}/test").parse().unwrap(),
+            pool: 1,
+            statements: Statements::Prepared,
+            idle: Duration::from_secs(30),
+            lifetime: Duration::from_secs(1800),
+        })
+        .unwrap()
+        .with_deadline(Duration::from_millis(50));
+        database.abandoned_wait = Duration::from_millis(50);
+        let exec = database
+            .send_admission(1200, "hash", &admission)
+            .await
+            .unwrap_err();
+        assert_eq!(code_of(&exec), (503, "SEND_RESULT_UNKNOWN", false, None));
+    }
+
+    #[test]
+    fn compiled_sql_binds_sequential_typed_placeholders() {
+        let mut q = CompiledSql::new();
+        q.push("SELECT id FROM audience_contacts WHERE workspace_id = ")
+            .bind(SqlParam::Text("ws_1".to_owned()))
+            .push(" AND suppressed = ")
+            .bind(SqlParam::Bool(false))
+            .push(" AND score >= ")
+            .bind(SqlParam::Int4(5))
+            .push(" LIMIT ")
+            .bind(SqlParam::Int8(10));
+        assert_eq!(
+            q.sql(),
+            "SELECT id FROM audience_contacts WHERE workspace_id = $1 AND suppressed = $2 AND score >= $3 LIMIT $4"
+        );
+        assert_eq!(q.param_count(), 4);
+    }
+
+    async fn tx_stand_in(
+        on_query: impl Fn(&str, usize) -> Reply + Send + 'static,
+        on_simple: impl Fn(&str, usize) -> SimpleReply + Send + 'static,
+    ) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut q_idx = 0usize;
+            let mut s_idx = 0usize;
+            let mut tx_aborted = false;
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            if startup(&mut stream).await.is_none() {
+                return;
+            }
+            let mut greeting = message(b'R', &0_u32.to_be_bytes());
+            greeting.extend(message(b'Z', b"I"));
+            if stream.write_all(&greeting).await.is_err() {
+                return;
+            }
+            while let Some(req) = request(&mut stream).await {
+                if req.tags == "Q" {
+                    let sql = str::from_utf8(&req.parse)
+                        .unwrap_or("")
+                        .trim_end_matches('\0');
+                    let reply = on_simple(sql, s_idx);
+                    s_idx += 1;
+                    match reply {
+                        SimpleReply::Ok(tag) => {
+                            let wire_tag = if sql == "COMMIT" && tx_aborted {
+                                tx_aborted = false;
+                                "ROLLBACK"
+                            } else {
+                                if sql.starts_with("ROLLBACK") {
+                                    tx_aborted = false;
+                                }
+                                tag
+                            };
+                            let mut body = wire_tag.as_bytes().to_vec();
+                            body.push(0);
+                            if stream.write_all(&message(b'C', &body)).await.is_err() {
+                                return;
+                            }
+                            let state = if tx_aborted { b"E" } else { b"T" };
+                            if stream.write_all(&message(b'Z', state)).await.is_err() {
+                                return;
+                            }
+                        }
+                        SimpleReply::Error(code, text) => {
+                            tx_aborted = true;
+                            let fields = format!("SERROR\0C{code}\0M{text}\0\0");
+                            if stream
+                                .write_all(&message(b'E', fields.as_bytes()))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            if stream.write_all(&message(b'Z', b"E")).await.is_err() {
+                                return;
+                            }
+                        }
+                        SimpleReply::HangUp => return,
+                    }
+                    continue;
+                }
+                let sql = req
+                    .parse
+                    .splitn(3, |&b| b == 0)
+                    .nth(1)
+                    .and_then(|s| str::from_utf8(s).ok())
+                    .unwrap_or("");
+                let declared = declared(&req.parse).to_vec();
+                let reply = on_query(sql, q_idx);
+                q_idx += 1;
+                let wire = match reply {
+                    Reply::Rows(cols, vals) => rows(&req.tags, &declared, &cols, vals),
+                    Reply::Error(code, text) => {
+                        tx_aborted = true;
+                        let fields = format!("SERROR\0C{code}\0M{text}\0\0");
+                        message(b'E', fields.as_bytes())
+                    }
+                    Reply::Held(rx) => {
+                        drop(rx.await);
+                        rows(&req.tags, &declared, &[], None)
+                    }
+                    Reply::HangUp => return,
+                };
+                if stream.write_all(&wire).await.is_err() {
+                    return;
+                }
+                let state = if tx_aborted { b"E" } else { b"T" };
+                if stream.write_all(&message(b'Z', state)).await.is_err() {
+                    return;
+                }
+            }
+        });
+        address
+    }
+
+    enum SimpleReply {
+        Ok(&'static str),
+        Error(&'static str, &'static str),
+        HangUp,
+    }
+
+    #[tokio::test]
+    async fn commit_send_maps_ambiguous_shutdown_and_internal_errors_to_unknown() {
+        for code in [
+            "08003", "08006", "08007", "40003", "57P01", "57P02", "57P03", "XX000",
+        ] {
+            let addr = tx_stand_in(
+                |_, _| Reply::Rows(vec![], None),
+                move |sql, _| {
+                    if sql == "COMMIT" {
+                        SimpleReply::Error(code, "commit interrupted")
+                    } else {
+                        SimpleReply::Ok("OK")
+                    }
+                },
+            )
+            .await;
+            let db = database(addr);
+            let mut conn = db.connect_write().await.unwrap();
+            let tx = conn
+                .transaction(Instant::now() + Duration::from_secs(2))
+                .await
+                .unwrap();
+            let err = tx.commit_send().await.unwrap_err();
+            assert_eq!(
+                code_of(&err),
+                (503, "SEND_RESULT_UNKNOWN", false, None),
+                "{code}"
+            );
+            assert_eq!(err.database_code.as_deref(), Some(code), "{code}");
+        }
+
+        // Socket hangup during COMMIT also returns SEND_RESULT_UNKNOWN with no SQLSTATE.
+        let addr = tx_stand_in(
+            |_, _| Reply::Rows(vec![], None),
+            |sql, _| {
+                if sql == "COMMIT" {
+                    SimpleReply::HangUp
+                } else {
+                    SimpleReply::Ok("OK")
+                }
+            },
+        )
+        .await;
+        let db = database(addr);
+        let mut conn = db.connect_write().await.unwrap();
+        let tx = conn
+            .transaction(Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+        let err = tx.commit_send().await.unwrap_err();
+        assert_eq!(code_of(&err), (503, "SEND_RESULT_UNKNOWN", false, None));
+        assert_eq!(err.database_code, None);
+
+        // Definitive rollback errors on COMMIT stay distinct from SEND_RESULT_UNKNOWN.
+        for (code, expected) in [
+            ("40001", (503, "DATABASE_CONFLICT", true, Some("1"))),
+            ("40P01", (503, "DATABASE_CONFLICT", true, Some("1"))),
+            ("25P02", (500, "INTERNAL_ERROR", false, None)),
+            ("23505", (500, "INTERNAL_ERROR", false, None)),
+        ] {
+            let addr = tx_stand_in(
+                |_, _| Reply::Rows(vec![], None),
+                move |sql, _| {
+                    if sql == "COMMIT" {
+                        SimpleReply::Error(code, "rolled back")
+                    } else {
+                        SimpleReply::Ok("OK")
+                    }
+                },
+            )
+            .await;
+            let db = database(addr);
+            let mut conn = db.connect_write().await.unwrap();
+            let tx = conn
+                .transaction(Instant::now() + Duration::from_secs(2))
+                .await
+                .unwrap();
+            let err = tx.commit_send().await.unwrap_err();
+            assert_eq!(code_of(&err), expected, "{code}");
+            assert_eq!(err.database_code.as_deref(), Some(code), "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_and_commit_send_refuse_aborted_transactions_unless_savepoint_recovers() {
+        static PROBE: Statement = Statement::read("test_probe", &[], "SELECT 1");
+
+        // Non-poisoning query error leaves WriteTx aborted; neither commit nor commit_send may
+        // report Ok(()) even though Postgres answers CommandComplete("ROLLBACK") to COMMIT.
+        for use_send in [false, true] {
+            let addr = tx_stand_in(
+                |_, i| {
+                    if i == 0 {
+                        Reply::Rows(vec![], None)
+                    } else {
+                        Reply::Error("57014", "canceled")
+                    }
+                },
+                |_, _| SimpleReply::Ok("OK"),
+            )
+            .await;
+            let db = database(addr);
+            let mut conn = db.connect_write().await.unwrap();
+            let mut tx = conn
+                .transaction(Instant::now() + Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(tx.query(&PROBE, &[]).await.is_err());
+            assert!(!tx.is_poisoned());
+            assert!(tx.is_aborted());
+            let err = if use_send {
+                tx.commit_send().await.unwrap_err()
+            } else {
+                tx.commit().await.unwrap_err()
+            };
+            assert_eq!(code_of(&err), (500, "INTERNAL_ERROR", false, None));
+            assert_eq!(err.database_code.as_deref(), Some("25P02"));
+        }
+
+        // Failed ROLLBACK TO SAVEPOINT (3B001) keeps WriteTx aborted so commit_send refuses.
+        let addr = tx_stand_in(
+            |_, i| {
+                if i == 0 {
+                    Reply::Rows(vec![], None)
+                } else {
+                    Reply::Error("57014", "canceled")
+                }
+            },
+            |sql, _| {
+                if sql.starts_with("ROLLBACK TO SAVEPOINT") {
+                    SimpleReply::Error("3B001", "no such savepoint")
+                } else {
+                    SimpleReply::Ok("OK")
+                }
+            },
+        )
+        .await;
+        let db = database(addr);
+        let mut conn = db.connect_write().await.unwrap();
+        let mut tx = conn
+            .transaction(Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+        tx.savepoint("runtime_overrides_read").await.unwrap();
+        assert!(tx.query(&PROBE, &[]).await.is_err());
+        assert!(
+            tx.rollback_savepoint("runtime_overrides_read")
+                .await
+                .is_err()
+        );
+        assert!(tx.is_aborted());
+        let err = tx.commit_send().await.unwrap_err();
+        assert_eq!(code_of(&err), (500, "INTERNAL_ERROR", false, None));
+        assert_eq!(err.database_code.as_deref(), Some("25P02"));
+
+        // Successful ROLLBACK TO SAVEPOINT clears aborted so commit_send succeeds.
+        let addr = tx_stand_in(
+            |_, i| {
+                if i == 0 {
+                    Reply::Rows(vec![], None)
+                } else {
+                    Reply::Error("57014", "canceled")
+                }
+            },
+            |_, _| SimpleReply::Ok("OK"),
+        )
+        .await;
+        let db = database(addr);
+        let mut conn = db.connect_write().await.unwrap();
+        let mut tx = conn
+            .transaction(Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+        tx.savepoint("runtime_overrides_read").await.unwrap();
+        assert!(tx.query(&PROBE, &[]).await.is_err());
+        assert!(tx.is_aborted());
+        tx.rollback_savepoint("runtime_overrides_read")
+            .await
+            .unwrap();
+        assert!(!tx.is_aborted());
+        tx.release_savepoint("runtime_overrides_read")
+            .await
+            .unwrap();
+        assert!(!tx.is_aborted());
+        tx.commit_send().await.unwrap();
     }
 }

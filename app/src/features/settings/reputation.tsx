@@ -51,7 +51,7 @@ function RateChart({ metric, title, series }: { metric: ReputationMetric; title:
   const x = (at: string) => L + (Date.parse(at) - start) / Math.max(1, end - start) * (R - L)
   const y = (value: number) => B - value / max * (B - T)
   const path = points.map((point, i) => `${i ? 'L' : 'M'} ${x(point.at).toFixed(1)} ${y(point[metric]!).toFixed(1)}`).join(' ')
-  const day = (at: string) => date(at, { month: 'short', day: 'numeric', timeZone: 'UTC' })
+  const day = (at: string) => date(at, { month: 'short', day: 'numeric' })
   return <div ref={container} className="reputation-chart">
     <svg width={width} height={H} role="img" aria-label={`${title} over the last 14 days. Latest ${ratePercent(values[values.length - 1])}; warning at ${ratePercent(limits.warning)}, at risk at ${ratePercent(limits.risk)}.`}>
       <line x1={L} x2={R} y1={B} y2={B} className="chart-grid" />

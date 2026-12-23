@@ -1,8 +1,6 @@
 .audience-page { display: flex; flex-direction: column; min-width: 0; min-height: 100%; }
-.audience-page > * { flex-shrink: 0; }
+:is(.audience-page, .audience-page .ui-subnav-main) > * { flex-shrink: 0; }
 /* A contact or a segment reads as label/value rows and a form: it keeps a readable width on a wide window. */
-/* The head of Audience reads as one block: the title, its sections a short step under it, then search and filters. */
-.audience-page .ui-page-header { margin-bottom: var(--space-8); }
 .audience-cell-text { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* A contact's row: the address, then its name muted on the same line. Tight, the name gives way well before the address. */
 .audience-contact { display: flex; align-items: baseline; gap: var(--space-8); min-width: 0; white-space: nowrap; }
@@ -20,15 +18,15 @@
 .audience-topics-list > li { display: flex; align-items: center; min-height: 44px; }
 .data-toolbar .ui-select-trigger.audience-status-filter { width: 170px; }
 .audience-summary > .ui-skeleton-line { width: auto; }
-.audience-page > .data-toolbar > .cluster { flex-wrap: wrap; }
+:is(.audience-page, .audience-page .ui-subnav-main) > .data-toolbar > .cluster { flex-wrap: wrap; }
 .ui-select-trigger.audience-match { width: 220px; max-width: 100%; flex-shrink: 0; }
-.audience-page > .section { margin-block: var(--space-32) 0; }
-.audience-page > .ui-alert { margin-top: var(--space-16); }
+:is(.audience-page, .audience-page .ui-subnav-main) > .section { margin-block: var(--space-32) 0; }
+:is(.audience-page, .audience-page .ui-subnav-main) > .ui-alert { margin-top: var(--space-16); }
 .audience-summary { min-height: var(--space-20); gap: var(--space-8) var(--space-24); }
 .section > .audience-summary { margin-bottom: var(--space-12); }
-.audience-summary strong { font-family: var(--font-mono); font-weight: 400; font-variant-numeric: tabular-nums; }
-/* Dates in Audience's tables read as data: mono, a size down, like the counts beside them. */
-.audience-page .ui-table td:is([data-col='created'], [data-col='updated'], [data-col='updatedAt'], [data-col='at'], [data-col='time']) { font-family: var(--font-mono); font-size: var(--text-xs); white-space: nowrap; }
+.audience-summary strong { font-weight: var(--font-weight-regular); font-variant-numeric: tabular-nums; }
+/* Dates in Audience's tables read as data: a size down, like the counts beside them. */
+.audience-page .ui-table td:is([data-col='created'], [data-col='updated'], [data-col='updatedAt'], [data-col='at'], [data-col='time']) { font-size: var(--text-xs); white-space: nowrap; }
 .audience-properties { gap: var(--space-24) var(--space-32); }
 .audience-properties .ui-facts { grid-template-columns: 140px minmax(0, 1fr); }
 .cluster.audience-links { gap: var(--space-8) var(--space-16); }
@@ -45,6 +43,9 @@
 /* ListPicker: an input that searches lists by name, with the shared popover surface for its options. */
 .audience-list-picker { position: relative; min-width: 0; width: 100%; }
 .audience-list-picker > .ui-input { padding-right: var(--space-32); text-overflow: ellipsis; }
+/* The empty choice ("All lists") is the value the picker holds, as the status select beside it holds its own: it reads in the
+   text colour, not as a hint. */
+.audience-list-picker > .ui-input[data-value]::placeholder { color: var(--color-text); }
 .audience-list-picker > svg { position: absolute; right: 10px; top: 50%; translate: 0 -50%; color: var(--color-muted); pointer-events: none; }
 .data-toolbar .audience-list-filter, .audience-list-picker.audience-count-list { width: 220px; max-width: 100%; flex-shrink: 0; }
 .audience-list-options { position: absolute; inset-inline: 0; top: calc(100% + var(--space-4)); display: flex; flex-direction: column; min-width: 220px; max-height: min(280px, 40vh); }
@@ -81,11 +82,13 @@
 .audience-condition--property > .audience-condition-subject { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .audience-condition-day { display: flex; align-items: center; gap: var(--space-8); min-width: 0; }
 .audience-condition-day > .ui-input { flex: 1 1 auto; }
-/* A nested group: its rule as one line on a solid well, and Edit as JSON beside it (the builder edits one level). */
-.audience-condition-group { --color-hover: var(--color-well-hover); grid-column: 1 / 4; display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); min-width: 0; min-height: var(--control-height); padding: var(--space-4) var(--space-4) var(--space-4) var(--space-12); border-radius: var(--radius-sm); background: var(--color-well); }
+/* A nested group: its rule as one line on a card, and Edit as JSON beside it (the builder edits one level). */
+.audience-condition-group { --color-hover: var(--color-well-hover); grid-column: 1 / 4; display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); min-width: 0; min-height: var(--control-height); padding: var(--space-4) var(--space-4) var(--space-4) var(--space-12); border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-card); }
+.audience-condition-group:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.audience-condition-group:where(:focus-visible) { border-color: var(--color-border-muted); }
 .audience-condition-group > .ui-button { flex-shrink: 0; }
-.ui-textarea.audience-json { --textarea-leading: var(--leading-xs); font-family: var(--font-mono); font-size: var(--text-xs); }
-@media (pointer: coarse), (max-width: 899px) { .ui-textarea.audience-json { --textarea-leading: var(--leading-lg); font-size: var(--text-lg); } }
+.ui-textarea.audience-json { --textarea-leading: var(--leading-xs); font-family: var(--font-code); font-size: var(--text-xs); }
+@media (pointer: coarse), (max-width: 640px) { .ui-textarea.audience-json { --textarea-leading: var(--leading-lg); font-size: var(--text-lg); } }
 
 @media (max-width: 800px) {
   /* Field and condition share the first line, the value gets the second. Classes, not nth-child: a Select inside a
@@ -113,7 +116,7 @@
   .ui-card__title .private-address__value { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .audience-summary > .private-address { max-width: 100%; }
   .audience-summary > .private-address[data-revealed] > .private-address__value { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
-  .audience-page > .data-toolbar > .cluster { min-width: 0; max-width: 100%; }
+  :is(.audience-page, .audience-page .ui-subnav-main) > .data-toolbar > .cluster { min-width: 0; max-width: 100%; }
   .data-toolbar .audience-list-filter { flex: 1 1 0; width: auto; }
 }
 .ui-card__segment .audience-cell-text { display: inline; }

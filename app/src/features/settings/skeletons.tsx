@@ -1,8 +1,9 @@
 import { Button, Checkbox, ControlSkeleton, FieldSkeleton, Identifier, LoadingRegion, PageHeader, SectionHeader, Skeleton, SkeletonText, TableSkeleton, Tabs, type SkeletonColumn } from '../../components/ui'
 import { useRegion, useSession, useWorkspaceAccess } from '../../data/context'
 import { MailCards, SmtpImapHeader } from './mail-cards'
-import { ownersOnly, Row, SettingsCard, SettingsFrame, useSettingsSection } from './sections'
+import { ownersOnly, Row, SettingsCard, SettingsFrame, SettingsSubPage, useSettingsSection } from './sections'
 import { AdminOnly } from './admin-only'
+import { ZoneHeader } from '../../components/TimeZoneToggle'
 import './settings.css'
 import './domain-records.css'
 import './api-keys.css'
@@ -87,7 +88,7 @@ export const settingsColumns = {
   ],
   // A delivery's card: when and its status, the event and response, then Retry and Inspect.
   deliveries: [
-    { key: 'time', label: 'Time · UTC', width: 128, skeleton: twoLines, card: 'title' },
+    { key: 'time', label: <ZoneHeader prefix="Time" />, width: 152, skeleton: twoLines, card: 'title' },
     { key: 'region', label: 'Region', width: 112, card: 'hide' },
     { key: 'event', label: 'Event', card: 'line' },
     { key: 'status', label: 'Status', width: '30%', skeleton: twoLines, card: 'aside' },
@@ -151,7 +152,7 @@ export function EndpointFieldsSkeleton({ isNew = false, selectedRegions = false 
     {!multiTenant && <div className="stack settings-region-scope"><div className="ui-field"><span className="ui-field__label">Region scope</span><ControlSkeleton /></div>
     {selectedRegions && <div className="settings-choices"><ControlSkeleton width={135} /><ControlSkeleton width={135} /></div>}</div>}
     <div className="stack"><div>Events</div><div className="settings-choices settings-choices--events">{['Sent', 'Delivered', 'Bounced', 'Complained', 'Rejected', 'Rendering failed', 'Delivery delayed', 'Opened', 'Clicked', 'Contact subscription changed', 'Sending standing changed'].map(event => <div className="ui-check-field" key={event} aria-hidden="true"><Skeleton width={14} height={14} /><span>{event}</span></div>)}</div></div>
-    <div className="ui-field webhook-headers"><span className="ui-field__label">Headers</span><div className="webhook-headers__actions"><Skeleton width={isNew ? 100 : 124} height="var(--control-height-sm)" /></div></div>
+    <div className="ui-field webhook-headers"><span className="sr-only">Headers</span><div className="webhook-headers__actions"><Skeleton width={isNew ? 100 : 124} height="var(--control-height-sm)" /></div></div>
   </div>
 }
 
@@ -215,11 +216,14 @@ export function SettingsRouteSkeleton({ kind, isNew = false }: { kind: 'keys' | 
   const { regionId } = useRegion()
   const { multiTenant } = useWorkspaceAccess()
   if (kind === 'domain') return <DomainDetailSkeleton />
-  if (kind === 'webhook') return <LoadingRegion className="stack settings-page" label="Loading webhook"><PageHeader title={isNew ? 'Add webhook' : <SkeletonText width={240} lineHeight={28} />} backTo="/settings#webhooks" actions={isNew ? undefined : <><Skeleton width={70} /><ControlSkeleton width="calc(5ch + 26px)" /><ControlSkeleton width={128} /></>} /><WebhookBodySkeleton isNew={isNew} /></LoadingRegion>
+  // A new webhook's page keeps the settings list beside its column, as its sections do (a saved webhook's page keeps the
+  // full width its delivery history needs).
+  if (kind === 'webhook') { const page = <LoadingRegion className="stack settings-page" label="Loading webhook"><PageHeader title={isNew ? 'Add webhook' : <SkeletonText width={240} lineHeight={28} />} backTo="/settings#webhooks" actions={isNew ? undefined : <><Skeleton width={70} /><ControlSkeleton width="calc(5ch + 26px)" /><ControlSkeleton width={128} /></>} /><WebhookBodySkeleton isNew={isNew} /></LoadingRegion>
+    return isNew ? <SettingsSubPage section="webhooks">{page}</SettingsSubPage> : page }
   // A connected agent's page (mcp-approval.tsx) as it loads: its title and its account row to come.
-  if (kind === 'mcp') return <LoadingRegion className="stack mcp-approval" label="Loading connected agent"><PageHeader title="Connected agent" backTo="/settings#account" /><SectionHeader title="Account" /><div className="settings-rows"><div className="settings-row"><Skeleton width={220} height={20} /></div></div></LoadingRegion>
+  if (kind === 'mcp') return <SettingsSubPage section="account"><LoadingRegion className="stack mcp-approval" label="Loading connected agent"><PageHeader title="Connected agent" backTo="/settings#account" /><SectionHeader title="Account" /><div className="settings-rows"><div className="settings-row"><Skeleton width={220} height={20} /></div></div></LoadingRegion></SettingsSubPage>
   if (kind === 'settings' && multiTenant) return <HostedSettingsSkeleton />
   if (kind === 'settings') return <LoadingRegion className="stack settings-ses settings-page" label="Loading settings"><PageHeader title="Settings" />{!multiTenant && <><SesSendingSkeleton regionId={regionId} /><WorkspaceFormSkeleton /></>}</LoadingRegion>
   if (kind === 'keys') return <LoadingRegion className="stack" label="Loading API keys"><PageHeader title="API keys" actions={<Button variant="primary" disabled>Create key</Button>} /><div className="keys-sections"><section className="section stack"><div className="data-toolbar keys-toolbar"><Tabs label="Type" value="all" onValueChange={() => {}} disabled items={keyTypes.filter(item => item.value !== 'app')} /><div className="keys-inactive"><Checkbox label="Show inactive" checked={false} onCheckedChange={() => {}} disabled /></div></div><TableSkeleton className="keys-table ui-table--two-line" columns={settingsColumns.keys} rows={3} /></section></div></LoadingRegion>
-  return <LoadingRegion className="stack" label="Loading domains"><PageHeader title="Domains" actions={<ControlSkeleton width="calc(10ch + 26px)" />} /><TableSkeleton className="domains-table" columns={domainColumns(multiTenant)} rows={3} pagination /></LoadingRegion>
+  return <LoadingRegion className="stack" label="Loading domains"><PageHeader title="Domains" actions={<ControlSkeleton width="calc(10ch + 26px)" />} /><TableSkeleton className="domains-table" columns={domainColumns(multiTenant)} rows={3} /></LoadingRegion>
 }

@@ -17,9 +17,13 @@ async function query(url: string, name: string, type: keyof typeof TYPE, timeout
  * and no address to fall back to (RFC 5321 5.1). unknown: the resolver failed or timed out (SERVFAIL, REFUSED): never
  * flags anyone, and is asked again later.
  */
+/** Cap concurrent DoH fetches under Cloudflare Workers' 6-socket per-invocation ceiling. */
+export const MAX_DNS_CONCURRENCY = 4;
 export async function resolveMailDomain(url: string, domain: string, timeoutMs = 2_000): Promise<MailDomain> {
+  const deadline = Date.now() + timeoutMs;
+  const remaining = () => { const ms = deadline - Date.now(); if (ms <= 0) throw new Error('DNS timeout'); return Math.max(1, ms); };
   try {
-    const mx = await query(url, domain, 'MX', timeoutMs);
+    const mx = await query(url, domain, 'MX', remaining());
     if (mx.Status === NXDOMAIN) return { verdict: 'no_mail', detail: 'nxdomain', mx: [] };
     if (mx.Status !== NOERROR) return { verdict: 'unknown', detail: null, mx: [] };
     const records = (mx.Answer ?? []).filter(a => a.type === TYPE.MX).map(a => { const [pref, host = ''] = a.data.trim().split(/\s+/); return { pref: Number(pref), host: host.toLowerCase().replace(/\.$/, '') }; });
@@ -27,7 +31,7 @@ export async function resolveMailDomain(url: string, domain: string, timeoutMs =
     const hosts = [...new Set(records.map(r => r.host).filter(Boolean))].sort();
     if (hosts.length) return { verdict: 'ok', detail: null, mx: hosts };
     for (const type of ['A', 'AAAA'] as const) {
-      const address = await query(url, domain, type, timeoutMs);
+      const address = await query(url, domain, type, remaining());
       if (address.Status === NXDOMAIN) return { verdict: 'no_mail', detail: 'nxdomain', mx: [] };
       if (address.Status !== NOERROR) return { verdict: 'unknown', detail: null, mx: [] };
       if ((address.Answer ?? []).some(a => a.type === TYPE[type])) return { verdict: 'ok', detail: null, mx: [] };
@@ -37,9 +41,10 @@ export async function resolveMailDomain(url: string, domain: string, timeoutMs =
     return { verdict: 'unknown', detail: null, mx: [] };
   }
 }
-/** Many domains, at most `concurrency` at once, stopping new lookups at the deadline (the rest stay unasked). */
-export async function resolveMailDomains(url: string, domains: string[], deadline: number, concurrency = 24, timeoutMs = 2_000) {
+/** Many domains, at most `concurrency` (capped at MAX_DNS_CONCURRENCY) at once, stopping new lookups at the deadline. */
+export async function resolveMailDomains(url: string, domains: string[], deadline: number, concurrency = MAX_DNS_CONCURRENCY, timeoutMs = 2_000) {
   const out = new Map<string, MailDomain>();
+  if (!domains.length) return out;
   let next = 0;
   const worker = async () => {
     while (next < domains.length && Date.now() < deadline) {
@@ -47,6 +52,6 @@ export async function resolveMailDomains(url: string, domains: string[], deadlin
       out.set(domain, await resolveMailDomain(url, domain, Math.max(250, Math.min(timeoutMs, deadline - Date.now()))));
     }
   };
-  await Promise.all(Array.from({ length: Math.min(concurrency, domains.length) }, worker));
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, MAX_DNS_CONCURRENCY, domains.length)) }, worker));
   return out;
 }

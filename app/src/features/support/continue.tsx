@@ -5,7 +5,7 @@ import { useSession } from '../../data/context'
 import { supportApi, type SupportPendingEmail } from '../../data/support'
 import { ApiError } from '../../data/types'
 import { countdown, useSecondsLeft } from '../../lib/countdown'
-import { date } from '../../lib/format'
+import { clockTime, date, zoneName } from '../../lib/format'
 import { readStorage, removeStorage, writeStorage } from '../../lib/storage'
 import { productName } from '../../../../api/src/brand'
 import './continue.css'
@@ -61,8 +61,8 @@ const COPY: Record<State, Copy> = {
 const mailboxAddress = (error: unknown) => { const address = error instanceof ApiError && error.code === 'MAILBOX_SIGN_IN_REQUIRED' ? error.details?.[0]?.address : null; return typeof address === 'string' ? address : null }
 const outcome = (error: unknown): State => !(error instanceof ApiError) ? 'failed'
   : error.status === 404 ? 'other' : error.status === 429 ? 'limit' : error.status === 401 ? 'signin' : error.code === 'MAILBOX_SIGN_IN_REQUIRED' ? mailboxAddress(error) ? 'mailbox' : 'other' : error.status === 422 ? 'invalid' : 'failed'
-/** "Nov 21, 2026 at 14:33 UTC", as the support email names it. */
-const received = (at: string) => `${date(at)} at ${date(at, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })} UTC`
+/** "Nov 21, 2026 at 14:33 PST" (or UTC), when the support email arrived. */
+const received = (at: string) => `${date(at)} at ${clockTime(at)} ${zoneName(at)}`
 // The email this tab is signing in to confirm, set when its emailed link starts the sign-in, read once back here.
 const CLAIM_KEY = 'nightmail.support-continue'
 

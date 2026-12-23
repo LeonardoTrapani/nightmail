@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import { useQueryClient } from '@tanstack/react-query'
-import { X } from 'lucide-react'
+import { Mail, SlidersHorizontal, Workflow, X } from 'lucide-react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
-import { Alert, Button, ButtonLink, ConfirmDialog, EmptyState, ErrorState, Field, IconButton, Input, KeyValues, LoadingRegion, PageHeader, Select, SkeletonText, Tabs, useToast, fieldError, MutationError } from '../../components/ui'
+import { Alert, Button, ButtonLink, ConfirmDialog, EmptyState, ErrorState, Field, Icon, IconButton, Input, KeyValues, PageHeader, Select, SkeletonText, SubNav, useToast, fieldError, MutationError } from '../../components/ui'
 import { useApiMutation, useApiQuery, useRequestScope, useWorkspaceAccess } from '../../data/context'
 import { addressForget, cancelOwnQueries, forgetResource, invalidate } from '../../data/invalidation'
 import { date, number } from '../../lib/format'
@@ -210,40 +210,51 @@ function AddressDetail({ id }: { id: string }) {
   }
   const focus = (target: () => HTMLElement | null) => { const el = target(); el?.scrollIntoView({ block: 'center' }); el?.focus() }
   const expired = !!current?.expiresAt && Date.parse(current.expiresAt) <= Date.now()
-  return <div className="stack inbound-stack addr-root" data-tab={tab}>
-    <PageHeader title={current ? <PrivateAddress value={current.address} /> : <SkeletonText width={240} lineHeight={28} />} backTo={tab === 'mail' && params.get('thread') ? `/receiving/addresses/${id}` : '/receiving'} />
-    {canAdminister && <Tabs label="Address" value={tab} onValueChange={value => show(value as AddressTab)}
-      items={[{ value: 'mail', label: 'Mail' }, { value: 'flow', label: 'Where mail goes' }, { value: 'settings', label: 'Settings' }]} />}
+  const header = <PageHeader title={current ? <PrivateAddress value={current.address} /> : <SkeletonText width={240} lineHeight={28} />} backTo={tab === 'mail' && params.get('thread') ? `/receiving/addresses/${id}` : '/receiving'} />
+  const loading = tab !== 'mail' && (!current || (tab === 'flow' && overview.data === undefined && !overview.error))
+  const body = <>
     {expired && <Alert tone="info">This temporary address expired. It can’t receive or send.</Alert>}
-    {/* Mail stays mounted, hidden, behind the other tabs: a reply being written survives a look at them. */}
+    {/* Mail stays mounted, hidden, behind the other views: a reply being written survives a look at them. */}
     <AddressMail addressId={id} hidden={tab !== 'mail'} enabled={!deleted} />
     {tab === 'mail' ? null
-      : !current || (tab === 'flow' && overview.data === undefined && !overview.error) ? <LoadingRegion label="Loading address"><div className="addr-skeleton" aria-hidden="true"><span /><span /><span /></div></LoadingRegion>
+      : loading ? <div className="addr-skeleton" aria-hidden="true"><span /><span /><span /></div>
       : tab === 'flow' ? <div className="stack addr-page">{waitingDomain && <Alert tone="warning" title={`${host} is waiting for its MX record`}>Mail to this address arrives once it’s published.<div className="cluster builder-receiving-actions"><ButtonLink size="sm" to={`/domains/${waitingDomain.id}`}>See the record</ButtonLink></div></Alert>}
         {editing || !entry || !overview.data
         ? <>{entry && overview.data && entry.rules.filter(key => isSplit(overview.data!.rules.find(r => r.key === key))).length > 1 && <Alert tone="info">It splits its mail with more than one rule. Open a rule to change it.</Alert>}
-          <AddressPath address={current} overview={overview} />
+          <AddressPath address={current!} overview={overview} />
           {entry && <div className="cluster"><Button onClick={() => setEditing(false)}>Done</Button></div>}</>
         : <div className="addr-flow"><FlowPanel entry={entry} overview={overview.data} onEdit={() => { if (builderFits(entry, overview.data!)) setBuilding(true); else setEditing(true) }} mailLink={false} /></div>}
-        {building && overview.data && <AddressBuilder open address={current} domains={overview.data.domains} onOpenChange={open => { if (!open) { setBuilding(false); void overview.refetch() } }} />}</div>
+        {building && overview.data && <AddressBuilder open address={current!} domains={overview.data.domains} onOpenChange={open => { if (!open) { setBuilding(false); void overview.refetch() } }} />}</div>
       : <div className="stack addr-page">
         <KeyValues className="addr-facts" items={[
-          ...(current.publicAddress && current.publicAddress !== current.address ? [['Sends as', <PrivateAddress key="s" value={current.publicAddress} />] as [string, ReactNode]] : []),
-          ['Created', `${current.origin === 'auto' ? 'By the catch-all, ' : ''}${date(current.createdAt)}`],
-          ...(current.expiresAt ? [['Expires', date(current.expiresAt)] as [string, ReactNode]] : []),
+          ...(current!.publicAddress && current!.publicAddress !== current!.address ? [['Sends as', <PrivateAddress key="s" value={current!.publicAddress} />] as [string, ReactNode]] : []),
+          ['Created', `${current!.origin === 'auto' ? 'By the catch-all, ' : ''}${date(current!.createdAt)}`],
+          ...(current!.expiresAt ? [['Expires', date(current!.expiresAt)] as [string, ReactNode]] : []),
         ]} />
         {input && <form className="stack inbound-settings-form" onSubmit={submit} noValidate>
           <MutationError error={save.error} />
           <Field label="Display name" htmlFor="inbound-address-display" error={fieldError(save.error, 'displayName')}><Input id="inbound-address-display" value={input.displayName} onChange={event => setInput({ ...input, displayName: event.target.value })} disabled={save.isPending} placeholder="Support" /></Field>
           {/* A temporary address can have neither aliases nor wildcards, so it has no editor for them. */}
-          {!current.expiresAt && <>
-            <AliasEditor id="inbound-address-aliases" address={current.address} saved={input.base.aliases} value={input.aliases} onChange={aliases => setInput({ ...input, aliases })} disabled={save.isPending} error={fieldError(save.error, 'aliases')} />
-            <PatternsField key={current.updatedAt} address={current} inputRef={patternInput} />
+          {!current!.expiresAt && <>
+            <AliasEditor id="inbound-address-aliases" address={current!.address} saved={input.base.aliases} value={input.aliases} onChange={aliases => setInput({ ...input, aliases })} disabled={save.isPending} error={fieldError(save.error, 'aliases')} />
+            <PatternsField key={current!.updatedAt} address={current!} inputRef={patternInput} />
           </>}
           <div className="cluster form-actions"><Button variant="primary" type="submit" loading={save.isPending} disabled={!dirty}>Save changes</Button>{dirty && !save.isPending && <Button onClick={() => { setInput(null); save.reset() }}>Discard</Button>}</div>
         </form>}
         <div className="addr-danger"><Button variant="danger" loading={checking} onClick={() => void askDelete()}>Delete address</Button></div>
       </div>}
-    <ConfirmDialog open={confirmDelete} onOpenChange={setConfirmDelete} title="Delete this address?" description={<>Its mail stays in Logs, except mail kept for a mail app, which is erased. New mail to it and its aliases follows the domain’s catch-all.{delivering.length > 0 && <> {delivering.length === 1 ? 'The route for ' : 'Routes for '}{delivering.slice(0, 3).map((match, i) => <span key={match}>{i > 0 && (i === Math.min(delivering.length, 3) - 1 && delivering.length <= 3 ? ' and ' : ', ')}<PrivateAddress value={match} /></span>)}{delivering.length > 3 && ` and ${number(delivering.length - 3)} more`} {delivering.length === 1 ? 'delivers' : 'deliver'} here too: deleting takes it out of {delivering.length === 1 ? 'that route' : 'them'}, and a route left with no destination only keeps its mail.</>}</>} confirmLabel="Delete address" danger pending={remove.isPending} onConfirm={deleteAddress} />
-  </div>
+  </>
+  const confirm = <ConfirmDialog open={confirmDelete} onOpenChange={setConfirmDelete} title="Delete this address?" description={<>Its mail stays in Logs, except mail kept for a mail app, which is erased. New mail to it and its aliases follows the domain’s catch-all.{delivering.length > 0 && <> {delivering.length === 1 ? 'The route for ' : 'Routes for '}{delivering.slice(0, 3).map((match, i) => <span key={match}>{i > 0 && (i === Math.min(delivering.length, 3) - 1 && delivering.length <= 3 ? ' and ' : ', ')}<PrivateAddress value={match} /></span>)}{delivering.length > 3 && ` and ${number(delivering.length - 3)} more`} {delivering.length === 1 ? 'delivers' : 'deliver'} here too: deleting takes it out of {delivering.length === 1 ? 'that route' : 'them'}, and a route left with no destination only keeps its mail.</>}</>} confirmLabel="Delete address" danger pending={remove.isPending} onConfirm={deleteAddress} />
+  if (!canAdminister) return <div className="stack inbound-stack addr-root" data-tab={tab}>{header}{body}{confirm}</div>
+  return <>
+    <SubNav className="addr-root" label="Address" header={header} busy={loading ? 'Loading address' : undefined}
+      groups={[{ items: [
+        { id: 'mail', label: 'Mail', lead: <Icon icon={Mail} />, current: tab === 'mail', onSelect: () => show('mail') },
+        { id: 'flow', label: 'Where mail goes', lead: <Icon icon={Workflow} />, current: tab === 'flow', onSelect: () => show('flow') },
+        { id: 'settings', label: 'Settings', lead: <Icon icon={SlidersHorizontal} />, current: tab === 'settings', onSelect: () => show('settings') },
+      ] }]}>
+      {body}
+    </SubNav>
+    {confirm}
+  </>
 }

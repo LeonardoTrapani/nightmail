@@ -55,6 +55,8 @@ export type ClientMessage =
   | { type: 'end' }
   | { type: 'ping' }
 
+/** Idle window before opening Help starts a fresh chat conversation (24 hours, matching support/src/conversation/state.ts). */
+export const CHAT_IDLE_MS = 24 * 60 * 60 * 1000
 /** The longest message the server accepts. */
 export const MAX_MESSAGE = 8000
 // Screenshots (§5.1): PNG, JPEG or WebP, up to 5 MB each and 5 per conversation. The Worker decides the type from the

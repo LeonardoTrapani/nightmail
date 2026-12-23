@@ -22,9 +22,9 @@ export function useNewsletters(): NamedNewsletter[] {
   return canAdminister && list ? list : none
 }
 /**
- * The sidebar's rule. Up to three newsletters are each an item under their own name, where Campaigns sits (just above
- * it); more than three are one item, Newsletters, that lists them. Campaigns stays, and holds the campaigns that are
- * no newsletter's issue.
+ * The sidebar's rule. Up to three newsletters are each an item under their own name beside Campaigns (the tabs just
+ * before it; in the sidebar's Outbound, the rows after Templates); more than three are one item, Newsletters, that
+ * lists them. Campaigns stays, and holds the campaigns that are no newsletter's issue.
  */
 export const SIDEBAR_NEWSLETTERS = 3
 export const newsletterLinks = (list: NamedNewsletter[]): (readonly [path: string, title: string])[] =>

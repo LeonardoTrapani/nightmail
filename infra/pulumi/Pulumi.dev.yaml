@@ -1,4 +1,5 @@
 config:
+  bane:byoSetup: "true"
   bane:nightmailMailActive: "true"
   bane:prepareNightmailMail: "true"
   bane:nightmailCloud: "true"

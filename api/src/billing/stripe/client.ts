@@ -731,6 +731,7 @@ export async function reconcileAttempt(runtime: Runtime, attemptId: string): Pro
 
 // ---------- refunds (operator only) ----------
 type RefundRow = { id: string; workspace_id: string; attempt_id: string; amount_uc: string; status: string; stripe_refund: string | null; stripe_credit_note: string | null };
+type RefundContextRow = RefundRow & { stripe_invoice: string | null; stripe_payment_intent: string | null; age_s: number };
 /** Ends a refund: succeeded counts it against the payment; failed returns the held amount to the balance. Idempotent. */
 export async function settleRefund(runtime: Runtime, refundId: string, outcome: 'succeeded' | 'failed', facts: { stripeRefund?: string | null; reason?: string } = {}): Promise<string> {
   return runtime.db.transaction(async tx => {
@@ -739,7 +740,7 @@ export async function settleRefund(runtime: Runtime, refundId: string, outcome: 
     await tx.execute(sql`SELECT 1 FROM billing_accounts WHERE workspace_id=${owner.workspace_id} FOR UPDATE`);
     const [r] = await rows<RefundRow>(tx, sql`SELECT * FROM billing_refunds WHERE id=${refundId} FOR UPDATE`);
     if (!r || !['held', 'pending'].includes(r.status)) return r?.status ?? 'missing';
-    await tx.execute(sql`UPDATE billing_refunds SET status=${outcome}, stripe_refund=coalesce(stripe_refund,${facts.stripeRefund ?? null}), settled_at=now() WHERE id=${refundId}`);
+    await tx.execute(sql`UPDATE billing_refunds SET status=${outcome}, stripe_refund=coalesce(stripe_refund,${facts.stripeRefund ?? null}), settled_at=now(), updated_at=now() WHERE id=${refundId}`);
     if (outcome === 'succeeded') await tx.execute(sql`UPDATE billing_payment_attempts SET refunded_uc=refunded_uc+${r.amount_uc}::bigint, updated_at=now() WHERE id=${r.attempt_id}`);
     else await tx.execute(sql`SELECT billing_post(${r.workspace_id}, 'refund_release', ${'refund:' + r.id}, ${r.amount_uc}::bigint, 0::bigint,
       ${JSON.stringify({ refundId: r.id, attemptId: r.attempt_id, reason: facts.reason ?? null })}::jsonb, 'stripe')`);
@@ -747,6 +748,41 @@ export async function settleRefund(runtime: Runtime, refundId: string, outcome: 
   });
 }
 const refundOutcome = (status: unknown) => status === 'succeeded' ? 'succeeded' as const : status === 'failed' || status === 'canceled' ? 'failed' as const : null;
+const touchRefund = (runtime: Runtime, refundId: string) => runtime.db.execute(sql`UPDATE billing_refunds SET updated_at=now() WHERE id=${refundId} AND status IN ('held','pending')`);
+const creditNoteRefundId = (note: StripeObject | null | undefined): string | null => {
+  if (!note) return null;
+  const refunds: StripeObject[] = Array.isArray(note.refunds) ? note.refunds : [];
+  return ref(note.refund) ?? ref(refunds[0]?.refund);
+};
+/** An error where Stripe may still have processed (or be processing) the refund creation under the same idempotency key. */
+const uncertainRefund = (error: unknown): boolean =>
+  error instanceof StripeError && (error.uncertain || error.status === 409 || error.type === 'idempotency_error');
+
+async function listStripeMatch(cfg: StripeConfig, path: string, filter: Params, match: (item: StripeObject) => boolean): Promise<{ item: StripeObject | null; truncated: boolean }> {
+  let after: string | undefined;
+  for (let page = 0; page < 10; page++) {
+    const found = await stripeRequest(cfg, 'GET', path, { ...filter, limit: 100, ...(after ? { starting_after: after } : {}) });
+    const list: StripeObject[] = Array.isArray(found.data) ? found.data : [];
+    const hit = list.find(match);
+    if (hit) return { item: hit, truncated: false };
+    if (!found.has_more || !list.length) return { item: null, truncated: false };
+    after = ref(list.at(-1)) ?? undefined;
+    if (!after) return { item: null, truncated: true };
+  }
+  return { item: null, truncated: true };
+}
+async function findExistingRefund(cfg: StripeConfig, r: Pick<RefundContextRow, 'id' | 'stripe_invoice' | 'stripe_payment_intent'>): Promise<{ note: StripeObject | null; refund: StripeObject | null; truncated: boolean }> {
+  const byMeta = (item: StripeObject) => item.metadata?.bane_refund === r.id;
+  if (r.stripe_invoice) {
+    const { item, truncated } = await listStripeMatch(cfg, '/v1/credit_notes', { invoice: r.stripe_invoice }, byMeta);
+    return { note: item, refund: null, truncated };
+  }
+  if (r.stripe_payment_intent) {
+    const { item, truncated } = await listStripeMatch(cfg, '/v1/refunds', { payment_intent: r.stripe_payment_intent }, byMeta);
+    return { note: null, refund: item, truncated };
+  }
+  return { note: null, refund: null, truncated: false };
+}
 
 /** Sends a held refund to Stripe: a credit note when the payment has an invoice (tax comes back in proportion), else a refund. */
 async function sendRefund(runtime: Runtime, refundId: string): Promise<string> {
@@ -755,33 +791,45 @@ async function sendRefund(runtime: Runtime, refundId: string): Promise<string> {
     FROM billing_refunds r JOIN billing_payment_attempts p ON p.id=r.attempt_id WHERE r.id=${refundId}`);
   if (!r || r.status !== 'held') return r?.status ?? 'missing';
   const meta = metadata(cfg, r.workspace_id, { bane_refund: r.id, bane_attempt: r.attempt_id }), amount = cents(r.amount_uc), key = `refund:${r.id}`;
+  let refund: StripeObject | null = null, note: StripeObject | null = null, refundObjId: string | null = r.stripe_refund;
   try {
-    let refund: StripeObject | null = null, note: StripeObject | null = null;
     if (r.stripe_invoice) {
-      const invoice = await stripeRequest(cfg, 'GET', `/v1/invoices/${encodeURIComponent(r.stripe_invoice)}`);
-      const line = ref(invoice.lines?.data?.[0]);
-      if (!line) throw new StripeError(400, 'invalid_request_error', 'invoice_line_missing', undefined, undefined, 'The invoice has no line to credit.');
-      const lines = [{ type: 'invoice_line_item', invoice_line_item: line, amount }];
-      const preview = await stripeRequest(cfg, 'GET', '/v1/credit_notes/preview', { invoice: r.stripe_invoice, lines });
-      // No reason: credit notes take only duplicate, fraudulent, order_change or product_unsatisfactory, none of which is
-      // a refund of unused credit; requested_by_customer (a Refund's reason) is refused with a 400 here.
-      note = await stripeRequest(cfg, 'POST', '/v1/credit_notes', { invoice: r.stripe_invoice, lines, refund_amount: preview.total, metadata: meta }, key);
-      const refunds: StripeObject[] = Array.isArray(note.refunds) ? note.refunds : [];
-      const id = ref(note.refund) ?? ref(refunds[0]?.refund);
-      refund = id ? await stripeRequest(cfg, 'GET', `/v1/refunds/${encodeURIComponent(id)}`) : null;
-    } else {
+      if (r.stripe_credit_note) {
+        note = await stripeRequest(cfg, 'GET', `/v1/credit_notes/${encodeURIComponent(r.stripe_credit_note)}`);
+      } else {
+        const invoice = await stripeRequest(cfg, 'GET', `/v1/invoices/${encodeURIComponent(r.stripe_invoice)}`);
+        const line = ref(invoice.lines?.data?.[0]);
+        if (!line) throw new StripeError(400, 'invalid_request_error', 'invoice_line_missing', undefined, undefined, 'The invoice has no line to credit.');
+        const lines = [{ type: 'invoice_line_item', invoice_line_item: line, amount }];
+        const preview = await stripeRequest(cfg, 'GET', '/v1/credit_notes/preview', { invoice: r.stripe_invoice, lines });
+        // No reason: credit notes take only duplicate, fraudulent, order_change or product_unsatisfactory, none of which is
+        // a refund of unused credit; requested_by_customer (a Refund's reason) is refused with a 400 here.
+        note = await stripeRequest(cfg, 'POST', '/v1/credit_notes', { invoice: r.stripe_invoice, lines, refund_amount: preview.total, metadata: meta }, key);
+      }
+      refundObjId = creditNoteRefundId(note) ?? refundObjId;
+    } else if (!refundObjId) {
       if (!r.stripe_payment_intent) throw new StripeError(400, 'invalid_request_error', 'payment_intent_missing', undefined, undefined, 'The payment has no PaymentIntent.');
       refund = await stripeRequest(cfg, 'POST', '/v1/refunds', { payment_intent: r.stripe_payment_intent, amount, reason: 'requested_by_customer', metadata: meta }, key);
+      refundObjId = ref(refund);
     }
-    await runtime.db.execute(sql`UPDATE billing_refunds SET status='pending', stripe_refund=coalesce(stripe_refund,${ref(refund)}), stripe_credit_note=coalesce(stripe_credit_note,${ref(note)})
-      WHERE id=${r.id} AND status='held'`);
-    const outcome = refundOutcome(refund?.status);
-    return outcome ? settleRefund(runtime, r.id, outcome, { stripeRefund: ref(refund) }) : 'pending';
   } catch (error) {
-    if (!(error instanceof StripeError) || error.uncertain) throw error;
+    if (!(error instanceof StripeError) || uncertainRefund(error) || r.stripe_credit_note || r.stripe_refund) throw error;
     await settleRefund(runtime, r.id, 'failed', { reason: error.reason });
     throw providerError(error, { operation: 'refund', refundId: r.id });
   }
+  // Persist the Stripe IDs and move out of 'held' before reading the refund back, so a follow-up GET failure (even 4xx)
+  // can never release the ledger hold after Stripe already issued the credit note.
+  await runtime.db.execute(sql`UPDATE billing_refunds SET status='pending', stripe_refund=coalesce(stripe_refund,${refundObjId}),
+    stripe_credit_note=coalesce(stripe_credit_note,${ref(note)}), updated_at=now() WHERE id=${r.id} AND status='held'`);
+  if (!refund && refundObjId) {
+    try { refund = await stripeRequest(cfg, 'GET', `/v1/refunds/${encodeURIComponent(refundObjId)}`); }
+    catch (error) {
+      log('warn', { code: 'BILLING_REFUND_STATUS_UNCONFIRMED', refundId: r.id, stripeRefund: refundObjId, ...stripeErrorFields(error) });
+      return 'pending';
+    }
+  }
+  const outcome = refundOutcome(refund?.status);
+  return outcome ? settleRefund(runtime, r.id, outcome, { stripeRefund: refundObjId, reason: refund?.failure_reason }) : 'pending';
 }
 
 /**
@@ -821,21 +869,69 @@ export async function refundTopUp(runtime: Runtime, input: { workspaceId: string
   });
   try { return { refundId, status: await sendRefund(runtime, refundId) }; }
   catch (error) {
-    if (error instanceof StripeError && error.uncertain) { log('warn', { code: 'BILLING_REFUND_UNCONFIRMED', refundId }); return { refundId, status: 'held' }; }
+    if (uncertainRefund(error)) { log('warn', { code: 'BILLING_REFUND_UNCONFIRMED', refundId }); return { refundId, status: 'held' }; }
     throw error;
   }
 }
 
-/** Reconciliation of a refund: a held one is sent again with the same key; a pending one is read back from Stripe. */
+/**
+ * Reconciliation of a refund:
+ * - held: check Stripe for an existing credit note or refund first; under RETRY_STOP_S (22 h, inside Stripe's 24 h
+ *   idempotency window) re-send with the same key; past it, stop re-sending and close as 'lost' only when Stripe lists
+ *   no matching object without truncation (otherwise escalate and keep held).
+ * - pending: read the credit note (if stripe_refund is still null) and refund status back from Stripe.
+ */
 export async function reconcileRefund(runtime: Runtime, refundId: string): Promise<string> {
   const cfg = stripeConfig(runtime);
-  const [r] = await rows<RefundRow>(runtime.db, sql`SELECT * FROM billing_refunds WHERE id=${refundId}`);
+  const [r] = await rows<RefundContextRow>(runtime.db, sql`SELECT r.*, p.stripe_invoice, p.stripe_payment_intent,
+    extract(epoch FROM now()-r.created_at)::int AS age_s
+    FROM billing_refunds r JOIN billing_payment_attempts p ON p.id=r.attempt_id WHERE r.id=${refundId}`);
   if (!r) return 'missing';
-  if (r.status === 'held') return sendRefund(runtime, r.id).catch(error => { if (error instanceof ApiError) return 'failed'; throw error; });
-  if (r.status !== 'pending' || !r.stripe_refund) return r.status;
+  if (r.status === 'held') {
+    if (r.stripe_credit_note || r.stripe_refund) {
+      await runtime.db.execute(sql`UPDATE billing_refunds SET status='pending', updated_at=now() WHERE id=${r.id} AND status='held'`);
+      r.status = 'pending';
+    } else {
+      const existing = await findExistingRefund(cfg, r);
+      if (existing.note || existing.refund) {
+        const noteId = ref(existing.note), foundRefundId = ref(existing.refund) ?? creditNoteRefundId(existing.note);
+        await runtime.db.execute(sql`UPDATE billing_refunds SET status='pending', stripe_credit_note=coalesce(stripe_credit_note,${noteId}),
+          stripe_refund=coalesce(stripe_refund,${foundRefundId}), updated_at=now() WHERE id=${r.id} AND status='held'`);
+        r.status = 'pending';
+        r.stripe_credit_note ??= noteId;
+        r.stripe_refund ??= foundRefundId;
+      } else if (existing.truncated) {
+        log('error', { code: 'BILLING_REFUND_NEEDS_REVIEW', refundId: r.id, workspaceId: r.workspace_id, attemptId: r.attempt_id, reason: 'lookup_truncated' });
+        await touchRefund(runtime, r.id);
+        return r.status;
+      } else if (r.age_s >= RETRY_STOP_S) {
+        log('error', { code: 'BILLING_REFUND_RETRY_EXPIRED', refundId: r.id, workspaceId: r.workspace_id, attemptId: r.attempt_id });
+        return settleRefund(runtime, r.id, 'failed', { reason: 'lost' });
+      } else {
+        return sendRefund(runtime, r.id).catch(error => { if (error instanceof ApiError) return 'failed'; throw error; });
+      }
+    }
+  }
+  if (r.status === 'pending' && !r.stripe_refund && r.stripe_credit_note) {
+    const note = await stripeRequest(cfg, 'GET', `/v1/credit_notes/${encodeURIComponent(r.stripe_credit_note)}`);
+    const foundRefundId = creditNoteRefundId(note);
+    if (foundRefundId) {
+      await runtime.db.execute(sql`UPDATE billing_refunds SET stripe_refund=coalesce(stripe_refund,${foundRefundId}), updated_at=now() WHERE id=${r.id} AND status='pending'`);
+      r.stripe_refund = foundRefundId;
+    } else if (note.status === 'void') {
+      return settleRefund(runtime, r.id, 'failed', { reason: 'credit_note_void' });
+    } else {
+      await touchRefund(runtime, r.id);
+      return r.status;
+    }
+  }
+  if (r.status !== 'pending') return r.status;
+  if (!r.stripe_refund) { await touchRefund(runtime, r.id); return r.status; }
   const refund = await stripeRequest(cfg, 'GET', `/v1/refunds/${encodeURIComponent(r.stripe_refund)}`);
   const outcome = refundOutcome(refund.status);
-  return outcome ? settleRefund(runtime, r.id, outcome, { reason: refund.failure_reason }) : r.status;
+  if (outcome) return settleRefund(runtime, r.id, outcome, { reason: refund.failure_reason });
+  await touchRefund(runtime, r.id);
+  return r.status;
 }
 
 // ---------- disputes and fraud warnings ----------

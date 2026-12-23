@@ -10,8 +10,7 @@ export type Allow = { files?: string[]; selector?: RegExp; reason: string }
 export type Level = 'report' | 'error'
 export type Rule = { level: Level; title: string; why: string; use: string; allow?: Allow[] }
 
-// Pages outside the console keep a design of their own: tokens.css keeps hairlines (--color-border*) and focus rings
-// (--focus-width, --color-focus) for them.
+// Pages outside the dashboard keep a design of their own.
 const ignore: Allow[] = [
   { files: ['src/styles/tokens.css'], reason: 'where the tokens are defined' },
   { files: ['src/features/home/tv/**'], reason: 'the homepage\'s television, outside the console: a photographed set with its own palette, sizes and edges' },
@@ -21,6 +20,9 @@ const ignore: Allow[] = [
 
 // The campaign composer's sheet shows the email as it is delivered: mail clients get the email's own literal styles
 // (colours, px, fonts, its divider block), not the dashboard's custom properties.
+// The docs read signed out (.docs-page, features/docs/frame.tsx) are outside the dashboard and keep the type they were
+// drawn with; the same pages in the dashboard take its rules.
+const publicDocs: Allow = { selector: /^\.docs-page\b/, reason: 'the docs read signed out, outside the dashboard: their own mono labels' }
 const email: Allow = { selector: /\.composer-(?:document|static-doc)\b/, reason: 'the email itself, styled as delivered (mail clients get no tokens)' }
 
 
@@ -28,44 +30,38 @@ const config = {
   include: ['src/**/*.css', 'src/**/*.ts', 'src/**/*.tsx'],
   ignore,
   rules: {
-    borderless: {
+    flat: {
       level: 'error',
-      title: 'No borders or outlines on surfaces',
-      why: 'The console is borderless: an area is a solid surface a step off what is under it, a control a solid fill; no hairline, outline or 1px inset shadow draws either (tokens.css, Borderless).',
-      use: 'Remove the line. Part areas by a solid step (background: var(--color-layer-1)) or by space (gap: var(--space-12)); show a picked or selected state with a fill (var(--color-active-bg), var(--color-contrast) on a picked control).',
-      // A ring in the colour of the surface under it is a cut-out (an unread dot or a face set off from the icon or face
-      // beside it), not a line.
-      cutoutColors: ['--color-surface', '--color-deep', '--color-overlay-surface'],
+      title: 'Flat: no gradients, no decorative shadows',
+      why: 'The dashboard wears the OpenCode Console\'s system flat: an area is a card (a faint border, one step of fill) and a control a hairlined box; nothing carries a gradient, a glow, a gloss or a shadow of its own. Only what floats over the page lifts (tokens.css, --shadow-popover and --shadow-dialog), and the app\'s one panel has the Console\'s raised edge instead of a border (--shadow-panel: a half-pixel ring and the faintest lift).',
+      use: 'Remove the gradient or shadow. A card: border: 1px solid var(--color-border-muted); background: var(--color-card) (or <Panel>). What floats over the page: box-shadow: var(--shadow-popover) (a menu, a toast) or var(--shadow-dialog).',
       allow: [
         email,
-        { files: ['src/features/ui-notes/notes.css'], selector: /\.uin-(outline|highlight)\b/, reason: 'UI notes outline the element being noted, on purpose (notes.css)' },
-        { selector: /\.cm-cursor\b/, reason: 'CodeMirror draws its text caret as a border' },
+        { selector: /mask|fade|skeleton/, reason: 'a mask or a scroll fade is not paint' },
+        { selector: /support-status__text/, reason: 'a working status shimmers, as the Console\'s TextShimmer does: motion that says the agent is working' },
+        { selector: /color-swatch/, reason: 'the slash through an unset colour is a glyph drawn with hard stops, not a gradient fill' },
+        { selector: /privacy|private/, reason: 'privacy mode blurs an address with a text shadow: it hides, it does not decorate' },
       ],
     },
-    'no-focus-ring': {
+    'sentence-case': {
       level: 'error',
-      title: 'No focus rings',
-      why: 'Keyboard focus never draws a ring, outline or halo: it shows the hover cue as a solid step (ui.css, Focus).',
-      use: 'A control: background: var(--color-control-focus). A row, menu item or ghost button: background: var(--color-hover). A text link: color: var(--color-text); text-decoration: underline.',
-      allow: [email],
+      title: 'Sentence case, never uppercase labels',
+      why: 'Labels are sentence case in Inter (a group\'s name, a table\'s head, a section\'s title); tracked uppercase labels were the old mono system\'s.',
+      use: 'Remove text-transform: uppercase and its letter-spacing; a small label is font-size: var(--text-label); font-weight: var(--font-weight-medium); color: var(--color-muted).',
+      allow: [email, publicDocs, { selector: /\[data-method\]|method/, reason: 'an HTTP method is written in capitals (GET, POST)' }],
     },
-    'one-surface-step': {
+    'no-mono-alias': {
       level: 'error',
-      title: 'At most one surface step',
-      why: 'An area sits on the canvas or one step off it (--color-layer-1 and its aliases: well, card, thead, matte, a tone\'s -bg); a second shade only appears when a panel sits in a panel (tokens.css).',
-      use: 'An area: var(--color-layer-1) (or --color-well, --color-card). A control: var(--color-control). A state: the scope\'s var(--color-hover), var(--color-active-bg) or var(--color-pressed). Inside a layer-1 surface, sit on it directly; its controls already take the raised set (app.css).',
-      // The steps past the one (and lines' colours used as fills). A background reads only its token, not a var() fallback.
-      deeperTokens: ['--color-layer-2', '--color-layer-3', '--color-border-muted', '--color-border', '--color-border-strong'],
-      allow: [
-        email,
-        { selector: /track|[-_]bar\b|progress|meter|skeleton|placeholder|loading|__mark\b|avatar|__face\b|__more\b|thumb|\bimg\b|__icon\b|chip|__pill\b|blank|-label\b|dot\b|::before|::after|switch|file-selector-button|grab|kbd|number\b|ui-tone--neutral/, reason: 'marks, chips, avatars, placeholders and control tracks, sized to their content, not areas' },
-      ],
+      title: 'Mono only for code',
+      why: 'The interface is Inter throughout: figures, counts, timestamps and labels take tabular figures from body, not a monospace face. --font-mono is the old data face\'s name and is defined only outside the dashboard now; monospace is --font-code, for code, IDs, keys, DNS values and editors.',
+      use: 'Remove the font-family (the text is Inter already; add font-variant-numeric: tabular-nums if it lost it), or var(--font-code) where the text is code, an ID, a key, a DNS value or an address to copy.',
+      allow: [email, publicDocs],
     },
     'token-color': {
       level: 'error',
       title: 'Colours from tokens',
       // A scope that sets a token again (--color-surface: #FFFFFF on the composer's light email sheet) is not checked.
-      why: 'Every colour is a solid token from tokens.css, so both themes and every scope (deep, raised, overlay) stay in step; hue appears only as status inks, markers and chart series.',
+      why: 'Every colour is a token from tokens.css (the OpenCode Console\'s greys, alpha lines and state colours), so both themes stay in step; hue appears only as the one blue, status inks and tags, and chart series.',
       use: 'A token for the role (tokens.css): a neutral (--color-text, --color-muted, --color-layer-1, --color-control …), a status ink or marker (--color-danger, --color-success-marker …) or a chart series (--color-series-*).',
       allow: [
         email,
@@ -86,22 +82,22 @@ const config = {
     'token-radius': {
       level: 'error',
       title: 'Radii from tokens',
-      why: 'Corners come from the radius scale (--radius-xs 4, --radius-sm 6, --radius-lg 8; --radius-2xs 2 for marks, --radius-sheet 14 for a phone\'s sheet), so controls and surfaces round alike.',
+      why: 'Corners come from the radius scale (--radius-2xs 2 for tags and marks, --radius-xs 4, --radius-sm 6 for controls and cards, --radius-lg 8, --radius-dialog 12, --radius-sheet 14), so controls and surfaces round alike.',
       use: 'var(--radius-xs | --radius-sm | --radius-md | --radius-lg), var(--radius-2xs) for a mark, var(--radius-sheet) for a sheet; 50% for a dot or a face.',
       allow: [email],
     },
     'token-font-size': {
       level: 'error',
       title: 'Font sizes from tokens',
-      why: 'Type has one size per role (--text-label 11 … --text-xl 24, --text-figure 22 and --text-display 26, tokens.css), and a phone steps body and titles up from the same tokens.',
+      why: 'Type has one size per role (--text-label 11, --text-md 13 for everything read, --text-heading and --text-title 15, --text-figure 24, --text-display 26; tokens.css).',
       use: 'var(--text-…) for the role: label, xs, sm, md (body), section, heading, lg, title, xl, figure, display.',
       allow: [email],
     },
     'font-family': {
       level: 'error',
-      title: 'Inter and OpenTUI Mono only',
-      why: 'The dashboard sets Inter for the interface and OpenTUI Mono for data, through the font tokens and their metric-matched fallbacks.',
-      use: 'var(--font-body) (Inter) or var(--font-mono) (OpenTUI Mono); inherit to follow the parent.',
+      title: 'Fonts from tokens',
+      why: 'The dashboard sets Inter for the interface and OpenTUI Mono for code, through the font tokens and their metric-matched fallbacks.',
+      use: 'var(--font-body) (Inter) or var(--font-code) (code, IDs, keys); inherit to follow the parent. Most rules need no font-family at all.',
       allow: [email],
     },
     'lucide-icons': {
@@ -122,9 +118,9 @@ const config = {
     },
     'page-full-width': {
       level: 'error',
-      title: 'Pages run full width',
-      why: 'Every dashboard page runs the full width of the canvas (Settings, Billing, domain detail, forms); a cap leaves a page in a column with empty space beside it.',
-      use: 'Remove the max-width and let the block fill the page. Keep a reading measure on prose itself (max-width in ch on the <p>).',
+      title: 'Page widths from the page tokens',
+      why: 'Every page is one width (tokens.css, --page-width: at most 1368px, the Console\'s frame), centred by the shell (app.css, .page-surface), with a side selector (<SubNav>) or a rail (<PageColumns>) inside it. A cap of its own puts a page off the two edges every other page shares.',
+      use: 'Remove the max-width; the page takes the shell\'s width. Lay it out with <SubNav> for a side selector or <PageColumns> for a main column and a rail. Keep a reading measure on prose itself (max-width in ch or rem on the <p>).',
       // A cap of at least this many px on a block that is not text, a control or an overlay is a page container's cap.
       // Measures in ch or em are text measures and never count.
       minCapPx: 400,
@@ -158,6 +154,7 @@ const config = {
         { selector: /\.ui-card__(title|segment|link|line)\b|button\.ui-card__link/, reason: 'a phone\'s card shows a row\'s values in a fixed height; the card opens it whole (DataTable)' },
         { selector: /\.campaign-status-line\b|\.dlv-status\b|\.support-tray__line\b|\.score-card__pending\b/, reason: 'a status message on lines reserved so it arriving or changing moves nothing (a sending campaign\'s wait, VDM\'s read, an upload\'s error in the support tray\'s 24px line, the sender score\'s 64px tile); its title, page or detail says it whole' },
         { selector: /\.standing-banner__/, reason: 'the standing banner reserves its lines so a late reason moves nothing; the page it links says it whole (app.css)' },
+        { selector: /\.ui-status__label\b/, reason: 'a status tag is one 16px line; a word cut by its cell is said whole on hover (StatusBadge)' },
       ],
     },
   },

@@ -7,7 +7,7 @@ import { flowQueries, flowsApi, flowsChanged, useFlowsOn, type Flow, type FlowCa
 import { Alert, Button, ButtonLink, ConfirmDialog, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, FactsRow, Icon, KeyValues, PageHeader, Pagination, Skeleton, SkeletonText, StatusBadge, useToast, type Fact } from '../../components/ui'
 import { EmailPreview } from '../../components/EmailPreview'
 import { PrivateAddress } from '../../components/PrivateAddress'
-import { date, relativeTime } from '../../lib/format'
+import { date, relativeTime, shortDate } from '../../lib/format'
 import { useCursorPagination } from '../../lib/pagination'
 import { usePhone } from '../../lib/media'
 import { AdminOnlyPage } from '../settings/admin-only'
@@ -81,7 +81,7 @@ function graphNodes(graph: Graph, inputs: GraphInputs) {
     const issues = inputs.issues?.get(step.node), name = step.node
     if (step.kind === 'send') {
       const email = inputs.emails?.get(step.node)
-      if (email) return { name, kind: 'send', title: <WrittenSubject text={email.subject} />, label: email.subject, lines: emailLines(email, inputs.shared), counts: sendCounts(inputs.counts?.get(step.node)), skip: step.skipTag, issues, onOpen: inputs.open && (() => inputs.open!(step.node)) }
+      if (email) return { name, kind: 'send', title: <WrittenSubject text={email.subject} />, label: email.subject, lines: emailLines(email, inputs.shared), counts: sendCounts(inputs.counts?.get(step.node), step.skipTag), skip: step.skipTag, issues, onOpen: inputs.open && (() => inputs.open!(step.node)) }
       const written = !step.templateId ? undefined : inputs.drafts?.get(step.templateId) ?? undefined
       return { name, kind: 'send', title: written === undefined ? <span className="muted">Email</span> : <WrittenSubject text={written} />, label: written ?? 'no subject yet', skip: step.skipTag, issues }
     }
@@ -183,7 +183,7 @@ function FlowBody({ flow }: { flow: Flow }) {
   const phone = usePhone()
   // When it was approved (a live flow) or last edited (a draft). A phone says it beside the status under the title, in
   // the short date; wider, it is in the summary.
-  const short = (at: string) => date(at, { month: 'short', day: 'numeric', ...(new Date(at).getUTCFullYear() === new Date().getUTCFullYear() ? {} : { year: 'numeric' }), timeZone: 'UTC' })
+  const short = (at: string) => shortDate(at)
   const when = live ? `Version ${live.version} · ${phone ? short(live.publishedAt) : date(live.publishedAt)}` : `Edited ${phone ? short(flow.updatedAt) : date(flow.updatedAt)}`
   const resuming = flow.state === 'paused' && !flow.pendingReview && 'Resuming needs a new review'
   const inIt = live && (stats.data ? peopleText(stats.data.enrollments.active, stats.data.pilot.used, stats.data.pilot.cap) : <SkeletonText width={220} lineHeight={16} />)
@@ -284,13 +284,13 @@ function ReviewBody({ review, live }: { review: FlowReview; live: boolean }) {
   // the tab bar, in the page's flow, so it covers nothing).
   const actions = <div className="cluster form-actions"><Button variant="secondary" onClick={() => navigate(back)}>Not now</Button><Button ref={opener} variant="primary" onClick={() => setConfirming(true)}>{verb}</Button></div>
   // Nothing left to decide: no buttons, only why.
-  if (!open) return <div className="stack flow-page"><PageHeader className="flow-header" eyebrow={eyebrow} title={review.flowName} backTo={back} /><Alert tone="neutral">{own(closedText, review.state) ?? closedText.consumed}</Alert></div>
+  if (!open) return <div className="stack flow-page"><PageHeader className="flow-header" title={<><span className="flow-header__eyebrow">{eyebrow}</span> {review.flowName}</>} backTo={back} /><Alert tone="neutral">{own(closedText, review.state) ?? closedText.consumed}</Alert></div>
   const facts: Fact[] = [
     { label: 'From', value: review.from ? <PrivateAddress value={shared ? `${shared} <${review.from}>` : review.from} /> : '—' },
     { label: 'Postal address', value: review.postalAddress?.split('\n').join(', ') ?? '—' },
   ]
   return <div className="stack flow-page">
-    <PageHeader className="flow-header" eyebrow={eyebrow} title={review.flowName} backTo={back} />
+    <PageHeader className="flow-header" title={<><span className="flow-header__eyebrow">{eyebrow}</span> {review.flowName}</>} backTo={back} />
     <FlowSummary facts={facts} />
     <FlowGraph label="Steps" nodes={reviewed.nodes} end={reviewGraph.end} />
     <div className="flow-page__lines">

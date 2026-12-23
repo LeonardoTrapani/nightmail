@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react'
 import { useLocation } from 'react-router'
 import { readStorage, writeStorage } from './storage'
+import { isPublicPage } from '../../../api/src/docs/site-index'
 
 type Theme = 'light' | 'dark'
 const storageKey = 'nightmail.theme'
@@ -14,15 +15,18 @@ function systemTheme(): Theme { return matchMedia('(prefers-color-scheme: dark)'
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [preference, setPreference] = useState<Theme | null>(savedTheme)
   const [system, setSystem] = useState<Theme>(systemTheme)
-  const home = useLocation().pathname === '/'
+  const { pathname } = useLocation()
+  const home = pathname === '/'
   const theme = home ? system : preference ?? system
 
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme
     document.documentElement.style.colorScheme = theme
-    // Both theme-color tags (light and dark system themes) take the chosen theme's frame colour.
-    for (const meta of document.querySelectorAll('meta[name="theme-color"]')) meta.setAttribute('content', theme === 'dark' ? '#111111' : '#EFEFEF')
-  }, [theme])
+    // Both theme-color tags (light and dark system themes) take the chosen theme's frame colour: the dashboard's deep
+    // ground (tokens.css, --color-deep), or a public page's, as public/theme.js decides before the first paint.
+    const dashboard = !isPublicPage(window.location.pathname)
+    for (const meta of document.querySelectorAll('meta[name="theme-color"]')) meta.setAttribute('content', theme === 'dark' ? (dashboard ? '#080808' : '#111111') : dashboard ? '#FAFAFA' : '#EFEFEF')
+  }, [theme, pathname])
 
   useEffect(() => {
     const media = matchMedia('(prefers-color-scheme: dark)')
@@ -40,6 +44,10 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   const toggleTheme = useCallback(() => {
     const next: Theme = theme === 'dark' ? 'light' : 'dark'
+    // Every colour changes in one frame: transitions are off until the new theme has been painted (styles/app.css).
+    const root = document.documentElement
+    root.dataset.themeSwitch = ''
+    requestAnimationFrame(() => requestAnimationFrame(() => { delete root.dataset.themeSwitch }))
     setPreference(next)
     writeStorage(storageKey, next)
   }, [theme])

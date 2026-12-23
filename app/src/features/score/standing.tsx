@@ -4,7 +4,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Button, Checkbox, Dialog, MutationError, useToast } from '../../components/ui'
 import { useApi, useWorkspaceAccess } from '../../data/context'
 import type { SenderScore, SenderStanding } from '../../data/types'
-import { shortDateTime } from '../../lib/format'
+import { shortDateTimeZoned } from '../../lib/format'
 import { releaseLabel, standingDid, standingFallback, standingTitle, standingTone, stepAtLeast, type RaisedStep } from '../../lib/standing'
 import { productName } from '../../../../api/src/brand'
 import { resourceOf } from '../../data/invalidation'
@@ -38,7 +38,7 @@ export function StandingCard({ report }: { report: SenderScore }) {
     {/* The release is for owners and admins; members see why it isn't open yet, and nothing once it is. */}
     {(step !== 'warn' || offer.available) && !(offer.available && offer.action && !canAdminister) && <div className="standing-card__action">
       {offer.available && offer.action ? <Button variant="primary" onClick={() => setReleasing(true)}>{releaseLabel[offer.action]}</Button>
-        : <p className="muted">{offer.reason ?? 'This needs a review.'}{offer.availableAt ? ` Available from ${shortDateTime(offer.availableAt)} UTC.` : ''}</p>}
+        : <p className="muted">{offer.reason ?? 'This needs a review.'}{offer.availableAt ? ` Available from ${shortDateTimeZoned(offer.availableAt)}.` : ''}</p>}
     </div>}
     <Link className="standing-card__docs" to="/docs#sending-limits">How limits work</Link>
     {offer.action && canAdminister && <ReleaseDialog open={releasing} onOpenChange={setReleasing} action={offer.action} />}
@@ -46,7 +46,7 @@ export function StandingCard({ report }: { report: SenderScore }) {
 }
 function didExtra(standing: SenderStanding) {
   const parts = []
-  if (standing.marketingRelease) parts.push(`Marketing is released at ${standing.marketingRelease.percent}% of its allowance until ${shortDateTime(standing.marketingRelease.until)} UTC.`)
+  if (standing.marketingRelease) parts.push(`Marketing is released at ${standing.marketingRelease.percent}% of its allowance until ${shortDateTimeZoned(standing.marketingRelease.until)}.`)
   if (standing.strikes > 0 && standing.step === 'pause') parts.push(`${standing.strikes === 1 ? 'This is the first pause' : `This is pause ${standing.strikes}`} in 90 days.`)
   return parts.length ? ` ${parts.join(' ')}` : ''
 }

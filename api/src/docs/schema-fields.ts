@@ -22,6 +22,100 @@ export type Body = { name: string | null; description: string | null } & (
  *  and api/scripts/check-agent-docs.ts stop the build on any other). */
 export const NO_FIELD_BODIES = new Set(['pauseCampaign', 'resumeCampaign', 'unscheduleCampaign'])
 
+const NULLABLE_REF_META = new Set(['type', 'description', 'title', 'deprecated', 'readOnly', 'writeOnly', 'default', 'example', 'examples'])
+const isPlainObject = (value: unknown): value is Json => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+const isRefOnly = (value: unknown): value is { $ref: string } =>
+  isPlainObject(value) && typeof value.$ref === 'string' && Object.keys(value).length === 1
+const hasNullType = (value: unknown): boolean =>
+  isPlainObject(value) && (value.type === 'null' || (Array.isArray(value.type) && value.type.includes('null')))
+const isNullTypeOnly = (value: unknown): value is Json =>
+  hasNullType(value) && Object.keys(value as Json).every(key => NULLABLE_REF_META.has(key))
+
+function normalizeSchemaNode(value: unknown, path: string, bad: string[]): unknown {
+  if (Array.isArray(value)) return value.map((item, i) => normalizeSchemaNode(item, `${path}[${i}]`, bad))
+  if (!isPlainObject(value)) return value
+  const out: Json = { ...value }
+  for (const key of ['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas']) {
+    if (isPlainObject(out[key])) out[key] = Object.fromEntries(Object.entries(out[key]).map(([k, v]) => [k, normalizeSchemaNode(v, `${path}.${key}.${k}`, bad)]))
+  }
+  for (const key of ['allOf', 'anyOf', 'oneOf', 'prefixItems']) {
+    if (Array.isArray(out[key])) out[key] = out[key].map((item: unknown, i: number) => normalizeSchemaNode(item, `${path}.${key}[${i}]`, bad))
+  }
+  for (const key of ['items', 'additionalItems', 'additionalProperties', 'unevaluatedProperties', 'unevaluatedItems', 'not', 'if', 'then', 'else', 'contains', 'propertyNames']) {
+    if (isPlainObject(out[key]) || Array.isArray(out[key])) out[key] = normalizeSchemaNode(out[key], `${path}.${key}`, bad)
+  }
+  // @hono/zod-openapi emits allOf: [{ $ref }, { type: [T, 'null'], ...meta }] when a named schema is also reused via
+  // .nullable(). In JSON Schema 2020-12 allOf is an intersection, so null always fails validation; rewrite to anyOf.
+  if (Array.isArray(out.allOf) && out.allOf.length === 2 && !('anyOf' in out)) {
+    const [a, b] = out.allOf
+    const pair = isRefOnly(a) && isNullTypeOnly(b) ? [a, b] as const : isRefOnly(b) && isNullTypeOnly(a) ? [b, a] as const : null
+    if (pair) {
+      const [refMember, meta] = pair
+      const { type: _type, ...annotations } = meta
+      const { allOf: _allOf, ...own } = out
+      return { ...annotations, ...own, anyOf: [refMember, { type: 'null' }] }
+    }
+  }
+  if (Array.isArray(out.allOf) && out.allOf.some(item => isPlainObject(item) && typeof item.$ref === 'string') && out.allOf.some(hasNullType)) {
+    bad.push(path)
+  }
+  return out
+}
+
+/**
+ * Rewrites nullable `$ref` intersections (`allOf: [{ $ref }, { type: [T, 'null'], ...meta }]`) emitted by
+ * `@hono/zod-openapi` into valid OpenAPI 3.1 `anyOf: [{ $ref }, { type: 'null' }]` unions. Throws if any `allOf`
+ * still mixes a `$ref` with a `null` type so impossible schemas fail at export and catalog build time.
+ */
+export function normalizeNullableRefs<T>(document: T): T {
+  if (!isPlainObject(document)) return document
+  const bad: string[] = []
+  const out: Json = { ...document }
+  const normContent = (content: unknown, path: string) => isPlainObject(content)
+    ? Object.fromEntries(Object.entries(content).map(([media, entry]) => [media, isPlainObject(entry) && 'schema' in entry
+      ? { ...entry, schema: normalizeSchemaNode(entry.schema, `${path}.${media}.schema`, bad) } : entry]))
+    : content
+  const normParams = (params: unknown, path: string) => Array.isArray(params)
+    ? params.map((param, i) => isPlainObject(param) && 'schema' in param ? { ...param, schema: normalizeSchemaNode(param.schema, `${path}[${i}].schema`, bad) } : param)
+    : params
+  const normResponses = (responses: unknown, path: string) => isPlainObject(responses)
+    ? Object.fromEntries(Object.entries(responses).map(([code, res]) => [code, isPlainObject(res) && 'content' in res
+      ? { ...res, content: normContent(res.content, `${path}.${code}.content`) } : res]))
+    : responses
+  if (isPlainObject(out.components)) {
+    const components: Json = { ...out.components }
+    if (isPlainObject(components.schemas)) components.schemas = Object.fromEntries(Object.entries(components.schemas).map(([name, schema]) => [name, normalizeSchemaNode(schema, `$.components.schemas.${name}`, bad)]))
+    if (isPlainObject(components.parameters)) components.parameters = Object.fromEntries(Object.entries(components.parameters).map(([name, param]) => [name, isPlainObject(param) && 'schema' in param ? { ...param, schema: normalizeSchemaNode(param.schema, `$.components.parameters.${name}.schema`, bad) } : param]))
+    if (isPlainObject(components.requestBodies)) components.requestBodies = Object.fromEntries(Object.entries(components.requestBodies).map(([name, body]) => [name, isPlainObject(body) && 'content' in body ? { ...body, content: normContent(body.content, `$.components.requestBodies.${name}.content`) } : body]))
+    if (isPlainObject(components.responses)) components.responses = normResponses(components.responses, '$.components.responses')
+    out.components = components
+  }
+  for (const section of ['paths', 'webhooks'] as const) {
+    if (!isPlainObject(out[section])) continue
+    out[section] = Object.fromEntries(Object.entries(out[section]).map(([route, item]) => {
+      if (!isPlainObject(item)) return [route, item]
+      const next: Json = { ...item }
+      if ('parameters' in next) next.parameters = normParams(next.parameters, `$.${section}[${JSON.stringify(route)}].parameters`)
+      for (const method of ['get', 'post', 'put', 'patch', 'delete', 'head', 'options', 'trace']) {
+        const op = next[method]
+        if (!isPlainObject(op)) continue
+        const nextOp: Json = { ...op }, base = `$.${section}[${JSON.stringify(route)}].${method}`
+        if ('parameters' in nextOp) nextOp.parameters = normParams(nextOp.parameters, `${base}.parameters`)
+        if (isPlainObject(nextOp.requestBody) && 'content' in nextOp.requestBody) nextOp.requestBody = { ...nextOp.requestBody, content: normContent(nextOp.requestBody.content, `${base}.requestBody.content`) }
+        if ('responses' in nextOp) nextOp.responses = normResponses(nextOp.responses, `${base}.responses`)
+        next[method] = nextOp
+      }
+      return [route, next]
+    }))
+  }
+  if (bad.length) throw new Error(`OpenAPI schema combines $ref with null in allOf at: ${bad.slice(0, 10).join(', ')}`)
+  return out as T
+}
+
 export function resolveSchema(document: Json, schema: Json | undefined, seen = new Set<string>()): Json {
   if (!schema) return {}
   if (typeof schema.$ref !== 'string') return schema

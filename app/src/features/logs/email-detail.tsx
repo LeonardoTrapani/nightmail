@@ -9,7 +9,7 @@ import { useEmailDocument } from '../../components/EmailPreview'
 import { Checks, ChecksChip, ChecksToggle, EmailViews, useSendability, type InsightSource } from '../../components/EmailInsight'
 import { AddressList, Sender } from '../../components/PrivateAddress'
 import { AddressText } from '../../components/AddressText'
-import { date, label, shortDateTime, time } from '../../lib/format'
+import { compactWhen, fullDateTimeZoned, label, sameDay, shortDateTime, shortDateTimeZoned, time, zoneName } from '../../lib/format'
 import { EmailBar, EmailDetailSkeleton, EmailFactsStrip } from './skeletons'
 import { useDetailLayout } from './detail-layout'
 import { ThreadChip, ThreadRows, ThreadTimeline, threaded, threadItems, useThreadPrefetch } from './thread'
@@ -134,8 +134,7 @@ export function StatusCue({ tone, children }: { tone: Tone; children: ReactNode 
 const SentCue = ({ email }: { email: Email }) => <StatusCue tone={toneOf(eventKey(email.status))}>{label(statusOf(email))}</StatusCue>
 
 /** When, on a phone's status line: the time today, the day before that (the Details sheet has both). */
-export const shortWhen = (at: string) => sameDay(at, new Date().toISOString()) ? date(at, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })
-  : date(at, { month: 'short', day: 'numeric', ...(at.slice(0, 4) === new Date().toISOString().slice(0, 4) ? {} : { year: 'numeric' }), timeZone: 'UTC' })
+export const shortWhen = (at: string) => compactWhen(at)
 /** A phone's one line under the subject: where the email stands, as a dot and words, opening its Details sheet; then its chips. */
 export function StatusLine({ tone, chip, onOpen, children }: { tone: Tone; chip?: ReactNode; onOpen: (opener: HTMLElement) => void; children: ReactNode }) {
   return <div className="email-status">
@@ -163,7 +162,7 @@ function FactList({ email }: { email: Email }) {
     <div><dt>To</dt><dd>{email.contact ? <Link className="email-facts__contact" to={`/audience/contacts/${encodeURIComponent(email.contact.id)}`} aria-label="Open contact"><AddressList values={to} /><ArrowUpRight size={12} aria-hidden="true" /></Link> : <AddressList values={to} />}</dd></div>
     <div><dt>From</dt><dd><Sender name={email.fromName} address={email.from} /></dd></div>
     <div><dt>Stream</dt><dd>{label(email.stream)}</dd></div>
-    <div><dt>Sent</dt><dd><time dateTime={email.sentAt}>{shortDateTime(email.sentAt)} UTC</time></dd></div>
+    <div><dt>Sent</dt><dd><time dateTime={email.sentAt}>{shortDateTimeZoned(email.sentAt)}</time></dd></div>
     {!multiTenant && <div><dt>Region</dt><dd>{email.regionId}</dd></div>}
     {email.simulated && <div><dt>Simulated</dt><dd>Never sent to SES.</dd></div>}
     <div><dt>ID</dt><dd className="email-fact-list__id"><code className="identifier">{email.id}</code><CopyButton value={email.id} label="Copy email ID" /></dd></div>
@@ -179,7 +178,7 @@ function EmailFacts({ email }: { email: Email }) {
     From: { value: <Sender name={email.fromName} address={email.from} /> },
     To: { value: email.contact ? <Link className="email-facts__contact" to={`/audience/contacts/${encodeURIComponent(email.contact.id)}`} aria-label="Open contact"><AddressList values={to} /><Icon icon={ArrowUpRight} size="xs" /></Link> : <AddressList values={to} /> },
     Stream: { value: <>{label(email.stream)}{email.simulated && <>{' · '}<Tooltip content="Simulated: never sent to SES."><span className="email-facts__note" tabIndex={0}>Simulated</span></Tooltip></>}</> },
-    Sent: { value: <time dateTime={email.sentAt}>{shortDateTime(email.sentAt)} UTC</time>, mono: true },
+    Sent: { value: <time dateTime={email.sentAt}>{shortDateTimeZoned(email.sentAt)}</time> },
     Region: { value: email.regionId, mono: true },
   }
   return <EmailFactsStrip kind="sent" multiTenant={multiTenant} label="Email details" fact={name => facts[name]} />
@@ -238,11 +237,10 @@ function stepsOf(events: EmailEvent[], email: Email): Step[] {
   const status = eventKey(email.status)
   return [{ key: 'queued', events: [], at: email.sentAt }, ...!['queued', 'attempting'].includes(email.status) ? [{ key: status, events: [] }] : []]
 }
-const sameDay = (a: string, b: string) => a.slice(0, 10) === b.slice(0, 10)
 // When a scheduled email goes, while it waits.
 const sendTime = (email: Email) => email.scheduled && email.scheduledAt ? email.scheduledAt : null
-const scheduledFor = (at: string) => `Scheduled for ${date(at, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })} UTC`
-const stamp = (at: string, day: string) => sameDay(at, day) ? time(at) : date(at, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })
+const scheduledFor = (at: string) => `Scheduled for ${shortDateTimeZoned(at)}`
+const stamp = (at: string, day: string) => sameDay(at, day) ? time(at) : shortDateTime(at)
 const linkText = (link: string) => link.replace(/^https?:\/\//, '').slice(0, 64) + (link.replace(/^https?:\/\//, '').length > 64 ? '…' : '')
 
 function stepTip(step: Step, day: string) {
@@ -255,9 +253,9 @@ function stepTip(step: Step, day: string) {
   for (const event of step.events) if (event.diagnostic) lines.push(<code key={event.id}><AddressText text={event.diagnostic} /></code>)
   if (links.length) lines.push(<AddressText text={links.map(linkText).join(', ')} />)
   if (bots) lines.push(`${bots} likely from a bot or link scanner.`)
-  // When: the exact UTC time of a single event (the column shows the time since the first), every time for repeats.
+  // When: the exact time of a single event (the column shows the time since the first), every time for repeats.
   if (step.events.length > 1) lines.push(step.events.map(event => stamp(event.at, day)).join(', '))
-  else if (step.at) lines.push(`${date(step.at, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })} UTC`)
+  else if (step.at) lines.push(fullDateTimeZoned(step.at))
   // A step whose name says it all has no tooltip: the name alone is the fact, and a tip repeating it would be empty noise.
   if (!lines.length) return null
   return <span className="delivery-tip">{lines.map((line, index) => <span key={index}>{line}</span>)}</span>
@@ -318,7 +316,7 @@ function Delivery({ email, vertical, why }: { email: Email; vertical: boolean; w
         const fact = <span className="delivery__fact" tabIndex={tip ? 0 : undefined}>
           <Dot tone={toneOf(step.key)} />
           <span className="delivery__name">{name}{step.events.length > 1 && <span className="delivery__count"> {step.events.length}×</span>}</span>
-          {at && <time className="delivery__time" dateTime={step.at}>{at}{index === lastShown && <span className="delivery__zone"> UTC</span>}</time>}
+          {at && <time className="delivery__time" dateTime={step.at}>{at}{index === lastShown && <span className="delivery__zone"> {zoneName(step.at)}</span>}</time>}
         </span>
         return <li key={step.key} className="delivery__step">{tip ? <Tooltip content={tip}>{fact}</Tooltip> : fact}</li>
       })}

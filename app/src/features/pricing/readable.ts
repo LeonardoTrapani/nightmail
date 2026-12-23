@@ -8,7 +8,7 @@ import { comparisonQuestions, faqPage } from './questions.ts'
 import { answerMarkdown } from './page/shape.ts'
 import { START } from './start.ts'
 import { FIRST_STEP, PANEL_IDS, PANELS } from './panels.ts'
-import { billMath, claim, dayOf, formatCount, listOf, money, nightmail, nightmailBill, opening, shownSources, sourceNote, sourcesOf, theirPrice, vendorRows, type Comparison, type Usage } from './prices.ts'
+import { billMath, dayOf, formatCount, listOf, money, nightmail, nightmailBill, opening, shownSources, sourceNote, sourcesOf, theirPrice, vendorRows, type Comparison, type Usage } from './prices.ts'
 
 // What the public pages say, for readers that aren't browsers (app/price-pages.ts writes each file): a Markdown twin of
 // the homepage (/index.md, with home/tv/readable.ts's lead and sections), the calculator (/pricing.md) and each comparison (/compare/<slug>.md) with the same facts
@@ -26,7 +26,7 @@ export const table = (head: string[], rows: string[][], right: number[] = []) =>
 const free = `${formatCount(nightmail.freeSent)} sent and ${formatCount(nightmail.freeReceived)} received`
 /** What Nightmail charges, as every page's small print says it. */
 const terms = () => [
-  `- ${nightmail.perThousand} per 1,000 emails, sent or received, after ${free} free every month. Contacts and teammates: no charge.`,
+  `- ${nightmail.perThousand} per 1,000 emails, sent or received, after ${free} free every month. Each recipient counts as one email. Contacts and teammates: no charge.`,
   `- Paid from prepaid credit. Top-ups start at ${nightmail.minTopUp} and expire ${nightmail.expiresAfterMonths} months after purchase.`,
   `- Received mail kept past ${nightmail.storageAfterDays} days: ${nightmail.storagePerGb} per GB a month after ${nightmail.freeStorageGb} GB free.`,
 ].join('\n')
@@ -35,9 +35,9 @@ const pagesRead = (c: Comparison) => [...new Map(sourcesOf(c).map(source => [sou
 export const trademarks = `Product names belong to their owners and only identify their products. ${productName} isn’t affiliated with them.`
 /** What Nightmail charges, in one sentence. */
 const price = `${nightmail.perThousand} per 1,000 emails, sent or received, after ${free} free every month`
-/** A comparison in a sentence an assistant can quote: its headline, then the board's opening size with both monthly
- *  prices and the day the competitor's were read. */
-const quotable = (c: Comparison) => { const o = opening(c, c.sizes[1]!); return `${claim(c).replaceAll('\u00a0', ' ')}. At ${o.size}: ${c.vendor} ${o.theirs} (${o.plan}), ${productName} ${o.ours}; ${c.vendor}’s prices checked ${o.day}.` }
+/** A comparison in a sentence an assistant can quote: the board's opening size with both monthly prices and the day the
+ *  competitor's were read. (No multiple: it changes from size to size.) */
+const quotable = (c: Comparison) => { const o = opening(c, c.sizes[1]!); return `At ${o.size}, ${c.vendor} costs ${o.theirs} a month (${o.plan})${c.needs ? ` plus ${c.needs},` : ''} and ${productName} ${o.ours}; ${c.vendor}’s prices checked ${o.day}.` }
 const comparisonLinks = (except?: string) => COMPARISONS.filter(c => c.slug !== except).map(c => `- [${c.title}](${url(markdownPath(c.path))}): ${quotable(c)}`).join('\n')
 
 /** A comparison's page in Markdown: its headline, the board at every size its fader reaches, the rows with their
@@ -58,14 +58,13 @@ export function comparisonMarkdown(c: Comparison): string {
     `Canonical page: ${url(c.path)}`,
     START,
     `## A month at each size`,
-    `${c.assume} Monthly billing, no promotions. ${vendor}’s prices checked ${dayOf(c.offer.checked)} on [${host(c.offer.pricing)}](${c.offer.pricing}).`,
+    `${c.aside ? `${c.aside.text} ` : ''}${c.assume} Monthly billing, no promotions. ${vendor}’s prices checked ${dayOf(c.offer.checked)} on [${host(c.offer.pricing)}](${c.offer.pricing}).`,
     table(head, rows, sizeHead.map((_, i) => i).concat([sizeHead.length, sizeHead.length + 1])),
     `${productName} charges ${nightmail.perThousand} per 1,000 emails after ${free} free a month.`,
     `## What ${productName} has that ${vendor} charges for or lacks`,
     c.rows.map(row => `- ${row.text}${row.source ? ` ([${host(row.source.url)}](${row.source.url}), checked ${dayOf(row.source.checked)})` : ''}`).join('\n'),
     `## Also in the box`,
     c.panels.map(id => `- **${PANELS[id].title}** ${PANELS[id].line}`).join('\n'),
-    ...c.without?.length ? [`Not in the box: ${listOf(c.without)}.`] : [],
     FIRST_STEP[c.focus],
     `## Questions`,
     comparisonQuestions(c).map(item => `### ${item.question}\n\n${answerMarkdown(item)}`).join('\n\n'),
@@ -156,21 +155,25 @@ export function llmsFull(files: { file: string; source: string }[]): string {
 
 // ---------------------------------------------------------------- structured data (JSON-LD)
 
+/** Who makes the product and these pages (the legal pages name the company). */
+export const organization = () => ({ '@type': 'Organization', '@id': url('/#organization'), name: 'Anomaly', legalName: 'Anomaly Innovations, Inc.', url: 'https://anoma.ly' })
+const publisher = { '@id': url('/#organization') }
 const app = () => ({
-  '@type': 'SoftwareApplication', '@id': url('/#app'), name: productName, url: url('/'),
+  '@type': 'SoftwareApplication', '@id': url('/#app'), name: productName, url: url('/'), publisher,
   applicationCategory: 'BusinessApplication', applicationSubCategory: 'Email API', operatingSystem: 'Web',
   description: `An email API on Amazon SES: send, receive and reply on your own domains. ${nightmail.perThousand} per 1,000 emails, sent or received, after ${free} free every month.`,
-  offers: {
-    '@type': 'Offer', price: nightmail.perThousand.slice(1), priceCurrency: 'USD', url: url('/pricing'),
-    description: `${nightmail.perThousand} per 1,000 emails, sent or received, after ${free} free every month. Contacts and teammates: no charge.`,
-    priceSpecification: { '@type': 'UnitPriceSpecification', price: nightmail.perThousand.slice(1), priceCurrency: 'USD', referenceQuantity: { '@type': 'QuantitativeValue', value: 1000, unitText: 'emails' } },
-  },
+  // What is free every month, then the price of each 1,000 emails past it (a price of its own would read as the whole app's).
+  offers: [
+    { '@type': 'Offer', price: '0', priceCurrency: 'USD', url: url('/pricing'), description: `${free} free every month.` },
+    { '@type': 'Offer', url: url('/pricing'), description: `${price}. Contacts and teammates: no charge.`,
+      priceSpecification: { '@type': 'UnitPriceSpecification', price: nightmail.perThousand.slice(1), priceCurrency: 'USD', referenceQuantity: { '@type': 'QuantitativeValue', value: 1000, unitText: 'emails' } } },
+  ],
 })
-const site = () => ({ '@type': 'WebSite', '@id': url('/#website'), name: productName, url: url('/') })
+export const site = () => ({ '@type': 'WebSite', '@id': url('/#website'), name: productName, url: url('/'), publisher })
 /** A page's JSON-LD: the page, the product it's about with its price, and the questions it answers. */
 export function structuredData(page: Pick<PricePage, 'path' | 'searchTitle' | 'description' | 'comparison' | 'doc' | 'modified'> | 'home'): object {
-  if (page === 'home') return { '@context': 'https://schema.org', '@graph': [site(), app()] }
-  if (page.doc) return { '@context': 'https://schema.org', '@graph': [...docGraph(page.doc), site(), app()] }
+  if (page === 'home') return { '@context': 'https://schema.org', '@graph': [site(), app(), organization()] }
+  if (page.doc) return { '@context': 'https://schema.org', '@graph': [...docGraph(page.doc), site(), app(), organization()] }
   const c = page.comparison
   return {
     '@context': 'https://schema.org',
@@ -178,7 +181,7 @@ export function structuredData(page: Pick<PricePage, 'path' | 'searchTitle' | 'd
       { '@type': 'WebPage', '@id': url(page.path), url: url(page.path), name: page.searchTitle, description: page.description, inLanguage: 'en',
         isPartOf: { '@id': url('/#website') }, about: { '@id': url('/#app') }, dateModified: page.modified,
         ...c ? { mentions: { '@type': 'SoftwareApplication', name: c.vendor, url: c.offer.pricing }, citation: [...new Set(shownSources(pagesRead(c), c.offer).map(source => source.url))] } : {} },
-      site(), app(),
+      site(), app(), organization(),
       ...c ? [faqPage(url(page.path), comparisonQuestions(c))] : [],
     ],
   }

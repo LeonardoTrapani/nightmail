@@ -13,12 +13,12 @@ import PostalMime, { addressParser, decodeWords, type Address, type Email } from
 import { and, eq, sql, type SQL } from 'drizzle-orm';
 import { ApiError, lazyModule, ModuleLoadError } from '../../core/errors.js';
 import { digest } from '../../core/http.js';
-import { log } from '../../log.js';
+import { errorTypeOf, log } from '../../log.js';
 import type { JobBatchItem, JobBatchOutcome, JobContext, JobHandler, Runtime } from '../../core/types.js';
 import { JobDeferred, MAX_ATTEMPTS, retryDatabaseFailures, wakeWebhooks } from '../../core/jobs.js';
 import { mailAttachments, mailReceipts, type MailAddress, type MailHeader, type Verdicts } from '../../db/mailbox.js';
 import { mailboxS3, STAGING_PREFIX, refreshMailboxDns } from '../setup.js';
-import { ADDRESS, messageIdListCounted, normalizeMessageId, snippetOf, type Scope } from '../store.js';
+import { ADDRESS, messageIdListCounted, normalizeMessageId, snippetOf } from '../store.js';
 import { INBOUND_ADDRESS_ADDR_LIMIT, INBOUND_ADDRESS_NAME_LIMIT, INBOUND_ADDRESS_STORE_LIMIT } from '../inbound/bounds.js';
 import { dmarcForwardable, MX_STORE_MS, mxIdPattern, mxIdTime, type ReceivedNotification } from './receipts.js';
 import { scheduleMailRecovery, stagingJobs } from './staging.js';
@@ -32,12 +32,12 @@ const PARSE_ESCAPE_LIMIT = 131_072; // PostalMime escapeHtml expands [<>"'?&] 6x
 const DEGRADED_PARSE_LIMIT = 256 * 1024; // Raw byte cap if postal-mime's internal hook is unavailable.
 const BODY_LIMIT = 1_000_000;
 const MAX_ATTACHMENTS = 100; // More parts would exhaust the Worker subrequest budget; the message is stored without them.
-const HEADER_LIMIT = 64 * 1024;
+export const HEADER_LIMIT = 64 * 1024;
 const INGEST_OUTAGE_MS = 48 * 3600_000; // Below the 3-day staging lifecycle (mail-controls.ts), with a day to spare.
 
 export const flatten = (list: Address[] | Address | undefined): MailAddress[] => (Array.isArray(list) ? list : list ? [list] : []).flatMap(item => item.group ? item.group : [item])
   .filter(item => typeof item.address === 'string' && item.address.includes('@')).map(item => ({ name: item.name?.trim().slice(0, INBOUND_ADDRESS_NAME_LIMIT) || null, address: item.address!.trim().toLowerCase().slice(0, INBOUND_ADDRESS_ADDR_LIMIT) }));
-const capAddresses = (list: MailAddress[]) => ({ items: list.slice(0, INBOUND_ADDRESS_STORE_LIMIT), count: list.length });
+export const capAddresses = (list: MailAddress[]) => ({ items: list.slice(0, INBOUND_ADDRESS_STORE_LIMIT), count: list.length });
 const verdict = (value: { status?: string } | undefined) => typeof value?.status === 'string' ? value.status : undefined;
 /**
  * Whether a From field is exactly `address` (lowercase): one literal addr-spec, optionally with a display name. The
@@ -123,6 +123,46 @@ function authenticatedFrom(email: Email | null, address: string, mail: ReceivedN
   });
 }
 const cap = (value: string | undefined | null) => value && value.length > BODY_LIMIT ? { value: value.slice(0, BODY_LIMIT), truncated: true } : { value: value ?? null, truncated: false };
+export type ParsedMailBody = {
+  text: string | null;
+  html: string | null;
+  snippet: string;
+  bodyTruncated: boolean;
+  mime: ReturnType<typeof mimeIndex>;
+  headers: MailHeader[];
+  status: 'received' | 'unparsed';
+  inReplyTo: string | null;
+  references: string[];
+  referencesCount: number;
+  replyTo: MailAddress[];
+  replyToCount: number;
+  sentAt: string | null;
+};
+/** Shared parsed-body projection used by inbound receipt ingest and IMAP APPEND. */
+export function extractParsedBody(email: Email | null, raw: Uint8Array | null, skipAttachments = false): ParsedMailBody {
+  const status = email ? 'received' : 'unparsed';
+  const text = cap(email?.text), html = cap(email?.html);
+  const refs = messageIdListCounted(email?.references);
+  const replyToList = capAddresses(flatten(email?.replyTo));
+  // The store reads years 1 to 9999. A Date header outside them says nothing about when the mail was sent.
+  const sentMs = email?.date ? Date.parse(email.date) : NaN;
+  const sentAt = sentMs >= -62135596800000 && sentMs <= 253402300799999 ? new Date(sentMs).toISOString() : null;
+  return {
+    text: text.value,
+    html: html.value,
+    snippet: snippetOf(text.value, html.value),
+    bodyTruncated: text.truncated || html.truncated || status === 'unparsed' || skipAttachments,
+    mime: email && raw ? mimeIndex(raw) : null,
+    headers: headersOf(email),
+    status,
+    inReplyTo: normalizeMessageId(email?.inReplyTo),
+    references: refs.items,
+    referencesCount: refs.count,
+    replyTo: replyToList.items,
+    replyToCount: replyToList.count,
+    sentAt,
+  };
+}
 // Loop markers (ours, under every name, and other installations'), auto-replies and list mail.
 const FORWARD_BLOCKING_HEADERS = new Set([...loopHeaderNames, 'auto-submitted', 'x-autoreply', 'x-autorespond', 'list-id', 'precedence']);
 /**
@@ -535,6 +575,48 @@ async function settleUnstored(runtime:Runtime,job:JobContext,sesMessageId:string
 const keptRoute=(receipt:IngestInput,plan:RoutingPlan)=>plan ? plan.recipients.some(r=>r.inboxes.some(id=>receipt.routing?.boxes?.[id]?.kept)) : receipt.delivery?.lifecycle==='kept';
 type RoutingPlan=ReturnType<typeof matchRouting>|null|undefined;
 type Planned=NonNullable<Awaited<ReturnType<typeof planIngest>>>;
+/** What the content classifier reads of a received message: its first bytes, parsed. Mail of any size is screened by them. */
+const SCREEN_READ_BYTES = 256 * 1024;
+/** The longest the classifier may hold an ingest: past it the message is stored as SES judged it. */
+const SCREEN_INGEST_MS = 2000;
+/**
+ * Hosted only: whether the content classifier finds a message SES passed as clean (spam and virus) harmful enough to treat
+ * as spam, read from its first SCREEN_READ_BYTES. Before the message is copied or anything is written, so it is
+ * quarantined or routed to Spam exactly as a spam verdict from SES is. A reply through forwards that would be let past a
+ * spam quarantine (relayExempt) is not flagged. Fails open: a read, parse or classifier failure leaves SES's verdict.
+ * Its log lines carry IDs, the score and the threshold only, never the message, its subject or addresses.
+ */
+async function contentScreened(runtime:Runtime,workspaceId:string,receipt:IngestInput,notification:ReceivedNotification,verdicts:Verdicts,sesMessageId:string,sourceKey:string,notAfter:Date|undefined,pool:ReturnType<typeof s3Pool>){
+  const settings=runtime.config.screen;
+  if(!settings || !runtime.config.hostedScreen || verdicts.spam!=='PASS' || verdicts.virus!=='PASS')return false;
+  const { loadRuntimeOverrides, screenPolicyOverrides } = await import('../../operator/overrides.js');
+  await loadRuntimeOverrides(runtime);
+  const classifierMode = screenPolicyOverrides(runtime, workspaceId, 'inbound').classifierMode ?? 'enforce';
+  if (classifierMode === 'bypass_hosted' || classifierMode === 'bypass_all') return false;
+  const ownMx=mxIdPattern.test(sesMessageId);
+  try {
+    const {GetObjectCommand}=await loadIngestS3();
+    const object=await (await pool.get(receipt)).send(new GetObjectCommand({Bucket:receipt.bucket,Key:sourceKey,Range:`bytes=0-${SCREEN_READ_BYTES-1}`,IfMatch:receipt.notification.stagingEtag as string|undefined,...notAfter && {IfUnmodifiedSince:notAfter}}));
+    const raw=await object.Body!.transformToByteArray(), email=await parseInboundMime(raw);
+    if(!email || !(email.text?.trim() || email.html?.trim()))return false;
+    const from=flatten(email.from)[0];
+    const recipients=flatten(email.to).length+flatten(email.cc).length;
+    const {screenInbound}=await import('../../screening/classifier.js');
+    const result=await screenInbound(runtime,{from:from?.address??notification.mail?.source?.toLowerCase()??'',fromName:from?.name,subject:email.subject??'',text:email.text,html:email.html,recipients},{workspaceId,kind:'inbound'},Date.now()+SCREEN_INGEST_MS);
+    if(!result || result.spam<result.threshold)return false;
+    const scored={workspaceId,ownMx,score:result.spam,threshold:result.threshold};
+    // Flag mode screens without acting, as it does for sends that don't require it.
+    if(settings.mode!=='reject' || classifierMode==='flag'){log('info',{code:'INBOUND_SCREEN_FLAGGED',...scored});return false;}
+    if(receipt.relay && await (await import('../relay/replies.js')).relayExempt(runtime,workspaceId,await headerBlock(raw),{envelopeFrom:notification.mail?.source?.toLowerCase()??null,sesFrom:notification.mail?.commonHeaders?.from,verdicts,amazon:!ownMx})){
+      log('info',{code:'RELAY_REPLY_SCREEN_LIFTED',...scored});return false;
+    }
+    log('warn',{code:'INBOUND_SCREEN_SPAM',...scored});
+    return true;
+  } catch (error) {
+    log('warn',{code:'INBOUND_SCREEN_SKIPPED',workspaceId,ownMx,cause:error instanceof ApiError?error.code:errorTypeOf(error)});
+    return false;
+  }
+}
 /**
  * Loads a claimed receipt and settles what stores nothing: a retired address, a quarantined message, or every recipient
  * dropped by route. Otherwise it plans where the message is stored.
@@ -550,12 +632,15 @@ async function planIngest(runtime:Runtime,job:JobContext,sesMessageId:string,poo
   const sourceKey=(receipt.objectKey.startsWith(HELD_PREFIX)?HELD_PREFIX:!runtime.config.multiTenant && (receipt.notification.legacy || receipt.objectKey.startsWith('raw/'))?'raw/':STAGING_PREFIX)+sesMessageId;
   const messageRowId = `msg_${(await digest(`${workspaceId}:${sesMessageId}`)).slice(0, 32)}`, notAfter = stagedBy(sourceKey, sesMessageId);
   const verdicts: Verdicts = { spf: verdict(notification.receipt?.spfVerdict), dkim: verdict(notification.receipt?.dkimVerdict), dmarc: verdict(notification.receipt?.dmarcVerdict), spam: verdict(notification.receipt?.spamVerdict), virus: verdict(notification.receipt?.virusVerdict) };
+  const screened=await contentScreened(runtime,workspaceId,receipt,notification,verdicts,sesMessageId,sourceKey,notAfter,pool);
+  if(screened)verdicts.spam='FAIL';
   const spam=verdicts.spam!=='PASS';
   let quarantine=verdicts.virus!=='PASS'?'MAILBOX_VIRUS_QUARANTINED':spam && receipt.spamPolicy==='quarantine'?'MAILBOX_SPAM_QUARANTINED':null;
   // Reply through forwards: a reply to one of this workspace's forwarded copies, proven from that copy's recipient, is not
   // quarantined as spam, so it reaches the reply path, which relays it or tells its sender why not. A short reply reads
   // as spam often enough, and a quarantine is silent. Decided from the header block alone; a virus is always quarantined.
-  if(quarantine==='MAILBOX_SPAM_QUARANTINED' && receipt.relay){
+  // A message the content classifier flagged was checked against this rule already (contentScreened).
+  if(quarantine==='MAILBOX_SPAM_QUARANTINED' && receipt.relay && !screened){
     const {GetObjectCommand}=await loadIngestS3();
     const object=await (await pool.get(receipt)).send(new GetObjectCommand({Bucket:receipt.bucket,Key:sourceKey,Range:`bytes=0-${HEADER_LIMIT-1}`,IfMatch:receipt.notification.stagingEtag as string|undefined,...notAfter && {IfUnmodifiedSince:notAfter}})).catch(error=>{throw mapS3ReadError(rewritten(error,notAfter));});
     const head=await headerBlock(await object.Body!.transformToByteArray());
@@ -613,16 +698,10 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
   const copied=await copyRaw(store.rawKey,p.initiallyKept?'kept':'raw',store).catch(error=>{throw mapS3ReadError(rewritten(error,p.notAfter));});
   const rawMs=performance.now()-started,{bytes:raw,sizeBytes}=copied;
   const email = copied.large ? null : await parseInboundMime(raw);
-  const status = email ? 'received' : 'unparsed';
   const common = notification.mail?.commonHeaders ?? {};
   const commonFrom = common.from?.[0] && withinFieldLimit(common.from[0]) ? flatten(addressParser(common.from[0]))[0] : undefined;
   const from = flatten(email?.from)[0] ?? { name: null, address: (commonFrom?.address ?? notification.mail?.source ?? '').trim().toLowerCase() };
-  const refs = messageIdListCounted(email?.references);
-  const text = cap(email?.text), html = cap(email?.html);
   const verifiedFrom = !!p.sesTimestamp && authenticatedFrom(email, from.address, notification.mail, verdicts, mxIdPattern.test(sesMessageId));
-  // The store reads years 1 to 9999. A Date header outside them says nothing about when the mail was sent.
-  const sentMs = email?.date ? Date.parse(email.date) : NaN;
-  const sentAt = sentMs >= -62135596800000 && sentMs <= 253402300799999 ? new Date(sentMs).toISOString() : null;
 
   // Attachments are uploaded before the database commit with deterministic keys, so retries overwrite rather than duplicate.
   const attachments: (typeof mailAttachments.$inferInsert)[] = [];
@@ -649,17 +728,19 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
     throw new ApiError(503, 'MAILBOX_ATTACHMENT_UPLOAD_FAILED', 'An attachment could not be stored in S3; retrying.', undefined, true);
   }
 
-  const toList = capAddresses(flatten(email?.to)), ccList = capAddresses(flatten(email?.cc)), replyToList = capAddresses(flatten(email?.replyTo));
+  const body = extractParsedBody(email, raw, skipAttachments);
+  const status = body.status;
+  const toList = capAddresses(flatten(email?.to)), ccList = capAddresses(flatten(email?.cc));
   if (toList.count > INBOUND_ADDRESS_STORE_LIMIT) verdicts.toCount = toList.count;
   if (ccList.count > INBOUND_ADDRESS_STORE_LIMIT) verdicts.ccCount = ccList.count;
-  if (replyToList.count > INBOUND_ADDRESS_STORE_LIMIT) verdicts.replyToCount = replyToList.count;
-  if (refs.count > INBOUND_ADDRESS_STORE_LIMIT) verdicts.referencesCount = refs.count;
+  if (body.replyToCount > INBOUND_ADDRESS_STORE_LIMIT) verdicts.replyToCount = body.replyToCount;
+  if (body.referencesCount > INBOUND_ADDRESS_STORE_LIMIT) verdicts.referencesCount = body.referencesCount;
   const message:Incoming={
-        id: messageRowId, workspaceId, direction: 'inbound', region: receipt.region, sesMessageId, messageId: normalizeMessageId(email?.messageId ?? common.messageId), inReplyTo: normalizeMessageId(email?.inReplyTo), references: refs.items, subject: (email?.subject ?? common.subject ?? '').slice(0, 998),
-         fromAddress: from.address, fromName: from.name, to: toList.items, cc: ccList.items, bcc: [], replyTo: replyToList.items,
-        envelopeFrom: notification.mail?.source?.toLowerCase() ?? null, envelopeTo: receipt.recipients, sentAt, receivedAt: p.receivedAt,
-        text: text.value, html: html.value, bodyTruncated: text.truncated || html.truncated || status === 'unparsed' || skipAttachments, snippet: snippetOf(text.value, html.value),
-        mime:email?mimeIndex(raw):null, headers: headersOf(email), attachmentCount: attachments.length, sizeBytes, rawBucket: store.bucket, rawKey: store.rawKey, lifecycle: store.lifecycle,
+        id: messageRowId, workspaceId, direction: 'inbound', region: receipt.region, sesMessageId, messageId: normalizeMessageId(email?.messageId ?? common.messageId), inReplyTo: body.inReplyTo, references: body.references, subject: (email?.subject ?? common.subject ?? '').slice(0, 998),
+         fromAddress: from.address, fromName: from.name, to: toList.items, cc: ccList.items, bcc: [], replyTo: body.replyTo,
+        envelopeFrom: notification.mail?.source?.toLowerCase() ?? null, envelopeTo: receipt.recipients, sentAt: body.sentAt, receivedAt: p.receivedAt,
+        text: body.text, html: body.html, bodyTruncated: body.bodyTruncated, snippet: body.snippet,
+        mime: body.mime, headers: body.headers, attachmentCount: attachments.length, sizeBytes, rawBucket: store.bucket, rawKey: store.rawKey, lifecycle: store.lifecycle,
         verdicts, spam: p.spam, automated: automated(email, raw, from.address), status,
       };
   const verifiedAuthor=replyAuthorVerified(email,from.address,notification.mail,verdicts);

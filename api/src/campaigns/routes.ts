@@ -23,9 +23,11 @@ import { withBoundedRead } from '../core/read-bounds.js';
 import { rampLines } from '../standing-model.js';
 import { CampaignCreate, Campaign, keyed, draftRegion, draftSender, draftAudience, emptyCounts, campaignReplay, CampaignQuery, CampaignSummary, pageBinding, campaignWhere, READ_LIMIT, findCampaign, LARGE_READ_RESERVE_THRESHOLD, STATS_NOTE, CampaignStats, CampaignContentGuide, loadCampaignBlocks, CampaignPreview, AudienceCounts, CampaignPreviewImage, CampaignState, CampaignUpdate, scope, CampaignArchive, now, Removed, screenBytes, SCREEN, TestCampaign, Receipt, unsubscribePlaceholder, CAMPAIGN_POSTAL_NOTE, CAMPAIGN_SCREEN_NOTE, CAMPAIGN_CAPTURE_NOTE, CampaignSend, CampaignQueued, CampaignSchedule, CampaignCanceled, type CampaignChange, sendingOnly, controlCampaign, pausing, sharedConnection } from '../sending/schemas.js';
 import { statsDue, storedStats, queueCampaignsStats, listedStats, queueCampaignStats, campaignStats } from './stats.js';
-import { assertBlockContent, sendEstimates, campaignUrl, CAMPAIGN_PROGRESS_CACHE_SECONDS, CAMPAIGN_PROGRESS_SCOPE, campaignSummaryColumns, campaignViews, CAMPAIGN_PROGRESS_NOTE, agentVisit, campaignWithFooter, previewParts, savedCampaignAudience, editable, displayAudience, reviewPart, campaignAdvisory, campaignStateColumns, campaignTimes, campaignMessage, admitCampaignTest } from './views.js';
+import { assertBlockContent, linkBudgetLoader, sendEstimates, campaignUrl, CAMPAIGN_PROGRESS_CACHE_SECONDS, CAMPAIGN_PROGRESS_SCOPE, campaignSummaryColumns, campaignViews, CAMPAIGN_PROGRESS_NOTE, agentVisit, campaignWithFooter, previewParts, savedCampaignAudience, editable, displayAudience, reviewPart, campaignAdvisory, campaignStateColumns, campaignTimes, campaignMessage, admitCampaignTest } from './views.js';
 import { linkAttachments, attachmentRows, bytesDigest } from '../sending/mime.js';
-import { draftTopic, requiredNoticesAllowed, claimedSend, sendCall, footerParts, type Outgoing, mayScreenAtAccept, prepareFrontDoor } from '../sending/front-door.js';
+import { draftTopic, requiredNoticesAllowed, claimedSend, sendCall, footerParts, type Outgoing, mayRunAcceptPolicy, prepareFrontDoor } from '../sending/front-door.js';
+import { isSimulatedSes } from '../core/ses.js';
+import { loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
 import { campaignThrough, unknownSenderField } from '../senders/gate.js';
 import { campaignRef, launch, cancelCampaignWork, reserveCampaign, hostedAutoPauseRequired } from './launch.js';
 
@@ -111,7 +113,7 @@ export function registerCampaigns(app: App) {
     const a = actor(c), row = await findCampaign(c.env.db, a, c.req.valid('param').id);
     // Queued before the read, so one that runs out of time is answered from the count next time.
     if (statsDue(row)) await c.env.db.execute(queueCampaignStats(campaignRef(a, row.id)));
-    return c.json(CampaignStats.parse((await budgetedRead(c.env.db, db => campaignStats(db, a, [row]), readLimit(READ_LIMIT.campaignStats))).get(row.id)!), 200);
+    return c.json(CampaignStats.parse((await budgetedRead(c.env.db, db => campaignStats(db, a, [row], c.env.config), readLimit(READ_LIMIT.campaignStats))).get(row.id)!), 200);
   });
   app.openapi(createRoute({ method: 'get', path: '/v1/campaign-content-guide', operationId: 'getCampaignContentGuide', description: 'The complete campaign and template content vocabulary, personalization syntax, restrictions and examples as Markdown. Read it once before writing or editing html.', tags: ['Campaigns'], security, responses: { 200: response(CampaignContentGuide), ...errors } }), async c => {
     actor(c);
@@ -138,11 +140,15 @@ export function registerCampaigns(app: App) {
     editable(saved.row, input.data.revision);
     const spec = AudienceSpec.safeParse(saved.row.draft.audience);
     const shared = spec.success ? displayAudience(c.env, a, saved.row.draft, spec.data) : undefined;
+    const loadLinkBudget = linkBudgetLoader(c.env, c.env.db, a.workspaceId);
     const [audience, check] = await Promise.all([
-      reviewPart(c, savedCampaignAudience(c.env, a, saved.row, shared, input.data.readiness === 'true')),
+      reviewPart(c, savedCampaignAudience(c.env, a, saved.row, shared, input.data.readiness === 'true', loadLinkBudget)),
       input.data.check === 'true' ? reviewPart(c, campaignAdvisory(c.env, a, saved, shared)) : null,
     ]);
-    return c.json({ audience, check }, 200);
+    const sendEstimate = input.data.readiness === 'true' && audience.data
+      ? (await sendEstimates(c.env, c.env.db, a, [{ ...saved.row, audienceEstimate: audience.data.eligible }], loadLinkBudget)).get(saved.row.id) ?? null
+      : undefined;
+    return c.json({ audience, check, ...(sendEstimate !== undefined ? { sendEstimate } : {}) }, 200);
   });
   app.openapi(createRoute({ method: 'get', path: '/v1/campaigns/{id}/preview-image', operationId: 'renderCampaignPreviewImage', description: 'Renders the saved campaign draft as a full-page, 720 px wide PNG for visual review. Inline CID images are embedded; remote HTTPS images are loaded by the isolated renderer.' + PREVIEW_ROUTE_NOTE, tags: ['Campaigns'], security, request: { params: IdParams }, responses: { ...previewResponses(CampaignPreviewImage), ...errors } }), async c => {
     refuseHead(c);
@@ -229,7 +235,8 @@ export function registerCampaigns(app: App) {
       const snapshot = { ...message, testCampaignId: campaignId, ...origin ? { linkOrigin: origin } : {} };
       footerParts(snapshot, unsubscribePlaceholder(origin ?? c.env.config.publicUrl), footer);
       const out: Outgoing[] = [{ snapshot, recipients: hostedCost(input.to), marketing: false }];
-      if (mayScreenAtAccept(c.env, out)) await prepareFrontDoor(c.env, a, out, false);
+      if (!isSimulatedSes(c.env)) await loadRuntimeOverrides(c.env);
+      if (mayRunAcceptPolicy(c.env, out, screenPolicyOverrides(c.env, a.workspaceId, 'api'))) await prepareFrontDoor(c.env, a, out, false);
       return { out, campaign: { id: campaignId, revision: row.revision } };
     }, { batch: false, replayed: (db, receipt) => campaignReplay(a, campaignId)(db, receipt) });
     return c.json(Receipt.parse(result), 202);

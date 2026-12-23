@@ -123,7 +123,7 @@ async function listTopicOut(db: DbExecutor, identity: Pick<Actor, 'workspaceId'>
 }
 export const riskyFrom = (json: Record<string, number> | null) => riskCounts(Object.entries(json ?? {}).map(([risk, count]) => ({ risk, count })));
 async function riskyByHash<T>(db: DbExecutor, work: (db: DbExecutor) => Promise<T>, own: boolean) {
-  if (own && 'transaction' in db) return (db as Database).transaction(async tx => { await tx.execute(sql`SET LOCAL enable_nestloop = off`); return work(tx); });
+  if (own && typeof (db as Partial<Database>).transaction === 'function') return (db as Database).transaction(async tx => { await tx.execute(sql`SET LOCAL enable_nestloop = off`); return work(tx); });
   await db.execute(sql`SET LOCAL enable_nestloop = off`);
   try { return await work(db); } finally { await db.execute(sql`SET LOCAL enable_nestloop TO DEFAULT`); }
 }

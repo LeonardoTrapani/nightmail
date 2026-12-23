@@ -9,7 +9,7 @@ import { useApiDef, useApiMutation, useApiQuery, useWorkspaceAccess } from '../.
 import { cancelOwnQueries, forgetResource, inboxForget, invalidate } from '../../data/invalidation'
 import { queries } from '../../data/queries'
 import type { ApiKey, CreatedInbox, Inbox, InboxInput, InboxMessage, InboxStatus, MailboxDomain } from '../../data/types'
-import { date, fileSize, number } from '../../lib/format'
+import { date, fileSize, number, shortDateTimeZoned } from '../../lib/format'
 import { useCursorPagination } from '../../lib/pagination'
 import { SecretField, when } from './shared'
 import { expiresIn } from './overview'
@@ -21,7 +21,7 @@ import { inboxKeyEnv } from '../../../../api/src/brand'
 
 const route = '/receiving/inboxes'
 const DAY = 86_400_000
-const day = (ms: number) => date(new Date(ms).toISOString(), { month: 'short', day: 'numeric', timeZone: 'UTC' })
+const day = (ms: number) => date(new Date(ms).toISOString(), { month: 'short', day: 'numeric' })
 // Each lifetime says when the inbox and its mail are deleted: it receives for that long, holds new mail one more day,
 // then is erased (deleteAfter on the inbox).
 const lifetimes = (now: number) => [['600', '10 minutes'], ['3600', '1 hour'], ['86400', '24 hours'], ['259200', '3 days'], ['604800', '7 days'], ['2592000', '30 days']].map(([value, label]) => ({ value: value!, label: `${label}, deleted ${day(now + Number(value) * 1000 + DAY)}` }))
@@ -139,7 +139,7 @@ function MessageDialog({ inboxId, messageId, onClose }: { inboxId: string; messa
     {message.error ? <ErrorState error={message.error} onRetry={() => void message.refetch()} /> : !m ? <SkeletonText width={320} /> : <div className="stack">
       <div className="settings-cell-stack">
         <div className="mailbox-message__from"><span><Sender name={m.from.name} address={m.from.address} nameOnly /></span>{nameParts(m.from.name, m.from.address) && <span className="muted"><PrivateAddress value={m.from.address} /></span>}</div>
-        <span className="muted">{date(m.receivedAt, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' })}</span>
+        <span className="muted">{shortDateTimeZoned(m.receivedAt)}</span>
       </div>
       <div className="cluster" aria-label="Sender checks">{m.simulated ? <StatusBadge status="Simulated: no sender checks" tone="info" /> : <>{verdict('SPF', m.auth.spf)}{verdict('DKIM', m.auth.dkim)}{verdict('DMARC', m.auth.dmarc)}</>}</div>
       {m.held && <Alert tone="warning">{m.held === 'quota' ? 'Held: the inbox was over its message or size limit when this arrived.' : 'Held: this arrived after the inbox expired.'} It is stored but did not notify waiting agents or webhooks.</Alert>}

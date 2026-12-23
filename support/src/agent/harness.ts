@@ -2,12 +2,15 @@ import type { Param, ToolHost } from './tools.js';
 
 // The seam between the conversation (Durable Object, protocol, stamp, gate) and the agent runtime (OpenCode, see
 // opencode.ts). The conversation only needs: run one turn of the agent with this input, report its tool steps as they
-// happen, return its text and usage. Keeping it this small is what keeps the OpenCode version upgradable. The text comes
-// only with the result, so it can pass the output gate before anyone sees it.
+// happen, return its text and usage. Keeping it this small is what keeps the OpenCode version upgradable. The text is
+// also reported as it is written (text.delta, then text.end with each part whole): a chat releases it to the panel
+// through the output gate (conversation/stream.ts); the result's text is still what is checked, kept and sent.
 
 export type HarnessEvent =
   | { type: 'tool.start'; callId: string; tool: string; args: Record<string, unknown> }
-  | { type: 'tool.end'; callId: string; tool: string; ok: boolean };
+  | { type: 'tool.end'; callId: string; tool: string; ok: boolean }
+  | { type: 'text.delta'; delta: string }
+  | { type: 'text.end'; text: string };
 /** inputTokens: uncached input plus cache writes; cacheReadTokens: cached input, billed at a tenth. */
 export type Usage = { inputTokens: number; outputTokens: number; cacheReadTokens: number; costUsd: number };
 const SPENT = Symbol('spent');

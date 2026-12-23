@@ -1,0 +1,18 @@
+# Overlay applied by release.sh only when ORIGIN_ENABLE_DISPATCH=true.
+# Keeps infra/origin/compose.yaml (and the running rust service config-hash) untouched when off.
+# Root filesystem stays read_only: true; only the slot-private SQLite WAL directory is writable by 65532:65532.
+services:
+  rust:
+    # Headroom for SQLite WAL (256 MiB mmap_size + 64 MiB cache_size + bounded WAL) and writer/reader threads.
+    mem_limit: 2g
+    pids_limit: 256
+    volumes:
+      - type: bind
+        source: "${ORIGIN_DISPATCH_DIR:?Set ORIGIN_DISPATCH_DIR}"
+        target: /var/lib/nightmail-dispatch
+        read_only: false
+        bind:
+          create_host_path: false
+    environment:
+      # Pin the lease slot recorded in dispatch_partition_leases to this container slot.
+      NIGHTMAIL_DISPATCH_SLOT: "${ORIGIN_DISPATCH_SLOT:?Missing dispatch slot}"

@@ -1,7 +1,7 @@
 import { createRoute, z } from '@hono/zod-openapi';
 import { and, eq, gt, isNull, sql, type SQL } from 'drizzle-orm';
 import type { MiddlewareHandler } from 'hono';
-import { ApiError, denied, requiredOf, errors, wrapModuleLoad } from '../core/errors.js';
+import { ApiError, denied, requiredOf, errors, logError, transientDatabaseError, wrapModuleLoad } from '../core/errors.js';
 import { actor, agentTokenMintRefusal, keyAdminRefusal, senderDomainAllowed } from '../core/access.js';
 import { digest, hasSessionCookie, id, IdParams, isoTime, json, PageQuery, page, randomSecret, response, security, timed } from '../core/http.js';
 import { waitForPollTick, withOuterRequest } from '../core/types.js';
@@ -9,7 +9,7 @@ import type { Actor, App, AppEnv, Ctx, DbExecutor, MailboxAccess, RequestOrigin,
 import { agentTokens, apiKeys } from '../db/core.js';
 import { mailboxKeys } from '../db/mailbox.js';
 import { AuditEntry, auditContext, auditInsert, keyTrail, LastChange, lastChanges, recordAudit, type AuditVia } from './audit.js';
-import { inboxKeyPrefix, productName, secretPrefixes, shownPrefix } from '../brand.js';
+import { apiKeyBearer, inboxKeyPrefix, productName, secretPrefixes, shownPrefix } from '../brand.js';
 import { idempotencyGate, idempotent, IdempotencyHeaders, idempotentRequest, validIdempotencyKey } from '../core/idempotency.js';
 import { approvalField, approvalTie, approvalTies, tiedNextStep } from '../mcp/approval-ties.js';
 
@@ -35,6 +35,20 @@ export const delegatedIdentity = (runtime: Runtime) => (runtime as DelegatedRunt
 export async function dispatchAsActor(app: Pick<App, 'fetch'>, request: Request, runtime: Runtime, identity: Actor, origin: RequestOrigin): Promise<Response> {
   if (identity.credential !== 'mcp' || !identity.keyId.startsWith('mcp_')) throw denied('PERMISSION_DENIED', 'Invalid delegated API principal.', { credential: 'signIn' });
   const delegatedRuntime: DelegatedRuntime = { ...withOuterRequest(runtime, origin), [delegatedActor]: identity };
+  return await app.fetch(request, delegatedRuntime);
+}
+const delegatedBearer = Symbol('mcpBearer');
+type DelegatedBearerRuntime = Runtime & { [delegatedBearer]?: Actor };
+/**
+ * In-process REST dispatch for a workspace API key or agent token that /mcp already authenticated and charged against
+ * its minute budget on the same HTTP request. Separate from delegatedActor so delegatedIdentity stays reserved for
+ * MCP OAuth sign-ins (e.g. operatorGate), and still traverses every REST permission, mailboxAuth and long-poll check.
+ */
+export async function dispatchAsBearer(app: Pick<App, 'fetch'>, request: Request, runtime: Runtime, identity: Actor, origin: RequestOrigin): Promise<Response> {
+  if ((identity.credential !== 'apiKey' && identity.credential !== 'agentToken') || !identity.keyId || !identity.workspaceId) {
+    throw denied('PERMISSION_DENIED', 'Invalid delegated API principal.', {});
+  }
+  const delegatedRuntime: DelegatedBearerRuntime = { ...withOuterRequest(runtime, origin), [delegatedBearer]: identity };
   return await app.fetch(request, delegatedRuntime);
 }
 
@@ -111,10 +125,13 @@ export async function longPoll<T>(c: Ctx, seconds: number, read: () => Promise<T
   const deadline = Date.now() + seconds * 1000, unchanged = keyUnchanged(c), inboxes = wake && seconds > 0 ? c.env.inboxWake : undefined;
   let fired = false;
   const watch = () => { fired = false; const w = inboxes!.watch(wake!.workspaceId, wake!.inboxId, deadline - Date.now()); return { ...w, woken: w.woken.then(() => { fired = true; }) }; };
-  let watching: ReturnType<typeof watch> | undefined;
+  let watching: ReturnType<typeof watch> | undefined, found: { result: T } | undefined;
   try {
     for (let left = seconds; ; left--) {
-      const readAt = Date.now(), result = await read();
+      const readAt = Date.now();
+      let result: T;
+      try { result = await read(); } catch (error) { return pollEnded(error, found); }
+      found = { result };
       if (done(result) || !left || Date.now() >= deadline || c.req.raw.signal.aborted) return result;
       if (inboxes) watching ??= watch();
       await waitForPollTick(c, Math.min(1000, Math.max(0, deadline - Date.now())), watching?.woken);
@@ -125,9 +142,19 @@ export async function longPoll<T>(c: Ctx, seconds: number, read: () => Promise<T
         const gap = WOKEN_GAP_MS - (Date.now() - readAt);
         if (gap > 0) await waitForPollTick(c, Math.min(gap, Math.max(0, deadline - Date.now())));
       }
-      if (unchanged && !await unchanged()) return result;
+      let same = true;
+      if (unchanged) try { same = await unchanged(); } catch (error) { return pollEnded(error, found); }
+      if (!same) return result;
     }
   } finally { watching?.cancel(); }
+}
+/** After its first read a poll owes its caller only what it has found, which it may answer with at any second: a database
+ *  briefly unavailable to a later read or re-check ends it with that, and the caller polls again from there, instead of
+ *  losing the wait to a 503. The failure is logged with its SQLSTATE. Anything else, and a first read's failure, is thrown. */
+function pollEnded<T>(error: unknown, found: { result: T } | undefined): T {
+  if (!found || !transientDatabaseError(error)) throw error;
+  logError(error, { code: 'LONG_POLL_READ_FAILED' }, 'warn');
+  return found.result;
 }
 /** For a request made with an inbox key, an API key, an agent token or a sign-in: whether it still has exactly the access the
  *  request authenticated with. */
@@ -182,7 +209,7 @@ export const requireReceivingConsent: MiddlewareHandler<AppEnv> = async (c,next)
 
 // bane_/os_: remove after rename cleanup.
 const AGENT_TOKEN = /^(?:nm|bane|os)_agent_/;
-export const API_KEY = /^(?:nm_|bane_|os_(?:live_)?)[0-9a-f]{64}$/i;
+export const API_KEY = apiKeyBearer;
 /** A workspace API key or agent token (not an inbox key, not an account-service token): what bearerActor takes. */
 export const workspaceBearer = (token: string) => /^(?:nm|bane|os)_/.test(token) && !inboxKeyPrefix.test(token);
 /** How a revoked key was revoked: its newest revocation's `via` (audit_events_key_target), read only for a revoked key. */
@@ -276,11 +303,14 @@ export async function bearerActor(c: Ctx, token: string): Promise<Actor> {
 
 export const authenticate: MiddlewareHandler<AppEnv> = async (c, next) => {
   const delegated = (c.env as DelegatedRuntime)[delegatedActor];
+  const preauth = (c.env as DelegatedBearerRuntime)[delegatedBearer];
   const authorization = c.req.header('authorization');
   if (delegated) {
     c.set('actor', delegated);
     const maxRequests = c.env.config.apiRateLimitPerMinute;
     checkBudget(c,await timed(c,'budget-db',()=>chargeGrantBudget(c.env,delegated.workspaceId,delegated.keyId)),maxRequests);
+  } else if (preauth) {
+    c.set('actor', preauth);
   } else if (authorization !== undefined) {
     const token = authorization.match(/^Bearer (.+)$/i)?.[1];
     if (!token || token.length > 16 * 1024) throw new ApiError(401, 'AUTH_INVALID', 'The API token is invalid or has been revoked.');

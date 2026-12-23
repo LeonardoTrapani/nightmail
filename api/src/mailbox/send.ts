@@ -12,22 +12,24 @@ import { attachmentLinks, attachments as sendingAttachments, emails } from '../d
 import { splitThreadingHeaders } from '../sending/custom-headers.js';
 import { domains } from '../db/operations.js';
 import { regionalSending } from '../domains/claims.js';
+import { resolveDomainSender } from '../senders/gate.js';
 import { lockSendScope } from '../sending/scope.js';
 import { actorJson, admission, admitted, type Admitted, type Refused } from '../sending/admission.js';
-import { claimReceives, connectionReady, poolReceives } from '../core/states.js';
+import { claimReceives, claimSends, connectionReady, poolReceives } from '../core/states.js';
 import { mailAttachments, mailboxAddresses, mailboxDomains, mailboxes, mailboxMessages, mailMessages, mailThreads, type MailAddress, type SendLimits } from '../db/mailbox.js';
 import { recordEvents, mailboxEventCtes } from './events.js';
 import { hostedMailBucket, isS3Bucket, mailKey, readMailBytes, sentMailKey, withMailObjects } from './objects.js';
 import { readableMailboxKey } from './setup.js';
 import { attachToMailboxes, htmlToPlain, messageIdList, normalizeSubject, permanentMailbox, replyOnlyInbox, sesMessageId, snippetOf, type Scope } from './store.js';
 import type { SendRequest } from '../sending/schemas.js';
+import type { MailboxSendRequest, Prescreen } from '../sending/front-door.js';
 import { decodeBase64, displayNameAllowed, MAX_JSON_ATTACHMENT_BYTES, mib, validateAttachment } from '../sending/outbound-content.js';
 import { SEND_LIMITS } from '../sending/limits.js';
 import { withMemory } from '../core/isolate-memory.js';
 import { productName } from '../brand.js';
 import { capabilityPattern, FORWARD_CONFIRM_TOKEN, SIGNIN_LINK_TOKEN } from '../core/capabilities.js';
 import { builtinRefusal, isBuiltinHost } from '../domains/builtin-domain.js';
-import { ownsUploadKey, uploadKey } from '../core/storage-keys.js';
+import { ownsUploadKey } from '../core/storage-keys.js';
 
 /** An address or inbox has no hourly or daily send cap: the workspace's sending limits apply (standing, pacing, the
  * evaluation). Only the loop guards are per address. perHour and perDay are deprecated and shown as set (these values
@@ -208,6 +210,14 @@ export type OutgoingMessage = {
   sealed?: boolean;
   /** replyToInboundThread only: the received message this answers, for a built-in domain's reply to its sender. */
   answering?: string;
+  /** Set false when the caller already owns sender selection (sendEmail with replyAddressId via sendThrough). */
+  resolveSender?: boolean;
+  /** True only for forwarded copies sent by sendForward: governed by FORWARDS_PER_HOUR and forward loop guards, not mailbox per-recipient / per-thread reply-loop limits. Never set from public API inputs. */
+  forwardedCopy?: boolean;
+  /** The classifier's verdicts on this message, asked before the caller's transaction (prescreenMailboxSend /
+   *  prescreenDomainSend). Without them under send locks, queueMailboxEmail holds the message unscreened instead of
+   *  issuing a live classifier fetch inside the transaction. */
+  prescreen?: Prescreen;
 };
 /** Withholds single-use capabilities (a forward confirmation; a sign-in link, signups.ts signinLinkUrl) from stored, workspace-visible copies of sealed mail. */
 const SEALED = capabilityPattern(FORWARD_CONFIRM_TOKEN, SIGNIN_LINK_TOKEN);
@@ -221,13 +231,18 @@ async function enforceLimits(tx: DbExecutor, message: OutgoingMessage) {
   // submission never read perDay (a persistent inbox without send.enabled stores 0 there).
   if (stored.perHour === 0 || (stored.perDay === 0 && !message.protocolArchive))
     throw new ApiError(403, 'MAILBOX_SEND_DISABLED', 'Sending is off for this address: its sendLimits.perHour or perDay is 0. Set it to any other number to turn sending on.');
+  // Forwarded copies are governed by FORWARDS_PER_HOUR and forward loop protections, not mailbox reply-loop guards.
+  if (message.forwardedCopy) return;
   const recipients = [...message.to, ...message.cc, ...message.bcc];
   // Counted here, per recipient: an address without a cap can send thousands an hour, so no list of them leaves the database.
+  // Forwarded copies (recorded in mail_forward_once) do not consume the mailbox's own reply-loop budget.
   const { rows: [counts] } = await tx.execute<{ thread: number; recent: Record<string, number> }>(sql`SELECT
-    (SELECT count(*)::int FROM mail_messages WHERE direction='outbound' AND sender_mailbox_id=${message.mailbox.id} AND thread_id=${message.threadId??null} AND created_at>now()-interval '10 minutes') AS thread,
+    (SELECT count(*)::int FROM mail_messages m WHERE m.direction='outbound' AND m.sender_mailbox_id=${message.mailbox.id} AND m.thread_id=${message.threadId??null} AND m.created_at>now()-interval '10 minutes'
+      AND NOT EXISTS (SELECT 1 FROM mail_forward_once f WHERE f.email_id=m.sending_email_id AND f.workspace_id=m.workspace_id)) AS thread,
     (SELECT coalesce(jsonb_object_agg(address,sent),'{}') FROM (SELECT r.address,count(*)::int AS sent FROM mail_messages m
       CROSS JOIN LATERAL (SELECT DISTINCT lower(e->>'address') AS address FROM jsonb_array_elements(m."to"||m.cc||m.bcc) e) r
       WHERE m.sender_mailbox_id=${message.mailbox.id} AND m.direction='outbound' AND m.created_at>now()-interval '1 hour'
+        AND NOT EXISTS (SELECT 1 FROM mail_forward_once f WHERE f.email_id=m.sending_email_id AND f.workspace_id=m.workspace_id)
         AND r.address=ANY(${sql.param([...new Set(recipients.map(r=>r.toLowerCase()))])}::text[]) GROUP BY r.address) s) AS recent`);
   for (const recipient of recipients) {
     const sent = counts!.recent[recipient.toLowerCase()] ?? 0;
@@ -271,6 +286,76 @@ export async function automatedFromName(tx: DbExecutor, w: string, box: { addres
 /** EPHEMERAL_REPLY_ONLY: an expiring inbox never starts a thread; a persistent one does only for the workspace itself. */
 export const replyOnlyRefusal = (box: { expiresAt: string | null; deleteAfter: string | null }) => new ApiError(422, 'EPHEMERAL_REPLY_ONLY', permanentMailbox(box)
   ? 'This credential can only reply from this inbox. A workspace owner or admin, or an unrestricted manage key, can start a thread from it.' : 'An ephemeral inbox cannot start a thread.');
+/** The mailbox row a send goes from, and the authors in its thread among the recipients (a reply's exemption). Read under
+ *  the mailbox lock by sendFromMailbox, and without it by prescreenMailboxSend. */
+const mailboxForSend = (db: DbExecutor, message: OutgoingMessage, recipients: string[]) => db.select({box:mailboxes,replyAuthors:message.threadId ? sql<string[]>`ARRAY(
+    SELECT DISTINCT m.from_address FROM mailbox_messages l JOIN mail_messages m ON m.id=l.message_id AND m.workspace_id=l.workspace_id
+    WHERE l.workspace_id=${message.scope.workspaceId} AND l.mailbox_id=${message.mailbox.id} AND l.thread_id=${message.threadId}
+      AND l.direction='inbound' AND (mailboxes.kind<>'inbox' OR l.reply_author_verified) AND l.held_reason IS NULL AND NOT m.spam AND NOT ('unverified'=ANY(l.labels))
+      AND m.from_address=ANY(${sql.param(recipients.map(r=>r.toLowerCase()))}::text[]))` : sql<null>`NULL`
+  }).from(mailboxes).where(eq(mailboxes.id, message.mailbox.id));
+/** What sendFromMailbox queues for `message` from its mailbox row `current`: the mailbox domain's placement, the headers
+ *  and sender name, and one queueMailboxEmail request for each part of the envelope. */
+async function mailboxRequests(runtime: Runtime, db: DbExecutor, message: OutgoingMessage, current: MailboxRow, lifecycle: 'ephemeral' | 'kept' | 'default') {
+  const hostedSentBucket=hostedMailBucket(runtime,lifecycle);
+  const bucket=runtime.config.multiTenant ? sql`(SELECT CASE c.kind WHEN 'shared' THEN ${hostedSentBucket ? sql`${hostedSentBucket}::text` : sql`p.inbound_bucket`} ELSE r.bucket END FROM provider_connections c
+      LEFT JOIN provider_pool_regions p ON p.region=c.region AND p.aws_account_id=c.aws_account_id
+      LEFT JOIN mailbox_regions r ON r.region=c.region AND r.workspace_id=c.workspace_id AND r.account_id=c.aws_account_id
+      WHERE c.workspace_id=d.workspace_id AND c.region=d.region AND ${connectionReady(sql`c`)})` : sql`(SELECT r.bucket FROM mailbox_regions r WHERE r.region=d.region AND r.workspace_id=d.workspace_id)`;
+  const hosted=runtime.config.multiTenant;
+  const sendRegion=hosted ? sql`coalesce(pin.region,d.region)` : sql`d.region`;
+  const archive=hosted ? sql`CASE WHEN pin.name IS NULL THEN ${bucket} WHEN pin.inbound_bucket IS NOT NULL THEN coalesce(${hostedSentBucket}::text,pin.inbound_bucket) END` : bucket;
+  const domain=(await db.execute<{id:string;region:string;send_region:string;bucket:string|null}>(sql`SELECT d.id,d.region,
+    ${sendRegion} AS send_region,${archive} AS bucket
+    FROM mailbox_domains d ${hosted ? sql`LEFT JOIN LATERAL (${pinnedMailboxPlacement(runtime,message.scope.workspaceId,sql`d.domain_id`,sql`d.region`)}) pin ON true` : sql``}
+    WHERE d.id=${current.domainId} AND d.workspace_id=${message.scope.workspaceId}`)).rows[0];
+  const sendingIds=message.attachments.map(f=>f.id);
+  const references = referencesHeader(message.references);
+  const headers = [
+    ...(message.inReplyTo ? [{ Name: 'In-Reply-To', Value: `<${message.inReplyTo}>` }] : []),
+    ...(references ? [{ Name: 'References', Value: references }] : []),
+    ...(message.autoSubmitted ? [{ Name: 'Auto-Submitted', Value: message.autoSubmitted }] : []),
+    ...message.headers.map(header => ({ Name: header.name, Value: header.value })),
+  ];
+  const fromName = message.fromName ?? current.displayName;
+  const requests: MailboxSendRequest[] = envelopeParts(message).map(part => ({ ...(message.answering ? { builtinReply: { messageId: message.answering, mailboxId: current.id } } : {}),protocolEnvelope:!!message.protocolArchive,from: message.from, fromName: fromName ?? undefined, ...part, replyTo: message.replyTo, region: regionalSending(runtime)?message.region:domain?.send_region, subject: message.subject, html: message.html, text: message.text, mime: message.mime, attachments: sendingIds, headers, tracking: message.tracking, screen: message.screen, sealed: message.sealed }));
+  return { domain, headers, fromName, requests };
+}
+/** The lifecycle of what a mailbox sends: an inbox's (expiring or kept), an address a mail app opens (kept: retention
+ *  forever, migration 632, its Sent folder has bodies), or any other address's. */
+const sentLifecycle = (current: MailboxRow) => current.kind==='inbox'?(current.expiresAt?'ephemeral' as const:'kept' as const):current.retentionMode==='forever'&&permanentMailbox(current)?'kept' as const:'default' as const;
+/** Whether a mailbox send is screened at accept (queueMailboxEmail's own test), so is worth a prescreen. */
+export async function screensMailboxSend(runtime: Runtime, screen?: boolean) {
+  const [{ mayScreenAtAccept }, { loadRuntimeOverrides }, { isSimulatedSes }] = await wrapModuleLoad(() => Promise.all([import('../sending/front-door.js'), import('../operator/overrides.js'), import('../core/ses.js')]));
+  if (!isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime);
+  return mayScreenAtAccept(runtime, [{ kind: 'transactional', screen: !!screen }]);
+}
+/**
+ * sendFromMailbox's classifier verdicts, asked before the caller's transaction so the classifier's HTTP call never runs
+ * under its locks (the mailbox row, the workspace's send scope, an inbox's state) or holds its connection. It builds
+ * each message as sendFromMailbox will, from the mailbox as it reads now, without a lock, and asks the classifier what
+ * queueMailboxEmail would. The transaction takes a verdict only for exactly the content it queues (its verdict key): what
+ * changed meanwhile, or got no answer, is held unscreened for screenHeldMail, never sent unscreened. Undefined when
+ * nothing would be screened or this check failed: when screening applies under send locks, queueMailboxEmail then holds
+ * the message unscreened for screenHeldMail rather than issuing a classifier fetch inside the transaction.
+ */
+export async function prescreenMailboxSend(runtime: Runtime, message: OutgoingMessage): Promise<Prescreen | undefined> {
+  if (!await screensMailboxSend(runtime, message.screen)) return undefined;
+  const { queueMailboxEmail } = await wrapModuleLoad(() => import('../sending/front-door.js'));
+  try {
+    const recipients = [...message.to, ...message.cc, ...message.bcc];
+    const [read] = await mailboxForSend(runtime.db, message, recipients);
+    if (!read) return undefined;
+    const { requests } = await mailboxRequests(runtime, runtime.db, message, read.box, sentLifecycle(read.box));
+    const prescreen: Prescreen = { verdicts: new Map(), collect: true };
+    // Its own copy of the actor: a pass that queues nothing records no dispatch account on it.
+    const senderId = message.resolveSender === false ? message.actor.senderId : await resolveDomainSender(runtime, runtime.db, message.actor, message.from);
+    for (const request of requests) await queueMailboxEmail(runtime, runtime.db, 'none', { ...message.actor, ...(senderId ? { senderId } : {}) }, request, read.replyAuthors, prescreen);
+    return { verdicts: prescreen.verdicts };
+  } catch {
+    return undefined;
+  }
+}
 /** Queues an email from a mailbox through the sending pipeline and stores it in the conversation. Runs inside the caller's transaction. */
 export async function sendFromMailbox(runtime: Runtime, tx: DbExecutor, message: OutgoingMessage) {
   const recipients = [...message.to, ...message.cc, ...message.bcc];
@@ -280,12 +365,7 @@ export async function sendFromMailbox(runtime: Runtime, tx: DbExecutor, message:
   if (recipients.length > most) throw new ApiError(422, 'TOO_MANY_RECIPIENTS', `At most ${most} recipients across to, cc and bcc.`, 'to');
   // Only a reply to an existing thread can carry this internal exemption. Snapshot its
   // actual inbound authors, not Reply-To, copied recipients, or a caller's threading headers.
-  const [locked] = await tx.select({box:mailboxes,replyAuthors:message.threadId ? sql<string[]>`ARRAY(
-    SELECT DISTINCT m.from_address FROM mailbox_messages l JOIN mail_messages m ON m.id=l.message_id AND m.workspace_id=l.workspace_id
-    WHERE l.workspace_id=${message.scope.workspaceId} AND l.mailbox_id=${message.mailbox.id} AND l.thread_id=${message.threadId}
-      AND l.direction='inbound' AND (mailboxes.kind<>'inbox' OR l.reply_author_verified) AND l.held_reason IS NULL AND NOT m.spam AND NOT ('unverified'=ANY(l.labels))
-      AND m.from_address=ANY(${sql.param(recipients.map(r=>r.toLowerCase()))}::text[]))` : sql<null>`NULL`
-  }).from(mailboxes).where(eq(mailboxes.id, message.mailbox.id)).for('no key update');
+  const [locked] = await mailboxForSend(tx, message, recipients).for('no key update');
   const current = locked?.box;
   if (!current) throw new ApiError(404, 'NOT_FOUND', 'Mailbox was not found.');
   message = { ...message, mailbox: current };
@@ -300,38 +380,24 @@ export async function sendFromMailbox(runtime: Runtime, tx: DbExecutor, message:
   await enforceLimits(tx, message);
   // Shared-pool archives follow the hosted mail store; inbox archives use R2 whenever it is bound. An address a mail app
   // opens (retention forever, migration 632) keeps its sent mail as a persistent inbox does: its Sent folder has bodies.
-  const lifecycle=current.kind==='inbox'?(current.expiresAt?'ephemeral':'kept'):current.retentionMode==='forever'&&permanentMailbox(current)?'kept':'default';
+  const lifecycle=sentLifecycle(current);
   const archived=lifecycle!=='default';
-  const hostedSentBucket=hostedMailBucket(runtime,lifecycle);
-  const bucket=runtime.config.multiTenant ? sql`(SELECT CASE c.kind WHEN 'shared' THEN ${hostedSentBucket ? sql`${hostedSentBucket}::text` : sql`p.inbound_bucket`} ELSE r.bucket END FROM provider_connections c
-      LEFT JOIN provider_pool_regions p ON p.region=c.region AND p.aws_account_id=c.aws_account_id
-      LEFT JOIN mailbox_regions r ON r.region=c.region AND r.workspace_id=c.workspace_id AND r.account_id=c.aws_account_id
-      WHERE c.workspace_id=d.workspace_id AND c.region=d.region AND ${connectionReady(sql`c`)})` : sql`(SELECT r.bucket FROM mailbox_regions r WHERE r.region=d.region AND r.workspace_id=d.workspace_id)`;
   const { queueMailboxEmail } = await wrapModuleLoad(() => import('../sending/front-door.js'));
   const held = await lockSendScope(tx, message.scope.workspaceId);
-  const hosted=runtime.config.multiTenant;
-  const sendRegion=hosted ? sql`coalesce(pin.region,d.region)` : sql`d.region`;
-  const archive=hosted ? sql`CASE WHEN pin.name IS NULL THEN ${bucket} WHEN pin.inbound_bucket IS NOT NULL THEN coalesce(${hostedSentBucket}::text,pin.inbound_bucket) END` : bucket;
-  const domain=(await tx.execute<{id:string;region:string;send_region:string;bucket:string|null}>(sql`SELECT d.id,d.region,
-    ${sendRegion} AS send_region,${archive} AS bucket
-    FROM mailbox_domains d ${hosted ? sql`LEFT JOIN LATERAL (${pinnedMailboxPlacement(runtime,message.scope.workspaceId,sql`d.domain_id`,sql`d.region`)}) pin ON true` : sql``}
-    WHERE d.id=${message.mailbox.domainId} AND d.workspace_id=${message.scope.workspaceId}`)).rows[0];
+  const { domain, headers, fromName, requests } = await mailboxRequests(runtime, tx, message, current, lifecycle);
+  const senderId = message.resolveSender === false ? message.actor.senderId : await resolveDomainSender(runtime, tx, message.actor, message.from);
+  const sendActor: Actor = senderId && !message.actor.senderId ? { ...message.actor, senderId } : message.actor;
   const messageRowId = message.protocolArchive?.mid??id('msg');
-  const sendingIds=message.attachments.map(f=>f.id);
-  const references = referencesHeader(message.references);
-  const headers = [
-    ...(message.inReplyTo ? [{ Name: 'In-Reply-To', Value: `<${message.inReplyTo}>` }] : []),
-    ...(references ? [{ Name: 'References', Value: references }] : []),
-    ...(message.autoSubmitted ? [{ Name: 'Auto-Submitted', Value: message.autoSubmitted }] : []),
-    ...message.headers.map(header => ({ Name: header.name, Value: header.value })),
-  ];
-  const fromName = message.fromName ?? message.mailbox.displayName;
   // The send admission decision first, under the send locks held here: a refused sender is answered before the
   // mailbox domain's own setup. Nothing it wrote survives a later refusal: the transaction rolls back. SES takes 50
   // recipients a message, so a larger envelope goes as several emails, To and Cc first: up to 50 of them see each other
   // in the headers SES writes. The mailbox message follows the first email's delivery.
   const emailIds:string[]=[];
-  for (const part of envelopeParts(message)) emailIds.push((await queueMailboxEmail(runtime, tx, held, message.actor, { ...(message.answering ? { builtinReply: { messageId: message.answering, mailboxId: current.id } } : {}),protocolEnvelope:!!message.protocolArchive,from: message.from, fromName: fromName ?? undefined, ...part, replyTo: message.replyTo, region: regionalSending(runtime)?message.region:domain?.send_region, subject: message.subject, html: message.html, text: message.text, mime: message.mime, attachments: sendingIds, headers, tracking: message.tracking, screen: message.screen, sealed: message.sealed }, locked.replyAuthors)).emailId);
+  for (const request of requests) emailIds.push((await queueMailboxEmail(runtime, tx, held, sendActor, request, locked.replyAuthors, message.prescreen)).emailId);
+  if (sendActor !== message.actor) {
+    if (sendActor.dispatchAccount) message.actor.dispatchAccount = sendActor.dispatchAccount;
+    if (sendActor.dispatchTargets) message.actor.dispatchTargets = sendActor.dispatchTargets;
+  }
   const emailId=emailIds[0]!;
   const stored=message.protocolArchive?.stored??true;
   if (!domain?.bucket) throw new ApiError(409, 'MAILBOX_DOMAIN_NOT_READY', 'The mailbox domain has no receiving setup; enable it again.');
@@ -363,6 +429,111 @@ export async function sendFromMailbox(runtime: Runtime, tx: DbExecutor, message:
   return { message: row!, runnable: queued };
 }
 
+/**
+ * Queues a workspace-authored message (a forward, relayed reply, or relay notice) directly from a verified sending
+ * domain when no permanent sender mailbox exists on an own verified domain. Runs inside the caller's transaction through
+ * the same send admission, content screening, suppression and billing path as sendFromMailbox, and records the outbound
+ * mail_messages row without attaching it to a mailbox Sent folder.
+ */
+/** Enforces the same per-recipient-per-hour and per-thread-per-10-minute loop guards as enforceLimits for mailbox-less sends, keyed by workspace and From address. */
+async function enforceDomainLimits(tx: DbExecutor, workspaceId: string, from: string, threadId: string | undefined, recipients: string[]) {
+  const fromLower = from.trim().toLowerCase();
+  // Serialize loop-guard counts per (workspace, from) before lockSendScope, matching sendFromMailbox's lock order.
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${'domain-send:' + workspaceId + ':' + fromLower}, 0))`);
+  const { rows: [counts] } = await tx.execute<{ thread: number; recent: Record<string, number> }>(sql`SELECT
+    (SELECT count(*)::int FROM mail_messages m WHERE m.workspace_id=${workspaceId} AND m.direction='outbound' AND m.sender_mailbox_id IS NULL AND lower(m.from_address)=${fromLower} AND m.thread_id=${threadId ?? null} AND m.received_at>now()-interval '10 minutes' AND m.created_at>now()-interval '10 minutes'
+      AND NOT EXISTS (SELECT 1 FROM mail_forward_once f WHERE f.email_id=m.sending_email_id AND f.workspace_id=m.workspace_id)) AS thread,
+    (SELECT coalesce(jsonb_object_agg(address,sent),'{}') FROM (SELECT r.address,count(*)::int AS sent FROM mail_messages m
+      CROSS JOIN LATERAL (SELECT DISTINCT lower(e->>'address') AS address FROM jsonb_array_elements(m."to"||m.cc||m.bcc) e) r
+      WHERE m.workspace_id=${workspaceId} AND m.direction='outbound' AND m.sender_mailbox_id IS NULL AND lower(m.from_address)=${fromLower} AND m.received_at>now()-interval '1 hour' AND m.created_at>now()-interval '1 hour'
+        AND NOT EXISTS (SELECT 1 FROM mail_forward_once f WHERE f.email_id=m.sending_email_id AND f.workspace_id=m.workspace_id)
+        AND r.address=ANY(${sql.param([...new Set(recipients.map(r => r.toLowerCase()))])}::text[]) GROUP BY r.address) s) AS recent`);
+  for (const recipient of recipients) {
+    const sent = counts!.recent[recipient.toLowerCase()] ?? 0;
+    if (sent >= DEFAULT_SEND_LIMITS.perRecipientPerHour) throw new ApiError(429, 'RECIPIENT_SEND_LIMIT', `This address already sent ${sent} messages to ${recipient} in the last hour. This guards against reply loops.`, undefined, true);
+  }
+  if (threadId && counts!.thread >= DEFAULT_SEND_LIMITS.perThreadPer10Minutes) throw new ApiError(429, 'THREAD_LOOP_SUSPECTED', `This address sent ${counts!.thread} messages in this conversation in the last 10 minutes. Wait before replying again.`, undefined, true);
+}
+
+export type DomainOutgoingMessage = Omit<OutgoingMessage, 'mailbox' | 'protocolArchive' | 'answering'>;
+async function domainRequests(runtime: Runtime, db: DbExecutor, message: DomainOutgoingMessage) {
+  const host = message.from.slice(message.from.lastIndexOf('@') + 1).toLowerCase();
+  const domainRegion = regionalSending(runtime) || message.region ? message.region
+    : (await db.execute<{ region: string }>(runtime.config.multiTenant
+      ? sql`SELECT d.region FROM operation_domains d JOIN domain_claims dc ON dc.workspace_id=d.workspace_id AND dc.name=d.name
+          WHERE d.workspace_id=${message.scope.workspaceId} AND ${claimSends()} AND (d.name=${host} OR right(${host},length(d.name)+1)='.'||d.name)
+          ORDER BY length(d.name) DESC, dc.sending_state<>'verified', d.created_at LIMIT 1`
+      : sql`SELECT d.region FROM operation_domains d
+          WHERE d.workspace_id=${message.scope.workspaceId} AND (d.name=${host} OR right(${host},length(d.name)+1)='.'||d.name)
+          ORDER BY length(d.name) DESC, d.created_at LIMIT 1`)).rows[0]?.region;
+  const sendingIds = message.attachments.map(f => f.id);
+  const references = referencesHeader(message.references);
+  const headers = [
+    ...(message.inReplyTo ? [{ Name: 'In-Reply-To', Value: `<${message.inReplyTo}>` }] : []),
+    ...(references ? [{ Name: 'References', Value: references }] : []),
+    ...(message.autoSubmitted ? [{ Name: 'Auto-Submitted', Value: message.autoSubmitted }] : []),
+    ...message.headers.map(header => ({ Name: header.name, Value: header.value })),
+  ];
+  const fromName = message.fromName ?? null;
+  const requests: MailboxSendRequest[] = envelopeParts(message).map(part => ({
+    protocolEnvelope: false, from: message.from, fromName: fromName ?? undefined, ...part, replyTo: message.replyTo,
+    region: regionalSending(runtime) ? message.region : domainRegion, subject: message.subject, html: message.html, text: message.text,
+    mime: message.mime, attachments: sendingIds, headers, tracking: message.tracking, screen: message.screen, sealed: message.sealed,
+  }));
+  return { domainRegion, headers, fromName, requests };
+}
+/** sendFromDomain's classifier verdicts, asked before the caller's transaction so JevF never runs under DB locks. */
+export async function prescreenDomainSend(runtime: Runtime, message: DomainOutgoingMessage): Promise<Prescreen | undefined> {
+  if (!await screensMailboxSend(runtime, message.screen)) return undefined;
+  const { queueMailboxEmail } = await wrapModuleLoad(() => import('../sending/front-door.js'));
+  try {
+    const { requests } = await domainRequests(runtime, runtime.db, message);
+    const prescreen: Prescreen = { verdicts: new Map(), collect: true };
+    const senderId = message.resolveSender === false ? message.actor.senderId : await resolveDomainSender(runtime, runtime.db, message.actor, message.from);
+    for (const request of requests) await queueMailboxEmail(runtime, runtime.db, 'none', { ...message.actor, ...(senderId ? { senderId } : {}) }, request, null, prescreen);
+    return { verdicts: prescreen.verdicts };
+  } catch {
+    return undefined;
+  }
+}
+export async function sendFromDomain(runtime: Runtime, tx: DbExecutor, message: DomainOutgoingMessage) {
+  const recipients = [...message.to, ...message.cc, ...message.bcc];
+  if (!recipients.length) throw new ApiError(422, 'RECIPIENT_REQUIRED', 'Add at least one recipient.', 'to');
+  if (recipients.length > 50) throw new ApiError(422, 'TOO_MANY_RECIPIENTS', 'At most 50 recipients across to, cc and bcc.', 'to');
+  if (!message.forwardedCopy) await enforceDomainLimits(tx, message.scope.workspaceId, message.from, message.threadId, recipients);
+  const { domainRegion, headers, fromName, requests } = await domainRequests(runtime, tx, message);
+  const { queueMailboxEmail } = await wrapModuleLoad(() => import('../sending/front-door.js'));
+  const held = await lockSendScope(tx, message.scope.workspaceId);
+  const senderId = message.resolveSender === false ? message.actor.senderId : await resolveDomainSender(runtime, tx, message.actor, message.from);
+  const sendActor: Actor = senderId && !message.actor.senderId ? { ...message.actor, senderId } : message.actor;
+  const emailIds: string[] = [];
+  let resolvedRegion = domainRegion;
+  for (const request of requests) {
+    const queued = await queueMailboxEmail(runtime, tx, held, sendActor, request, null, message.prescreen);
+    emailIds.push(queued.emailId);
+    resolvedRegion ??= queued.snapshot.region;
+  }
+  if (sendActor !== message.actor) {
+    if (sendActor.dispatchAccount) message.actor.dispatchAccount = sendActor.dispatchAccount;
+    if (sendActor.dispatchTargets) message.actor.dispatchTargets = sendActor.dispatchTargets;
+  }
+  const emailId = emailIds[0]!;
+  const now = new Date().toISOString();
+  let threadId = message.threadId;
+  if (!threadId) { threadId = rowId('thr'); await tx.insert(mailThreads).values({ id: threadId, ...message.scope, subject: normalizeSubject(message.subject).slice(0, 998), messageCount: 0, lastMessageAt: now }); }
+  await tx.update(mailThreads).set({ messageCount: sql`${mailThreads.messageCount} + 1`, lastMessageAt: sql`greatest(${mailThreads.lastMessageAt}, ${now}::timestamptz)` }).where(eq(mailThreads.id, threadId));
+  const address = (value: string): MailAddress => ({ name: null, address: value });
+  const [row] = await tx.insert(mailMessages).values({
+    lifecycle: 'default', rawBucket: null,
+    id: id('msg'), ...message.scope, direction: 'outbound', threadId, region: resolvedRegion ?? null, domainId: null, sendingEmailId: emailId, senderMailboxId: null,
+    inReplyTo: message.inReplyTo, references: message.references, subject: message.subject, fromAddress: message.from, fromName,
+    to: message.to.map(address), cc: message.cc.map(address), bcc: message.bcc.map(address), replyTo: message.replyTo.map(address), envelopeFrom: message.from, envelopeTo: recipients,
+    sentAt: now, receivedAt: now, ...(() => { const seal = (v: string) => message.sealed ? sealCapabilities(v) : v; const text = message.text ?? (message.html ? htmlToPlain(message.html) : null); return { text: text === null ? null : seal(text), html: message.html ? seal(message.html) : null, snippet: seal(snippetOf(message.text, message.html)) }; })(),
+    headers: headers.map(header => ({ name: header.Name, value: header.Value })), attachmentCount: message.attachments.length, status: 'queued', automated: !!message.autoSubmitted,
+  }).returning();
+  return { message: row!, runnable: 0 };
+}
+
 /** Any From on a domain (or parent domain) registered in the sending region. SES enforces the final verification. */
 export async function assertRegisteredSender(db: DbExecutor, scope: Scope, region: string, from: string, field = 'from') {
   const host = from.split('@')[1]!.toLowerCase();
@@ -377,12 +548,15 @@ export async function trackedAttachments(runtime:Runtime,actor:Actor,mailboxId:s
   if(!mailbox)throw new ApiError(404,'NOT_FOUND','Receivable address was not found.');
   return resolveAttachments(runtime,mailbox,input.attachments.map(id=>({id})),input.from);
 }
-export async function queueTrackedMailboxSend(runtime: Runtime, tx: DbExecutor, actor: Actor, mailboxId: string, input: SendRequest, field: 'replyAddressId' | 'replyMailboxId',files:ResolvedAttachment[]) {
+/** A tracked send's message from its address (sendEmail with replyAddressId), the receiving domain held (`lock`) as the
+ *  send reads it, or read without a lock for its prescreen. */
+async function trackedMessage(runtime: Runtime, tx: DbExecutor, actor: Actor, mailboxId: string, input: SendRequest, field: 'replyAddressId' | 'replyMailboxId', files: ResolvedAttachment[], lock: boolean): Promise<OutgoingMessage> {
   if (input.kind !== 'transactional' || input.template || !input.subject) throw new ApiError(422, 'MAILBOX_CONTENT_UNSUPPORTED', 'Use an explicit transactional subject and body for tracked sends.', field);
   const scope = { workspaceId: actor.workspaceId };
   // The address's own host must route (a domain receives on each of its hosts separately), and hosted, its claim may receive.
   const receiving = runtime.config.multiTenant ? sql<boolean>`${mailboxDomains.status}='active' AND EXISTS (SELECT 1 FROM operation_domains d JOIN domain_claims dc ON dc.name=d.name AND dc.workspace_id=d.workspace_id WHERE d.id=${mailboxDomains.domainId} AND d.workspace_id=${mailboxDomains.workspaceId} AND ${claimReceives()})` : sql<boolean>`${mailboxDomains.status}='active'`;
-  const [target] = await tx.select({ mailbox: mailboxes, receiving, region: mailboxDomains.region }).from(mailboxes).innerJoin(mailboxDomains, eq(mailboxDomains.id, mailboxes.domainId)).where(and(eq(mailboxes.workspaceId, scope.workspaceId), eq(mailboxes.id, mailboxId))).for('share', { of: mailboxDomains });
+  const read = tx.select({ mailbox: mailboxes, receiving, region: mailboxDomains.region }).from(mailboxes).innerJoin(mailboxDomains, eq(mailboxDomains.id, mailboxes.domainId)).where(and(eq(mailboxes.workspaceId, scope.workspaceId), eq(mailboxes.id, mailboxId)));
+  const [target] = await (lock ? read.for('share', { of: mailboxDomains }) : read);
   if (!target) throw new ApiError(404, 'NOT_FOUND', 'Receivable address was not found.');
   if (!target.receiving) throw new ApiError(409, 'MAILBOX_DOMAIN_NOT_READY', 'The receiving domain must be active before starting a tracked conversation.', field);
   const { mailbox } = target;
@@ -392,13 +566,22 @@ export async function queueTrackedMailboxSend(runtime: Runtime, tx: DbExecutor, 
   // Hosted admission checks every From (including mailbox-owned addresses) against verified claims.
   if (!runtime.config.multiTenant && !owned.has(input.from.toLowerCase())) await assertRegisteredSender(tx, scope, target.region, input.from, 'from');
   const { inReplyTo, references, rest } = splitThreadingHeaders(input.headers ?? []);
-  const { message, runnable } = await sendFromMailbox(runtime, tx, {
+  return {
     // sendEmail admits replyAddressId only with manage on all domains (sending/routes.ts): the workspace, unless an approval or an agent holds the key.
     asWorkspace: actor.permissions.includes('manage') && !actor.domains.length && actor.role !== 'member' && !actor.grantId && !actor.agentSetup,
+    resolveSender: false,
     mailbox, actor, scope, from: input.from.toLowerCase(), fromName: input.fromName, to: Array.isArray(input.to) ? input.to : [input.to], cc: input.cc, bcc: input.bcc, replyTo: input.replyTo,
     region: input.region, tracking: input.tracking, screen: input.screen, subject: input.subject, text: input.text, html: input.html,
     attachments: files, inReplyTo, references, headers: rest,
-  });
+  };
+}
+/** A tracked send's classifier verdicts, asked before its transaction (prescreenMailboxSend); undefined when they can't
+ *  be, and the transaction then holds the message unscreened instead of calling the classifier under locks. */
+export async function prescreenTrackedSend(runtime: Runtime, actor: Actor, mailboxId: string, input: SendRequest, field: 'replyAddressId' | 'replyMailboxId', files: ResolvedAttachment[]) {
+  try { return await prescreenMailboxSend(runtime, await trackedMessage(runtime, runtime.db, actor, mailboxId, input, field, files, false)); } catch { return undefined; }
+}
+export async function queueTrackedMailboxSend(runtime: Runtime, tx: DbExecutor, actor: Actor, mailboxId: string, input: SendRequest, field: 'replyAddressId' | 'replyMailboxId',files:ResolvedAttachment[], prescreen?: Prescreen) {
+  const { message, runnable } = await sendFromMailbox(runtime, tx, { ...await trackedMessage(runtime, tx, actor, mailboxId, input, field, files, true), prescreen });
   if (runnable) {actor.wakeJobs = Math.max(actor.wakeJobs ?? 0, runnable);actor.wakeJobPool='webhook';}
   // archived: the mailbox keeps its sent mail whole (a persistent inbox, an address a mail app opens), so the caller writes the Sent copy now.
   return { id: message.sendingEmailId!, status: 'queued' as const, simulated: isSimulatedSes(runtime), mailboxMessageId: message.id, threadId: message.threadId, archived: message.lifecycle !== 'default' };

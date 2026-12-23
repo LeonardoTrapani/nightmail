@@ -4,7 +4,7 @@ import { ApiError, databaseCodeOf, errors, logError, transientDatabaseError } fr
 import { log } from '../../log.js';
 import { response, security } from '../../core/http.js';
 import type { App, Ctx, DbExecutor, Runtime } from '../../core/types.js';
-import { ABUSE, CAMPAIGNS, DATABASE, DIRECT_MAIL, DLQ, JOBS, JOBS_LATE, QUEUE, QUEUES, REQUESTS, SQLSTATES, SUPPORT_AI, TICK, WAKE_QUEUES } from './thresholds.js';
+import { ABUSE, CAMPAIGNS, DATABASE, DIRECT_MAIL, DLQ, JOBS, JOBS_LATE, OVERRIDES, QUEUE, QUEUES, REQUESTS, SCREEN, SQLSTATES, SUPPORT_AI, TICK, WAKE_QUEUES } from './thresholds.js';
 import { countDatabaseError, LATENCY_BUCKETS, WRITE_LIMITS } from './counters.js';
 import { slackCard, supportCostAlert } from '../alerts.js';
 import { aiCostToday } from '../../support/ai-cost.js';
@@ -14,6 +14,7 @@ import { postSlack } from '../../standing/reputation-alerts.js';
 import { mentionFor, sendMentioned } from '../mention.js';
 import { evaluateMx, foldMxMinutes, measureMx, mxBlind, MxHealth, type MxMemory, type MxSample } from './mx.js';
 import { alertWords, span } from './explain.js';
+import { heldStream } from '../../sending/hosted-sending.js';
 
 // Health: the system says when something falls behind (docs/operations.md is the runbook).
 //
@@ -66,6 +67,8 @@ const KINDS = {
   'errors': { emoji: ':x:', label: 'Errors', about: 'One error code was logged repeatedly in five minutes.', severity: 'warning', unit: 'lines', section: 'requests' },
   'dispatcher-failing': { emoji: ':rotating_light:', label: 'Dispatcher failing', about: 'A mail dispatcher’s runs failed three times in fifteen minutes.', severity: 'warning', unit: 'failures', section: 'requests' },
   'link-domain-held': { emoji: ':no_entry:', label: 'Marketing link domain held', about: 'Marketing mail using a link domain is held after a blocklist hit.', severity: 'critical', unit: 'domains', section: 'database' },
+  'screen-unavailable': { emoji: ':rotating_light:', label: 'Content classifier unavailable', about: 'The content classifier is failing across workspaces or has an invalid setting.', severity: 'critical', unit: 'failures', section: 'database' },
+  'runtime-override': { emoji: ':warning:', label: 'Runtime override active', about: 'A temporary break-glass runtime override is currently in force.', severity: 'warning', unit: 'overrides', section: 'database' },
   'database-errors': { emoji: ':card_file_box:', label: 'Database errors', about: 'The database returned errors to requests and jobs.', severity: 'critical', unit: 'errors', section: 'requests' },
   'database-connections': { emoji: ':card_file_box:', label: 'Database connections', about: 'The database is using most of its allowed connections.', severity: 'warning', unit: 'connections', section: 'database' },
   'database-transaction': { emoji: ':card_file_box:', label: 'Long transaction', about: 'A database transaction has been open for ten minutes.', severity: 'warning', unit: 'seconds', section: 'database' },
@@ -114,8 +117,8 @@ const code = (text: string) => '`' + text + '`';
 const id = (value: unknown) => code(safe(value));
 
 type Late = { class: string; type: string; pending: number; oldestSeconds: number };
-/** Direct mail queued and due: how many (of the oldest DIRECT_MAIL.read) and how long the oldest has waited. */
-type DirectMail = { due: number; oldestSeconds: number };
+/** Eligible direct mail queued and due: how many (of the oldest DIRECT_MAIL.read), how long the oldest has waited, distinct workspaces, and whether the scan hit the read cap. */
+type DirectMail = { due: number; oldestSeconds: number; workspaces?: number; capped?: boolean };
 /** Failed jobs of one type with one error: how many are kept (of the newest JOBS.read), and how many failed in the last hour and half hour. */
 type Failed = { type: string; error: string; failed: number; hour: number; half: number };
 type CampaignRow = { id: string; workspaceId: string; state: string; total: number; prepared: number; expanded: number; canceled: number; paced: boolean; rateShare: number | null; waitingReason: string | null; waitingSeconds: number | null;
@@ -127,8 +130,12 @@ type Database = { heldDomains?: string[]; /** What the support AI cost since UTC
   /** Abuse alerts that should have gone out and have not (late: unposted past ABUSE.lateMinutes; failed; expired unposted), of them the high ones, and those posted but unconfirmed. */
   abuseUndelivered?: { late: number; failed: number; expired: number; high: number; unconfirmed?: number; limited?: number };
   abuseFailures?: Record<string,{count:number;seconds:number}> | null;
+  /** Set when the isolated abuse_failures probe timed out/failed so abuse-item-failing stays blind without blinding database. */ abuseFailuresUnknown?: boolean;
   /** Sample runs in a row that set no marks: a session it can't see the start of held the write lock on sent-mail events, or the check failed. */ abuseSampleHeld?: number | null;
-  /** Seconds since the oldest outstanding observation or due time, by stage. */ abuseBehind?: Record<string, number | null> | null; connections: number; maxConnections: number; longTransactions: number; oldestTransactionSeconds: number; slowQueries: number; lockWaits: number; sizeBytes: number };
+  /** Seconds since the oldest outstanding observation or due time, by stage. */ abuseBehind?: Record<string, number | null> | null;
+  screenCalls?: { failures: number; ok: number; workspaces: number } | null;
+  activeOverrides?: { id: string; key: string; value: unknown; scope: unknown; expiresAt: string }[];
+  connections: number; maxConnections: number; longTransactions: number; oldestTransactionSeconds: number; slowQueries: number; lockWaits: number; sizeBytes: number };
 /** What one tick measured. A probe that failed is null: unknown, which is not the same as fine. */
 export type Sample = { queues: QueueSample[]; late: Late[] | null; failed: Failed[] | null; directMail?: DirectMail | null; campaigns: CampaignRow[] | null; counters: CounterRow[] | null; database: Database | null;
   /** Our own inbound mail server's hosts: absent while it is off (no NIGHTMAIL_MX_HEALTH_TOPIC), null when its read failed. */ mx?: MxSample | null };
@@ -165,8 +172,9 @@ const Health = z.object({
   delivery: z.enum(['slack', 'off']).describe('off: no Slack webhook is configured, so alerts are only listed here.'),
   alerts: z.array(Alert).describe('The alerts that are open, oldest first.'),
   queues: z.array(Queue), jobs: z.array(Jobs).nullable(),
-  directMail: z.object({ due: z.number().int().describe('Due now; at most 5,000 are read.'), oldestSeconds: z.number().int(), behind: z.boolean() }).nullable().optional()
-    .describe('Mail sent through the API (not campaign copies) that is queued and due: how many and how long the oldest has waited. Null: the probe failed.'),
+  directMail: z.object({ due: z.number().int().describe('Eligible due now, excluding paused or workspace-paced mail; at most 5,000 rows are read.'), oldestSeconds: z.number().int(),
+    workspaces: z.number().int().optional().describe('Distinct workspaces with eligible due direct mail in the read window.'), behind: z.boolean() }).nullable().optional()
+    .describe('Mail sent through the API (not campaign copies) that is queued, due and not held by its own workspace or sender limit: how many and how long the oldest has waited. Null: the probe failed.'),
   campaigns: z.array(Campaign).nullable(),
   feedbackLagSeconds: z.number().int().nullable().describe('How far behind bounces, complaints and deliveries are applied: the older of the feedback queues’ oldest message and the oldest due feedback job.'),
   routes: z.array(Route).nullable().describe('The last 15 minutes: every route that is behind, then the slowest by p95.'),
@@ -180,9 +188,11 @@ const Health = z.object({
   mxControls: z.object({ version: z.number().int(), levers: z.array(z.object({ id: z.string(), kind: z.string(), slot: z.string().nullable().describe('The slot a drain names; what a network or domain lever names is in GET /v1/operator/mx/levers.'), code: z.string(), expiresAt: z.string() })),
     slots: z.array(z.object({ slot: z.string(), version: z.number().int().nullable(), ready: z.boolean(), drained: z.boolean(), stopping: z.boolean(), ageSeconds: z.number().int().nullable(), reason: z.string().nullable(), stale: z.boolean() })) }).nullable().optional()
     .describe('Hosted: the own MX levers in force (src/operator/mx-levers.ts) and the version of the rules each slot applied at its last pull; stale: no confirmed apply for 30 seconds. Null: they could not be read.'),
+  overrides: z.array(z.object({ id: z.string(), key: z.string(), value: z.unknown(), scope: z.unknown().nullable(), createdBy: z.string(), expiresAt: z.string(), version: z.number().int(), severity: z.enum(['warning', 'critical']) })).optional()
+    .describe('Hosted: active break-glass runtime overrides currently in force (critical for screen.classifier=bypass_all, warning otherwise).'),
 }).openapi('OperatorHealth');
 type Health = z.infer<typeof Health>;
-type Measured = Omit<Health, 'generatedAt' | 'stale' | 'delivery' | 'alerts' | 'settings' | 'devClaimSuffix' | 'mxControls'>;
+type Measured = Omit<Health, 'generatedAt' | 'stale' | 'delivery' | 'alerts' | 'settings' | 'devClaimSuffix' | 'mxControls' | 'overrides'>;
 type Rollup = Measured & { memory: Memory };
 
 /** A quantile's upper bound from a latency histogram: the bucket it falls in, or the slowest request for the last one. */
@@ -197,7 +207,7 @@ export function quantile(hist: number[], q: number, slowest: number) {
  * The rules. Pure: one tick's sample and the memory of the ticks before it give what is on the page, the conditions
  * that hold (findings) and the memory for the next tick. `now` is in seconds.
  */
-export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes: number | null = null): { rollup: Rollup; findings: Finding[]; blind: Set<Section>; blindKey: (key: string) => boolean } {
+export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes: number | null = null, screenSettingIssues: readonly string[] = []): { rollup: Rollup; findings: Finding[]; blind: Set<Section>; blindKey: (key: string) => boolean } {
   const streaks: Record<string, number> = {}, findings: Finding[] = [], blind = new Set<Section>(), behind = new Set<string>();
   // The condition has held this many ticks in a row, this one included.
   const held = (key: string, condition: boolean, sustain: number) => { if (condition) streaks[key] = (memory.streaks[key] ?? 0) + 1; return condition && streaks[key]! >= sustain; };
@@ -258,10 +268,11 @@ export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes:
 
   let directMail: Rollup['directMail'] = null;
   if (sample.directMail) {
-    const { due, oldestSeconds } = sample.directMail;
+    const { due, oldestSeconds, workspaces } = sample.directMail;
+    const capped = sample.directMail.capped === true || due >= DIRECT_MAIL.read;
     const severity = ageSeverity('mail-behind', due > 0 ? oldestSeconds : 0, DIRECT_MAIL, DIRECT_MAIL.sustain);
-    if (severity) find('mail-behind', null, oldestSeconds, `${count(due)}${due >= DIRECT_MAIL.read ? '+' : ''} due, oldest ${span(oldestSeconds)}.`, DIRECT_MAIL.remindMinutes, severity);
-    directMail = { due, oldestSeconds, behind: behind.has('mail-behind') };
+    if (severity) find('mail-behind', null, oldestSeconds, directMailLine(due, oldestSeconds, workspaces, capped), DIRECT_MAIL.remindMinutes, severity);
+    directMail = { due, oldestSeconds, ...(workspaces === undefined ? {} : { workspaces }), behind: behind.has('mail-behind') };
   } else if (sample.directMail === null) blind.add('mail');
 
   const feedbackQueue = sample.queues.filter(q => q.name === 'feedback' || q.name === 'feedback-priority').map(q => Math.round(q.oldestMs / 1000));
@@ -354,7 +365,16 @@ export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes:
 
   let database: Rollup['database'] = null;
   if (sample.database) {
-    const { heldDomains, supportAiToday, abuseUndelivered, abuseBehind, abuseFailures, abuseSampleHeld, ...d } = sample.database;
+    const { heldDomains, supportAiToday, abuseUndelivered, abuseBehind, abuseFailures, abuseFailuresUnknown, abuseSampleHeld, screenCalls, activeOverrides, ...d } = sample.database;
+    const screenOutage = !!screenCalls && screenCalls.failures >= SCREEN.failures && screenCalls.ok === 0 && screenCalls.workspaces >= SCREEN.workspaces;
+    const screenParts: string[] = [];
+    if (screenOutage) screenParts.push(`${count(screenCalls!.failures)} classifier failures and 0 ok across ${count(screenCalls!.workspaces)} workspaces in ${SCREEN.windowMinutes} min`);
+    if (screenSettingIssues.length) screenParts.push(`invalid classifier setting${screenSettingIssues.length === 1 ? '' : 's'}: ${screenSettingIssues.map(id).join(', ')}`);
+    if (screenParts.length) find('screen-unavailable', null, screenOutage ? screenCalls!.failures : screenSettingIssues.length, `${screenParts.join('; ')}.`, SCREEN.remindMinutes, 'critical');
+    if (activeOverrides?.length) {
+      const hasBypassAll = activeOverrides.some(o => o.key === 'screen.classifier' && o.value === 'bypass_all');
+      find('runtime-override', null, activeOverrides.length, `${count(activeOverrides.length)} active override${activeOverrides.length === 1 ? '' : 's'}: ${activeOverrides.map(o => `${id(o.key)} ${id(String(o.value))}`).join(', ')}.`, OVERRIDES.remindMinutes, hasBypassAll ? 'critical' : 'warning');
+    }
     for (const domain of heldDomains ?? []) find('link-domain-held', domain, 1, `Marketing releases using ${id(domain)} are paused after a confirmed DBL listing.`, DATABASE.remindMinutes);
     if (supportAiToday !== undefined && supportAiToday >= SUPPORT_AI.dailyLineUsd)
       find('support-ai-cost', null, supportAiToday, `${dollars(supportAiToday)} since midnight UTC, past the ${dollars(SUPPORT_AI.dailyLineUsd)} daily line.`, SUPPORT_AI.remindMinutes);
@@ -365,7 +385,7 @@ export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes:
         expired && `${count(expired)} expired unposted`, limited && `${count(limited)} rate limited (Slack answers 429; still waiting)`, unconfirmed && `${count(unconfirmed)} posted but unconfirmed (Slack didn't answer; check the channel)`].filter(Boolean).join(', ')}.`, ABUSE.remindMinutes, high > 0 ? 'critical' : 'warning');
     }
     if ((abuseSampleHeld ?? 0) >= ABUSE.sampleHeldRuns) find('abuse-sample-held', null, abuseSampleHeld!, `the sample set no new marks ${count(abuseSampleHeld!)} runs in a row: a database session it can't see the start of is writing sent-mail events, or its check failed (ABUSE_SAMPLE_MARKS_HELD in Workers logs). Until a run sets them, workspaces with nothing to sample are read again every run. No mail is skipped.`, ABUSE.remindMinutes);
-    for (const [stage, failed] of Object.entries(abuseFailures ?? {})) {
+    if (!abuseFailuresUnknown) for (const [stage, failed] of Object.entries(abuseFailures ?? {})) {
       const affected = stage==='scores' ? 'clusters cannot be scored; no alert can be raised for them'
         : stage==='links' ? 'groups cannot be formed or scored; no alert can be raised for them'
         : stage==='signIns' ? 'sign-ins cannot be folded' : 'payments cannot be folded';
@@ -393,7 +413,7 @@ export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes:
   else if (sample.mx === null) blind.add('mx');
   else mxMemory = undefined;
   // An alert of a host whose counts are unknown this tick neither opens nor clears.
-  const blindKey = (key: string) => mxBlind(key, unknownMx);
+  const blindKey = (key: string) => mxBlind(key, unknownMx) || (Boolean(sample.database?.abuseFailuresUnknown) && key.startsWith('abuse-item-failing:'));
 
   // A streak whose probe failed this tick is kept as it was, so one failed probe does not start every count over.
   for (const [key, n] of Object.entries(memory.streaks)) if (!(key in streaks) && (blind.has(sectionOf(key)) || blindKey(key))) streaks[key] = n;
@@ -416,7 +436,123 @@ async function probe<T>(db: Runtime['db'], name: string, read: (tx: DbExecutor) 
 const due = sql`CASE WHEN j.status='running' THEN j.lease_until ELSE j.available_at END`;
 /** The reads of a tick, PROBES of them. Each is bounded by an index and a LIMIT (jobs, campaigns) or by a small table. */
 const PROBES = 6;
-async function measure(runtime: Pick<Runtime, 'db' | 'config'>, queues: QueueSample[], memory: Memory): Promise<Sample> {
+function directMailQuery(config: Pick<Runtime['config'], 'multiTenant' | 'liveEnabled' | 'aws'>): SQL {
+  const tick = sql`date_trunc('minute',statement_timestamp())`, burstFloor = sql`${tick}-interval '1 minute'`;
+  const live = !!(config.liveEnabled && config.aws);
+  if (!config.multiTenant) {
+    return sql`WITH head AS MATERIALIZED (
+        SELECT e.workspace_id,e.sender_id,coalesce(e.scheduled_at,e.created_at) AS due
+        FROM sending_emails e
+        WHERE e.status='queued' AND e.campaign_id IS NULL AND coalesce(e.scheduled_at,e.created_at)<=now()
+        ORDER BY coalesce(e.scheduled_at,e.created_at),e.id LIMIT ${DIRECT_MAIL.read}
+      ), active_senders AS MATERIALIZED (
+        SELECT s.workspace_id,s.sender_id
+        FROM (SELECT DISTINCT workspace_id,sender_id FROM head WHERE sender_id IS NOT NULL) s
+        JOIN senders sp ON sp.id=s.sender_id AND sp.workspace_id=s.workspace_id AND sp.status='active'
+      ), eligible AS (
+        SELECT h.workspace_id,h.due FROM head h
+        WHERE h.sender_id IS NULL OR EXISTS (SELECT 1 FROM active_senders a WHERE a.workspace_id=h.workspace_id AND a.sender_id=h.sender_id)
+      )
+      SELECT count(*)::int AS due,coalesce(greatest(0,extract(epoch FROM now()-min(due))),0)::int AS "oldestSeconds",
+        count(DISTINCT workspace_id)::int AS workspaces,((SELECT count(*) FROM head)>=${DIRECT_MAIL.read}) AS capped
+      FROM eligible`;
+  }
+  return sql`WITH head AS MATERIALIZED (
+      SELECT e.workspace_id,e.region,e.sender_id,e.error_code,
+        coalesce(e.scheduled_at,e.created_at) AS due,
+        coalesce(e.scheduled_at,e.updated_at) AS deferred_at,
+        coalesce(${heldStream(sql`e`)},true) AS held_stream,
+        lower(split_part(e.from_address,'@',2)) AS domain,
+        jsonb_array_length(e.to_addresses)+jsonb_array_length(e.cc_addresses)+jsonb_array_length(e.bcc_addresses) AS cost
+      FROM sending_emails e
+      WHERE e.status='queued' AND e.campaign_id IS NULL AND coalesce(e.scheduled_at,e.created_at)<=now()
+      ORDER BY coalesce(e.scheduled_at,e.created_at),e.id LIMIT ${DIRECT_MAIL.read}
+    ), active_senders AS MATERIALIZED (
+      SELECT s.workspace_id,s.sender_id
+      FROM (SELECT DISTINCT workspace_id,sender_id FROM head WHERE sender_id IS NOT NULL) s
+      JOIN senders sp ON sp.id=s.sender_id AND sp.workspace_id=s.workspace_id AND sp.status='active'
+    ), paused_regions AS MATERIALIZED (
+      SELECT r.workspace_id,r.region
+      FROM (SELECT DISTINCT workspace_id,region FROM head) r
+      JOIN provider_connections pc ON pc.workspace_id=r.workspace_id
+      JOIN provider_connection_regions pcr ON pcr.connection_id=pc.id AND pcr.region=r.region
+      WHERE pcr.sending_state<>'ready' OR (pc.kind='shared' AND ${live} AND pcr.tenant_state<>'ready')
+    ), domains AS MATERIALIZED (
+      SELECT d.workspace_id,d.domain,coalesce(dm.used,0) AS mkt_used,coalesce(dt.used,0) AS tx_used
+      FROM (SELECT DISTINCT workspace_id,domain FROM head) d
+      LEFT JOIN hosted_burst_windows dm ON dm.workspace_id=d.workspace_id AND dm.scope=d.domain AND dm.minute>=${burstFloor}
+      LEFT JOIN hosted_burst_windows dt ON dt.workspace_id=d.workspace_id AND dt.scope='#tx:'||d.domain AND dt.minute>=${burstFloor}
+      WHERE dm.used IS NOT NULL OR dt.used IS NOT NULL
+    ), owners AS MATERIALIZED (
+      SELECT q.workspace_id,sp.sponsor,
+        coalesce(pc.kind='byo',false) AS is_byo,
+        CASE WHEN pc.kind='byo' AND jsonb_typeof(pc.health->'issues')='array' THEN pc.health->'issues' ELSE '[]'::jsonb END AS byo_issues,
+        coalesce(pc.paused_at IS NOT NULL OR (pc.id IS NOT NULL AND pc.state<>'ready') OR sh.hold='pause',false) AS paused,
+        CASE WHEN q.has_held_stream AND pc.paused_at IS NULL AND (pc.id IS NULL OR pc.state='ready')
+          THEN coalesce(sh.hold IS NOT NULL OR (pc.kind='shared' AND (pc.marketing_held_at IS NOT NULL OR coalesce(ss.marketing_hold,false) OR ss.step IN ('restrict','pause')) AND hosted_marketing_held(q.workspace_id)),false)
+          ELSE false END AS marketing_held,
+        p.cap,p.tx_cap,coalesce(p.pool_paced AND g.key IS NULL,false) AS split_tx,
+        coalesce(bm.used,0) AS mkt_used,coalesce(bt.used,0) AS tx_used,
+        coalesce(bsm.used,0) AS sp_mkt_used,coalesce(bst.used,0) AS sp_tx_used,
+        CASE WHEN g.key IS NOT NULL THEN g.cap-g.used END AS growth_left
+      FROM (SELECT workspace_id,bool_or(held_stream) AS has_held_stream FROM head GROUP BY workspace_id) q
+      LEFT JOIN workspaces w ON w.id=q.workspace_id
+      LEFT JOIN provider_connections pc ON pc.workspace_id=q.workspace_id
+      LEFT JOIN sender_standing ss ON ss.workspace_id=q.workspace_id AND pc.kind='shared'
+      CROSS JOIN LATERAL (SELECT CASE WHEN pc.kind='shared' AND w.quota_sponsor IS NOT NULL AND NOT coalesce(w.exempt_hosted_quotas,false)
+        AND pc.paused_at IS NULL AND pc.state='ready' THEN hosted_sponsor_hold(q.workspace_id) END AS hold) sh
+      CROSS JOIN LATERAL (SELECT CASE WHEN pc.kind='shared' AND pc.paused_at IS NULL AND pc.state='ready' AND NOT coalesce(w.exempt_hosted_quotas,false)
+        AND (w.send_cap_override IS NULL OR w.send_cap_override_expires_at<=now()) THEN w.quota_sponsor END AS sponsor) sp
+      LEFT JOIN hosted_burst_windows bm ON bm.workspace_id=q.workspace_id AND bm.scope='' AND bm.minute>=${burstFloor} AND pc.kind='shared'
+      LEFT JOIN hosted_burst_windows bt ON bt.workspace_id=q.workspace_id AND bt.scope='#tx' AND bt.minute>=${burstFloor} AND pc.kind='shared'
+      LEFT JOIN hosted_burst_windows bsm ON bsm.workspace_id=sp.sponsor AND bsm.scope='#sponsor' AND bsm.minute>=${burstFloor}
+      LEFT JOIN hosted_burst_windows bst ON bst.workspace_id=sp.sponsor AND bst.scope='#sponsor:tx' AND bst.minute>=${burstFloor}
+      LEFT JOIN LATERAL hosted_growth(q.workspace_id) g ON pc.kind='shared' AND pc.paused_at IS NULL AND pc.state='ready'
+        AND ss.growth_until>now() AND ss.growth_cap IS NOT NULL AND NOT coalesce(w.exempt_hosted_quotas,false)
+      CROSS JOIN LATERAL (SELECT pc.kind='shared' AND pc.paused_at IS NULL AND pc.state='ready' AND NOT coalesce(w.exempt_hosted_quotas,false)
+        AND (bm.used IS NOT NULL OR bt.used IS NOT NULL OR bsm.used IS NOT NULL OR bst.used IS NOT NULL
+          OR EXISTS (SELECT 1 FROM domains d WHERE d.workspace_id=q.workspace_id)) AS active_burst) ab
+      CROSS JOIN LATERAL (SELECT
+        CASE WHEN ab.active_burst THEN hosted_minute_cap(q.workspace_id) END AS cap,
+        CASE WHEN ab.active_burst THEN hosted_tx_minute_cap(q.workspace_id) END AS tx_cap,
+        CASE WHEN ab.active_burst THEN coalesce(hosted_pool_paced(q.workspace_id),false) ELSE false END AS pool_paced) p
+    ), eligible AS (
+      SELECT h.workspace_id,h.due
+      FROM head h
+      JOIN owners o ON o.workspace_id=h.workspace_id
+      LEFT JOIN domains dm ON dm.workspace_id=h.workspace_id AND dm.domain=h.domain
+      CROSS JOIN LATERAL (SELECT (o.split_tx AND NOT h.held_stream) AS split) st
+      CROSS JOIN LATERAL (SELECT
+        CASE WHEN st.split THEN o.tx_cap ELSE o.cap END AS cap,
+        CASE WHEN st.split THEN o.tx_used ELSE o.mkt_used END AS used,
+        CASE WHEN st.split THEN coalesce(dm.tx_used,0) ELSE coalesce(dm.mkt_used,0) END AS dom_used,
+        CASE WHEN st.split THEN o.sp_tx_used ELSE o.sp_mkt_used END AS sp_used) b
+      WHERE (h.sender_id IS NULL OR EXISTS (SELECT 1 FROM active_senders a WHERE a.workspace_id=h.workspace_id AND a.sender_id=h.sender_id))
+        AND NOT o.paused
+        AND NOT EXISTS (SELECT 1 FROM paused_regions pr WHERE pr.workspace_id=h.workspace_id AND pr.region=h.region)
+        AND NOT (o.marketing_held AND h.held_stream)
+        AND NOT (o.is_byo AND (
+          coalesce(h.error_code IN ('SES_ACCOUNT_SENDING_PAUSED','SES_DAILY_QUOTA_EXHAUSTED','SES_THROTTLED','SES_CREDENTIALS_INVALID','SES_UNAVAILABLE','SES_QUOTA_UNKNOWN','AWS_ACCESS_DENIED'),false)
+          OR EXISTS (
+            SELECT 1 FROM jsonb_array_elements(o.byo_issues) i
+            WHERE i->>'code' IN ('ROLE_UNREACHABLE','STACK_DELETED')
+               OR (i->>'code' IN ('ROLE_CHANGED','SENDING_PAUSED','SES_SHUTDOWN') AND i->>'region'=h.region)
+          )
+        ))
+        AND (o.growth_left IS NULL OR (o.growth_left>0 AND h.cost<=o.growth_left))
+        AND NOT coalesce(h.error_code='HOSTED_BURST_LIMIT' AND h.deferred_at>=${burstFloor},false)
+        AND (b.cap IS NULL OR h.cost=0 OR (
+          b.used+h.cost<=b.cap
+          AND b.dom_used+h.cost<=greatest(50,b.cap/2)
+          AND (o.sponsor IS NULL OR b.sp_used+h.cost<=b.cap)
+        ))
+    )
+    SELECT count(*)::int AS due,coalesce(greatest(0,extract(epoch FROM now()-min(due))),0)::int AS "oldestSeconds",
+      count(DISTINCT workspace_id)::int AS workspaces,((SELECT count(*) FROM head)>=${DIRECT_MAIL.read}) AS capped
+    FROM eligible`;
+}
+
+export async function measure(runtime: Pick<Runtime, 'db' | 'config'>, queues: QueueSample[], memory: Memory): Promise<Sample> {
   const { db, config } = runtime;
   // The due head of each job class through jobs_ready_page, at most JOBS.read rows a class.
   const late = await probe(db, 'jobs_late', async tx => (await tx.execute<Late>(sql`SELECT k.class,d.type,count(*)::int AS pending,greatest(0,extract(epoch FROM now()-min(d.due)))::int AS "oldestSeconds"
@@ -427,10 +563,9 @@ async function measure(runtime: Pick<Runtime, 'db' | 'config'>, queues: QueueSam
   const failed = await probe(db, 'jobs_failed', async tx => (await tx.execute<Failed>(sql`SELECT type,coalesce(last_error,'') AS error,count(*)::int AS failed,
       count(*) FILTER (WHERE available_at>now()-make_interval(mins=>${JOBS.failedHourMinutes}))::int AS hour,count(*) FILTER (WHERE available_at>now()-make_interval(mins=>${JOBS.failedWindowMinutes}))::int AS half
     FROM (SELECT type,last_error,available_at FROM jobs WHERE status='failed' ORDER BY available_at DESC LIMIT ${JOBS.read}) f GROUP BY 1,2`)).rows);
-  // Direct mail that is due, oldest first, through sending_emails_direct_due (migration 594).
-  const directMail = await probe(db, 'direct_mail', async tx => (await tx.execute<DirectMail>(sql`SELECT count(*)::int AS due,coalesce(greatest(0,extract(epoch FROM now()-min(d.due))),0)::int AS "oldestSeconds"
-    FROM (SELECT coalesce(scheduled_at,created_at) AS due FROM sending_emails WHERE status='queued' AND campaign_id IS NULL AND coalesce(scheduled_at,created_at)<=now()
-      ORDER BY coalesce(scheduled_at,created_at) LIMIT ${DIRECT_MAIL.read}) d`)).rows[0] ?? null);
+  // Eligible direct mail that is due, oldest first, through sending_emails_direct_due (migration 594),
+  // excluding mail intentionally held or paced by its own workspace/sender (matching sending/claim.ts leaseDue).
+  const directMail = await probe(db, 'direct_mail', async tx => (await tx.execute<DirectMail>(directMailQuery(config))).rows[0] ?? null);
   // Campaigns that are preparing or sending, and those paused in the last day, through sending_campaigns_running. The
   // account's rate comes from the account (provider_account_limits; a self-hosted installation's own limits), and the
   // workspace's kind from its connection: never from the view the release planner reads, which is selected only to be
@@ -465,11 +600,29 @@ async function measure(runtime: Pick<Runtime, 'db' | 'config'>, queues: QueueSam
         'limited',count(*) FILTER (WHERE status='stored' AND limited>=${ABUSE.rateLimitedMost} AND created_at>=now()-make_interval(mins=>${ABUSE.lateMinutes})),
         'unconfirmed',count(*) FILTER (WHERE status='unconfirmed' AND sent_at>now()-interval '1 day'))
         FROM abuse_alerts WHERE created_at>now()-interval '2 days') AS "abuseUndelivered",
-      ${abuse?.abuseLag ?? sql`NULL`} AS "abuseBehind",${abuse?.abuseFailures ?? sql`NULL`} AS "abuseFailures",${abuse ? sql`(SELECT sample_held FROM abuse_state WHERE id='monitor')` : sql`NULL`} AS "abuseSampleHeld",(SELECT count(*) FROM pg_stat_activity WHERE datname=current_database())::int AS connections,
+      ${abuse?.abuseLag ?? sql`NULL`} AS "abuseBehind",${abuse ? sql`(SELECT sample_held FROM abuse_state WHERE id='monitor')` : sql`NULL`} AS "abuseSampleHeld",
+      (SELECT json_build_object(
+        'failures', count(*) FILTER (WHERE outcome = ANY(${sql.param([...SCREEN.outageOutcomes])}::text[]))::int,
+        'ok', count(*) FILTER (WHERE outcome = 'ok')::int,
+        'workspaces', count(DISTINCT workspace_id) FILTER (WHERE outcome = ANY(${sql.param([...SCREEN.outageOutcomes])}::text[]) AND workspace_id IS NOT NULL)::int
+      ) FROM content_screen_calls WHERE created_at >= now() - make_interval(mins => ${SCREEN.windowMinutes})) AS "screenCalls",
+      coalesce((SELECT json_agg(json_build_object('id', id, 'key', key, 'value', value, 'scope', scope, 'expiresAt', to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')) ORDER BY version DESC, created_at DESC)
+        FROM runtime_overrides WHERE ended_at IS NULL AND expires_at > now()), '[]'::json) AS "activeOverrides",
+      (SELECT count(*) FROM pg_stat_activity WHERE datname=current_database())::int AS connections,
       current_setting('max_connections')::int AS "maxConnections",(SELECT count(*) FROM ${activity} AND xact_start<now()-interval '1 minute')::int AS "longTransactions",
       coalesce((SELECT extract(epoch FROM now()-min(xact_start)) FROM ${activity}),0)::int AS "oldestTransactionSeconds",
       (SELECT count(*) FROM ${activity} AND state='active' AND query_start<now()-interval '30 seconds')::int AS "slowQueries",
       (SELECT count(*) FROM ${activity} AND wait_event_type='Lock')::int AS "lockWaits",pg_database_size(current_database())::float8 AS "sizeBytes"`)).rows[0] ?? null);
+  if (abuse) {
+    // Isolate abuse_work_versions failure lookup under its own WRITE_LIMITS (3 s) probe so it can never blind database.
+    const abuseFail = await probe(db, 'abuse_failures', async tx => ({
+      value: (await tx.execute<{ v: Database['abuseFailures'] }>(sql`SELECT ${abuse.abuseFailures} AS v`)).rows[0]?.v ?? null,
+    }));
+    if (database) {
+      if (abuseFail) database.abuseFailures = abuseFail.value;
+      else database.abuseFailuresUnknown = true;
+    }
+  }
   // Our own inbound mail server's hosts, while it reports (src/operator/health/mx.ts).
   let mx: Sample['mx'];
   if (config.mxHealthTopic) {
@@ -480,9 +633,18 @@ async function measure(runtime: Pick<Runtime, 'db' | 'config'>, queues: QueueSam
   return { queues, late, failed, directMail, campaigns, counters, database, ...(mx === undefined ? {} : { mx }) };
 }
 
+function directMailLine(due: number, oldestSeconds: number, workspaces: number | undefined, capped: boolean): string {
+  const plus = capped ? '+' : '', noun = due === 1 && !capped ? 'email' : 'emails', age = span(oldestSeconds);
+  if (workspaces === 1) return capped
+    ? `${count(due)}+ direct emails queued in at least 1 workspace (oldest ${age})`
+    : `${count(due)} direct ${noun} queued in 1 workspace (oldest ${age}; other workspaces clear)`;
+  if (workspaces !== undefined && workspaces > 1)
+    return `${count(due)}${plus} direct emails queued across ${count(workspaces)}${plus} workspaces (oldest ${age})`;
+  return `${count(due)}${plus} direct ${noun} queued (oldest ${age})`;
+}
 const runbookOf = (kind: Kind) => `docs/operations.md#${KINDS[kind].section === 'ses' ? 'ses-capacity' : kind}`;
 const queueLabel = (key: string) => key === 'queue-behind:feedback-priority' ? 'Bounce and complaint reports' : 'Delivery reports';
-function openLine(f: Finding) {
+export function openLine(f: Finding) {
   if (KINDS[f.kind].section === 'ses') return f.words;
   // An own-MX alert's words are its whole sentence.
   if (KINDS[f.kind].section === 'mx') return f.words.replaceAll('`', '');
@@ -491,7 +653,7 @@ function openLine(f: Finding) {
     case 'queue-behind': return `${queueLabel(f.key)} are ${span(f.value)} behind`;
     case 'dead-letters': return `${subject} has ${count(f.value)} ${f.value === 1 ? 'message' : 'messages'} to recover`;
     case 'jobs-behind': return `${subject} jobs are ${span(f.value)} behind`;
-    case 'mail-behind': return `Direct mail is ${span(f.value)} behind`;
+    case 'mail-behind': return f.words;
     case 'jobs-failed': return `${count(f.value)} ${subject} ${f.value === 1 ? 'job failed' : 'jobs failed'} in the last hour`;
     case 'campaign-slow': return `Campaign ${subject} has stopped releasing mail`;
     case 'campaign-bounces': return `Campaign ${f.words.replaceAll('`', '')}`;
@@ -508,8 +670,9 @@ function openLine(f: Finding) {
     default: return `${KINDS[f.kind].label}: ${f.words.replaceAll('`', '')}`;
   }
 }
-function clearLine(key: string, kind: Kind) {
+export function clearLine(key: string, kind: Kind) {
   if (kind === 'queue-behind') return `${queueLabel(key)} have caught up`;
+  if (kind === 'mail-behind') return 'Direct mail queue is clear';
   if (kind === 'database-refusing') return 'Database writes are working again';
   const subject = key.slice(kind.length + 1);
   return `Resolved: ${KINDS[kind].label.toLowerCase()}${subject ? ` (${subject})` : ''}`;
@@ -576,12 +739,13 @@ export async function healthTick(runtime: Pick<Runtime, 'db' | 'config'>, input:
       if (gone || refusing.clearTries >= TICK.clearRetryMinutes) Object.assign(refusing, { since: 0, sent: 0, ended: 0, lastClear: ended, clearTries: 0 });
     }
     statements += PROBES * 4; // Each probe: BEGIN, the limits, the read, COMMIT.
+    if (config.multiTenant && config.abuseMonitoring) statements += 4; // Isolated abuse_failures probe.
     // MX: the history transaction (4), then the live probe with its baseline integrity read (7).
     if (config.mxHealthTopic) statements += 11;
     const sample = await measure(runtime, input.queues ?? [], memory);
     const ses = await sesHealth(runtime, memory.ses);
     statements += ses.statements;
-    const { rollup, findings, blind, blindKey } = evaluate(sample, memory, Math.floor(Date.now() / 1000), config.databaseDiskBytes ?? null);
+    const { rollup, findings, blind, blindKey } = evaluate(sample, memory, Math.floor(Date.now() / 1000), config.databaseDiskBytes ?? null, config.screenSettingIssues ?? []);
     findings.push(...ses.findings);
     if (ses.registryUnknown) blind.add('ses');
     rollup.memory.ses = ses.memory;
@@ -703,10 +867,14 @@ export async function readHealth(runtime: Pick<Runtime, 'db' | 'config'>): Promi
       };
       return { slot, version, ready, drained, stopping, ageSeconds, reason, stale };
     }) }), () => null) : undefined;
+  const overrides = runtime.config.multiTenant ? await import('../overrides.js').then(async ov => {
+    const rows = await ov.listRuntimeOverrides(runtime.db);
+    return rows.map(({ id, key, value, scope, createdBy, expiresAt, version }) => ({ id, key, value, scope, createdBy, expiresAt, version, severity: ov.overrideSeverity(key, value) }));
+  }).catch(() => undefined) : undefined;
   return { generatedAt: state?.generatedAt ?? null, stale: state?.stale ?? true, delivery: runtime.config.operatorSlackWebhookUrl ? 'slack' : 'off',
     alerts: known.map(alert => ({ ...alert, label: KINDS[alert.kind as Kind].label, about: KINDS[alert.kind as Kind].about, words: alert.words.replaceAll('`', ''), runbook: runbookOf(alert.kind as Kind),
       summary: words.get(alert.key)?.summary ?? null, workspace: words.get(alert.key)?.workspace ?? null })), ...measured, mx: runtime.config.mxHealthTopic ? measured.mx : null,
-    settings: [...disabledSettings(), ...(runtime.config.screenSettingIssues ? [{ feature: 'contentScreen', settings: runtime.config.screenSettingIssues, reason: 'invalid' as const }] : [])], ...(runtime.config.devClaimSuffix ? { devClaimSuffix: runtime.config.devClaimSuffix } : {}), ...(mxControls === undefined ? {} : { mxControls }) };
+    settings: [...disabledSettings(), ...(runtime.config.screenSettingIssues ? [{ feature: 'contentScreen', settings: runtime.config.screenSettingIssues, reason: 'invalid' as const }] : [])], ...(runtime.config.devClaimSuffix ? { devClaimSuffix: runtime.config.devClaimSuffix } : {}), ...(mxControls === undefined ? {} : { mxControls }), ...(overrides === undefined ? {} : { overrides }) };
 }
 
 export function registerHealth(app: App) {

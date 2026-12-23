@@ -4,7 +4,7 @@
 .recipe-sentence { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .recipe-blank { padding: 0 var(--space-6); border-radius: var(--radius-xs); background: var(--color-layer-2); color: var(--color-text); }
 .recipe-row[data-off] .recipe-blank { color: var(--color-muted); }
-.recipe-code { font-family: var(--font-mono); font-size: var(--text-sm); }
+.recipe-code { font-family: var(--font-code); font-size: var(--text-sm); }
 .recipe-addresses { display: inline-flex; align-items: baseline; gap: var(--space-6); min-width: 0; max-width: 100%; overflow: hidden; white-space: nowrap; }
 .recipe-addresses .muted { flex: none; font-size: var(--text-xs); }
 .recipe-card-line { display: inline-flex; align-items: baseline; gap: var(--space-6); min-width: 0; color: var(--color-muted); }
@@ -22,10 +22,10 @@
 /* A tile is a flat solid step off the canvas, a stronger one on hover and keyboard focus: no edge line. */
 .recipe-tile { display: flex; align-items: center; gap: var(--space-12); min-height: 48px; padding: var(--space-12); border: 0; border-radius: var(--radius-sm); background: var(--color-layer-1); color: var(--color-text); font: inherit; text-align: left; cursor: pointer; text-decoration: none; transition: background var(--motion-duration), transform 160ms var(--ease-out-strong); }
 .recipe-tile > strong { min-width: 0; font-size: var(--text-sm); font-weight: var(--font-weight-bold); line-height: var(--leading-sm); }
-/* A tile sits on the one surface step (layer-1), so hover and focus take the raised set's hover step. */
-@media (hover: hover) and (pointer: fine) { .recipe-tile:hover { background: var(--color-raised-hover); } }
+/* A tile sits on the one surface step (layer-1), so hover and focus take the hover step. */
+@media (hover: hover) and (pointer: fine) { .recipe-tile:hover { background: var(--color-hover); } }
 .recipe-tile:active { transform: scale(.98); }
-.recipe-tile:focus-visible { background: var(--color-raised-hover); text-decoration: none; }
+.recipe-tile:focus-visible { background: var(--color-hover); text-decoration: none; }
 .recipe-tile--skeleton { background: var(--color-layer-1); animation: ui-pulse 1.2s ease-in-out infinite alternate; }
 .recipe-agent-link { justify-self: start; margin-inline-start: calc(-1 * var(--button-pad-x)); color: var(--color-muted); }
 .recipe-advanced .cluster > .recipe-agent-link + .recipe-agent-link { margin-inline-start: 0; }
@@ -37,7 +37,7 @@
 .recipe-ai > svg { flex: none; height: 1lh; color: var(--color-muted); }
 .recipe-field { gap: var(--space-12); }
 .recipe-targets { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-8); }
-.recipe-target { display: inline-flex; align-items: center; gap: var(--space-4); height: var(--control-height); padding: 0 calc((var(--control-height) - var(--control-height-sm)) / 2) 0 var(--space-8); border-radius: var(--radius-sm); background: var(--color-chip); font-family: var(--font-mono); font-size: var(--text-sm); }
+.recipe-target { display: inline-flex; align-items: center; gap: var(--space-4); height: var(--control-height); padding: 0 calc((var(--control-height) - var(--control-height-sm)) / 2) 0 var(--space-8); border-radius: var(--radius-sm); background: var(--color-chip); font-family: var(--font-code); font-size: var(--text-sm); }
 .recipe-targets__add { width: auto; min-width: 200px; }
 .recipe-form__actions { display: flex; justify-content: flex-end; gap: var(--space-8); }
 

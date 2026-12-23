@@ -4,8 +4,8 @@ import { actor } from '../core/access.js';
 import { ApiError, databaseCodeOf, errors, notFound } from '../core/errors.js';
 import { IdParams, isoTime, json, page, PageQuery, response, rowId, security, statementTimedOut } from '../core/http.js';
 import type { App, Database, DbExecutor } from '../core/types.js';
-import { consentAudit, topics } from '../db/audience.js';
-import { enqueue } from '../core/jobs.js';
+import { topics } from '../db/audience.js';
+import { noteEnqueued } from '../core/jobs.js';
 
 /**
  * Topics: the kinds of marketing mail a workspace sends ("Product updates", "Events"), and each contact's choice about
@@ -114,10 +114,35 @@ export async function recordTopicChoices(tx: DbExecutor, workspaceId: string, co
     SELECT ${workspaceId}, ${contact.id}, c."topicId", c.subscribed, ${at} FROM jsonb_to_recordset(${JSON.stringify(choices)}::jsonb) c("topicId" text, subscribed boolean)
     ON CONFLICT (workspace_id, contact_id, topic_id) DO UPDATE SET subscribed = excluded.subscribed, updated_at = excluded.updated_at`);
   const changed = choices.filter(choice => known.get(choice.topicId)!.subscribed !== choice.subscribed);
-  for (const choice of changed) {
-    const auditId = rowId('cns'), status = choice.subscribed ? 'subscribed' as const : 'unsubscribed' as const;
-    await tx.insert(consentAudit).values({ id: auditId, workspaceId, contactId: contact.id, email: contact.email, status, source: decision.source, policyVersion: decision.policyVersion ?? null, evidence: decision.evidence ?? null, occurredAt: decision.occurredAt, actorKeyId: decision.actorKeyId, topicId: choice.topicId });
-    await enqueue(tx, { type: 'operation.publish', workspaceId, payload: { event: { id: auditId, type: 'contact.subscription_changed', createdAt: at, workspaceId, region: null, data: { contactId: contact.id, status, source: decision.source, topicId: choice.topicId } } } });
+  if (changed.length) {
+    const auditRows = changed.map(choice => ({
+      id: rowId('cns'),
+      topicId: choice.topicId,
+      status: choice.subscribed ? 'subscribed' as const : 'unsubscribed' as const,
+    }));
+    const events = auditRows.map(row => ({
+      id: row.id,
+      type: 'contact.subscription_changed' as const,
+      createdAt: at,
+      workspaceId,
+      region: null,
+      data: { contactId: contact.id, status: row.status, source: decision.source, topicId: row.topicId },
+    }));
+    const jobRows: { id: string; type: string; payload: Record<string, unknown> }[] = [];
+    for (let i = 0; i < events.length; i += 100) {
+      const slice = events.slice(i, i + 100);
+      jobRows.push(slice.length === 1
+        ? { id: rowId('job'), type: 'operation.publish', payload: { event: slice[0]! } }
+        : { id: rowId('job'), type: 'operation.publishBatch', payload: { events: slice } });
+    }
+    await tx.execute(sql`WITH audited AS (
+      INSERT INTO audience_consent_audit (id, workspace_id, contact_id, email, status, source, policy_version, evidence, actor_key_id, topic_id, occurred_at)
+      SELECT r.id, ${workspaceId}, ${contact.id}, ${contact.email}, r.status, ${decision.source}, ${decision.policyVersion ?? null}, ${decision.evidence ?? null}, ${decision.actorKeyId}, r."topicId", ${decision.occurredAt}::timestamptz
+      FROM jsonb_to_recordset(${JSON.stringify(auditRows)}::jsonb) AS r(id text, "topicId" text, status text)
+    ) INSERT INTO jobs (id, workspace_id, type, payload)
+      SELECT j.id, ${workspaceId}, j.type, j.payload
+      FROM jsonb_to_recordset(${JSON.stringify(jobRows)}::jsonb) AS j(id text, type text, payload jsonb)`);
+    noteEnqueued(jobRows.length);
   }
   return changed.map(choice => choice.topicId);
 }

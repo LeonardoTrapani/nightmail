@@ -1,5 +1,5 @@
 /*
-  Content-Security-Policy: default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; script-src 'self' 'sha256-KR8oxv/piV2tVuY/BDtT/MaYc89vuvcpMliZqOKhXmc='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; media-src 'self' https://media.nightmail.dev https://media.dev.nightmail.dev; connect-src 'self' https://support.nightmail.dev wss://support.nightmail.dev https://support.dev.nightmail.dev wss://support.dev.nightmail.dev https://support.bane.mx wss://support.bane.mx https://support.dev.bane.mx wss://support.dev.bane.mx https://media.nightmail.dev https://media.dev.nightmail.dev; frame-src 'self' blob:; worker-src 'self' blob:; form-action 'self'
+  Content-Security-Policy: default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; script-src 'self' 'sha256-9cZdimAHTMG7aY9KcJmwtBxRpSDEQCSED7BZgkMad+8='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; media-src 'self' https://media.nightmail.dev https://media.dev.nightmail.dev; connect-src 'self' https://support.nightmail.dev wss://support.nightmail.dev https://support.dev.nightmail.dev wss://support.dev.nightmail.dev https://support.bane.mx wss://support.bane.mx https://support.dev.bane.mx wss://support.dev.bane.mx https://media.nightmail.dev https://media.dev.nightmail.dev; frame-src 'self' blob:; worker-src 'self' blob:; form-action 'self'
   X-Frame-Options: DENY
   X-Content-Type-Options: nosniff
   Referrer-Policy: no-referrer
@@ -17,7 +17,15 @@
 # Every page (the price and comparison pages, the docs, the legal pages) is served from the edge as Workers Assets
 # sends it, revalidated, and compressed by Cloudflare. Cloudflare Web Analytics is off for the zone (27 Nov 2026), so
 # nothing is added to them on the way. The Markdown and text files say their character set.
+# A page's Markdown twin names the page as its canonical address, so search engines show the page (the homepage's twin is
+# /index.md, so its rule replaces the first). llms-full.txt repeats every page, for assistants only.
 /*.md
   Content-Type: text/markdown; charset=utf-8
+  Link: <https://nightmail.dev/:splat>; rel="canonical"
+/index.md
+  ! Link
+  Link: <https://nightmail.dev/>; rel="canonical"
 /*.txt
   Content-Type: text/plain; charset=utf-8
+/llms-full.txt
+  X-Robots-Tag: noindex

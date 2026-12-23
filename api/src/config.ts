@@ -1,6 +1,8 @@
 import {mxCredentials,mxRingSetting} from './protocol/mx-keys.js';
 import { parseListRiskLines } from './audience/hygiene/risk-lines.js';
 import { parseRampLines } from './standing/ramp-lines.js';
+import { parseSenderObservationLines } from './operator/abuse/sender-observation-lines.js';
+import { parseDispatchPartitionKey } from './operator/overrides.js';
 import { createPrivateKey, hkdfSync } from 'node:crypto';
 import { z } from 'zod';
 import { ApiError } from './core/errors.js';
@@ -13,7 +15,36 @@ import { SEND_LIMITS } from './sending/limits.js';
 import { EVALUATION } from './standing-model.js';
 
 const optional = <T extends z.ZodType>(schema: T) => z.preprocess(v => v === '' ? undefined : v, schema.optional());
+const MAX_DISPATCH_PARTITIONS = 64;
+// Matches gateway/api/src/config.rs parse_dispatch_partitions (allow_empty = true): comma-separated canonical
+// partition keys (up to 64, deduplicated, no mixed shard layouts per base key). Empty/unset -> []; invalid -> null.
+function parseDispatchRustPartitions(raw: string | undefined): string[] | null {
+  if (raw === undefined || raw.trim() === '') return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const baseShards = new Map<string, string | null>();
+  for (const item of raw.split(',')) {
+    const parsed = parseDispatchPartitionKey(item.trim());
+    if (!parsed) return null;
+    const shardCount = parsed.raw.length === parsed.baseKey.length ? null : parsed.raw.slice(parsed.raw.lastIndexOf('/') + 1);
+    const prev = baseShards.get(parsed.baseKey);
+    if (prev !== undefined && prev !== shardCount) return null;
+    baseShards.set(parsed.baseKey, shardCount);
+    if (!seen.has(parsed.raw)) {
+      if (out.length >= MAX_DISPATCH_PARTITIONS) return null;
+      seen.add(parsed.raw);
+      out.push(parsed.raw);
+    }
+  }
+  return out;
+}
 const accountId = z.string().regex(/^\d{12}$/);
+const jevfApiKey = z.string().regex(/^[!-~]+$/);
+const jevfModel = z.string().trim().min(1).max(100);
+const jevfEndpoint = z.string().url().refine(value => {
+  const url = URL.parse(value), host = url?.hostname.replace(/\.$/, '');
+  return url?.protocol === 'https:' && !url.username && !url.password && host !== 'opencode.ai' && !/(^|\.)typesafe\.ai$/.test(host ?? '');
+}, 'Use an https JevF endpoint.');
 // The account service's authentication context for each sign-in method it offers: Google and GitHub (its
 // acr_values_supported), and its own email sign-ins, an emailed link or code and an email with a password, which it
 // reports but doesn't let an app request.
@@ -76,6 +107,11 @@ const values = z.object({
   // from a staff dashboard session. Off by default; off, operators' MCP sign-ins list no support tools and every call
   // is refused, approvals included.
   SUPPORT_AGENT_ACCESS: z.enum(['on', 'off']).default('off'),
+  // Two non-bearer fingerprints: one explicit staff approval, then its one reviewed case and standing version.
+  OPERATOR_PAUSE_AUTHORIZATION: optional(z.string().regex(/^[a-f0-9]{64}\.[a-f0-9]{64}$/).transform(value => {
+    const [approval, target] = value.split('.');
+    return { approval: approval!, target: target! };
+  })),
   // Hosted: the one email to a domain's owners when its records are still missing an hour after it was added
   // (src/domains/setup.ts). Off by default; the dashboard's banner and the DNS check run either way.
   DOMAIN_SETUP_REMINDER: z.enum(['on', 'off']).default('off'),
@@ -146,6 +182,8 @@ const values = z.object({
   // Hosted only: abuse monitoring (src/operator/abuse/monitor.ts) is off until this names the instant it starts (RFC 3339, with Z or an
   // offset). Nothing is recorded before it, or before the database first ran with it. Unset turns it off; expiry still runs.
   NIGHTMAIL_ABUSE_MONITORING: optional(z.iso.datetime({ offset: true })),
+  // Hosted only: the private lines sender observations are made by (src/operator/abuse/sender-observation-lines.ts): JSON. Unset, none is.
+  NIGHTMAIL_SENDER_OBSERVATIONS: z.string().optional().refine(raw => raw === undefined || parseSenderObservationLines(raw) !== null, 'JSON of sender-observation lines'),
   // Hosted only: a Slack incoming webhook for abuse-monitoring alerts (src/operator/abuse/alerts.ts). Unset, they go to
   // OPERATOR_SLACK_WEBHOOK_URL; with neither, alerts are stored for operators and nothing is posted. Treat as a secret.
   ABUSE_SLACK_WEBHOOK_URL: optional(z.string().url().max(2048).refine(value => value.startsWith('https://hooks.slack.com/'), 'Use a Slack incoming webhook URL.')),
@@ -237,6 +275,9 @@ const values = z.object({
   // on: campaign copies of one review share SES SendBulkEmail calls, up to 50 each (src/sending/bulk.ts). Needs
   // ses:SendBulkEmail beside ses:SendEmail in the sending policy; a refused call falls back to SendEmail for an hour.
   DISPATCH_BULK_SEND: z.enum(['on', 'off']).default('off'),
+  // Comma-separated canonical dispatch partition keys (up to 64) whose default `dispatch.owner` is `rust` when no
+  // active `runtime_overrides` row matches; unset/empty defaults every partition to `worker`.
+  NIGHTMAIL_DISPATCH_RUST_PARTITIONS: optional(z.string().refine(raw => parseDispatchRustPartitions(raw) !== null, 'Comma-separated canonical dispatch partition keys (up to 64).')),
   AWS_ACCESS_KEY_ID: optional(z.string()), AWS_SECRET_ACCESS_KEY: optional(z.string()), AWS_SESSION_TOKEN: optional(z.string()),
   AWS_RUNTIME_CREDENTIALS: z.string().optional(),
   // Requests per minute allowed for each API key, agent token, MCP grant and mailbox key.
@@ -250,13 +291,13 @@ const values = z.object({
   // (about 7 KB for a message with few link hosts): src/screening/classifier.ts chunksFor.
   JEV_MESSAGE_LIMIT_BYTES: z.preprocess(v => v === '' ? undefined : v, z.coerce.number().int().min(4096).max(256 * 1024).default(SEND_LIMITS.screen.messageBytes)),
   JEV_CAMPAIGN_LIMIT_BYTES: z.preprocess(v => v === '' ? undefined : v, z.coerce.number().int().min(4096).max(256 * 1024).default(SEND_LIMITS.screen.campaignBytes)),
-  // JevF is the only classifier for outbound mail and inbound decisions.
-  JEVF_API_KEY: optional(z.string().regex(/^[!-~]+$/)),
-  JEVF_ENDPOINT: z.preprocess(v => v === '' ? undefined : v, z.string().url().refine(value => {
-    const url = URL.parse(value), host = url?.hostname.replace(/\.$/, '');
-    return url?.protocol === 'https:' && !url.username && !url.password && host !== 'opencode.ai' && !/(^|\.)typesafe\.ai$/.test(host ?? '');
-  }, 'Use an https JevF endpoint.').default('https://jevf-inference.opencode.ai/v1/systemone')),
-  JEVF_MODEL: z.preprocess(v => v === '' ? undefined : v, z.string().trim().min(1).max(100).default('jevf')),
+  // JevF is the classifier for outbound mail and inbound decisions; optional secondary handles failover.
+  JEVF_API_KEY: optional(jevfApiKey),
+  JEVF_ENDPOINT: z.preprocess(v => v === '' ? undefined : v, jevfEndpoint.default('https://jevf-inference.opencode.ai/v1/systemone')),
+  JEVF_MODEL: z.preprocess(v => v === '' ? undefined : v, jevfModel.default('jevf')),
+  JEVF_SECONDARY_API_KEY: optional(jevfApiKey),
+  JEVF_SECONDARY_ENDPOINT: optional(jevfEndpoint),
+  JEVF_SECONDARY_MODEL: optional(jevfModel),
   JEVF_DEADLINE_MS: z.preprocess(v => v === '' ? undefined : v, z.coerce.number().int().min(100).max(30000).default(5000)),
   JEVF_MAX_CONCURRENCY: z.preprocess(v => v === '' ? undefined : v, z.coerce.number().int().min(1).max(64).default(8)),
 });
@@ -333,8 +374,8 @@ const featureSettings = {
   stripe: ['STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'STRIPE_AUTOMATIC_TAX', 'STRIPE_API_BASE'],
   diskWebhook: ['PLANETSCALE_WEBHOOK_SECRET'],
   operatorAlerts: ['OPERATOR_SLACK_WEBHOOK_URL'], operatorMention: ['OPERATOR_SLACK_MENTION'], abuseAlerts: ['ABUSE_SLACK_WEBHOOK_URL'], reputationAlerts: ['REPUTATION_ALERT_SLACK_URL'],
-  dashboardAnalytics: ['DASHBOARD_ANALYTICS'], supportAgentAccess: ['SUPPORT_AGENT_ACCESS'], domainSetupReminder: ['DOMAIN_SETUP_REMINDER'], noDomainReminder: ['NO_DOMAIN_REMINDER'], flows: ['NIGHTMAIL_FLOWS'], senders: ['NIGHTMAIL_SENDERS'], claimFence: ['NIGHTMAIL_CLAIM_FENCE'],
-  placementShadow: ['NIGHTMAIL_PLACEMENT_SHADOW'], devClaims: ['NIGHTMAIL_DEV_CLAIM_SUFFIX'], abuseMonitoring: ['NIGHTMAIL_ABUSE_MONITORING'],
+  dashboardAnalytics: ['DASHBOARD_ANALYTICS'], supportAgentAccess: ['SUPPORT_AGENT_ACCESS'], operatorPause: ['OPERATOR_PAUSE_AUTHORIZATION'], domainSetupReminder: ['DOMAIN_SETUP_REMINDER'], noDomainReminder: ['NO_DOMAIN_REMINDER'], flows: ['NIGHTMAIL_FLOWS'], senders: ['NIGHTMAIL_SENDERS'], claimFence: ['NIGHTMAIL_CLAIM_FENCE'],
+  placementShadow: ['NIGHTMAIL_PLACEMENT_SHADOW'], devClaims: ['NIGHTMAIL_DEV_CLAIM_SUFFIX'], abuseMonitoring: ['NIGHTMAIL_ABUSE_MONITORING'], senderObservations: ['NIGHTMAIL_SENDER_OBSERVATIONS'],
   uiNotes: ['UI_NOTES_SUBJECTS'], notices: ['NIGHTMAIL_NOTIFY_FROM'], diskCapacity: ['DATABASE_DISK_GB'], placementDns: ['NIGHTMAIL_PLACEMENT_DBL_ZONE'],
 } satisfies Record<string, (keyof typeof values.shape)[]>;
 type Feature = keyof typeof featureSettings;
@@ -350,7 +391,7 @@ export const disabledSettings = () => [...[...reported].map(feature => ({ featur
  * requested NIGHTMAIL_RECEIVING_MX=on is ignored: treated as off, logged once as RECEIVING_MX_IGNORED and shown on the
  * Health page, so no domain is ever shown a hostname nothing receives on and no configuration line stops a runtime.
  */
-export const RECEIVING_MX_SUPPORTED = false;
+export const RECEIVING_MX_SUPPORTED = true;
 /** Whether settings (a runtime's environment, or a stage's wrangler vars) ask for NIGHTMAIL_RECEIVING_MX=on, under any of its names, as loadConfig reads them. */
 export const receivingMxRequested = (vars: Record<string, unknown>) => settingNames('RECEIVING_MX').map(name => vars[name]).find(value => value !== undefined && value !== null) === 'on';
 /** For check-premerge: where a deployed API stage config (top-level vars and each named environment's) asks for the switch this build would ignore. */
@@ -366,8 +407,11 @@ function disabled(feature: Feature, reason?: string) {
   }
   return undefined;
 }
+const primaryClassifierCredentials = new Set<string>(['JEVF_API_KEY', 'JEVF_ENDPOINT']);
+const secondaryClassifierCredentials = new Set<string>(['JEVF_SECONDARY_API_KEY', 'JEVF_SECONDARY_ENDPOINT']);
 const classifierSettings = new Set<string>(['JEVF_API_KEY', 'JEVF_ENDPOINT', 'JEVF_MODEL', 'JEVF_DEADLINE_MS', 'JEVF_MAX_CONCURRENCY',
-  'JEVF_SCREEN_THRESHOLD', 'JEV_SCREEN_MODE', 'JEV_MESSAGE_LIMIT_BYTES', 'JEV_CAMPAIGN_LIMIT_BYTES', 'NIGHTMAIL_HOSTED_SCREEN'] satisfies (keyof typeof values.shape)[]);
+  'JEVF_SCREEN_THRESHOLD', 'JEV_SCREEN_MODE', 'JEV_MESSAGE_LIMIT_BYTES', 'JEV_CAMPAIGN_LIMIT_BYTES', 'NIGHTMAIL_HOSTED_SCREEN',
+  'JEVF_SECONDARY_API_KEY', 'JEVF_SECONDARY_ENDPOINT', 'JEVF_SECONDARY_MODEL'] satisfies (keyof typeof values.shape)[]);
 const reportedClassifierSettings = new Set<string>();
 export function loadConfig(input: Record<string, unknown>, devWorker = isDevWorker): Config {
   const raw: Record<string, unknown> = {...input, ...Object.fromEntries(settingKeys.map(key => [key, namesOf(key).map(name => input[name]).find(value => value !== undefined && value !== null)]))};
@@ -384,7 +428,7 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
     const invalid = new Set(parsed.error.issues.map(issue => issue.path[0]));
     for (const name of classifierSettings) if (invalid.has(name)) {
       screenSettingIssues.push(name);
-      delete raw[name]; // Use safe defaults for policy and limits; keep the provider unavailable.
+      delete raw[name]; // Fall back to the safe default; only primary credential/endpoint errors disable screen.
     }
     for (const feature of Object.keys(featureSettings) as Feature[]) {
       if (featureSettings[feature].some(key => invalid.has(key))) {
@@ -480,6 +524,11 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
   let supportAddressIds = list(v.NIGHTMAIL_SUPPORT_ADDRESS_IDS ?? '');
   if (supportAddressIds.some(id => !/^mbx_[0-9a-f]{32}$/.test(id))) { disabled('supportEmail'); supportAddressIds = []; }
   const url = new URL(v.PUBLIC_URL);
+  const hasSecondaryInput = ['JEVF_SECONDARY_ENDPOINT', 'JEVF_SECONDARY_API_KEY'].some(name => (input[name] != null && input[name] !== '') || screenSettingIssues.includes(name));
+  if (hasSecondaryInput) {
+    if (!v.JEVF_SECONDARY_ENDPOINT && !screenSettingIssues.includes('JEVF_SECONDARY_ENDPOINT')) screenSettingIssues.push('JEVF_SECONDARY_ENDPOINT');
+    if (!v.JEVF_SECONDARY_API_KEY && !screenSettingIssues.includes('JEVF_SECONDARY_API_KEY')) screenSettingIssues.push('JEVF_SECONDARY_API_KEY');
+  }
   if (!v.JEVF_API_KEY && !screenSettingIssues.includes('JEVF_API_KEY') &&
       ((v.MULTI_TENANT === 'true' && v.ENABLE_LIVE_SES === 'true' && v.NIGHTMAIL_HOSTED_SCREEN === 'true') ||
         Object.entries(input).some(([name, value]) => name.startsWith('JEVF_') && classifierSettings.has(name) && value != null && value !== ''))) screenSettingIssues.push('JEVF_API_KEY');
@@ -487,8 +536,12 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
     reportedClassifierSettings.add(name);
     log('error', { code: 'OPTIONAL_FEATURE_DISABLED', feature: 'contentScreen', settings: [name] });
   }
-  const screen: Config['screen'] = !screenSettingIssues.length && v.JEVF_API_KEY ? { mode: v.JEV_SCREEN_MODE,
-    jevf: { apiKey: v.JEVF_API_KEY, endpoint: v.JEVF_ENDPOINT, model: v.JEVF_MODEL, threshold: v.JEVF_SCREEN_THRESHOLD, deadlineMs: v.JEVF_DEADLINE_MS, maxConcurrency: v.JEVF_MAX_CONCURRENCY } } : undefined;
+  const primaryBlocked = !v.JEVF_API_KEY || screenSettingIssues.some(name => primaryClassifierCredentials.has(name));
+  const secondaryBlocked = !v.JEVF_SECONDARY_ENDPOINT || !v.JEVF_SECONDARY_API_KEY || screenSettingIssues.some(name => secondaryClassifierCredentials.has(name));
+  const secondary = !secondaryBlocked ? { apiKey: v.JEVF_SECONDARY_API_KEY!, endpoint: v.JEVF_SECONDARY_ENDPOINT!, model: v.JEVF_SECONDARY_MODEL ?? v.JEVF_MODEL } : undefined;
+  const screen: Config['screen'] = !primaryBlocked ? { mode: v.JEV_SCREEN_MODE,
+    jevf: { apiKey: v.JEVF_API_KEY!, endpoint: v.JEVF_ENDPOINT, model: v.JEVF_MODEL, threshold: v.JEVF_SCREEN_THRESHOLD, deadlineMs: v.JEVF_DEADLINE_MS, maxConcurrency: v.JEVF_MAX_CONCURRENCY },
+    ...(secondary ? { secondary } : {}) } : undefined;
   const previousOrigins = list(v.PREVIOUS_PUBLIC_URLS).map(value => { try { const u = new URL(value); if (u.protocol === 'https:' && u.origin !== url.origin) return u.origin; } catch { /* refused below */ } throw new ApiError(503, 'CONFIG_INVALID', 'PREVIOUS_PUBLIC_URLS lists https origins other than PUBLIC_URL, separated by commas.'); });
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname))) throw new ApiError(503, 'CONFIG_INVALID', 'PUBLIC_URL must use HTTPS, except for localhost development.');
   if (url.username || url.password || url.search || url.hash || !['', '/'].includes(url.pathname)) throw new ApiError(503, 'CONFIG_INVALID', 'PUBLIC_URL must be a canonical origin without credentials, a path, query or fragment.');
@@ -531,6 +584,7 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
     listRisk: parseListRiskLines(v.NIGHTMAIL_LIST_RISK),
     rampLines: parseRampLines(v.NIGHTMAIL_RAMP),
     hygieneDnsUrl: v.NIGHTMAIL_HYGIENE_DNS === 'off' ? null : v.NIGHTMAIL_HYGIENE_DNS ?? (v.MULTI_TENANT === 'true' ? 'https://cloudflare-dns.com/dns-query' : null),
+    senderObservations: v.MULTI_TENANT==='true' ? parseSenderObservationLines(v.NIGHTMAIL_SENDER_OBSERVATIONS) : null,
     abuseSlackWebhookUrl: v.MULTI_TENANT==='true' ? v.ABUSE_SLACK_WEBHOOK_URL ?? v.OPERATOR_SLACK_WEBHOOK_URL : undefined,
     operatorSlackWebhookUrl: v.MULTI_TENANT==='true' ? v.OPERATOR_SLACK_WEBHOOK_URL : undefined,
     operatorSlackMention: v.MULTI_TENANT==='true' ? v.OPERATOR_SLACK_MENTION : undefined,
@@ -546,6 +600,7 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
     hostedSendCaps: { firstWeek: EVALUATION.limit },
     domainConnect,
     allowedSubjects, staffGoogleDomains, defaultWorkspaceOwners, accountRequiredAcr: requiredAcr, uiNotesSubjects, dashboardAnalytics: v.DASHBOARD_ANALYTICS === 'on',
+    operatorPause: v.MULTI_TENANT === 'true' && v.SUPPORT_AGENT_ACCESS === 'on' ? v.OPERATOR_PAUSE_AUTHORIZATION : undefined,
     supportAgentAccess: v.MULTI_TENANT === 'true' && v.SUPPORT_AGENT_ACCESS === 'on', flows: v.MULTI_TENANT === 'true' && v.NIGHTMAIL_FLOWS === 'on', senders: v.MULTI_TENANT === 'true' && v.NIGHTMAIL_SENDERS === 'on', claimFence: v.NIGHTMAIL_CLAIM_FENCE === 'on',
     domainSetupReminder: v.MULTI_TENANT === 'true' && v.DOMAIN_SETUP_REMINDER === 'on', domainNsCheck: v.MULTI_TENANT === 'true', noDomainReminder: v.MULTI_TENANT === 'true' && v.NO_DOMAIN_REMINDER === 'on',
     analyticsPush: v.ANALYTICS_PUSH_URL && v.ANALYTICS_PUSH_SECRET ? { url: v.ANALYTICS_PUSH_URL, secret: v.ANALYTICS_PUSH_SECRET } : undefined,
@@ -556,7 +611,7 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
     previousEncryptionKey: v.PREVIOUS_NIGHTMAIL_ROOT_SECRET ? deriveEncryptionKey(v.PREVIOUS_NIGHTMAIL_ROOT_SECRET) : v.ENCRYPTION_KEY,
     publicUrl: url.origin, linkHost, linkHosts, linkWarmup: v.NIGHTMAIL_LINK_WARMUP, linkedImages: (v.CAMPAIGN_IMAGES ?? (url.protocol === 'https:' ? 'linked' : 'embedded')) === 'linked', sesFeedbackUrl: v.SES_FEEDBACK_URL, regions, liveEnabled: v.ENABLE_LIVE_SES === 'true',
     simulatedSes: { latencyMs: v.SIMULATED_SES_LATENCY_MS, maxSendRate: v.SIMULATED_SES_RATE, deliveryDelayMs: v.SIMULATED_SES_DELIVERY_DELAY_MS },
-    dispatch: { rateFactor: v.DISPATCH_RATE_FACTOR, txReservePercent: 15, targetRate: v.DISPATCH_TARGET_RATE, dailyHeadroomPercent: v.DISPATCH_DAILY_HEADROOM_PERCENT, customerSharePercent: v.HOSTED_CUSTOMER_SHARE_PERCENT, bulk: v.DISPATCH_BULK_SEND === 'on' },
+    dispatch: { rateFactor: v.DISPATCH_RATE_FACTOR, txReservePercent: 15, targetRate: v.DISPATCH_TARGET_RATE, dailyHeadroomPercent: v.DISPATCH_DAILY_HEADROOM_PERCENT, customerSharePercent: v.HOSTED_CUSTOMER_SHARE_PERCENT, bulk: v.DISPATCH_BULK_SEND === 'on', rustPartitions: parseDispatchRustPartitions(v.NIGHTMAIL_DISPATCH_RUST_PARTITIONS) ?? [] },
     aws,
     // Resource names and trusted feedback bindings are hydrated from persisted setup state.
     snsTopicArns: [], inboundTopicArns: [],

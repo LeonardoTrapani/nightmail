@@ -1,11 +1,11 @@
 import type { ReactNode } from 'react'
 import { Bot, ChevronRight, Mail, MessageSquare, MoreHorizontal } from 'lucide-react'
-import { useLocation, useNavigate } from 'react-router'
+import { useLocation } from 'react-router'
 import { BackLink, Button, IconButton, LoadingRegion, PageHeader, SearchField, Select, Skeleton, SkeletonText, TableSkeleton, Tabs, type SkeletonColumn, type Tone } from '../../components/ui'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { useSession } from '../../data/context'
 import { channelLabels, scopes, type Channel, type InboxCounts, type InboxScope, type InboxView, type SupportConversation } from '../../data/support-inbox'
-import { GlassLink, operatorTabPath, useOperatorTabs } from '../operator/skeletons'
+import { OperatorFrame } from '../operator/frame'
 import './support-inbox.css'
 import './conversation.css'
 
@@ -63,26 +63,20 @@ export function InboxToolbar({ scope, search = '', onSearch, channel = '', onCha
       disabled={disabled || !onChannel} onValueChange={value => onChannel?.(value === 'all' ? '' : value as Channel)} />}
   </div></div>
 }
-/** Where agent feedback sits: the Operator header and tabs, Feedback chosen. */
-export function FeedbackFrame({ children, disabled = false }: { children: ReactNode; disabled?: boolean }) {
-  const navigate = useNavigate()
-  return <>
-    <PageHeader title="Operator" actions={<GlassLink />} />
-    <div className="op-page">
-      <Tabs value="feedback" label="Operator views" items={useOperatorTabs()} disabled={disabled} onValueChange={value => { if (value !== 'feedback') navigate(operatorTabPath(value)) }} />
-      {children}
-    </div>
-  </>
+/** Where agent feedback sits: the Operator header and side selector, Feedback chosen. */
+export function FeedbackFrame({ children, busy }: { children: ReactNode; busy?: string }) {
+  return <OperatorFrame current="feedback" busy={busy}>{children}</OperatorFrame>
 }
 /** The menu's place in the header (Your agents, ../operator/agents), held while the inbox loads. */
-export const SupportMenuSkeleton = () => <IconButton label="Support menu" disabled><MoreHorizontal size={16} /></IconButton>
+export const SupportMenuSkeleton = () => <Button variant="ghost" disabled>Your agents</Button>
 export function SupportInboxSkeleton({ scope, view, channel }: { scope: InboxScope; view: InboxView; channel: Channel | '' }) {
-  const body = <LoadingRegion label={scope === 'feedback' ? 'Loading agent feedback' : 'Loading support conversations'}><div className="sinbox-page">
+  const label = scope === 'feedback' ? 'Loading agent feedback' : 'Loading support conversations'
+  const body = <div className="sinbox-page">
     <InboxTabs view={view} counts={null} disabled />
     <InboxToolbar scope={scope} channel={channel} disabled />
     <TableSkeleton className="sinbox-table" columns={columnDefsOf(scope)} rows={12} />
-  </div></LoadingRegion>
-  return scope === 'feedback' ? <FeedbackFrame disabled>{body}</FeedbackFrame> : <><PageHeader title="Support" actions={<SupportMenuSkeleton />} />{body}</>
+  </div>
+  return scope === 'feedback' ? <FeedbackFrame busy={label}>{body}</FeedbackFrame> : <><PageHeader title="Support" actions={<SupportMenuSkeleton />} /><LoadingRegion label={label}>{body}</LoadingRegion></>
 }
 
 /** Who a conversation is with, for its header: the person, else their address, else the workspace that filed it. */

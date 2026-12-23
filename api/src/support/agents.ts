@@ -1,15 +1,17 @@
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql } from 'drizzle-orm';
+import { createHash } from 'node:crypto';
+import { mailboxProven } from '../auth/account-policy.js';
 import { ApiError, errors, notFound } from '../core/errors.js';
 import { isoTime, json, response } from '../core/http.js';
 import type { App, Ctx, DbExecutor } from '../core/types.js';
 import { auditInsert, operatorContext, operatorRequired } from '../auth/audit.js';
-import { operatorActor, type OperatorIdentity } from '../operator/routes.js';
+import { mutate, operatorActor, operatorChanges, type OperatorIdentity } from '../operator/routes.js';
 import { productName } from '../brand.js';
 import { newUserCode, shownCode, typedCode } from '../auth/user-code.js';
 
 // A staff member's agent in the support inbox (migration 578). Staff work through their own AI agents, signed in over
-// MCP as themselves: an operator's sign-in lists three tools (mcp-support.ts) that call the inbox's own routes in
+// MCP as themselves: an operator's sign-in lists staff tools (mcp-support.ts) that call the inbox's own routes in
 // process (support-inbox.ts), as that person, through that agent.
 //
 // The dashboard gives operator powers only to a session whose sign-in proved staff (operator.ts operatorActor: the role
@@ -29,8 +31,8 @@ import { newUserCode, shownCode, typedCode } from '../auth/user-code.js';
 //
 // What an agent may do is what the tools offer: read the inbox and one conversation, reply to that conversation's
 // customer, add a note, mark done, hand back to the support AI, and send or discard a held answer. Never a recipient,
-// never an approval, a pause, a refund or a limit. A reply goes through the dashboard's own path (support-inbox.ts
-// queueReply), at most SUPPORT_AGENT_REPLIES_PER_HOUR an hour per person, and marking done or discarding a held answer
+// never an approval, a refund or a limit. Pausing sending requires a separate installation pin (pauseApproval).
+// A reply goes through the dashboard's own path (support-inbox.ts queueReply), at most SUPPORT_AGENT_REPLIES_PER_HOUR an hour per person, and marking done or discarding a held answer
 // at most SUPPORT_AGENT_CLOSES_PER_HOUR; the message, the conversation's events and
 // the audit trail (via mcp, "via agent") record the agent, and the customer sees a staff reply.
 
@@ -47,7 +49,7 @@ export const SUPPORT_AGENT_CLOSES_PER_HOUR = 20;
 
 const CONVERSATION = 'conv_[a-z2-7]{26}', MESSAGE = 'msg_[a-z2-7]{16}';
 const AGENT_READS = new RegExp(`^/v1/operator/support-inbox(?:/${CONVERSATION})?$`);
-const AGENT_WRITES = new RegExp(`^/v1/operator/support-inbox/${CONVERSATION}/(?:replies|notes|done|resume|drafts/${MESSAGE}/(?:send|discard))$`);
+const AGENT_WRITES = new RegExp(`^/v1/operator/support-inbox/${CONVERSATION}/(?:replies|notes|done|resume|pause-sending|drafts/${MESSAGE}/(?:send|discard))$`);
 /** The support inbox routes a staff member's agent may call (support.ts operatorGate lets nothing else through). */
 export const supportAgentRoute = (method: string, path: string) => method === 'GET' ? AGENT_READS.test(path) : method === 'POST' && AGENT_WRITES.test(path);
 
@@ -100,6 +102,25 @@ async function approvalRequired(c: Ctx, db: DbExecutor, grantId: string, consent
   return refusal;
 }
 
+/**
+ * Inbox approval alone never grants a pause. The installation pins one specific staff approval, not a person,
+ * client label or OAuth grant. A different consent or even a new approval on the same connection needs a new pin.
+ * Check again under the mutation's locks so revocation and a pause have a definite order.
+ */
+export async function pauseApproval(db: DbExecutor, pin: string, actor: { keyId: string; userId: string; consent?: string }, lock = false) {
+  if (!actor.consent) return null;
+  const { rows: [row] } = await db.execute<{ id: string }>(sql`WITH live AS MATERIALIZED (
+    SELECT s.id, s.expires_at, g.expires_at AS grant_expires FROM support_agent_approvals s
+    JOIN nightmail_resource_grants g ON g.id=s.grant_id AND g.user_id=s.user_id
+    JOIN platform_operators p ON p.user_id=s.user_id AND p.role='operator' AND s.approved_at>=p.granted_at
+    WHERE s.grant_id=${actor.keyId} AND s.user_id=${actor.userId} AND s.consent=${actor.consent}
+      AND NOT g.revoked AND 'manage'=ANY(g.permissions) AND s.revoked_at IS NULL
+      AND encode(sha256(convert_to(s.id,'UTF8')),'hex')=${pin}
+    ${lock ? sql`FOR SHARE OF g,p,s` : sql``})
+    SELECT id FROM live WHERE expires_at>clock_timestamp() AND grant_expires>clock_timestamp()`);
+  return row?.id ?? null;
+}
+
 // ---------- the person's side: Operator → Agents ----------
 
 const UserCode = z.string().trim().min(1).max(20).describe('The code the agent shows, with or without its hyphen.');
@@ -132,6 +153,40 @@ const noRequest = () => new ApiError(404, 'NOT_FOUND', 'No agent of yours is wai
 export function registerSupportAgents(app: App) {
   const security: Record<string, string[]>[] = [{ dashboardSession: [] }, { secureDashboardSession: [] }];
   const tags = ['Operator'];
+  // A separate, in-process MCP operation, never a dashboard credential, bearer key, support AI or customer proposal.
+  app.openapi(createRoute({ hide: true, tags, method: 'post', path: '/v1/operator/support-inbox/{id}/pause-sending', operationId: 'operatorAgentPauseSending',
+    request: { params: z.object({ id: z.string().regex(/^conv_[a-z2-7]{26}$/) }), headers: z.object({ 'idempotency-key': z.string().min(1).max(200) }),
+      body: json(z.object({ workspaceId: z.string().min(1).max(100), version: z.number().int().positive(), reason: z.string().trim().min(10).max(1000), confirm: z.literal(true) }).strict()) },
+    responses: { 200: response(z.object({ ok: z.literal(true), version: z.number().int().nullable(), step: z.string().nullable() })), ...errors } }), async c => {
+    const authorization = c.env.config.operatorPause;
+    if (!authorization || c.env.platformCaller) throw operatorRequired();
+    const operator = await agentOperator(c), actor = c.get('actor');
+    const id = c.req.valid('param').id, body = c.req.valid('json'), wid = body.workspaceId;
+    // Scope even a shared staff connection to exactly one reviewed change. The approval and conversation IDs
+    // have fixed formats, the version is an integer, and the free-form workspace ID comes last.
+    const approval = operator.agent.approvalId;
+    const target = createHash('sha256').update(`${approval}:${id}:${body.version}:${wid}`).digest('hex');
+    if (target !== authorization.target || createHash('sha256').update(approval).digest('hex') !== authorization.approval)
+      throw new ApiError(403, 'PAUSE_NOT_AUTHORIZED', 'This connection is not authorized for that case and standing version.');
+    return c.json(await mutate(c, operator, wid, { ...body, approval }, async tx => {
+      const approved = await pauseApproval(tx, authorization.approval, { keyId: actor.keyId, userId: operator.userId, consent: actor.mcpConsent }, true);
+      if (approved !== approval) throw operatorRequired();
+      // An email can bind an account without naming a workspace. It must still belong to the verified owner
+      // of exactly one workspace. Never infer an account from the From address of a non-member conversation.
+      const { rows: [owner] } = await tx.execute(sql`SELECT c.id FROM support_conversations c
+        JOIN nightmail_users u ON u.id=c.user_id
+        JOIN workspace_members m ON m.user_id=u.id AND m.workspace_id=${wid} AND m.role='owner'
+        JOIN workspaces w ON w.id=m.workspace_id AND NOT w.exempt_hosted_quotas
+        WHERE c.id=${id} AND c.mode='member' AND c.status<>'closed' AND (c.workspace_id=${wid} OR (c.workspace_id IS NULL AND c.channel='email'
+          AND NOT EXISTS (SELECT FROM workspace_members x WHERE x.user_id=u.id AND x.role='owner' AND x.workspace_id<>${wid})))
+          AND ((c.channel='chat' AND c.verification='handoff') OR
+               (c.channel='email' AND c.verification IN ('dmarc','signin') AND ${mailboxProven(sql`u`)} AND lower(u.email)=lower(c.pending_address)))
+        FOR SHARE OF c,u,m,w`);
+      if (!owner) throw new ApiError(409, 'PAUSE_TARGET_MISMATCH', 'An open support conversation with the verified workspace owner is required.');
+      return operatorChanges.pause(tx, operator, wid, { reason: body.reason, ticketRef: id }, body.version);
+    }), 200);
+  });
+
   app.openapi(createRoute({ hide: true, tags, security, method: 'post', path: '/v1/operator/support-agents/lookup', operationId: 'operatorLookUpSupportAgent',
     description: 'The approval page (the operator role, a staff sign-in): the agent behind a code, which must be one of your own connections. Anyone else\u2019s code is 404.',
     request: { body: json(z.object({ userCode: UserCode }).strict()) }, responses: { 200: response(AgentRequest), ...errors } }), async c => {

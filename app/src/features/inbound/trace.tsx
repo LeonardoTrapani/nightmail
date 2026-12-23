@@ -9,7 +9,7 @@ export type TimelineStep =
   | { kind: 'return'; line: number }
 export type TraceRow = { recipient: string; kind: string; key: string; scores: Record<string, number | boolean>; steps: number; lines: number[]; error: string | null; actions: { op: string; ref?: string; value?: string }[]; timeline: TimelineStep[] }
 export type TraceRecipient = { address: string; tier?: string; route?: string | null; inboxes?: string[]; webhooks?: string[]; labels?: string[]; junk?: boolean; dropped?: boolean; warnings?: string[]; domainDefault?: 'store' | 'create_address' }
-export type DryRun = { version: number; steps: number; trace: TraceRow[]; recipients: TraceRecipient[] }
+export type DryRun = { version: number; steps: number; trace: TraceRow[]; recipients: TraceRecipient[]; decisionScores?: Record<string, number> }
 
 /** /receiving/trace, from before Test moved into the flow panel: Mail routing, the panel open on the address it was handed. */
 export function TracePage() {

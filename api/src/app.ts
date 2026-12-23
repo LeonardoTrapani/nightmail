@@ -124,8 +124,8 @@ function loadGroupRegistrar(group: Exclude<RouteGroup, 'mcp'>): Promise<(app: Ap
       case 'operator':
       case 'support': {
         const [{ registerOperator }, { registerAudit }, { registerSupport, registerSupportOperator }, { registerSupportConversations }, { registerSupportInbox }, { registerUiNotes }] = await Promise.all([import('./operator/routes.js'), import('./auth/audit.js'), import('./support/routes.js'), import('./support/conversations.js'), import('./support/inbox.js'), import('./operator/ui-notes.js')]);
-        const [{ registerSupportNotes }, { registerSupportActions }, { registerAbuse }, { registerAbuseAlerts }, { registerHealth }, { registerGlass }, { registerSupportStaffMail }, { registerFeedbackTriage }, { registerSupportAgents }] = await Promise.all([import('./support/notes.js'), import('./support/actions.js'), import('./operator/abuse/clusters.js'), import('./operator/abuse/alerts.js'), import('./operator/health/routes.js'), import('./operator/glass.js'), import('./support/staff-mail.js'), import('./agent/feedback-triage.js'), import('./support/agents.js')]);
-        return (target: App) => { registerOperator(target); registerHealth(target); registerGlass(target); registerAbuse(target); registerAbuseAlerts(target); registerAudit(target); registerSupport(target); registerSupportOperator(target); registerSupportConversations(target); registerSupportInbox(target); registerUiNotes(target); registerSupportNotes(target); registerSupportActions(target); registerSupportStaffMail(target); registerFeedbackTriage(target); registerSupportAgents(target); };
+        const [{ registerSupportNotes }, { registerSupportActions }, { registerAbuse }, { registerAbuseAlerts }, { registerSenderObservations }, { registerHealth }, { registerGlass }, { registerSupportStaffMail }, { registerFeedbackTriage }, { registerSupportAgents }] = await Promise.all([import('./support/notes.js'), import('./support/actions.js'), import('./operator/abuse/clusters.js'), import('./operator/abuse/alerts.js'), import('./operator/abuse/sender-observations.js'), import('./operator/health/routes.js'), import('./operator/glass.js'), import('./support/staff-mail.js'), import('./agent/feedback-triage.js'), import('./support/agents.js')]);
+        return (target: App) => { registerOperator(target); registerHealth(target); registerGlass(target); registerAbuse(target); registerAbuseAlerts(target); registerSenderObservations(target); registerAudit(target); registerSupport(target); registerSupportOperator(target); registerSupportConversations(target); registerSupportInbox(target); registerUiNotes(target); registerSupportNotes(target); registerSupportActions(target); registerSupportStaffMail(target); registerFeedbackTriage(target); registerSupportAgents(target); };
       }
       case 'billing': {
         const [{ registerBilling }, { registerStripeWebhook }] = await Promise.all([import('./billing/routes.js'), import('./billing/stripe/webhook.js')]);
@@ -252,40 +252,48 @@ function principalOf(c: Ctx, route: string) {
   return c.get('principal')?.type ?? actor?.credential ?? (actor ? 'internal' : c.get('mailboxAccess') ? 'inboxKey' : 'anonymous');
 }
 // One line per request: what the nightly report (scripts/nightly-report.ts) counts. Successes are sampled (core.log).
-// A request that took SLOW_REQUEST_MS or longer is marked `slow` and always written (src/log.ts), like every 5xx. Each
+// A request that took SLOW_REQUEST_MS or longer is marked `slow` and always written (src/log.ts), like every 5xx. A long
+// poll's sleeps are not work: `durationMs` is the time the request was busy and `pollWaitMs` the time it slept, so an idle
+// 30-second poll is a routine (sampled) success, not a slow one, and the report's p95 measures work, not `wait`. Each
 // request is also counted for the health tick (src/operator/health/counters.ts): its route's latency, its workspace's reads, its
 // error code and SQLSTATE, so those exist without a log search. Counting is in memory; the Worker (src/worker.ts) and the
 // Node server (src/server.ts) write the counts afterwards, on their own, so nothing here waits for or schedules that.
-function logRequest(c: Ctx, durationMs: number, retiringRoutes: ReadonlyMap<string, string>) {
+// Attach per-request Worker DB timing totals on requests at or above 3 s.
+const SLOW_DB_TIMING_MS = 3_000;
+function logRequest(c: Ctx, durationMs: number, startMono: number, retiringRoutes: ReadonlyMap<string, string>) {
   const status = c.res.status, route = routeOf(c), failure = c.get('failure');
   const timings = c.get('serverTimings'), code = failure ? errorCodeOf(failure.code) : undefined;
+  const timingFields = timings.length ? Object.fromEntries(timings.map(item => [item.name, Number(item.durationMs.toFixed(1))])) : undefined;
+  const pollWaitMs = c.get('pollWaitMs'), activeMs = Math.max(0, durationMs - (pollWaitMs ?? 0));
+  const db = activeMs >= SLOW_DB_TIMING_MS ? c.env?.dbTiming?.(startMono) : undefined;
   const refusedOrigin = route === '/internal/v1/analytics' && code === 'ORIGIN_NOT_ALLOWED';
   const origin = refusedOrigin ? c.req.header('origin') : undefined;
   const workspace = c.get('principal')?.workspace ?? (c.get('actor') as Ctx['var']['actor'] | undefined)?.workspaceId ?? c.get('mailboxAccess')?.workspaceId;
   const notice = retiringRoutes.get(c.req.method + ' ' + route);
   const noticeDay = notice ? new Date().toISOString().slice(0, 10) : undefined;
   if (notice && noticeDay) noticeResponse(c, notice, workspace || c.get('rateLimitedWorkspace'), noticeDay);
-  const activeMs = Math.max(0, durationMs - (c.get('pollWaitMs') ?? 0));
   const periodic = c.get('probe');
   if (periodic) {
     countProbe(periodic, { status, durationMs: activeMs, code, databaseCode: failure?.databaseCode });
     if (status < 400) return;
-    log(status >= 500 ? 'error' : 'warn', { event: periodic, route, method: c.req.method, status, durationMs, code, reason: failure?.reason, databaseCode: failure?.databaseCode });
+    log(status >= 500 ? 'error' : 'warn', { event: periodic, route, method: c.req.method, status, durationMs, code, reason: failure?.reason, steps: failure?.steps, databaseCode: failure?.databaseCode, ...(durationMs >= SLOW_DB_TIMING_MS ? { timings: timingFields, db } : {}) });
     return;
   }
   countRequest({ route, method: c.req.method, status, durationMs: activeMs, workspace: workspace || undefined, code, databaseCode: failure?.databaseCode });
   log(status >= 500 ? 'error' : status >= 400 ? 'warn' : 'info', {
-    event: 'request', requestId: c.get('requestId'), route, method: c.req.method, status, durationMs, slow: durationMs >= SLOW_REQUEST_MS || undefined,
+    event: 'request', requestId: c.get('requestId'), route, method: c.req.method, status, durationMs: activeMs, slow: activeMs >= SLOW_REQUEST_MS || undefined,
+    pollWaitMs: pollWaitMs ? Math.round(pollWaitMs) : undefined,
     ...(noticeDay && { deprecationDay: noticeDay, deprecationEvent: 'attempt' }),
     ...(failure?.mcpStale ? { protocolEra: 'legacy', staleReason: failure.mcpStale } : {}),
-    code, field: failure?.field, reason: failure?.reason, databaseCode: failure?.databaseCode, attachment: failure?.attachmentTypes,
+    code, field: failure?.field, reason: failure?.reason, steps: failure?.steps, databaseCode: failure?.databaseCode, attachment: failure?.attachmentTypes,
     // Which endpoint a caller expected, scrubbed (unmatchedTemplate): only for a path no route answered.
     path: route === 'unmatched' ? unmatchedPath(c, workspace || undefined) : undefined,
     originClass: refusedOrigin ? !origin ? 'missing' : origin === 'null' ? 'null' : 'cross-site' : failure?.origin?.originClass, fetchSite: failure?.origin?.fetchSite,
     workspace, principal: principalOf(c, route),
     accountStart: (c.req.method === 'POST' && c.req.path === '/api/auth/sign-in/account') || undefined,
     ...c.get('accountRequestMetrics'),
-    timings: timings.length ? Object.fromEntries(timings.map(item => [item.name, Number(item.durationMs.toFixed(1))])) : undefined,
+    timings: timingFields,
+    db,
   });
 }
 
@@ -338,7 +346,7 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
     const requestId = newRequestId(c.env);
     c.set('requestId', requestId); c.set('serverTimings', []); c.header('x-request-id', requestId); c.header('cache-control', 'no-store');
     for (const [name, value] of Object.entries(SECURITY_HEADERS)) c.header(name, value);
-    const start = Date.now();
+    const start = Date.now(), startMono = performance.now();
     const enqueued = await countEnqueued(next);
     // Auth handlers return native Responses, so apply correlation/cache policy after dispatch too. The public docs
     // (OpenAPI, Markdown, llms.txt) keep the five-minute public cache their routes set, whether sign-ups are open
@@ -349,7 +357,7 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
     for (const [name, value] of Object.entries(SECURITY_HEADERS)) if (!c.res.headers.has(name)) c.header(name, value);
     const timings = c.get('serverTimings');
     if (c.get('actor') && timings.length) c.header('server-timing', timings.map(item => `${item.name};dur=${item.durationMs.toFixed(1)}`).join(', '));
-    if (!(snsIngress(c.req.path) && [400,429].includes(c.res.status))) logRequest(c, Date.now() - start, retiringRoutes);
+    if (!(snsIngress(c.req.path) && [400,429].includes(c.res.status))) logRequest(c, Date.now() - start, startMono, retiringRoutes);
     // Wake only after this request committed jobs: each wake locks the shared job_schedule row and starts a drain.
     // SES owns its two lanes: a newly queued inbound receipt starts ingest; sending feedback uses its own queue.
     const wakeJobs = c.get('actor')?.wakeJobs;
@@ -502,7 +510,7 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
     // Messages, record keys and unsupported keys are caller text: log only the schema's own top-level field names.
     const field = responseError.logField !== undefined ? responseError.logField || undefined : schemaFields(responseError.field);
     // The request line (logRequest) carries the code; an unexpected failure also logs its stack.
-    c.set('failure', { code: responseError.code, field, databaseCode: databaseCodeOf(error), origin: responseError.origin, attachmentTypes: responseError.attachmentTypes, reason: responseError.logReason });
+    c.set('failure', { code: responseError.code, field, databaseCode: databaseCodeOf(error), origin: responseError.origin, attachmentTypes: responseError.attachmentTypes, reason: responseError.logReason, steps: responseError.logSteps });
     // Best effort, and never this request's failure: limitReached and dailyLimitAlert log what they could not queue.
     if (responseError.limitReachedFor) {
       await (await import('./auth/notices.js')).limitReached(c.env, responseError.limitReachedFor).catch(() => {});
@@ -584,8 +592,8 @@ export async function createOpenApiApp(): Promise<App> {
   registerWorkspaces(full); registerProviderConnections(full); registerMcp(full); registerPublicStats(full); registerOverviewSetup(full); registerOperator(full);
   registerAudit(full); registerSupport(full); registerSupportOperator(full); registerSupportConversations(full); registerSupportInbox(full); registerUiNotes(full);
   registerBilling(full); registerStripeWebhook(full); registerFeedback(full); registerSenders(full);
-  const [{ registerSupportNotes }, { registerSupportActions }, { registerAnalytics }, { registerAbuse }, { registerAbuseAlerts }, { registerDiskAlert }, { registerHealth }, { registerGlass }, { registerLinkedImages }, { registerSupportStaffMail }, { registerFeedbackTriage }, { registerSupportAgents }] = await wrapModuleLoad(() => Promise.all([import('./support/notes.js'), import('./support/actions.js'), import('./analytics/routes.js'), import('./operator/abuse/clusters.js'), import('./operator/abuse/alerts.js'), import('./operator/disk-alert.js'), import('./operator/health/routes.js'), import('./operator/glass.js'), import('./sending/linked-images.js'), import('./support/staff-mail.js'), import('./agent/feedback-triage.js'), import('./support/agents.js')]));
-  registerSupportNotes(full); registerSupportActions(full); registerSupportStaffMail(full); registerFeedbackTriage(full); registerSupportAgents(full); registerAnalytics(full); registerAbuse(full); registerAbuseAlerts(full); registerDiskAlert(full); registerHealth(full); registerGlass(full); registerLinkedImages(full);
+  const [{ registerSupportNotes }, { registerSupportActions }, { registerAnalytics }, { registerAbuse }, { registerAbuseAlerts }, { registerSenderObservations }, { registerDiskAlert }, { registerHealth }, { registerGlass }, { registerLinkedImages }, { registerSupportStaffMail }, { registerFeedbackTriage }, { registerSupportAgents }] = await wrapModuleLoad(() => Promise.all([import('./support/notes.js'), import('./support/actions.js'), import('./analytics/routes.js'), import('./operator/abuse/clusters.js'), import('./operator/abuse/alerts.js'), import('./operator/abuse/sender-observations.js'), import('./operator/disk-alert.js'), import('./operator/health/routes.js'), import('./operator/glass.js'), import('./sending/linked-images.js'), import('./support/staff-mail.js'), import('./agent/feedback-triage.js'), import('./support/agents.js')]));
+  registerSupportNotes(full); registerSupportActions(full); registerSupportStaffMail(full); registerFeedbackTriage(full); registerSupportAgents(full); registerAnalytics(full); registerAbuse(full); registerAbuseAlerts(full); registerSenderObservations(full); registerDiskAlert(full); registerHealth(full); registerGlass(full); registerLinkedImages(full);
   return full;
 }
 

@@ -1,15 +1,16 @@
 import { LANGUAGES, NO_DEDICATED_IP, TYPESCRIPT_SDK, fact, formatCount, gap, nightmail, readOn, tierSizes, type Entry, type Offer, type Tier } from '../prices.ts'
 
 // Nightmail vs Postmark (/compare/postmark): a comparison's whole entry (prices.ts, Entry). Every figure was read on
-// Postmark's own pages on CHECKED: the plans and their overage in the script its pricing page draws them from.
-const CHECKED = '2026-11-25'
+// Postmark's own pages on CHECKED: the plans and their overage in the script its pricing page draws them from, whose
+// address has a hash that changes when Postmark deploys.
+const CHECKED = '2026-12-22'
 const read = readOn(CHECKED)
-const GAPS_READ = readOn('2026-11-26')
+const GAPS_READ = readOn('2026-12-22')
 
 const POSTMARK = 'https://postmarkapp.com/pricing'
-// Its free Developer plan (read on 26 Nov 2026), below every size here: /free-email-api lists it (docs/free.ts).
-const FREE = readOn('2026-11-26')(POSTMARK, 'Everyone starts on our free Developer plan, which includes 100 emails every month. And it never expires or runs out.')
-const SCRIPT = 'https://postmarkapp.com/dist/js/pricing.44675b0a700fd8b9c0ca.js'
+// Its free Developer plan, below every size here: /free-email-api lists it (docs/free.ts).
+const FREE = read(POSTMARK, 'Everyone starts on our free Developer plan, which includes 100 emails every month. And it never expires or runs out.')
+const SCRIPT = 'https://postmarkapp.com/dist/js/pricing.b5d20d2216d25281b3ea.js'
 const tier = (size: number, cents: number, overage: number, quote: string): Tier => ({ size, cents, overage, source: read(SCRIPT, quote) })
 const users = (count: number | null) => ({ count, source: read(POSTMARK, 'Number of Users Up to 6 users Up to 4 users Up to 6 users Unlimited users') })
 // Every size Postmark's pricing page sells each plan at. Past a plan's emails Postmark bills each extra 1,000 at the
@@ -56,20 +57,22 @@ export const postmark: Entry = {
   offer,
   model: { per: 'email' },
   sizes,
-  // Every size Postmark's page sells, from 10,000 (its smallest paid plan) to 1,500,000 (past it Postmark names no price).
+  // Every size Postmark's page sells, from 10,000 (its smallest paid plan) to 1,500,000 (past it, extra emails at the plan's rate, and
+  // custom pricing from 3,000,000).
   steps: tierSizes(offer, 10_000, Infinity),
   lead: 'Postmark sells a monthly allowance of email and charges for each 1,000 past it. Nightmail charges for each email.',
-  assume: 'One recipient each, nothing received, Postmark’s cheapest plan, or a smaller one plus its extra emails where that costs less. List prices before tax.',
+  assume: 'One recipient each, nothing received, Postmark’s cheapest plan, or a smaller one plus its extra emails where that costs less. Postmark’s Free plan is 100 emails a month, below every size here. List prices before tax.',
   rows: [
     fact('A free allowance for received email', `Received email has its own ${formatCount(nightmail.freeReceived)} free a month.`, 'Postmark counts each processed inbound message as an email.', read('https://postmarkapp.com/support/article/1107-how-does-monthly-pricing-work', 'A sent Transactional or Broadcast message, a Sandboxed test message, and a processed Inbound message all count as 1 email.'), { shared: 'free' }),
-    fact('Receiving on every account', 'Receiving on every account.', 'Postmark lists inbound processing on its Pro and Platform plans.', read(POSTMARK, 'Pro $16.50 /mo … Inbound email processing … Platform $18.00 /mo … Inbound email processing'), 'Every account can receive email'),
-    fact('Teammates at no charge', 'No charge for teammates.', 'Postmark Basic allows up to 4 users and Pro up to 6.', users(4).source, { shared: 'teammates' }),
+    // The plans' feature table marks the Inbound Email row with icons: the quote gives each cell's mark in brackets.
+    fact('Receiving on every account', 'Receiving on every account.', 'Postmark’s Basic plan doesn’t include inbound processing; its Free, Pro and Platform plans do.', read(POSTMARK, 'Features Free Basic Pro Platform … Inbound Email [Free: included] [Basic: not-included] - [Pro: included] [Platform: included]'), 'Every account can receive email'),
+    fact('Teammates at no charge', 'No charge for teammates.', 'Postmark Basic allows up to 4 users and Pro up to 6; Platform has no limit.', users(4).source, { shared: 'teammates' }),
   ],
   // Postmark's readers first see the API, receiving and the allowances.
   panels: ['send', 'receive', 'free', 'team', 'agent', 'domain', 'campaign'],
-  // What it offers that Nightmail doesn't, read on its own pages on 26 Nov 2026 (prices.ts, Gap).
+  // What it offers that Nightmail doesn't, read on its own pages on GAPS_READ (prices.ts, Gap).
   gaps: [
-    gap('dedicated IPs', 'Postmark provides dedicated IPs to customers sending 300,000 messages a month or more.', /\bdedicated IPs?\b/i, GAPS_READ('https://postmarkapp.com/dedicated-ips', 'Dedicated IPs Available to customers sending 300k messages a month or more.'), NO_DEDICATED_IP),
+    gap('dedicated IPs', 'Postmark sells dedicated IPs from $50 a month each, on Pro and Platform, to customers sending 300,000 emails a month or more.', /\bdedicated IPs?\b/i, GAPS_READ(POSTMARK, 'Dedicated IPs Starts at $50 /month per IP Our fully managed dedicated IPs are available to customers sending 300,000 emails per month or more. Only available on Pro plans or higher'), NO_DEDICATED_IP),
     gap('weekly DMARC report digests', 'Postmark’s DMARC monitoring sends a free weekly email that summarizes the DMARC reports for your domains.', /\bDMARC (?:reports?|digests?|monitoring)\b/i, GAPS_READ('https://dmarc.postmarkapp.com/', 'A free weekly email to help monitor & implement DMARC')),
     gap('libraries for Python, Ruby, .NET, Java and PHP', 'Postmark has official libraries for Python, Ruby (and Rails), .NET, Java and PHP.', LANGUAGES, GAPS_READ('https://postmarkapp.com/developer/integration/official-libraries', 'Official libraries - TypeScript - Python SDK - Rails gem - Ruby gem - .NET - Java - PHP'), TYPESCRIPT_SDK),
   ],

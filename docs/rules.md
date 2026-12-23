@@ -4,9 +4,9 @@ A **rule** is a short script that runs when mail reaches an inbox or address. It
 
 ![A rule's page: its name, the addresses it runs on, Save, and its code with live checks](images/rules/editor.png)
 
-In the dashboard, rules and destinations (the API's endpoints) are tabs of **Receiving**, next to Addresses. [receiving.md](receiving.md) explains how they fit together. The Rules tab lists every rule as a sentence ("Post new mail to support in Slack"), with its addresses, when it last matched, an on/off switch and a menu (Edit, Delete). A rule has one page, its code, whatever made it: the name, the addresses it runs on (their order and **Run the next one too** open from that line), Undo, Save and a menu (Turn off, Sender lists and AI access, Delete rule). Save writes the code, the addresses and on or off as one version. **New rule** offers splitting an address's mail two ways (**Split by words**, **Split by meaning**: the address builder, on the address it came from or the one chosen next), then the [recipes](#recipes); under **Advanced**, **Write code** opens the editor and **Ask your agent** has an agent write one.
+In the dashboard, rules and destinations (the API's endpoints) are tabs of **Mail routing**, next to Addresses. [/docs/receiving.md](/docs/receiving.md) explains how they fit together. The Rules tab lists every rule as a sentence ("Post new mail to support in Slack"), with its addresses, when it last matched, an on/off switch and a menu (Edit, Delete). A rule has one page, its code, whatever made it: the name, the addresses it runs on (their order and **Run the next one too** open from that line), Undo, Save and a menu (Turn off, Sender lists and AI access, Delete rule). Save writes the code, the addresses and on or off as one version. **New rule** offers splitting an address's mail two ways (**Split by words**, **Split by meaning**: the address builder, on the address it came from or the one chosen next), then the [recipes](#recipes); under **Advanced**, **Write code** opens the editor and **Ask your agent** has an agent write one.
 
-Rules were called rituals, and AI decisions omens, until November 2026. The earlier names still work in the API as deprecated aliases: see [Earlier names](#earlier-names).
+Rules were called rituals, and AI decisions omens, until November 2026. The `/v1/rituals` endpoints and their MCP tools are removed, while deprecated config keys and stored field names remain: see [Earlier names](#earlier-names).
 
 - [Concepts](#concepts), [recipes](#recipes) and [the pipeline](#the-pipeline)
 - [Language reference](#language-reference): [entry point](#entry-point), [what you can write](#what-you-can-write), [`email` and `ctx`](#email-and-ctx), [built-ins](#built-ins), [endpoints](#calling-endpoints), [AI decisions](#ai-decisions), [sender lists](#sender-lists), [limits](#limits), [errors](#compile-errors)
@@ -52,8 +52,8 @@ A recipe is a sentence with blanks. Filling them in writes the rule's script, an
 ```mermaid
 flowchart TD
   ses["SES receipt"] --> claim["Ingest claim<br/>loads the compiled route + rule plan<br/>(no extra database round trips)"]
-  claim --> match["Routing match per recipient<br/>exact → pattern → plus → catch-all → default"]
-  match --> pick["Attached rules for the recipient's<br/>inbox and address, in order (≤ 3)"]
+  claim --> match["Routing match per recipient<br/>exact → address → pattern → subaddress → catchall → default"]
+  match --> pick["Attached rules for the recipient's<br/>inbox and address, in order (≤ 10)"]
   pick --> asks{"Any AI decisions and the domain<br/>or route opted in?"}
   asks -- yes --> ai["One AI call per message:<br/>every question at once, closed schema"]
   asks -- no --> run
@@ -68,7 +68,7 @@ flowchart TD
 
 - A rule error stops evaluation for that recipient. Nightmail discards pending rule actions, marks the message as junk with `ritual-error` (the label keeps its name from before the rename), and uses the existing junk delivery rules. Rule text and regex operations inspect at most the first 65,536 characters. A regex test also spends one step for every 64 bytes of matcher state it builds; a pattern that needs more than 512 KiB of state for a text (many wildcards in a row, for example) is a rule error for that message, so prefer `includes`, anchors and specific words over long runs of `.`.
 - Local actions commit with the message, so nobody sees mail before its final disposition. External calls are queued only after that commit.
-- A dry run (`testRules`) runs the same pipeline on a stored message or pasted MIME inside a rolled-back transaction. It never delivers, never asks the AI and never saves; pass `scores` (or set answers in the dashboard) to see what an AI decision's answer would do.
+- A dry run (`testRules`) runs the same pipeline on a stored message or pasted MIME inside a rolled-back transaction. It never delivers and never saves; by default it does not ask the AI — pass `scores` (or set answers in the dashboard), or pass `evaluateDecisions: true` (**Run AI** / **Ask AI (live)**, capped at 20/min and 500/day per workspace) to evaluate opted-in questions live.
 
 ### Stepping through a dry run
 
@@ -77,7 +77,7 @@ Each trace row has a `timeline`: the evaluation in the order it happened, at mos
 | Step | Fields | Meaning |
 |---|---|---|
 | `condition` | `line`, `column`, `endLine`, `endColumn`, `result` | An `if` or `?:` test, its source span and what it evaluated to. |
-| `decisions` | `line`, `scores` | The AI decision answers the rule read: the `scores` you passed, recorded answers, or each decision's `onError` value. |
+| `decisions` | `line`, `scores` | The AI decision answers the rule read: the `scores` you passed, live or recorded answers, or each decision's `onError` value. |
 | `action` | `line`, `op`, `ref?`, `value?` | `label`, `junk`, `block`, `drop`, `allow`, `inbox.deliver` (`ref: inbox:<key>`) or an endpoint call (`ref: endpoint:<name>`). |
 | `return` | `line` | The `return` that ended the rule. |
 
@@ -108,7 +108,7 @@ export default function route(email, ctx) {
 ]
 ```
 
-The dashboard animates it. **Trace** (Receiving → Trace) runs a recent email, a sample or a pasted message through the saved config. Conditions light up true or false in the source one at a time, AI decision scores fill in, then the actions and where the mail ends up. Reduced motion shows the result at once.
+The dashboard animates it. **Test** in the address flow panel (**Mail routing** → select an address → **Test**) runs a sample email through the saved config. Conditions light up true or false in the source one at a time, AI decision scores fill in, then the actions and where the mail ends up. Reduced motion shows the result at once.
 
 **Try on recent mail** on a rule's page (⌘↵) runs only the rule you're writing, unsaved, on recent emails to its addresses, each as if the rule were attached to the address the email was sent to and with the AI answer the email got when it arrived. Each email shows what the draft does to it; one the draft treats differently from the saved rule is marked, and an email opens to its address and the AI's answer. Nothing runs while it is closed.
 
@@ -144,11 +144,12 @@ The parameters are always `email` and `ctx` (`ctx` is optional). Top-level `cons
 
 | Field | Type | Notes |
 |---|---|---|
-| `subject`, `text`, `visibleText`, `html` | string | `visibleText` drops hidden content (64 KiB max). `html` is sanitized or `null`. |
+| `subject`, `text`, `visibleText`, `html` | string | `text` and `html` are sliced to 65,536 characters. `visibleText` drops hidden content (64 KiB max). `html` is sanitized or `null`. |
+| `hiddenContent` | boolean | True when the HTML hides text from readers. |
 | `from` | `{ name, address, local, domain }` | `name` is unverified unless `auth.fromVerified`. |
 | `to`, `cc`, `replyTo` | arrays of the same shape | |
 | `envelope` | `{ from, to[] }` | SMTP envelope. |
-| `auth` | `{ fromVerified, spf, dkim, dmarc }` | `fromVerified` is true when DMARC-aligned SPF or DKIM authenticates the From domain. Verdicts are `pass`, `fail`, `gray` or `none`. |
+| `auth` | `{ fromVerified, spf, dkim, dmarc }` | `fromVerified` is true when DMARC-aligned SPF or DKIM authenticates the From domain. Verdicts are `pass`, `fail`, `gray`, `processing_failed` (not evaluated) or `none`. |
 | `spam` | `{ ses, junk, reason }` | `junk` is Nightmail's verdict so far. |
 | `flags` | `{ automated, autoReply, bulk, listId, forwardHops }` | |
 | `thread` | `{ id, isReply, inReplyTo, references[] }` | |
@@ -157,7 +158,7 @@ The parameters are always `email` and `ctx` (`ctx` is optional). Top-level `cons
 | `headers` | use `email.headers.get(name)`, `.getAll(name)`, `.has(name)` | Names are case-insensitive. |
 | `id`, `messageId`, `date`, `receivedAt`, `size`, `parsed`, `truncated` | | |
 
-`ctx` describes the recipient this run is for: `recipient`, `local`, `host`, `subaddress`, `route.id`, `route.tier`, `defaults` (destinations routing chose), `junk`, `now` (receipt time; there is no clock).
+`ctx` describes the recipient this run is for: `recipient`, `local`, `host`, `subaddress`, `route.id`, `route.tier` (`exact`, `address`, `pattern`, `subaddress`, `catchall` or `default`), `defaults` (destinations routing chose), `junk`, `now` (receipt time; there is no clock).
 
 The full, typed list for your workspace (including your endpoint names, inbox keys and lists) is `getRuleTypings`; the dashboard editor uses it for completions.
 
@@ -185,8 +186,8 @@ Every endpoint is called the same way, by name; its type decides the payload, an
 
 | Type | Call | Payload |
 |---|---|---|
-| `slack` | `endpoints.support({ text: "…" })` | Plain text. Mentions, markup and link previews are off. |
-| `discord` | `endpoints.alerts({ content: "…" })` | Plain text. Mentions are off. |
+| `slack` | `endpoints.support({ text: "…" })` | Plain text, max 3,000 chars (`&<>` escaped, `mrkdwn: false`). Mentions, markup and link previews are off. |
+| `discord` | `endpoints.alerts({ content: "…" })` | Plain text, max 2,000 chars (markdown escaped, `flags: 4`). Mentions and embeds are off. |
 | `webhook` | `endpoints.crm({ … })` or `endpoints.crm()` | Any record: it arrives as the signed request's JSON body, with `Idempotency-Key`. Without one, the webhook gets the `message.received` event. |
 | `forward` | `endpoints.team()` | None: it forwards this message whole (text, HTML and attachments) from the receiving address. |
 
@@ -206,7 +207,7 @@ if (result.urgent) endpoints.oncall({ text: email.subject })
 - Questions are literal text, fixed when you save, so a message cannot change what is asked. Answers are plain data: use them in any condition.
 - The AI sees the subject, sender, authentication verdicts and up to 8,000 characters of visible text, framed as untrusted evidence. It answers only the declared questions with a closed schema.
 - AI decisions are asked only for opted-in receiving domains or routes. Their attachments may reference at most ten distinct questions across the plan. When the AI cannot answer, the configured `onError` applies. `"defer"` retries for up to 30 minutes from receipt creation, then marks that recipient’s message as junk with `ritual-error`.
-- One call per message answers every question across every rule (up to ten). Dry runs reuse the stored answers or the `scores` you pass, and never ask the AI.
+- One call per message answers every question across every rule (up to ten). Dry runs reuse stored answers or the `scores` you pass by default; pass `evaluateDecisions: true` (capped at 20/min and 500/day per workspace) to evaluate opted-in questions live.
 - AI rules are free. Each call is counted on the `omen` meter (`getBillingUsage` with `meter=decision`) but not charged.
 - `omens(email, …)`, the function's name before the rename, compiles to the same plan: stored sources that use it keep working unchanged.
 
@@ -227,9 +228,11 @@ Lists live in the config: `"senderLists": { "vip": ["ceo@example.com", "@partner
 | Actions | 32 per run; three calls per endpoint per recipient |
 | Output | 64 KiB per action, 256 KiB per message |
 | AI decisions | 10 per rule, 10 distinct questions per message |
+| Compiled plan | 128 KiB compiled IR per rule |
+| Sender lists & opt-ins | 500 entries per list; 100 `evaluateDomains`; 100 `evaluateRoutes` |
 | Regex | 256 characters, 512 RE2 instructions, 64 Ki characters of input, 512 KiB of matcher state per test |
 
-Measured cost on a warm plan is 4–6 µs of CPU per message for typical rules (`NIGHTMAIL_BENCH=1` runs the benchmark).
+Measured cost on a warm plan is 4–6 µs of CPU per message for typical rules.
 
 ### Compile errors
 
@@ -254,7 +257,7 @@ Other examples: `slack.billing(…)` → *Endpoints are called by name, whatever
 
 ## Examples
 
-These are the built-in templates (`listRuleTemplates` fills in your endpoint names). Each one compiles; the test suite checks it.
+These are the built-in templates (`listRuleTemplates` fills in your endpoint names). Each one compiles.
 
 **Post authenticated mail to Slack**
 
@@ -347,7 +350,7 @@ Both `decisions(…)` calls are answered by the same single AI request.
 |---|---|---|
 | `slack` | `url`: the incoming webhook URL | Created. The URL is a credential: stored encrypted, pinned to `hooks.slack.com`, never returned. |
 | `discord` | `url`: the webhook URL | Created. Same handling, pinned to `discord.com`. |
-| `webhook` | `url`, optional `headers`, `timeoutSeconds`, `retryAttempts` | Created. Returns its signing secret once. It is also usable from routes as `webhook:<name>`. |
+| `webhook` | `url`, optional `headers`, `timeoutSeconds`, `retryAttempts` | Created. Returns its signing secret once. URL is stored in plain text (masked to last 4 chars); signing secret and custom headers are AES-256-GCM encrypted. Replacing a webhook URL drops custom headers unless resent. Also usable from routes as `webhook:<name>`. See [/docs/endpoints.md](/docs/endpoints.md). |
 | `forward` | `address`, optional `from` (the receiving address that asks), `preverify` | The recipient chooses Allow in the emailed link, or at once with `preverify` for an address on a domain this workspace verified. Routes then deliver to it as `forward:<name>` (or its `con_…` ID), with no rule. |
 
 `getEndpoint` returns `status` (`ready`, `pending`, `expired`, `declined`, `paused`) and a `nextStep` for people and agents. `updateEndpoint` changes the rate, retry policy, pause state or URL; `testEndpoint` posts a fixed test message; `deleteEndpoint` refuses while a rule or route uses it. Endpoint URLs are write-only, so a Slack, Discord or webhook endpoint that was paused because the approval that created or changed it was removed resumes only after its URL is sent again: `updateEndpoint { "url": "…", "paused": false }` (`ENDPOINT_URL_REQUIRED` otherwise, also for `testEndpoint`). A forward paused the same way resumes with `{ "paused": false }`: its address is shown and cannot change.
@@ -375,7 +378,7 @@ stateDiagram-v2
 - **Abuse limits.** 20 requests per workspace per day, 3 per address per workspace per day and 5 per address per day across all workspaces. Declining, or the stop link in any forwarded message, blocks that workspace from asking the address again for 30 days.
 - **What is forwarded.** Only mail that passed the virus scan, is not junk, automated or a mailing list, and did not fail DMARC (decided once at ingest as `verdicts.forwardEligible`); loops are refused (any `X-Nightmail-Loop`, or the earlier `X-Bane-Loop`), and each message is forwarded once per endpoint, whether a rule, a route or both send it there. A forward is sent and billed like any other mail from that address, so the workspace's sending limits apply to it and there is no separate daily budget; each endpoint forwards at most 1,000 an hour (`429 FORWARD_LIMIT`), which stops a runaway loop.
 - **Whole messages.** A forward carries the message's text, its HTML through the same allow-list as every received HTML passed on (formatting, links, tables and inline `cid:` images stay; scripts, forms, styles and remote embeds don't) and its attachments, inline images included. Attachments go along up to what one sent message may carry, in their order: 100 files and 25 MiB decoded in all. Any other, and any type SES won't deliver (such as `.exe`), is named at the end of the forward instead. On hosted Nightmail a forwarded file is someone else's, so each must also pass the content screen's attachment check whatever the sender's standing (a standard image, PDF, office document, archive, audio, video or plain-text file whose name, type and content agree; inline files only as raster images), or it is named instead. A message stored only in part (`bodyTruncated`) says so there too.
-- **Headers.** From is the receiving address the mail was sent to (or, for a route on a pattern, catch-all or an address without an inbox of its own, the one that asked the recipient to confirm), with the original sender in the display name (`Ana via support`); Reply-To is the original Reply-To or From, so a reply reaches the sender. SES signs with the workspace's domain, so SPF and DKIM align with From and the forward passes DMARC whatever the original sender's policy. Keeping the original From with `Resent-*` fields would fail DMARC (a `p=reject` sender's mail would be refused), and SES sends only from verified identities. Every forward carries `Auto-Submitted: auto-generated` and a signed `X-Nightmail-Loop` token, and either one stops a message from being forwarded again, so a forward that comes back (A to B and B to A, through another installation or a forwarder that keeps headers) ends there. A forward to a receiving host of the workspace itself is refused when it is created (`FORWARD_LOOP`).
+- **Headers.** From is the receiving address the mail was sent to (or, for a route on a pattern, catch-all or an address without an inbox of its own, the one that asked the recipient to confirm), with the original sender in the display name (`Ana` when author-verified, otherwise `ana at example.org`); Reply-To is the original Reply-To or From, so a reply reaches the sender. SES signs with the workspace's domain, so SPF and DKIM align with From and the forward passes DMARC whatever the original sender's policy. Keeping the original From with `Resent-*` fields would fail DMARC (a `p=reject` sender's mail would be refused), and SES sends only from verified identities. Every forward carries `Auto-Submitted: auto-generated` and a signed `X-Nightmail-Loop` token, and either one stops a message from being forwarded again, so a forward that comes back (A to B and B to A, through another installation or a forwarder that keeps headers) ends there. A forward to a receiving host of the workspace itself is refused when it is created (`FORWARD_LOOP`).
 
 ### Retries and rate limits
 
@@ -398,7 +401,7 @@ sequenceDiagram
     D-->>Q: retry after max(backoff with jitter, Retry-After)
   else timeout or dropped connection
     D-->>Q: retry only if idempotent or retryOnTimeout
-  else other 4xx
+  else 3xx or other 4xx
     D-->>Q: failed, not retried
   end
 ```
@@ -408,7 +411,7 @@ sequenceDiagram
 | Calls per minute (default) | 60 | 30 | 600 | 60 |
 | Replays an unknown outcome | only with `retryOnTimeout` | only with `retryOnTimeout` | with `retryOnTimeout` or `idempotent` | always (deduplicated in the send transaction) |
 
-Backoff starts at 15 seconds and grows ×4 up to 12 hours, with ±25% jitter, never sooner than `Retry-After` (seconds, decimals or an HTTP date). The attempt limit is the endpoint's `retryAttempts` (default 9). Every action has an ID that stays the same across retries.
+Backoff starts at 15 seconds and grows ×4 up to 12 hours, with ±25% jitter, never sooner than `Retry-After` (seconds, decimals or an HTTP date, capped at 7 days). Total attempts equal `1 + retryAttempts`: default 9 retries (10 total attempts) for `nightmail` format, 3 retries (4 total attempts) for `inbound` format. Every action has an ID that stays the same across retries.
 
 ## API, SDK and MCP
 
@@ -419,12 +422,12 @@ Backoff starts at 15 seconds and grows ×4 up to 12 hours, with ±25% jitter, ne
 | Save | `saveRule`, `applyRules` (whole config), `attachRules`, `deleteRule`, `restoreRuleVersion` |
 | Recipes | `listRuleRecipes`, `createRuleFromRecipe`, `updateRuleFromRecipe` |
 | Turn on or off | `updateRule` (`enabled`) |
-| Dry run | `testRules` (`messageId` or `mime`, optional `config`, `scores`); each trace row has a step-by-step `timeline` |
+| Dry run | `testRules` (`messageId` or `mime`, optional `config`, `scores`, `evaluateDecisions`); each trace row has a step-by-step `timeline` |
 | Typings and templates | `getRuleTypings`, `listRuleTemplates` |
 | AI decision opt-in | `setDecisionOptIns` |
-| Endpoints | `listEndpoints`, `getEndpoint`, `createEndpoint`, `updateEndpoint`, `deleteEndpoint`, `sendEndpointVerification`, `testEndpoint` |
+| Endpoints | `listEndpoints`, `getEndpoint`, `createEndpoint`, `updateEndpoint`, `deleteEndpoint`, `sendEndpointVerification`, `testEndpoint`, `getEndpointReplyForwarding`, `setEndpointReplyForwarding` (see [/docs/endpoints.md](/docs/endpoints.md)) |
 
-The config is `{ rules, attachments: [{ rule, target, continue }], senderLists, evaluateDomains, evaluateRoutes }`. Writes take `If-Match` with the version you read (MCP: `ifMatch`) and fail with `VERSION_CONFLICT` if it changed; without it, a recipe or on/off write applies to the latest version, since it changes only that rule. Creates take `Idempotency-Key` (MCP: `idempotencyKey`). Over MCP these tools are in the `rules` and `endpoints` toolsets and need an owner or admin's approval with `manage`; rules, endpoints and keys an agent creates stop working when that approval is revoked. See [docs/mcp-coverage.md](mcp-coverage.md).
+The config is `{ rules, attachments: [{ rule, target, continue }], senderLists, evaluateDomains, evaluateRoutes }`. Writes take `If-Match` with the version you read (MCP: `ifMatch`) and fail with `VERSION_CONFLICT` if it changed; without it, a recipe or on/off write applies to the latest version, since it changes only that rule. Creates take `Idempotency-Key` (MCP: `idempotencyKey`). Over MCP these tools are in the `rules` and `endpoints` toolsets and need an owner or admin's approval with `manage`; rules, endpoints and keys an agent creates stop working when that approval is revoked. See [/docs/mcp.md](/docs/mcp.md).
 
 ```sh
 curl -X POST "$NIGHTMAIL/v1/rules/check" -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \

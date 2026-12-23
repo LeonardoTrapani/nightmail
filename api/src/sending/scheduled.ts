@@ -11,7 +11,8 @@ import { emails } from '../db/sending.js';
 import { linkAllowance, recordLinkUse } from '../domains/link-domains.js';
 import { type AdmissionMail, admission, actorJson, charges, type Admitted, type Refused, shadowBilling } from './admission.js';
 import { SEND_LIMITS, contentBytes } from './limits.js';
-import { resolveHostedContentPolicy } from './mime.js';
+import { resolveHostedContentPolicy, hasUsableScreenVerdict, screenSourceOf } from './mime.js';
+import { loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
 
 // ── Scheduled single sends (sendEmail scheduledAt) ──
 // A scheduled email is a sending_emails row in status scheduled, which the dispatcher never leases, plus one release job
@@ -76,7 +77,9 @@ export const releaseScheduled: JobHandler = retryDatabaseFailures(async (runtime
     try { await runtime.dispatch?.(route.region, route.connection?.aws_account_id, 1, route.connection?.kind, priority, maxSendRate); }
     catch { log('warn', { code: 'DISPATCH_WAKE_FAILED', jobId: job.id, message: 'Released mail is durable; the dispatcher polls and the scheduler pings it.' }); }
   } else if (outcome?.webhooks) await wakeWebhooks(runtime, outcome.webhooks);
-  async function release() { return runtime.db.transaction(async tx => {
+  async function release() {
+    if (!isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime);
+    return runtime.db.transaction(async tx => {
     // Its time by the database's clock, which the job runner's claim also reads.
     const [row] = await tx.select({ status: emails.status, scheduledAt: emails.scheduledAt, actorKeyId: emails.actorKeyId, from: emails.from, snapshot: emails.snapshot, simulated: emails.simulated,
       senderId: sql<string | null>`sending_emails.sender_id`,
@@ -123,14 +126,17 @@ export const releaseScheduled: JobHandler = retryDatabaseFailures(async (runtime
         }
       }
       const route = d.mails[0]!;
-      const needsVerdict = s.screenVerdict?.status !== 'passed' && s.screenVerdict?.status !== 'platform' && resolveHostedContentPolicy(runtime.config, {
-        shared: route.connection?.kind === 'shared', from: row.from, probation: false, simulated: isSimulatedSes(runtime), kind: s.kind, screen: s.screen,
-      }).screened;
+      const overrides = screenPolicyOverrides(runtime, wid, screenSourceOf(row.actorKeyId, s));
+      const policyInput = { shared: route.connection?.kind === 'shared', from: row.from, probation: false, simulated: isSimulatedSes(runtime), kind: s.kind, screen: s.screen };
+      const usable = hasUsableScreenVerdict(s.screenVerdict);
+      const needsVerdict = !usable && resolveHostedContentPolicy(runtime.config, policyInput, overrides).screened;
+      const skipVerdict = !usable && !needsVerdict && overrides.classifierOverrideId && resolveHostedContentPolicy(runtime.config, policyInput).screened
+        ? { status: 'skipped' as const, reason: `override:${overrides.classifierOverrideId}`, rules: null } : null;
       const { rows: [lim] } = await tx.execute<{ rate: number | null }>(route.connection?.aws_account_id
         ? sql`SELECT max_send_rate AS rate FROM provider_account_limits WHERE aws_account_id=${route.connection.aws_account_id} AND region=${route.region} AND max_send_rate>0`
         : sql`SELECT max_send_rate AS rate FROM sending_region_limits WHERE workspace_id=${wid} AND region=${route.region} AND max_send_rate>0`);
       await tx.execute(sql`UPDATE sending_emails SET status='queued',region=${route.region},screened=${!needsVerdict},created_at=clock_timestamp(),updated_at=clock_timestamp(),
-        snapshot=(snapshot-'binding')||jsonb_build_object('region',${route.region}::text)${route.binding ? sql`||jsonb_build_object('binding',${JSON.stringify(route.binding)}::jsonb)` : sql``}
+        snapshot=(snapshot-'binding')||jsonb_build_object('region',${route.region}::text)${route.binding ? sql`||jsonb_build_object('binding',${JSON.stringify(route.binding)}::jsonb)` : sql``}${skipVerdict ? sql`||jsonb_build_object('screenVerdict',${JSON.stringify(skipVerdict)}::jsonb)` : sql``}
         WHERE workspace_id=${wid} AND id=${emailId} AND status='scheduled'`);
       const maxSendRate = typeof lim?.rate === 'number' && lim.rate > 0 ? lim.rate : undefined;
       return { route, priority: !marketing, maxSendRate, heldForScreen: needsVerdict };

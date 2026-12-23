@@ -100,7 +100,7 @@ const grants: [boolean, string][] = [
   [true, 'Add and verify domains, create inboxes and set up receiving'],
   [true, 'Read logs and received mail; manage webhooks, audience and campaigns'],
   [false, 'Never create API keys, inbox keys or mail-client (IMAP/SMTP) passwords'],
-  [false, 'Never members or billing'],
+  [false, 'Never manage members or billing'],
 ]
 function expiresIn(at: string) {
   const minutes = Math.max(1, Math.round((Date.parse(at) - Date.now()) / 60_000))
@@ -120,6 +120,7 @@ function Review({ request: agent, typed, onDecided, onAnother }: { request: Agen
   // start the flow and send the link, hoping for one click.
   const [confirmed, setConfirmed] = useState(typed)
   const canApprove = !choices || choices.length > 0
+  const multiWorkspace = (choices?.length ?? 0) > 1
   async function decide(decision: Decision) {
     setBusy(decision); setError(null)
     try {
@@ -140,21 +141,22 @@ function Review({ request: agent, typed, onDecided, onAnother }: { request: Agen
       <dt>Expires</dt><dd>{expiresIn(agent.expiresAt)}</dd>
       {identity?.email && <><dt>Account</dt><dd className="connect-account"><PrivateAddress value={identity.email} />
         {hosted && <button type="button" className="onboarding-skip connect-account__switch" disabled={!!busy} onClick={() => session?.addAccount(`/connect?code=${agent.userCode}`)}>Use another account</button>}</dd></>}
+      {choices?.length === 1 && <><dt>Workspace</dt><dd><bdi>{choices[0]!.name}</bdi></dd></>}
     </dl>
-    {choices && choices.length > 0 && <div className="onb-rise" style={rise(2)}>
-      <Field label="Workspace" htmlFor="connect-workspace" hint={choices.length === 1 ? undefined : 'The agent’s key works in this workspace only.'}>
-        <Select id="connect-workspace" value={workspace} onValueChange={setWorkspace} options={choices.map(item => ({ value: item.id, label: item.name }))} disabled={!!busy} />
+    {multiWorkspace && <div className="onb-rise" style={rise(2)}>
+      <Field label="Workspace" htmlFor="connect-workspace" hint="The agent’s key works in this workspace only.">
+        <Select id="connect-workspace" value={workspace} onValueChange={setWorkspace} options={choices!.map(item => ({ value: item.id, label: item.name }))} disabled={!!busy} />
       </Field>
     </div>}
-    <section className="connect-grants onb-rise" style={rise(3)} aria-label="What the agent gets">
-      <h2>Its own API key, which can:</h2>
+    <section className="connect-grants onb-rise" style={rise(multiWorkspace ? 3 : 2)} aria-label="What the agent gets">
+      <h2>Its own API key:</h2>
       <ul>{grants.map(([can, text]) => <li key={text} data-can={can || undefined}>{can ? <Check size={14} strokeWidth={2.5} aria-hidden /> : <X size={14} strokeWidth={2.5} aria-hidden />}<span>{text}</span></li>)}</ul>
       <p className="muted">It’s listed under API keys as “<bdi>{agentKeyName(agent.clientName)}</bdi>”. Revoke it there any time.</p>
     </section>
-    {!typed && canApprove && <div className="onb-rise" style={rise(4)}><Checkbox checked={confirmed} onCheckedChange={setConfirmed} disabled={!!busy} label={`I started this agent, and it shows ${agent.userCode}`} /></div>}
+    {!typed && canApprove && <div className="onb-rise" style={rise(multiWorkspace ? 4 : 3)}><Checkbox checked={confirmed} onCheckedChange={setConfirmed} disabled={!!busy} label={`I started this agent, and it shows ${agent.userCode}`} /></div>}
     {!canApprove && <Alert tone="info">Only an owner or admin of a workspace can approve an agent. Ask one to open this link.</Alert>}
     {error ? <Alert tone="danger">{errorText(error)}{error instanceof ApiError && <span className="ui-error-reference">{error.reference}</span>}</Alert> : null}
-    <div className="onboarding-connect-actions connect-decide onb-rise" style={rise(5)}>
+    <div className="onboarding-connect-actions connect-decide onb-rise" style={rise(multiWorkspace ? 5 : 4)}>
       <Button variant="primary" loading={busy === 'approved'} disabled={!canApprove || !confirmed || !!busy} onClick={() => void decide('approved')} data-analytics="connect/approve">Approve</Button>
       <Button variant="ghost" loading={busy === 'denied'} disabled={!!busy} onClick={() => void decide('denied')} data-analytics="connect/deny">Deny</Button>
       <button type="button" className="onboarding-skip connect-another" disabled={!!busy} onClick={onAnother}>Use another code</button>

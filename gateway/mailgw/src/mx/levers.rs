@@ -324,7 +324,10 @@ fn rules(answer: Answer, slot: Option<&str>, sent: Instant) -> Result<Rules, Rea
     };
     let until = |ms: u64| {
         let time = Duration::from_millis(ms);
-        (time <= LONGEST).then_some(sent + time).ok_or(bad)
+        (time <= LONGEST)
+            .then(|| sent.checked_add(time))
+            .flatten()
+            .ok_or(bad)
     };
     for rule in answer.rules {
         match rule {
@@ -500,6 +503,7 @@ pub mod tests {
         for broken in [
             json!({"domain": "Example.com"}),
             json!({"expiresInMs": 26 * 3600 * 1000}),
+            json!({"expiresInMs": u64::MAX}),
             json!({"kind": "network", "network": "198.51.100.1/24", "connections": 1}),
         ] {
             assert_eq!(

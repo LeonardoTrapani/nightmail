@@ -5,7 +5,9 @@
 .limit-row > * { position: relative; }
 @media (hover: hover) and (pointer: fine) { .limit-row:hover::before { background: var(--color-hover); } }
 .limit-row:focus-visible::before { background: var(--color-hover); }
-.limit-row__label { display: inline-flex; align-items: center; gap: var(--space-6); }
+/* The label keeps its one line; what it counts takes the room left and wraps under itself when it is long. */
+.limit-row__label { display: inline-flex; flex: none; align-items: center; gap: var(--space-6); white-space: nowrap; }
+.limit-row__text > :not(.limit-row__label) { min-width: 0; text-align: right; }
 .limit-row__label > svg { color: var(--color-muted); }
 .limit-row__note { display: flex; align-items: flex-start; gap: var(--space-6); margin: 0; color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); font-variant-numeric: tabular-nums; text-wrap: pretty; }
 .limit-row__note[data-tone] { color: var(--color-text); }

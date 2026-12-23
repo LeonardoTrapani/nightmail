@@ -1,4 +1,5 @@
 import { ApiError, lazyModule, ModuleLoadError } from '../core/errors.js';
+import { abortingFetchHandler } from '../core/ses.js';
 import type { Storage } from '../core/types.js';
 import { SEND_LIMITS } from '../sending/limits.js';
 // The largest object written through Storage: an attachment.
@@ -33,7 +34,7 @@ export function s3Storage(env: Record<string, string | undefined>): Storage {
   let clientPromise: Promise<{ client: import('@aws-sdk/client-s3').S3Client; s3: typeof import('@aws-sdk/client-s3') }> | undefined;
   const getClient = () => clientPromise ??= loadS3Sdk().then(([s3, { FetchHttpHandler }]) => ({
     s3,
-    client: new s3.S3Client({ region: env.S3_REGION ?? 'us-east-1', endpoint: env.S3_ENDPOINT, forcePathStyle: Boolean(env.S3_ENDPOINT), credentials: { accessKeyId, secretAccessKey }, requestHandler: new FetchHttpHandler({ requestTimeout: 15000 }), maxAttempts: 2 }),
+    client: new s3.S3Client({ region: env.S3_REGION ?? 'us-east-1', endpoint: env.S3_ENDPOINT, forcePathStyle: Boolean(env.S3_ENDPOINT), credentials: { accessKeyId, secretAccessKey }, requestHandler: abortingFetchHandler(FetchHttpHandler, 15000), maxAttempts: 2 }),
   })).catch(error => { clientPromise = undefined; throw error; });
   return {
     async put(key, body, contentType, signal) { const { client, s3 } = await getClient(); await client.send(new s3.PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: contentType }), { abortSignal: signal }); },

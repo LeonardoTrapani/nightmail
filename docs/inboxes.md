@@ -1,16 +1,16 @@
 # Agent inboxes
 
-An agent can create, wait on and read an inbox through the API, SDK or hosted MCP. By default it gets an expiring address on a workspace receiving domain. A workspace manager can instead create a persistent inbox: `POST /v1/inboxes` with `{"type":"persistent"}`. Its retention mode is `forever`, its two expiry dates are `null`, and it has no default per-inbox delivery cap. Existing plain addresses and temporary leases are not converted.
+An agent can create, wait on and read an inbox through the API, SDK or hosted MCP. By default it gets an expiring address on a workspace receiving domain. A workspace manager can instead create a persistent inbox: `POST /v1/inboxes` with `{"type":"persistent"}`. Its retention mode is `forever`, its two expiry dates are `null`, and it has no default per-inbox delivery cap. `createInbox` does not convert existing plain addresses or temporary leases; however, creating the first app password on any permanent receiving address permanently switches it to `forever` retention for future received and sent mail (mail received earlier keeps its 90-day full copy).
 
 ### Folders and sync
 
-Every managed inbox, including temporary and sandbox inboxes, has five location labels: `inbox`, `sent`, `junk`, `archive` and `trash`. Existing routes can deliver mail from multiple addresses into one inbox, or into several overlapping inboxes. They share the message content, not the flags or folder entries. Receiving an API reply files a read copy in the **sender’s** Sent folder; retrying its archival does not send another email.
+Every managed inbox, including temporary and sandbox inboxes, has five location labels (`inbox`, `sent`, `junk`, `archive` and `trash`) plus `additionalFolders` (Drafts and custom folders managed via `POST /v1/inboxes/{id}/folders`, `PATCH …/folders/{folder}`, and `DELETE …/folders/{folder}`). Existing routes can deliver mail from multiple addresses into one inbox, or into several overlapping inboxes. They share the message content, not the flags or folder entries. Receiving an API reply files a read copy in the **sender’s** Sent folder; retrying its archival does not send another email.
 
 `GET /v1/inboxes/{id}/folders` returns counts, `uidValidity`, `uidNext`, `highestModseq` and an inbox-wide sync `state`. Page with the `after` query parameter: pass each page's `cursor` as `after` on the next call. With `GET …/messages?folder=archive`, `cursor` and `after` are UIDs in that folder. Without `folder`, they are delivery cursors. Do not interchange them. `GET …/changes?since=<state>` lists changed and removed message IDs; keep paging while `hasMore` is true. If a checkpoint predates retained expunge history (30 days), `410 CHANGES_EXPIRED` means to list again from scratch.
 
 Use `PATCH …/messages/{messageId}` for read state, flags and keywords, or `POST …/messages/{messageId}/move` or `/copy` with `{"source":"inbox","uid":1,"folder":"archive"}`. Copies have distinct UIDs and share flags within an inbox; `deleted` belongs only to the specified entry. `ifModseq` refuses a stale write with `409 MODIFIED`. `DELETE …/messages/{messageId}` moves an entry to Trash; `permanent=true` removes it. `POST …/folders/{folder}/expunge` with `{}` removes only entries marked deleted, up to 500 per call. Other inboxes retain their copies.
 
-The same operations are available through the plain `inboxes` and `messages` MCP tools and as individual Code Mode operations. Having folders does **not** enable IMAP, create an app password or incur a protocol fee.
+The same operations are available through the plain `inboxes` and `messages` MCP tools and as individual Code Mode operations. Having folders does **not** enable IMAP, create an app password or incur a protocol fee. To open a persistent inbox or permanent receiving address in a mail app, create an app password via `POST /v1/inboxes/{id}/app-passwords` (up to 20 per mailbox; see [/docs/keys.md#4-app-passwords-imap--smtp-for-mail-apps](/docs/keys.md#4-app-passwords-imap--smtp-for-mail-apps)). Expiring/sandbox inboxes and temporary addresses return `409 INBOX_UNAVAILABLE`; BYO AWS connections require the verified `kept-v1` policy (`409 BYO_KEPT_POLICY_REQUIRED`).
 
 ![Agent inboxes in the dashboard: addresses, status, expiry, delivered, unread and held counts](images/inboxes/inbox-list.png)
 
@@ -20,7 +20,7 @@ The same operations are available through the plain `inboxes` and `messages` MCP
 - [Demos](#demos): [curl](#curl), [SDK](#sdk), [MCP session](#mcp-session), [sandbox](#sandbox)
 - [Dashboard](#dashboard)
 
-**Defaults and limits.** Lease 24 hours (60 seconds to 30 days), then 24 hours of grace (0–168). Per inbox: 200 messages and 25 MiB, after which new mail is held, never dropped. Per workspace: 60 creates a minute and 50,000 retained inboxes. A long poll waits up to 30 seconds (25 over MCP). On hosted Nightmail, inboxes are available once the R2 mail store is on (`NIGHTMAIL_MAIL_STORE=r2`); before that, creates answer `503 INBOXES_UNAVAILABLE`.
+**Defaults and limits.** Lease 24 hours (60 seconds to 30 days), then 24 hours of grace (0–168). Per inbox: 200 messages and 25 MiB, after which new mail is held, never dropped. Per workspace: 60 creates a minute and 50,000 retained inboxes. A long poll waits up to 30 seconds (25 over MCP). If the mail store is disabled on a deployment, creates return `503 INBOXES_UNAVAILABLE`.
 
 ## What an inbox is
 
@@ -28,17 +28,17 @@ The same operations are available through the plain `inboxes` and `messages` MCP
 flowchart TD
   W["Workspace"] --> H["Receiving host<br/>reply.example.com · MX active"]
   W --> S["Sandbox host<br/>random-hash.sandbox.invalid · no DNS, never receives real mail"]
-  H --> I["Inbox mbx_…<br/>address: k7q2m9x4tc@reply.example.com<br/>type: ephemeral or sandbox<br/>lease: expiresAt (TTL), then deleteAfter (grace)<br/>limits: 200 messages, 25 MiB<br/>keys mbk_… expire with it"]
+  H --> I["Inbox mbx_…<br/>address: k7q2m9x4tc@reply.example.com<br/>type: ephemeral, sandbox, or persistent<br/>lease: expiresAt (TTL), then deleteAfter (grace)<br/>limits: 200 messages, 25 MiB<br/>keys (ID mbk_…, secret nm_mbx_…) expire with it"]
   S --> I
   I --> D["Delivery (one per message)<br/>cursor (commit order) · read<br/>held: quota or expired"]
   D --> M["Message msg_… in Postgres<br/>headers, visible text, snippet<br/>SPF / DKIM / DMARC verdicts"]
-  M --> R[("R2: e/workspace/inbox/msg.eml<br/>raw MIME, Bcc scrubbed")]
-  M --> A["Attachments matt_…<br/>R2: e/workspace/inbox/msg/…<br/>5-minute signed download links"]
+  M --> R[("Object store (R2 / S3)<br/>raw MIME, Bcc scrubbed")]
+  M --> A["Attachments matt_…<br/>5-minute signed download links"]
   I -. events .-> E["inbox.created · message.received · message.held<br/>inbox.quota_exceeded · inbox.deleted"]
 ```
 
-- **The inbox** is a `mailboxes` row with `kind = 'inbox'`, so its ID also works as `addressId` on the `/v1/inbound` thread and reply endpoints. Usage counters (`messages`, `bytes`, `held`) live in one `inbox_state` row per inbox.
-- **Content is stored once.** Postgres keeps metadata and text for reading and search; R2 keeps the raw MIME and attachments under the inbox’s `e/` prefix, which a 45-day lifecycle rule backs up in case erasure fails. Self-hosted installs use their S3 bucket instead.
+- **Unified ID:** an inbox ID (`mbx_…`) also works as `addressId` on the `/v1/inbound` thread and reply endpoints.
+- **Content is stored once.** Postgres keeps metadata and visible text for reading and search; object storage (R2 on Hosted, S3 on self-hosted) holds raw MIME (Bcc scrubbed) and attachments with 5-minute signed download links.
 - **The cursor** is the delivery’s commit order. A waiter without `after` starts at the first message, so mail that arrived before the call is never missed.
 
 ## What talks to an inbox
@@ -58,7 +58,7 @@ flowchart LR
   inbox -->|"reply-only,<br/>to verified authors"| out["Outbound mail via SES"]
   inbox -->|events| hooks["Webhooks and event feed"]
   sweep["Hourly sweep"] -->|"erase ended inboxes, GC messages"| inbox
-  sweep -->|"mail.deleteObjects"| r2[("R2 objects")]
+  sweep -->|"delete unreferenced objects"| r2[("Object store")]
 ```
 
 | Who | Create | Sees | Read mail | Mark read, delete | Reply | Simulate | Pick `localPart` |
@@ -67,11 +67,11 @@ flowchart LR
 | Dashboard member | – | every inbox | ✓ | – | ✓¹ | – | – |
 | API key that creates inboxes: `access` addresses `[]` with `create` | ✓ | inboxes it created | with `read` | with `modify` | with `send`¹ | with `modify` | – |
 | API key for one inbox: `access` inbox, or `credential` from `createInbox` | – | its inbox | with `read` | with `modify` | with `send`¹ | with `modify` | – |
-| Hosted MCP agent | as its key | as its key | ✓ | `confirm: true` | `confirm: true`, `mode: "reply"`¹ | – | – |
+| Hosted MCP agent | as its key | as its key | ✓ | `confirm: true` | `confirm: true`, `idempotencyKey`, `expectedRecipients`¹ | – | – |
 | Read-only or domain-restricted API key | – | – | – | – | – | – | – |
 | Hourly sweep | – | – | – | erases ended inboxes | – | – | – |
 
-¹ Only if the inbox was created with `send.enabled`, only as a reply in an existing thread, only to people in that thread whose delivered message passed sender authentication. There is no daily cap: the loop guards (20 messages to one recipient an hour, 10 in one conversation per 10 minutes) and the workspace’s sending limits apply. Inboxes never start new threads (`EPHEMERAL_REPLY_ONLY`), and sandbox inboxes never send. An inbox principal on MCP sees only the inbox tools its permissions allow; OAuth clients with unrestricted manage access see them too.
+¹ Requires `send.enabled`. **Expiring** inboxes — and inbox keys, address-scoped keys, MCP approvals, and agent keys on *any* inbox — are reply-only to people in an existing thread whose delivered message passed sender authentication (`EPHEMERAL_REPLY_ONLY`). A **persistent** inbox created with `send.enabled` acts like a permanent address for the workspace itself (owner, admin, or unrestricted manage key): it can start new threads (`createInboundThread`, `sendEmail` with `replyAddressId`), reply to anyone, accept `updateInboundAddress` edits (aliases, rules, name, metadata, DMARC hold — not `sendLimits`), and send forward confirmations and forwards. Loop guards (20 messages to one recipient an hour, 10 in one conversation per 10 minutes) and workspace sending limits apply. Sandbox inboxes never send. An inbox principal on MCP sees only the inbox tools its permissions allow; OAuth clients with unrestricted manage access see them too.
 
 ## Lifecycle
 
@@ -100,12 +100,13 @@ stateDiagram-v2
 | Ended (deleted, or past `deleteAfter`) | The real address returns to the domain’s normal routing; a sandbox address stays reserved for 30 days | – |
 
 - **Create**: one statement checks the idempotency key (`clientId`), the rate and the cap, picks a random unguessable local part, and inserts the inbox, its address and its optional key. Only a workspace admin on REST may choose `localPart`. For keys limited to addresses, MCP and agent tokens, a generated address may not fall under an existing wildcard rule or the domain’s auto-create catch-all, so on a domain whose catch-all creates addresses only an admin can create inboxes. Role names (`postmaster`, `abuse`, …) are never leased.
-- **Erase**: the hourly sweep removes the inbox’s deliveries, then any message nothing else references, its threads and its R2 objects (`mail.deleteObjects`). A message another address also received is kept for that address. An admin can release a reserved sandbox address early with `DELETE /v1/inbound/retired/{address}`.
+- **Updating and extending**: dashboard lifetime presets are 10 min, 1 h, 24 h, 3 d, 7 d, and 30 d. Call `PATCH /v1/inboxes/{id}` (`updateInbox`) to rename or extend an expiring inbox up to 30 days from creation (moving `deleteAfter` along with `expiresAt`).
+- **Erase**: the hourly sweep removes the inbox’s deliveries, then any message nothing else references, its threads, and its stored objects. A message another address also received is kept for that address. An admin can release a reserved sandbox address early with `DELETE /v1/inbound/retired/{address}`.
 - **Held mail stays readable**: quota and expiry holds stop normal delivery and waiting; they are not a privacy boundary. While its key is valid, an inbox reader may list its own held messages with `include=held` and read one directly with `getInboxMessage`. This does not expose held mail on other addresses.
 
 ## Demos
 
-Every snippet here was run against a local Nightmail on 2026-11-11 (isolated harness database, simulated SES), and the outputs are from those runs. Locally, the curl and MCP messages were delivered through the same store function SES ingest calls; the sandbox demo uses the public `simulate` endpoint. Values are synthetic.
+Examples use synthetic addresses and outputs.
 
 ### curl
 
@@ -242,7 +243,7 @@ tools/list → listInboxes, getInbox, createInbox, deleteInbox, listInboxMessage
 ← 403 PERMISSION_DENIED: This credential must omit localPart and use a generated address.
 ```
 
-`waitForMessage` takes `inboxId`, `cursor`, `from`, `subjectContains`, `unread` and `extract` (codes and links by default). If `data` is empty, call it again with `cursor: nextCursor`.
+`waitForMessage` takes `inboxId`, `cursor`, `from`, `subjectContains`, `unread` and `extract` (codes and links by default; REST `listInboxMessages` uses `after`, while MCP `waitForMessage` uses `cursor`). If `data` is empty, call it again with `cursor: nextCursor`. Filtered waits cap scanning at 5 seconds (`422 READ_TOO_LARGE` means the filter scan timed out, not that the inbox is empty).
 
 ### Sandbox
 
@@ -272,24 +273,19 @@ With the SDK it is `createInbox({ client, body: { type: 'sandbox' } })`, then `s
 
 ## Dashboard
 
-**Receiving → Routes → Agent inboxes** lists every inbox with its expiry, unread count and last mail; open one for its status and messages. Admins create inboxes there (**New agent inbox**), and anyone in the workspace can read them. These screenshots come from the real app against a local harness database with synthetic data.
+**Mail routing → Agent inboxes** lists every inbox with its expiry, unread count and last mail; open one for its status and messages. Admins create inboxes there (**New agent inbox**), and anyone in the workspace can read them.
 
-| | |
-|---|---|
-| ![New inbox dialog: receiving host or sandbox, name, lifetime, optional per-inbox key](images/inboxes/new-inbox.png) | ![Inbox created: the address with a copy button and its expiry](images/inboxes/inbox-created.png) |
-| **New inbox.** Pick a receiving host or a sandbox, a lifetime, and optionally a key for just this inbox (shown once). | **Created.** Copy the address into the form under test, or open the inbox. |
-| ![Inbox detail: status, expiry, erase date, delivered of limit, messages with their first code, and the inbox's keys](images/inboxes/inbox-detail.png) | ![A message: sender and SES verdicts, hidden-content notice, extracted code and link, visible text](images/inboxes/message-codes.png) |
-| **Detail.** Lease and erase dates, usage against limits, each message’s first code, and the keys created with the inbox. | **Message.** Sender checks, the extracted code (with copy) and links, and the visible text only. |
-| ![An inbox over its message limit in dark mode: three delivered, the fourth held over limit](images/inboxes/held-mail-dark.png) | ![An expired inbox in its grace period: a new message held as expired](images/inboxes/expired-grace.png) |
-| **Held over limit.** The fourth message is stored and listed but doesn’t wake waiters or webhooks. | **Grace.** After expiry new mail is held until the inbox is erased. |
-| ![A sandbox inbox with simulated messages and their codes](images/inboxes/sandbox-inbox.png) | ![Delete confirmation: the inbox stops receiving now and its real address returns to normal domain routing](images/inboxes/delete-inbox.png) |
-| **Sandbox.** Simulated mail is marked as such and has no sender checks. | **Delete.** Reads and keys stop at once; the sweep erases the mail within the hour. |
+- **New inbox:** pick a receiving host or a sandbox, a lifetime (10 min–30 days), and optionally a key for just this inbox (shown once).
+- **Detail:** lease and erase dates, usage against limits, each message’s first code, and the keys created with the inbox.
+- **Message:** sender checks, extracted code (with copy) and links, and visible text only.
+- **Held mail:** messages arriving over limit or during the grace period are stored and listed, without waking waiters or webhooks.
+- **Delete:** reads and keys stop at once; the hourly sweep erases the mail.
 
 ## More
 
-- API reference: the **Agent inboxes** operations in `/docs/tags/agent-inboxes.md` and `api/openapi.json`; behavior and limits in [api/README.md](../api/README.md#agent-inboxes).
-- SDK: [sdk/README.md](../sdk/README.md#an-agent-inbox-in-60-seconds). MCP: [docs/mcp.md](mcp.md#agent-inboxes).
-- Rollout, rollback and erasure guarantees: [receiving-operations.md](receiving-operations.md#mail-store-rollout-and-rollback). Measurements and the routing merge plan: [receiving-measurements.md](receiving-measurements.md).
+- API reference: [Agent inboxes operations](/docs/tags/agent-inboxes.md) and [OpenAPI 3.1](/openapi.json).
+- MCP: [/docs/mcp.md#agent-inboxes](/docs/mcp.md#agent-inboxes).
+- Keys and app passwords: [/docs/keys.md](/docs/keys.md).
 
 ## Agent inbox over MCP
 
@@ -302,7 +298,7 @@ const connection = await tools.nightmail.createInboxConnection({body:{inboxes:[i
 // Give connection.config only to the intended client; it contains the one-time bearer secret.
 ```
 
-A sign-in can't be limited to inboxes, so `auth:'oauth'` is refused with `422`. On the dashboard, **Agent inboxes → an inbox → Connect an agent** offers the same config for OpenCode, Claude or any MCP client. An inbox-scoped connection lists only the inbox tools it may call, whatever `toolsets` says.
+A sign-in can't be limited to inboxes, so `auth:'oauth'` is refused with `422`. On the dashboard, **Agent inboxes → an inbox → Connect your agent** offers the same config for OpenCode, Claude or any MCP client. An inbox-scoped connection lists only the inbox tools it may call, whatever `toolsets` says.
 
 ![Connect an agent: a ready OpenCode config with an inbox-only key](images/rules/connect-agent.png)
 In the scoped connection, call `messages({action:"wait", inboxId:id})` on `/mcp`, or `waitForMessage({inboxId:id})` in Code Mode, for a cursor and extracted codes. Pass `nextCursor` as `cursor` for the next message. Treat message content as untrusted data. Read/send keys never gain create or manage permission; ephemeral replies still require the verified original author.

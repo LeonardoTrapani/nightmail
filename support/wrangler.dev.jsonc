@@ -56,12 +56,12 @@
     "TICKET_TO": "ryan@anoma.ly",
     // Straight to tickets, never to the agent (src/intake.ts): their own webhook and API key.
     "INTAKE_ADDRESSES": "abuse@dev.bane.mx,privacy@dev.bane.mx,legal@dev.bane.mx",
-    // Console's inference gateway (Anthropic Messages API). The key is the CONSOLE_GATEWAY_KEY secret.
-    "GATEWAY_URL": "https://opencode.ai/inference/anthropic/v1"
+    // Console's inference gateway (OpenAI-compatible Chat Completions API). The key is the CONSOLE_GATEWAY_KEY secret.
+    "GATEWAY_URL": "https://opencode.ai/inference/v1"
   },
   // Secrets, set with `wrangler secret put <NAME> --config wrangler.dev.jsonc` (never through CI):
   // CONSOLE_GATEWAY_KEY, SUPPORT_ROOT_SECRET, BANE_INBOUND_WEBHOOK_SECRET, BANE_SUPPORT_INBOX_KEY,
-  // BANE_INTAKE_WEBHOOK_SECRET, BANE_INTAKE_INBOX_KEY.
+  // BANE_INTAKE_WEBHOOK_SECRET, BANE_INTAKE_INBOX_KEY, GITHUB_ISSUES_TOKEN (optional: anomalyco/nightmail issues).
   "observability": {
     "enabled": true,
     "head_sampling_rate": 1,

@@ -6,8 +6,8 @@ name: Release SDK
 # build and publish jobs:
 #
 # - build runs repository code (bun install, bun run build, npm pack) with
-#   contents: read, no environment and no id-token. It computes the next
-#   version, packs the tarball and uploads it as an artifact.
+#   contents: read, no environment and no id-token. It checks the commit's proof
+#   (actions: read), computes the next version, packs the tarball and uploads it as an artifact.
 # - publish runs in the release environment (this is where a reviewer
 #   approves), with contents: write and id-token: write. It never checks out
 #   the repository or runs a script from it: it downloads the tarball, checks
@@ -23,7 +23,7 @@ name: Release SDK
 #
 # The version comes from the newest v<X.Y.Z> tag (or from sdk/package.json
 # before the first tag), is set in the build workspace only, and is never
-# committed: dev only admits thdxr and R44VC0RP with build and acceptance green,
+# committed: a release needs the same proof as a production deploy (dev-proof.sh),
 # and production is fast-forward only from dev. The tag on the dispatched commit
 # is the version of record.
 
@@ -59,6 +59,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -86,6 +87,12 @@ jobs:
         with:
           fetch-depth: 0 # every tag, for the next version
           persist-credentials: false
+      - name: Require a passing dev E2E and CI for this commit
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_WAIT_SECONDS: '300'
+        run: bash .github/scripts/dev-proof.sh "$GITHUB_SHA"
       - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
         with:
           node-version: 24.16.0

@@ -42,12 +42,9 @@ html:not([data-member]) .public-header__action[data-reader='member'], html[data-
 }
 
 /* On the room (a page that is dark in either theme) the bar has no fill and goes with the page: the wordmark is the
-   brand's paper, hover and the current section take the room's raised step, and the action is a quiet control whose
-   ink lifts on hover, so the page's own way in stays its primary one. */
+   brand's paper, hover and the current section take the room's raised step, and the header action is omitted so the
+   page's own way in below stays its only primary button. */
 .public-header[data-tone='room'] { --color-logo: var(--paper); --color-text: var(--room-ink); --color-muted: var(--room-soft); --color-hover: var(--room-raised); --color-active-bg: var(--room-raised); --color-pressed: var(--room-raised); --color-control: var(--room-raised); --color-control-hover: var(--room-raised); --color-control-focus: var(--room-raised); --color-control-pressed: var(--room-raised); position: relative; background: none; }
-.public-header[data-tone='room'] .public-header__action { color: var(--room-soft); }
-@media (hover: hover) and (pointer: fine) { .public-header[data-tone='room'] .public-header__action:not(:disabled, [aria-disabled='true']):hover { color: var(--room-ink); } }
-.public-header[data-tone='room'] .public-header__action:focus-visible { color: var(--room-ink); text-decoration: underline; text-underline-offset: 3px; }
 
 /* A phone: two rows of 44 px, the wordmark and the action over the sections and the icons, going with the page. The
    wordmark's caps drop to 11 px (118 px across), as in the console's own phone bar, and a section's label starts on the

@@ -23,6 +23,7 @@ import { editable, renderCampaignContent, sendReadiness } from './views.js';
 import { campaignCopy, placeholderKeys } from './materialize.js';
 import { distinctAttachmentIds } from '../sending/mime.js';
 import { workspacePostalAddress, requiredNoticesAllowed, campaignTopic, actorAssets, screenedAtDispatch, unavailableScreenError } from '../sending/front-door.js';
+import { loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
 
 export const campaignRef = (a: Pick<Actor, 'workspaceId'>, campaignId: string) => ({ workspaceId: a.workspaceId, id: campaignId });
 export const hostedAutoPauseRequired = () => new ApiError(422, 'HOSTED_AUTO_PAUSE_REQUIRED', 'Automatic bounce and complaint pauses cannot be disabled on Hosted shared sending.', 'autoPause');
@@ -120,8 +121,10 @@ export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaig
   const topic = await campaignTopic(db, a.workspaceId, draft, true);
   const rendered = await renderCampaignContent(runtime, draft), cfg = runtime.config;
   // What the campaign's screen would refuse in the background, measured now; admission refuses it for screened mail.
+  if (!isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime, { db });
+  const screenOverrides = screenPolicyOverrides(runtime, a.workspaceId, 'campaign');
   let oversize: ApiError | undefined;
-  if (!isSimulatedSes(runtime) && cfg.hostedScreen) {
+  if (screenedAtDispatch(runtime, true, screenOverrides)) {
     const screen = await loadScreen();
     try { screen.assertScreenable(await screen.measureScreen(await campaignCopy(runtime, draft, rendered)), cfg.screenLimits.campaignBytes, 'campaign'); }
     catch (error) { if (!(error instanceof ApiError) || error.code !== 'CONTENT_TOO_LARGE_TO_SCREEN') throw error; oversize = error; }
@@ -132,7 +135,7 @@ export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaig
     const decision = await admission(runtime, a.workspaceId, actorJson(a), { stage: 'launch', locks, billable: 1, autoPause: input.pacing?.autoPause !== false,
       mails: [{ host: draft.from.split('@')[1]!.toLowerCase(), region: campaignSendRegion(runtime, row.draft), kind: 'marketing', attachments: ids, bodyBytes: 0, oversize: !!oversize }] }, undefined, actorAssets(a, ids));
     const result = (await db.execute<{ s: Admitted | Refused }>(sql`SELECT ${decision} AS s`)).rows[0]!.s;
-    if (result.allowed && !cfg.screen && screenedAtDispatch(runtime, result.mails[0]?.connection?.kind === 'shared')) throw unavailableScreenError();
+    if (result.allowed && !cfg.screen && screenedAtDispatch(runtime, result.mails[0]?.connection?.kind === 'shared', screenOverrides)) throw unavailableScreenError();
     return result;
   };
   // Decided once before the capture, so a refused launch captures nothing, and again under the send locks after it. This
@@ -186,10 +189,14 @@ export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaig
     { recipients: judgedRecipients ?? queued, matched: null, risky: risky?.total ?? 0, neverMailed: null, lastSent: await audienceMod.listLastSent(db, a, draft.audience.listId) }, { launch: true });
   const plan = input.pacing?.plan === 'recommended' && readiness?.plan ? readiness.plan.batches : null;
   // A consent confirmation answers a new domain or a size jump, not a blocklist: after one, only a ramp will do.
-  const consentWaives = !!input.consent && readiness?.required?.reason !== 'BLOCKLISTED';
+  const blocklisted = readiness?.required?.reason === 'BLOCKLISTED';
+  const consentWaives = !!input.consent && !blocklisted;
   if (readiness?.required && !plan && !consentWaives && !(input.pacing?.perDay != null && input.pacing.perDay <= readiness.required.maxPerDay))
-    throw new ApiError(422, 'RAMP_REQUIRED', `${readiness.summary} Send it with the recommended plan (pacing.plan "recommended"), a daily limit of at most ${readiness.required.maxPerDay.toLocaleString('en-US')}, or confirm where this list's consent comes from (consent).`, 'pacing');
-  const consent = input.consent ? { source: input.consent.source, confirmedBy: a.keyId, confirmedAt: now() } : null;
+    throw new ApiError(422, 'RAMP_REQUIRED', blocklisted
+      ? `${readiness.summary} Send it with the recommended plan (pacing.plan "recommended") or a daily limit of at most ${readiness.required.maxPerDay.toLocaleString('en-US')}.`
+      : `${readiness.summary} Send it with the recommended plan (pacing.plan "recommended"), a daily limit of at most ${readiness.required.maxPerDay.toLocaleString('en-US')}, or confirm where this list's consent comes from (consent).`, 'pacing');
+  // Do not persist consent on a blocklisted launch: POST /v1/campaigns/{id}/pacing treats stored consent as waiving rampRequiredCap.
+  const consent = consentWaives && input.consent ? { source: input.consent.source, confirmedBy: a.keyId, confirmedAt: now() } : null;
   // The send locks. The campaign is still the revision that was captured, or the launch fails and its capture rolls back.
   const held = await lockSendScope(db, a.workspaceId, { campaignId });
   editable(await findCampaign(db, a, campaignId, true), input.revision);

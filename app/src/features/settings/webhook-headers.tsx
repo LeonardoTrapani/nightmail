@@ -74,8 +74,9 @@ export function WebhookHeadersField({ current, draft, onChange, errors, apiError
     if (next[0]) setFocus(`${next[0].key}:value`)
   }
 
+  const empty = rows.length === 0 && current.length === 0 && !general
   return <div className="ui-field webhook-headers" role="group" aria-labelledby={labelId} aria-describedby={[hint && hintId, general && errorId].filter(Boolean).join(' ') || undefined}>
-    <div id={labelId} className="ui-field__label">Headers</div>
+    <div id={labelId} className={empty ? 'sr-only' : 'ui-field__label'}>Headers</div>
     {hint && <div id={hintId} className="ui-field__hint">{hint}</div>}
     {draft === null && current.length > 0 && <ul className="webhook-headers__current" aria-label="Current headers">
       {current.map(header => <li key={header.name}><code>{header.name}</code><code className="muted" aria-hidden="true">{header.hint ?? '••••'}</code><span className="sr-only">{header.hint && header.hint.length > 4 ? `value ends in ${header.hint.slice(4)}` : 'value hidden'}</span></li>)}

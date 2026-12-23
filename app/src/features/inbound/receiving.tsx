@@ -3,8 +3,8 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useSearchParams } from 'react-router'
-import { Check, X } from 'lucide-react'
-import { Alert, Button, ButtonLink, ConfirmDialog, ControlSkeleton, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, IconButton, LoadingRegion, PageHeader, Pagination, SearchField, Select, SkeletonText, StatusBadge, Tabs, useToast, type Tone } from '../../components/ui'
+import { AtSign, Check, Send, Workflow, X } from 'lucide-react'
+import { Alert, Button, ButtonLink, ConfirmDialog, ControlSkeleton, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, Icon, IconButton, LoadingRegion, PageHeader, Pagination, SearchField, Select, SkeletonText, StatusBadge, SubNav, useToast, type SubNavItem, type Tone } from '../../components/ui'
 import { useApiDef, useApiQuery, useRequestScope, useWorkspaceAccess } from '../../data/context'
 import { queries } from '../../data/queries'
 import { useResolvedAddresses } from '../../data/addresses'
@@ -12,7 +12,7 @@ import { isAbortError, request } from '../../data/live'
 import { errorText, type InboundAddress, type WebhookSecrets } from '../../data/types'
 import { WebhookSecretsDialog } from './shared'
 import { number, relativeTime } from '../../lib/format'
-import { useMediaQuery } from '../../lib/media'
+import { useCompactShell, useMediaQuery } from '../../lib/media'
 import { FlowPanel, mailOf } from './panel'
 import { splitOf } from './flow'
 import { useCursorPagination, useSearchDraft } from '../../lib/pagination'
@@ -91,20 +91,12 @@ const EMAIL = /^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/
 /** The panel sits beside the list from this width; below it, it opens over the page (a full-height sheet on a phone). */
 const DOCKED = '(min-width: 1180px)'
 
-/** The kinds, one line at every width: whole labels with their counts, scrolling sideways when they don't fit. A kind
- *  with nothing in it is left out, unless it's the one chosen. */
-function KindFilter({ overview, value, onChange }: { overview: Overview; value: KindFilter; onChange: (kind: KindFilter) => void }) {
-  const shown = (Object.keys(kinds) as KindFilter[]).filter(k => (overview.manage || ['all', 'address', 'inbox', 'auto'].includes(k)) && (k === 'all' || k === value || kindCount(overview.counts, k) > 0))
-  return <div className="rcv-kinds" role="group" aria-label="Kind">{shown.map(k => <button key={k} type="button" className="rcv-kind" aria-pressed={value === k} onClick={() => onChange(k)}>
-    <span>{kinds[k].label}</span><span className="rcv-kind__count">{number(kindCount(overview.counts, k))}</span>
-  </button>)}</div>
-}
-
-function AddressesTab({ overview, fetching, filters, setFilter, page, onPage, onCreate, onEditRoute, onBuild }: { overview: Overview; fetching: boolean; filters: { kind: KindFilter; domain: string; q: string }; setFilter: (patch: Partial<{ kind: KindFilter; domain: string; q: string }>) => void; page: number; onPage: (next: number) => void; onCreate: (address?: string) => void; onEditRoute: (r: RouteEntry) => void; onBuild: (address: InboundAddress) => void }) {
+function AddressesTab({ overview, fetching, filters, setFilter, shownKinds, page, onPage, onCreate, onEditRoute, onBuild }: { overview: Overview; fetching: boolean; shownKinds: KindFilter[]; filters: { kind: KindFilter; domain: string; q: string }; setFilter: (patch: Partial<{ kind: KindFilter; domain: string; q: string }>) => void; page: number; onPage: (next: number) => void; onCreate: (address?: string) => void; onEditRoute: (r: RouteEntry) => void; onBuild: (address: InboundAddress) => void }) {
   const { canAdminister } = useWorkspaceAccess()
   const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
   const docked = useMediaQuery(DOCKED)
+  const compact = useCompactShell()
   const [newInbox, setNewInbox] = useState(false)
   const [draft, type] = useSearchDraft(filters.q, value => setFilter({ q: value }))
   const hosts = receivingDomains(overview.domains)
@@ -129,13 +121,14 @@ function AddressesTab({ overview, fetching, filters, setFilter, page, onPage, on
   const panel = showPanel && <FlowPanel key={selected?.id ?? lookup} entry={lookup ? undefined : selected} lookup={lookup} overview={overview} onEdit={edit} onCreate={address => onCreate(address)} />
   return <div className="stack rcv-tab">
     <div className="rcv-toolbar">
-      <KindFilter overview={overview} value={filters.kind} onChange={kind => setFilter({ kind })} />
       <div className="rcv-toolbar__end">
+        {/* From 900px the sidebar lists the page's sections, so the kinds of address are this filter. */}
+        {!compact && shownKinds.length > 0 && <Select className="rcv-kind-filter" aria-label="Kind" value={filters.kind} onValueChange={v => setFilter({ kind: v as KindFilter })} options={[{ value: 'all', label: 'All kinds' }, ...shownKinds.map(k => ({ value: k, label: kinds[k].label }))]} />}
         {hosts.length > 1 && <Select className="rcv-domain" aria-label="Domain" value={filters.domain || 'all'} onValueChange={v => setFilter({ domain: v === 'all' ? '' : v })} options={[{ value: 'all', label: 'All domains' }, ...hosts.map(d => ({ value: d.name, label: d.name }))]} />}
         <SearchField className="search-box--list rcv-search" aria-label="Search or type an address" placeholder="Search or type an address" value={draft} onChange={e => type(e.target.value)} />
-        {/* New address is the page's own action; agent inboxes add theirs while they are the filter. */}
-        {canAdminister && filters.kind === 'inbox' && <div className="cluster"><ConnectAgentButton /><Button onClick={() => setNewInbox(true)}>New agent inbox</Button></div>}
       </div>
+      {/* New address is the page's own action; agent inboxes add theirs while they are the filter. */}
+      {canAdminister && filters.kind === 'inbox' && <div className="cluster"><ConnectAgentButton /><Button onClick={() => setNewInbox(true)}>New agent inbox</Button></div>}
     </div>
     <div className="rcv-browse" data-docked={(docked && showPanel) || undefined}>
       <div className="rcv-browse__list">
@@ -150,8 +143,8 @@ function AddressesTab({ overview, fetching, filters, setFilter, page, onPage, on
             { key: 'note', label: 'Kind', table: false, card: 'line', render: r => note(r) },
             // Rules in plain words; an address without one says how to add one, on a phone too.
             ...(docked ? [] : [{ key: 'rules', label: 'Rules', width: '20%', card: 'hide' as const, render: (r: RouteEntry) => r.rules.length ? <RulesSummary keys={r.rules} rules={overview.rules} endpoints={overview.endpoints} /> : addRule(r) ?? <span className="muted">—</span> }]),
-            { key: 'to', label: 'Destinations', width: docked ? '38%' : '30%', card: 'line', render: r => <span className="rcv-to" title={targetsTitle(r)}><Targets {...shownTargets(r, overview)} ownId={r.address?.id} max={2} /></span>, cardRender: r => <span className="rcv-card-to"><Targets {...shownTargets(r, overview)} ownId={r.address?.id} max={2} />{!r.rules.length && addRule(r) && <><span aria-hidden="true">·</span>{addRule(r)}</>}</span> },
-            { key: 'last', label: 'Last mail', width: 136, align: 'right', card: 'aside', render: r => <LastMail entry={r} /> },
+            { key: 'to', label: 'Destinations', width: docked ? '34%' : '30%', card: 'line', render: r => <span className="rcv-to" title={targetsTitle(r)}><Targets {...shownTargets(r, overview)} ownId={r.address?.id} max={2} /></span>, cardRender: r => <span className="rcv-card-to"><Targets {...shownTargets(r, overview)} ownId={r.address?.id} max={2} />{!r.rules.length && addRule(r) && <><span aria-hidden="true">·</span>{addRule(r)}</>}</span> },
+            { key: 'last', label: 'Last mail', width: docked ? 116 : 136, align: 'right', card: 'aside', render: r => <LastMail entry={r} /> },
           ]} />
         <div className="rcv-foot" data-busy={fetching || undefined}>
           <Pagination page={page} pageSize={PAGE} total={kindCount(overview.counts, filters.kind)} nextCursor={overview.routes.nextCursor} onPageChange={onPage} />
@@ -291,6 +284,7 @@ function ReplyForwardingDialog({ name, open, onOpenChange }: { name: string | nu
 export function ReceivingPage() {
   const [params, setParams] = useSearchParams()
   const { canAdminister } = useWorkspaceAccess()
+  const compact = useCompactShell()
   // A link from before a rename shows today's tab at once, and the address bar then says its name.
   const asked = params.get('tab') ?? '', legacy = legacyTab[asked]
   const tab: Tab = legacy ?? (asked === 'rules' || asked === 'destinations' ? asked : 'addresses')
@@ -347,21 +341,44 @@ export function ReceivingPage() {
     return () => { window.removeEventListener('focus', catchUp); document.removeEventListener('visibilitychange', catchUp) }
   }, [client])
   const counts = data && { addresses: kindCount(data.counts, 'all'), rules: data.rules.length, destinations: data.endpoints.length }
-  return <div className="stack inbound-stack">
+  const shownKinds = data ? (Object.keys(kinds) as KindFilter[]).filter(k =>
+    k !== 'all' &&
+    (data.manage || ['address', 'inbox', 'auto'].includes(k)) &&
+    ((tab === 'addresses' && k === filters.kind) || kindCount(data.counts, k) > 0),
+  ) : []
+  // The selector: the page's three lists, which are there from the first frame, then the kinds of address as their own
+  // group under them while Addresses is shown. The kinds arrive with the data, below everything else, so no row moves;
+  // one filters the list and choosing it again shows every address (the row Addresses always does).
+  const section = (key: 'addresses' | 'rules' | 'destinations', icon: typeof AtSign): SubNavItem => ({
+    id: key, label: concepts[key].title, lead: <Icon icon={icon} />, count: counts ? number(counts[key]) : undefined, current: tab === key,
+    onSelect: () => update({ tab: key, kind: null, address: null }),
+  })
+  const sections = [section('addresses', AtSign), ...(manage ? [section('rules', Workflow), section('destinations', Send)] : [])]
+  const kindRows: SubNavItem[] = tab === 'addresses' ? shownKinds.map(k => ({
+    id: `kind:${k}`, label: kinds[k].label, count: number(kindCount(data!.counts, k)), current: filters.kind === k,
+    onSelect: () => update({ tab: 'addresses', kind: filters.kind === k ? null : k, address: null }),
+  })) : []
+  const groups = [{ items: sections }, ...(kindRows.length ? [{ title: 'Kind', items: kindRows }] : [])]
+  // A phone's picker is one list: the kinds set in under Addresses, the one chosen shown as its value.
+  const picked = tab === 'addresses' && filters.kind !== 'all' && kindRows.some(row => row.current)
+  const pickerGroups = [{ items: [{ ...sections[0]!, current: tab === 'addresses' && !picked }, ...kindRows.map(row => ({ ...row, nested: true, onSelect: () => update({ tab: 'addresses', kind: shownKinds[kindRows.indexOf(row)]!, address: null }) })), ...sections.slice(1)] }]
+  const loading = !overview.error && (!data || !counts)
+  return <>
     {/* The page's one action. An address's mail is on its own page; every address's mail is in Logs. */}
     {/* Until a domain receives, the first-run steps carry the way in; a dead button here would only say no. */}
-    <PageHeader title="Mail routing" actions={manage && (!data || receivingDomains(data.domains).length > 0) && <Button variant="primary" disabled={!data} onClick={() => setCreating({ address: '' })}>New address</Button>} />
-    {overview.error && !data ? <ErrorState error={overview.error} onRetry={() => void overview.refetch()} /> : !data || !counts ? <ReceivingBodySkeleton /> : <div className="rcv-page">
-      <Tabs label="Mail routing" value={tab} onValueChange={value => update({ tab: value, kind: null, address: null })}
-        items={[{ value: 'addresses', label: concepts.addresses.title, count: counts.addresses }, ...(data.manage ? [{ value: 'rules', label: concepts.rules.title, count: counts.rules }, { value: 'destinations', label: concepts.destinations.title, count: counts.destinations }] : [])]} />
-      {tab === 'rules' && data.manage ? <RulesTab overview={data} refresh={() => overview.refetch()} />
+    <SubNav inSidebar label="Mail routing" busy={loading ? 'Loading receiving' : undefined}
+      header={<PageHeader title={compact ? 'Mail routing' : concepts[manage ? tab : 'addresses'].title} actions={manage && (!data || receivingDomains(data.domains).length > 0) && <Button variant="primary" disabled={!data} onClick={() => setCreating({ address: '' })}>New address</Button>} />}
+      groups={groups} pickerGroups={pickerGroups}>
+      {overview.error && !data ? <ErrorState error={overview.error} onRetry={() => void overview.refetch()} />
+        : !data || !counts ? <ReceivingBodySkeleton />
+        : tab === 'rules' && data.manage ? <RulesTab overview={data} refresh={() => overview.refetch()} />
         : tab === 'destinations' && data.manage ? <DestinationsTab overview={data} refresh={() => void overview.refetch()} />
-        : <AddressesTab overview={data} fetching={overview.isFetching} filters={filters} onCreate={address => setCreating({ address: address ?? '' })} onEditRoute={setEditing} onBuild={setBuilding}
-          page={pagination.page} onPage={next => pagination.onPageChange(next, data.routes.nextCursor)} setFilter={patch => update(patch)} />}
-    </div>}
+        : <AddressesTab overview={data} fetching={overview.isFetching} filters={filters} shownKinds={shownKinds} onCreate={address => setCreating({ address: address ?? '' })} onEditRoute={setEditing} onBuild={setBuilding}
+            page={pagination.page} onPage={next => pagination.onPageChange(next, data.routes.nextCursor)} setFilter={patch => update(patch)} />}
+    </SubNav>
     {data && <AddressBuilder open={!!creating} initial={creating?.address} onOpenChange={open => { if (!open) setCreating(null) }} domains={data.domains} onPattern={setPattern} />}
     {data && shown && <AddressBuilder open address={shown} rule={!building ? params.get('rule') ?? undefined : undefined} split={!building && splitParam && conditions.some(c => c.value === splitParam) ? splitParam : undefined} onOpenChange={open => { if (!open) closeBuilder() }} domains={data.domains} />}
     {editing && <RouteEditor match={editing.match} route={editing.route} version={data?.version} onClose={() => { setEditing(null); void overview.refetch() }} />}
     {pattern && <RouteEditor match={pattern} route={data?.routes.data.find(r => r.match === pattern)?.route ?? null} version={data?.version} onClose={() => { setPattern(null); void overview.refetch() }} />}
-  </div>
+  </>
 }

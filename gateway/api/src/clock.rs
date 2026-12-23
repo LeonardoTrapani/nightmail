@@ -37,6 +37,71 @@ pub fn ms_from_json(text: &str) -> Option<i64> {
     ms_from_postgres(&bytes)
 }
 
+/// Parses an ISO-8601 or Postgres timestamp (`T` or space separator, 0..=6 fractional digits, `Z` or `±HH[:MM]`)
+/// with strict calendar-day validation into epoch milliseconds (truncated, matching `Date.parse`).
+pub fn ms_from_iso(text: &str) -> Option<i64> {
+    let mut bytes = text.as_bytes().to_vec();
+    if bytes.get(10) == Some(&b'T') {
+        bytes[10] = b' ';
+    }
+    if bytes.last() == Some(&b'Z') {
+        bytes.pop();
+        bytes.extend_from_slice(b"+00");
+    }
+    let y = std::str::from_utf8(bytes.get(0..4)?)
+        .ok()?
+        .parse::<i64>()
+        .ok()?;
+    let m = std::str::from_utf8(bytes.get(5..7)?)
+        .ok()?
+        .parse::<i64>()
+        .ok()?;
+    let d = std::str::from_utf8(bytes.get(8..10)?)
+        .ok()?
+        .parse::<i64>()
+        .ok()?;
+    if y == 0 || !valid_calendar_day(y, m, d) {
+        return None;
+    }
+    ms_from_postgres(&bytes)
+}
+
+/// Parses `YYYY-MM-DD` (valid Gregorian calendar day, year 0001..=9999) into days since `1970-01-01`.
+pub fn days_from_date(text: &str) -> Option<i64> {
+    let b = text.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let num = |at: usize, len: usize| -> Option<i64> {
+        let slice = b.get(at..at + len)?;
+        slice.iter().all(u8::is_ascii_digit).then(|| {
+            slice
+                .iter()
+                .fold(0i64, |acc, byte| acc * 10 + i64::from(byte - b'0'))
+        })
+    };
+    let (year, month, day) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    if year == 0 || !valid_calendar_day(year, month, day) {
+        return None;
+    }
+    Some(days_from_civil(year, month, day))
+}
+
+fn valid_calendar_day(year: i64, month: i64, day: i64) -> bool {
+    if day <= 0 {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    day <= max
+}
+
 fn ms_from_postgres(bytes: &[u8]) -> Option<i64> {
     let number = |at: usize, length: usize| -> Option<i64> {
         let digits = bytes.get(at..at + length)?;
@@ -99,7 +164,7 @@ fn ms_from_postgres(bytes: &[u8]) -> Option<i64> {
 }
 
 /// Nothing for a year that does not fit in four digits.
-fn iso(ms: i64) -> Option<String> {
+pub fn iso(ms: i64) -> Option<String> {
     let (year, month, day) = civil_from_days(ms.div_euclid(DAY_MS));
     let time = ms.rem_euclid(DAY_MS);
     let (hour, minute) = (time / 3_600_000, time / 60_000 % 60);
@@ -110,7 +175,7 @@ fn iso(ms: i64) -> Option<String> {
 }
 
 /// Days since 1970-01-01 in the proleptic Gregorian calendar, counted in 400-year eras that start on 1 March.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);
     let of_era = year.rem_euclid(400);
@@ -118,7 +183,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
 }
 
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
+pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let days = days + 719_468;
     let era = days.div_euclid(146_097);
     let day = days.rem_euclid(146_097);
@@ -217,5 +282,23 @@ mod tests {
             .collect();
         assert_eq!(pattern, "0000-00-00T00:00:00.000Z");
         assert!(minute() > 29_000_000);
+    }
+
+    #[test]
+    fn ms_from_iso_and_days_from_date() {
+        assert_eq!(ms_from_iso("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(ms_from_iso("1970-01-01 00:00:00.123999+00"), Some(123));
+        assert_eq!(
+            ms_from_iso("2024-02-29T00:00:00.000Z")
+                .and_then(iso)
+                .as_deref(),
+            Some("2024-02-29T00:00:00.000Z")
+        );
+        assert_eq!(ms_from_iso("2023-02-29T00:00:00Z"), None);
+        assert_eq!(ms_from_iso("0000-01-01T00:00:00Z"), None);
+        assert_eq!(days_from_date("1970-01-01"), Some(0));
+        assert_eq!(days_from_date("1970-01-02"), Some(1));
+        assert_eq!(days_from_date("2023-02-29"), None);
+        assert_eq!(days_from_date("2024-02-29"), Some(19_782));
     }
 }

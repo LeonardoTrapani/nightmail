@@ -1,4 +1,4 @@
-//! The pass-through: every request goes to the TypeScript API as it came, and its response comes back as it was sent.
+//! The pass-through to the TypeScript API. Credentials and client identity are local to each hop.
 
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
@@ -12,7 +12,7 @@ use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::Request;
 use axum::http::header::{CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING};
 use axum::http::uri::{Authority, PathAndQuery, Scheme, Uri};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Version};
 use axum::response::{IntoResponse, Response};
 use hyper::body::{Frame, Incoming, SizeHint};
 use hyper_util::client::legacy::Client;
@@ -21,27 +21,29 @@ use hyper_util::rt::{TokioExecutor, TokioTimer};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::config::Config;
+use crate::origin::{self, Origin};
 use crate::respond::{Failure, RequestId};
 
 /// api/src/brand.ts clientIpHeader, clientNetworkHeader and legacyClientIpHeaders: never believed from a client.
-const CLIENT_IP: HeaderName = HeaderName::from_static("x-nightmail-client-ip");
-const CLIENT_ADDRESS: [&str; 4] = [
+pub(crate) const CLIENT_ADDRESS: [&str; 4] = [
     "x-nightmail-client-ip",
     "x-nightmail-client-network",
     "x-bane-client-ip",
     "x-opensend-client-ip",
 ];
-const HOP_BY_HOP: [&str; 8] = [
+pub(crate) const CLIENT_IP: &str = CLIENT_ADDRESS[0];
+pub(crate) const CLIENT_NETWORK: &str = CLIENT_ADDRESS[1];
+const HOP_BY_HOP: [&str; 9] = [
     "connection",
     "keep-alive",
     "proxy-authenticate",
     "proxy-authorization",
+    "proxy-connection",
     "te",
     "trailer",
     "transfer-encoding",
     "upgrade",
 ];
-const UNAVAILABLE: &str = "UPSTREAM_UNAVAILABLE";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Below Node's 5 s keep-alive, so a request is not written to a connection the upstream is just closing.
 const POOL_IDLE: Duration = Duration::from_secs(3);
@@ -50,6 +52,7 @@ pub struct Proxy {
     client: Client<HttpConnector, Upload>,
     upstream: Authority,
     header_timeout: Duration,
+    origin: Option<Origin>,
 }
 
 impl Proxy {
@@ -65,11 +68,64 @@ impl Proxy {
             client,
             upstream: config.upstream.clone(),
             header_timeout: config.header_timeout,
+            origin: None,
+        }
+    }
+
+    pub fn with_origin(mut self, origin: Option<Origin>) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    pub fn reads_only(&self) -> bool {
+        self.origin.as_ref().is_some_and(Origin::reads_only)
+    }
+
+    pub fn is_shadow(&self) -> bool {
+        self.origin.as_ref().is_some_and(Origin::is_shadow)
+    }
+
+    pub fn has_upstream(&self) -> bool {
+        self.origin.as_ref().is_none_or(Origin::has_upstream)
+    }
+
+    pub fn has_origin(&self) -> bool {
+        self.origin.is_some()
+    }
+
+    pub fn authorize(
+        &self,
+        peer: SocketAddr,
+        request: &mut Request,
+    ) -> Result<SocketAddr, StatusCode> {
+        match &self.origin {
+            Some(origin) => origin.authorize(peer, request),
+            None => {
+                origin::strip_private(request.headers_mut());
+                Ok(peer)
+            }
         }
     }
 }
 
+/// Empty 204 hand-back telling the edge to handle an untouched request itself.
+pub fn unowned() -> Response {
+    (
+        StatusCode::NO_CONTENT,
+        [
+            ("x-nightmail-origin-unowned", "1"),
+            ("cache-control", "no-store"),
+        ],
+    )
+        .into_response()
+}
+
 pub async fn forward(proxy: &Proxy, peer: SocketAddr, request: Request) -> Response {
+    // Unowned requests, including sender and approval keys in a no-upstream slot, are uncharged.
+    // Ask the edge to handle them once.
+    if !proxy.has_upstream() {
+        return unowned();
+    }
     let started = Instant::now();
     let method = request.method().clone();
     if method == Method::CONNECT {
@@ -80,27 +136,31 @@ pub async fn forward(proxy: &Proxy, peer: SocketAddr, request: Request) -> Respo
         return StatusCode::BAD_REQUEST.into_response();
     }
     let progress = Arc::new(Progress::new(started));
-    let Some(outgoing) = outgoing(request, &proxy.upstream, peer, progress.clone()) else {
+    let Some(outgoing) = outgoing(request, proxy, peer, progress.clone()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     match send(proxy, outgoing, &progress).await {
         Some(response) => incoming(response),
         // The client broke off its own upload, or sent it malformed: not the upstream's failure.
         None if progress.broken.load(Ordering::Relaxed) => StatusCode::BAD_REQUEST.into_response(),
-        None => unavailable(&method, started),
+        None => unavailable(
+            &method,
+            started,
+            proxy.origin.is_some() && method == Method::POST,
+        ),
     }
 }
 
 fn outgoing(
     request: Request,
-    upstream: &Authority,
+    proxy: &Proxy,
     peer: SocketAddr,
     progress: Arc<Progress>,
 ) -> Option<hyper::Request<Upload>> {
     let (mut parts, body) = request.into_parts();
     let mut uri = axum::http::uri::Parts::default();
     uri.scheme = Some(Scheme::HTTP);
-    uri.authority = Some(upstream.clone());
+    uri.authority = Some(proxy.upstream.clone());
     uri.path_and_query = Some(
         parts
             .uri
@@ -111,15 +171,28 @@ fn outgoing(
     parts.uri = Uri::from_parts(uri).ok()?;
     parts.version = Version::HTTP_11;
     let chunked = parts.headers.contains_key(TRANSFER_ENCODING);
-    parts.headers = end_to_end(&parts.headers, &CLIENT_ADDRESS);
+    parts.headers = end_to_end(&parts.headers);
     // Named again for the next hop: hyper sends a body of unknown length on GET or HEAD as no body at all otherwise.
     if chunked {
         parts
             .headers
             .insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
     }
-    let address = HeaderValue::from_str(&admission_peer(peer)).ok()?;
-    parts.headers.insert(CLIENT_IP, address);
+    // After Connection and everything it named have gone. Node derives the admission bucket
+    // from the full authenticated address; keep the fixture's original bucket in legacy mode.
+    let address = match &proxy.origin {
+        Some(origin) => {
+            // Hyper supplies the literal upstream Host. Node reconstructs the public URL from
+            // configuration, so neither the tunnel nor a caller chooses its authority.
+            parts.headers.remove(HOST);
+            origin.authenticate_front(&mut parts)?;
+            peer.ip().to_string()
+        }
+        None => admission_peer(peer),
+    };
+    parts
+        .headers
+        .insert(CLIENT_IP, HeaderValue::from_str(&address).ok()?);
     // The connection's own state: none of it belongs to the upstream request.
     parts.extensions.clear();
     Some(hyper::Request::from_parts(parts, Upload { body, progress }))
@@ -148,20 +221,20 @@ async fn send(
 
 fn incoming(response: hyper::Response<Incoming>) -> Response {
     let (mut parts, body) = response.into_parts();
-    parts.headers = end_to_end(&parts.headers, &[]);
+    parts.headers = end_to_end(&parts.headers);
     parts.version = Version::HTTP_11;
     parts.extensions.clear();
     Response::from_parts(parts, Body::new(Download(body)))
 }
 
-/// The headers that travel past a proxy, in their order, without `drop`.
-fn end_to_end(headers: &HeaderMap, drop: &[&str]) -> HeaderMap {
+/// The headers that travel past a proxy, in their order.
+fn end_to_end(headers: &HeaderMap) -> HeaderMap {
     let named: Vec<String> = headers
         .get_all(CONNECTION)
         .iter()
         .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
         .map(|token| String::from_utf8_lossy(token.trim_ascii()).to_ascii_lowercase())
-        // The upstream builds URLs from Host: a client cannot have it taken away.
+        // Legacy Node builds URLs from Host: a client cannot have it taken away.
         .filter(|name| name != HOST.as_str())
         .collect();
     // Transfer-Encoding wins over a Content-Length beside it (RFC 9112 section 6.3), which must not travel on.
@@ -170,7 +243,7 @@ fn end_to_end(headers: &HeaderMap, drop: &[&str]) -> HeaderMap {
     for (name, value) in headers {
         let text = name.as_str();
         if !HOP_BY_HOP.contains(&text)
-            && !drop.contains(&text)
+            && !origin::private(text)
             && !named.iter().any(|other| other == text)
             && !(chunked && name == CONTENT_LENGTH)
         {
@@ -178,6 +251,14 @@ fn end_to_end(headers: &HeaderMap, drop: &[&str]) -> HeaderMap {
         }
     }
     kept
+}
+
+fn filter_trailers<E>(frame: &mut Option<Result<Frame<Bytes>, E>>) {
+    if let Some(Ok(frame)) = frame
+        && let Some(headers) = frame.trailers_mut()
+    {
+        *headers = end_to_end(headers);
+    }
 }
 
 /// api/src/core/http.ts admissionPeer of the address Node gives for this socket: IPv4 as it is (also when mapped into
@@ -197,9 +278,20 @@ pub fn admission_peer(peer: SocketAddr) -> String {
 }
 
 /// The API's error envelope (api/src/core/errors.ts apiFailureBody) for a request the upstream did not answer.
-fn unavailable(method: &Method, started: Instant) -> Response {
+fn unavailable(method: &Method, started: Instant, uncertain_send: bool) -> Response {
     let request_id = RequestId::new();
     let duration = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let failure = if uncertain_send {
+        // Node may already have admitted the send. Do not suggest an automatic retry.
+        Failure::send_result_unknown()
+    } else {
+        Failure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UPSTREAM_UNAVAILABLE",
+            "The API is briefly unavailable. Retry the request.",
+        )
+        .retry("1")
+    };
     tracing::error!(
         event = "request",
         requestId = request_id.to_string(),
@@ -212,15 +304,9 @@ fn unavailable(method: &Method, started: Instant) -> Response {
         },
         status = 503_u16,
         durationMs = duration,
-        code = UNAVAILABLE,
+        code = failure.code,
     );
-    Failure::new(
-        StatusCode::SERVICE_UNAVAILABLE,
-        UNAVAILABLE,
-        "The API is briefly unavailable. Retry the request.",
-    )
-    .retry("1")
-    .response(&request_id)
+    failure.response(&request_id)
 }
 
 const STANDARD_METHODS: [Method; 8] = [
@@ -349,7 +435,8 @@ impl HttpBody for Upload {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
-        let frame = ready!(Pin::new(&mut self.body).poll_frame(cx));
+        let mut frame = ready!(Pin::new(&mut self.body).poll_frame(cx));
+        filter_trailers(&mut frame);
         self.progress.moved();
         if matches!(frame, Some(Err(_))) {
             self.progress.broken.store(true, Ordering::Relaxed);
@@ -376,7 +463,9 @@ impl HttpBody for Download {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
-        Pin::new(&mut self.0).poll_frame(cx)
+        let mut frame = ready!(Pin::new(&mut self.0).poll_frame(cx));
+        filter_trailers(&mut frame);
+        Poll::Ready(frame)
     }
     fn is_end_stream(&self) -> bool {
         self.0.is_end_stream()
@@ -913,5 +1002,63 @@ pub(crate) mod tests {
             assert!(exchange(proxy, &get("/", "")).await.ends_with("ok"));
         }
         finished.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forward_without_upstream_returns_unowned_no_content() {
+        let token = "a".repeat(64);
+        let front = "b".repeat(64);
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            upstream: "127.0.0.1:9".parse().unwrap(),
+            header_timeout: WAIT,
+            owned: None,
+        };
+        assert!(Proxy::new(&config).has_upstream());
+
+        let active = Origin::load_from(|name| match name {
+            "NIGHTMAIL_ORIGIN_MODE" => Some("active".into()),
+            "NIGHTMAIL_ORIGIN_TOKEN" => Some(token.clone().into()),
+            "NIGHTMAIL_FRONT_TOKEN" => Some(front.clone().into()),
+            "ENABLE_LIVE_SES" => Some("true".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(Proxy::new(&config).with_origin(active).has_upstream());
+
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        for (mode, method, body) in [
+            ("reads", Method::GET, Body::empty()),
+            ("owned", Method::POST, Body::from(r#"{"email":"a@b.test"}"#)),
+        ] {
+            let origin = Origin::load_from(|name| match name {
+                "NIGHTMAIL_ORIGIN_MODE" => Some(mode.into()),
+                "NIGHTMAIL_ORIGIN_TOKEN" => Some(token.clone().into()),
+                "ENABLE_LIVE_SES" => Some("true".into()),
+                _ => None,
+            })
+            .unwrap();
+            let proxy = Proxy::new(&config).with_origin(origin);
+            assert!(!proxy.has_upstream(), "{mode}");
+            let request = Request::builder()
+                .method(method)
+                .uri("/v1/unowned")
+                .header(HOST, "api.example")
+                .body(body)
+                .unwrap();
+            let response = forward(&proxy, peer, request).await;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{mode}");
+            assert_eq!(
+                response.headers().get("x-nightmail-origin-unowned"),
+                Some(&HeaderValue::from_static("1")),
+                "{mode}"
+            );
+            assert_eq!(
+                response.headers().get("cache-control"),
+                Some(&HeaderValue::from_static("no-store")),
+                "{mode}"
+            );
+            assert!(!response.headers().contains_key("x-request-id"), "{mode}");
+        }
     }
 }

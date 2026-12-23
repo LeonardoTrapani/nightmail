@@ -3,7 +3,7 @@
    fixed 44 px column, so the names beside it stand on one edge. Its ink says the method: the brand's for GET, success
    for POST, warning for PATCH and PUT, danger for DELETE. On the open page's row, which is filled, the chip is the
    page's surface. */
-.docs-frame [data-method] { display: inline-grid; flex: none; place-items: center; width: 44px; height: var(--leading-md); border-radius: var(--radius-xs); background: var(--color-layer-1); font-family: var(--font-mono); font-size: var(--text-label); font-weight: var(--font-weight-bold); line-height: 1; letter-spacing: 0; text-transform: uppercase; }
+.docs-frame [data-method] { display: inline-grid; flex: none; place-items: center; width: 44px; height: var(--leading-md); border-radius: var(--radius-xs); background: var(--color-layer-1); font-family: var(--font-code); font-size: var(--text-label); font-weight: var(--font-weight-bold); line-height: 1; letter-spacing: 0; text-transform: uppercase; }
 .ui-subnav [data-method] { align-self: flex-start; }
 .ui-subnav a[aria-current='page'] [data-method] { background: var(--color-surface); }
 [data-method='get'] { color: var(--color-brand-ink); } [data-method='post'] { color: var(--color-success); } [data-method='patch'], [data-method='put'] { color: var(--color-warning); } [data-method='delete'] { color: var(--color-danger); }
@@ -12,13 +12,16 @@
 .docs-endpoint > code { min-width: 0; overflow-wrap: anywhere; }
 .docs-section > p { max-width: 45em; margin: 0; font-size: var(--text-sm); line-height: var(--leading-sm); text-wrap: pretty; }
 .docs-section > .docs-section-heading { display: flex; gap: var(--space-8); align-items: baseline; }
-.docs-section-heading > span, .docs-overview-groups section > h3 span { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 400; }
+.docs-section-heading > span, .docs-overview-groups section > h3 span { color: var(--color-muted); font-size: var(--text-xs); font-weight: var(--font-weight-regular); font-variant-numeric: tabular-nums; }
+/* Read signed out (.docs-page, frame.tsx), the docs keep the type they were drawn with: mono counts, eyebrows and a
+   tracked uppercase label. In the dashboard the same text is Inter, sentence case. */
+.docs-page :is(.docs-section-heading > span, .docs-overview-groups section > h3 span, .docs-eyebrow) { font-family: var(--font-mono); }
 .docs-example-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); min-width: 0; }
 .docs-example-bar > :first-child { min-width: 0; }
 .docs-example-panels { display: grid; min-width: 0; }
 .docs-example-panels > .docs-code { grid-area: 1 / 1; align-self: start; }
 .docs-example-panels > .docs-code:not([data-active]) { visibility: hidden; }
-.docs-code { max-height: 520px; overflow: auto; margin: 0; padding: var(--space-12) var(--space-16); border-radius: var(--radius-sm); background: var(--color-layer-1); font-family: var(--font-mono); font-size: var(--text-xs); line-height: var(--leading-sm); tab-size: 2; }
+.docs-code { max-height: 520px; overflow: auto; margin: 0; padding: var(--space-12) var(--space-16); border-radius: var(--radius-sm); background: var(--color-layer-1); font-family: var(--font-code); font-size: var(--text-xs); line-height: var(--leading-sm); tab-size: 2; }
 .docs-schema { display: flex; flex-direction: column; gap: var(--space-8); }
 .docs-schema-name { align-self: flex-start; color: var(--color-muted); }
 .docs-schema > p, .docs-schema-inline p { max-width: 47.5em; margin: 0; line-height: 1.5; }
@@ -27,7 +30,7 @@
 .docs-field > div { display: flex; align-items: baseline; gap: var(--space-8); }
 .docs-field p { max-width: 46.5em; margin: var(--space-4) 0 0; color: var(--color-muted); font-size: var(--text-sm); line-height: 1.45; }
 .docs-required { color: var(--color-danger); font-size: var(--text-xs); }
-.docs-type { margin-left: auto; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
+.docs-type { margin-left: auto; color: var(--color-muted); font-family: var(--font-code); font-size: var(--text-xs); }
 /* Responses: one row per status on the page's surface, 2px apart; a summary fills only on hover, and a schema opens
    under its row. */
 .docs-responses { --docs-status-width: 36px; display: flex; flex-direction: column; gap: var(--space-2); }
@@ -97,7 +100,9 @@
    whole lines, fading out, and its box is that tall before the prompt arrives; opened, it grows in place to the
    prompt's height, or to what the window leaves (then it scrolls, its edges fading: components/ui/scroll-fade.tsx). */
 @property --docs-prompt-fade { syntax: '<percentage>'; inherits: false; initial-value: 0%; }
-.docs-agent { --color-hover: var(--color-raised-hover); --color-active-bg: var(--color-raised-active); --color-pressed: var(--color-raised-active); --color-control: var(--color-raised-control); --color-control-hover: var(--color-raised-control-hover); --color-control-focus: var(--color-raised-control-focus); --color-control-pressed: var(--color-raised-control-pressed); display: flex; flex-direction: column; gap: var(--space-12); min-width: 0; padding: var(--space-16); border-radius: var(--radius-lg); background: var(--color-layer-1); }
+/* Signed out, the card is a grey surface whose controls take that surface's steps (tokens.css, the block outside the dashboard). */
+.docs-page .docs-agent { --color-hover: var(--color-raised-hover); --color-active-bg: var(--color-raised-active); --color-pressed: var(--color-raised-active); --color-control: var(--color-raised-control); --color-control-hover: var(--color-raised-control-hover); --color-control-focus: var(--color-raised-control-focus); --color-control-pressed: var(--color-raised-control-pressed); }
+.docs-agent { display: flex; flex-direction: column; gap: var(--space-12); min-width: 0; padding: var(--space-16); border-radius: var(--radius-lg); background: var(--color-layer-1); }
 .docs-agent__head { display: flex; flex-direction: column; gap: var(--space-4); }
 .docs-agent__head > h2 { margin: 0; font-size: var(--text-section); font-weight: var(--font-weight-semibold); line-height: var(--leading-section); letter-spacing: var(--tracking-section); }
 .docs-agent__window { --docs-prompt-fade: 60%; height: calc(6 * var(--leading-xs)); overflow: hidden; mask-image: linear-gradient(to bottom, #000 calc(100% - var(--docs-prompt-fade)), transparent); transition: height 240ms var(--ease-out-strong), --docs-prompt-fade 240ms var(--ease-out-strong); }
@@ -116,7 +121,8 @@
 /* Machine-readable: the docs as a program reads them, one row each on the page's surface, filled only on hover. Their
    icons stand on the card's inner edge. */
 .docs-machine { display: flex; flex-direction: column; gap: var(--space-2); padding-inline: var(--space-8); }
-.docs-machine__label { display: flex; align-items: center; height: 20px; margin: 0 0 var(--space-4); padding-inline: var(--space-8); color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); font-weight: var(--font-weight-regular); line-height: var(--leading-label); letter-spacing: var(--tracking-label); text-transform: uppercase; }
+.docs-machine__label { display: flex; align-items: center; height: 20px; margin: 0 0 var(--space-4); padding-inline: var(--space-8); color: var(--color-muted); font-size: var(--text-label); font-weight: var(--font-weight-medium); line-height: var(--leading-label); }
+.docs-page .docs-machine__label { color: var(--color-faint); font-family: var(--font-mono); font-weight: var(--font-weight-regular); letter-spacing: var(--tracking-label); text-transform: uppercase; }
 .docs-machine a { display: flex; align-items: center; gap: var(--space-8); min-height: var(--control-height); padding-inline: var(--space-8); border-radius: var(--radius-sm); color: var(--color-muted); font-size: var(--text-md); line-height: var(--leading-md); text-decoration: none; transition: color var(--motion-duration) var(--ease-standard), background-color var(--motion-duration) var(--ease-standard); }
 .docs-machine a > code { color: var(--color-text); font-size: var(--text-xs); }
 .docs-machine a > span { flex: 1; min-width: 0; }
@@ -126,11 +132,15 @@
 .docs-machine a:focus-visible { background: var(--color-hover); color: var(--color-text); }
 
 .docs-quickstart ol { margin: 0; padding-inline-start: var(--space-24); display: flex; flex-direction: column; gap: var(--space-12); max-width: 45em; }
-.docs-quickstart li { text-wrap: pretty; }
+.docs-quickstart li { text-wrap: pretty; overflow-wrap: break-word; }
 .docs-quickstart-code { display: flex; align-items: flex-start; gap: var(--space-8); margin-top: var(--space-8); min-width: 0; }
 .docs-quickstart-code .docs-code { flex: 1; min-width: 0; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Guides: plain tables, numbered steps and a link to the next guide. */
-.docs-eyebrow { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
+.docs-eyebrow { color: var(--color-muted); font-size: var(--text-xs); }
+.docs-guide-bar { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-4) var(--space-12); }
+.docs-md-link { position: relative; color: var(--color-muted); font-family: var(--font-code); font-size: var(--text-xs); text-decoration: none; transition: color var(--motion-duration) var(--ease-standard); }
+.docs-md-link:is(:hover, :focus-visible) { color: var(--color-text); text-decoration: underline; text-underline-offset: 3px; }
+@media (pointer: coarse) { .docs-md-link::before { content: ''; position: absolute; inset: -12px -8px; } }
 .docs-table-scroll { min-width: 0; overflow-x: auto; }
 /* Tables draw no rules and no stripes: the head is a subtle solid bar (rounded ends, as in the dashboard's tables), and a
    row fills only on hover. */

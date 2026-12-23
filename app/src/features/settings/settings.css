@@ -25,15 +25,14 @@
 .settings-ses { font-family: var(--font-body); }
 .settings-discovery-section { gap: var(--space-16); min-width: 0; }
 .settings-discovery-section + .settings-discovery-section { padding-top: var(--space-20); }
-.settings-discovery-section h3 { color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-sm); font-weight: 400; }
+.settings-discovery-section h3 { color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-sm); font-weight: var(--font-weight-regular); }
 .settings-aws-details .ui-table { min-width: 760px; }
 .settings-discovery-section .ui-table th:first-child { width: 50%; }
 .settings-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-20) var(--space-24); margin: 0; }
 .settings-facts > div { min-width: 0; }
-/* Facts: muted mono-caps keys over (or beside, on a phone) mono values. */
+/* Facts: muted keys over (or beside, on a phone) their values. */
 .settings-facts dt { color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); margin-bottom: var(--space-6); }
-.settings-facts dd { margin: 0; font-family: var(--font-mono); font-size: var(--text-xs); overflow-wrap: anywhere; }
-.settings-facts dd :is(.ui-input, .ui-button, .ui-select-trigger, select) { font-family: var(--font-body); }
+.settings-facts dd { margin: 0; font-size: var(--text-xs); overflow-wrap: anywhere; }
 .settings-facts dd > .ui-status { vertical-align: top; }
 .settings-group { scroll-margin-top: var(--space-24); }
 /* Domains: one line per cell at the shared row height; a long name or host ends in an ellipsis, whole in its title. */
@@ -43,9 +42,6 @@
 .domains-table .domain-name-cell .domain-name { min-width: 0; }
 .domain-badge { flex: none; padding: 0 var(--space-6); border-radius: var(--radius-xs); background: var(--color-chip); color: var(--color-muted); font-size: var(--text-label); line-height: 18px; white-space: nowrap; }
 .domain-builtin-copy { max-width: 64ch; margin: 0; }
-.domain-setup-link { text-decoration-line: underline; text-decoration-thickness: from-font; text-underline-offset: .18em; text-decoration-color: var(--color-border-strong); }
-@media (hover: hover) and (pointer: fine) { .domain-setup-link:hover { color: var(--color-text); text-decoration-color: currentColor; } }
-.domain-setup-link:focus-visible { color: var(--color-text); text-decoration-color: currentColor; }
 .settings-cell, .settings-webhook-events { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .settings-card-end { flex: none; width: 44px; height: 44px; }
 .settings-webhook-name { display: flex; flex-direction: column; min-width: 0; }
@@ -149,7 +145,7 @@
 .reputation-panel-value strong { font-size: var(--text-lg); line-height: var(--leading-lg); font-weight: var(--font-weight-bold); }
 .reputation-legend { display: flex; gap: var(--space-12); color: var(--color-muted); font-size: var(--text-xs); }
 .reputation-legend span { display: inline-flex; align-items: center; gap: var(--space-6); }
-.reputation-legend i { width: 10px; height: 2px; background: repeating-linear-gradient(to right, currentColor 0 3px, var(--color-transparent) 3px 5px); }
+.reputation-legend i { width: 10px; height: 0; border-top: 2px dashed currentColor; }
 .reputation-key--warning, .reputation-line--warning { color: var(--color-warning-marker); stroke: var(--color-warning-marker); }
 .reputation-key--risk, .reputation-line--risk { color: var(--color-danger-marker); stroke: var(--color-danger-marker); }
 .reputation-chart { min-width: 0; overflow: hidden; }
@@ -190,7 +186,7 @@
 /* Settings → Activity: one line per cell (From is client · network), ending in an ellipsis, so every row stays one line. */
 .activity-filter.ui-select-trigger { width: 200px; max-width: 100%; }
 .activity-cell { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.activity-table td[data-col='when'] { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); white-space: nowrap; }
+.activity-table td[data-col='when'] { color: var(--color-muted); font-size: var(--text-xs); white-space: nowrap; }
 /* From gives up the network before the client when it runs out of room. */
 .activity-from { display: flex; color: var(--color-muted); }
 .activity-from > span { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
@@ -208,7 +204,9 @@
 .activity-changes dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .activity-none { margin: 0; font-size: var(--text-sm); }
 /* A section or page that is for owners and admins, as a member sees it. */
-.admin-only { display: flex; align-items: center; gap: var(--space-12); padding: var(--space-16); border-radius: var(--radius-lg); background: var(--color-layer-1); }
+.admin-only { display: flex; align-items: center; gap: var(--space-12); padding: var(--space-16); border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-card); }
+.admin-only:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.admin-only:where(:focus-visible) { border-color: var(--color-border-muted); }
 .admin-only__icon { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 32px; height: 32px; border-radius: 50%; background: none; color: var(--color-muted); }
 .admin-only h2 { font-size: var(--text-sm); line-height: var(--leading-sm); font-weight: var(--font-weight-bold); text-wrap: pretty; }
 

@@ -5,7 +5,7 @@ import type { LifecycleRule, S3Client as S3ClientType } from '@aws-sdk/client-s3
 import type { SNSClient as SNSClientType } from '@aws-sdk/client-sns';
 import type { STSClient as STSClientType } from '@aws-sdk/client-sts';
 import { ApiError, lazyModule, ModuleLoadError } from '../core/errors.js';
-import { assertSesConfigured } from '../core/ses.js';
+import { abortingFetchHandler, assertSesConfigured } from '../core/ses.js';
 import { log } from '../log.js';
 import type { DbExecutor, JobHandler, Runtime } from '../core/types.js';
 import { jobs } from '../db/core.js';
@@ -49,21 +49,21 @@ type MailboxSetupSdk = {
 export const loadMailboxSetupSdk = lazyModule((): Promise<MailboxSetupSdk> => Promise.all([
   import('@aws-sdk/client-ses'), import('@aws-sdk/client-s3'), import('@aws-sdk/client-sns'), import('@aws-sdk/client-sts'), import('@smithy/fetch-http-handler'),
 ]).then(([ses, s3, sns, sts, { FetchHttpHandler }]) => ({ ses, s3, sns, sts, FetchHttpHandler })));
-async function awsConfig(region:string, credentials:NonNullable<Runtime['config']['aws']>) {
+async function awsConfig(region:string, credentials:NonNullable<Runtime['config']['aws']>, requestTimeout = 15000) {
   const sdk = await loadMailboxSetupSdk();
-  return { sdk, config: { region, credentials, ignoreConfiguredEndpointUrls: true, maxAttempts: 2, requestHandler: new sdk.FetchHttpHandler({ requestTimeout: 15000 }) } };
+  return { sdk, config: { region, credentials, ignoreConfiguredEndpointUrls: true, maxAttempts: 2, requestHandler: abortingFetchHandler(sdk.FetchHttpHandler, requestTimeout) } };
 }
 import {storageBinding} from './ingest/input.js';
 import { hasTags, tagKey, TAG_PREFIX } from '../core/resource-tags.js';
-export async function mailboxS3(runtime: Runtime, wid:string, region: string, bucket:string, db:DbExecutor=runtime.db, resolved?:ReadyConnection|null) {
+export async function mailboxS3(runtime: Runtime, wid:string, region: string, bucket:string, db:DbExecutor=runtime.db, resolved?:ReadyConnection|null, options?: { maxAttempts?: number; requestTimeout?: number }) {
   let credentials=platformCredentials(runtime);
   if (runtime.config.multiTenant) {
     const binding=resolved===undefined ? (await db.execute<{binding:ReadyConnection|null}>(sql`SELECT ${storageBinding(wid,region,bucket)} AS binding`)).rows[0]!.binding : resolved;
     if (!binding) throw new ApiError(404,'MAILBOX_OBJECT_NOT_FOUND','The mailbox storage connection is unavailable.');
     credentials=await workspaceCredentials(runtime,region,binding);
   }
-  const { sdk, config } = await awsConfig(region, credentials);
-  return new sdk.s3.S3Client({ ...config, maxAttempts: 3 });
+  const { sdk, config } = await awsConfig(region, credentials, options?.requestTimeout);
+  return new sdk.s3.S3Client({ ...config, maxAttempts: options?.maxAttempts ?? 3 });
 }
 
 /** Upgrade old single-tenant objects on first read. Never sign a legacy key or touch it on MX. */

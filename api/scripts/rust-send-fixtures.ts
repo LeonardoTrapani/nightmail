@@ -553,9 +553,31 @@ function corpus(): Vector[] {
   add('excluded-marketing-topic', { ...B, kind: 'marketing', topicId: 'top_1' });
   add('excluded-marketing-unsubscribe', { ...B, kind: 'marketing', unsubscribe: { url: 'https://example.com/u' } });
   add('excluded-screen-true', { ...B, screen: true });
-  add('excluded-name-from', { ...B, from: 'Acme <sender@example.com>' });
-  add('excluded-name-from-quoted', { ...B, from: '"Acme, Inc." <sender@example.com>' });
+  add('name-from', { ...B, from: 'Acme <sender@example.com>' });
+  add('name-from-quoted', { ...B, from: '"Acme, Inc." <sender@example.com>' });
   add('name-from-conflicting-fromName', { ...B, from: 'Acme <sender@example.com>', fromName: 'Other' });
+  add('name-from-no-key', { ...B, from: 'Acme <sender@example.com>' }, null);
+  add('name-from-html', { ...B, from: 'Acme <sender@example.com>', html: '<p>Hi</p>' });
+  add('name-from-html-no-key', { ...B, from: 'Acme <sender@example.com>', html: '<p>Hi</p>' }, null);
+  add('name-from-quoted-no-key', { ...B, from: '"Acme, Inc." <sender@example.com>' }, null);
+  add('name-from-quoted-escapes', { ...B, from: '"Acme \\"Billing\\" \\\\ Team" <sender@example.com>' });
+  add('name-from-extra-spaces', { ...B, from: '  Acme Billing   <  sender@example.com  >  ' });
+  add('name-from-equal-fromName', { ...B, from: 'Acme <sender@example.com>', fromName: 'Acme' });
+  add('name-from-quoted-equal-fromName', { ...B, from: '"Acme \\"Co\\"" <sender@example.com>', fromName: 'Acme "Co"' });
+  add('name-from-empty', { ...B, from: '<sender@example.com>' });
+  add('name-from-empty-quoted', { ...B, from: '"   " <sender@example.com>' });
+  add('name-from-200', { ...B, from: 'n'.repeat(200) + ' <sender@example.com>' });
+  add('name-from-201', { ...B, from: 'n'.repeat(201) + ' <sender@example.com>' });
+  add('name-from-460', { ...B, from: ' '.repeat(435) + 'Acme <sender@example.com>' });
+  add('name-from-461', { ...B, from: ' '.repeat(436) + 'Acme <sender@example.com>' });
+  add('name-from-at-sign', { ...B, from: 'a@b <sender@example.com>' });
+  add('name-from-angle', { ...B, from: 'Acme <x <sender@example.com>' });
+  add('name-from-control', { ...B, from: 'Ac\u0007me <sender@example.com>' });
+  add('name-from-tab', { ...B, from: 'Acme\t<sender@example.com>' });
+  add('name-from-non-ascii', { ...B, from: 'Élodie <sender@example.com>' });
+  add('name-from-emoji', { ...B, from: 'Acme 🚀 <sender@example.com>' });
+  add('name-from-encoded-word', { ...B, from: '=?utf-8?q?Acme?= <sender@example.com>' });
+  add('name-from-several-brackets', { ...B, from: 'Acme <one@example.com> <sender@example.com>' });
   add('excluded-attachments', { ...B, attachments: ['att_1'] });
   add('excluded-html', { ...B, html: '<p>Hi</p>' });
   add('html-only', { from: B.from, to: B.to, subject: B.subject, html: '<p>Hi</p>' });
@@ -625,16 +647,23 @@ function duplicateKey(text: string) {
   };
   return value();
 }
-function exclusionChecks(vector: Vector, mail: Mail): Record<Exclusion, () => boolean> {
+const contractFromName = (name: string) => !/^[\x20-\x7e]*$/.test(name) || /[@<>]/.test(name) || name.includes('=?');
+function exclusionChecks(vector: Vector, mail: Mail, batch = false): Record<Exclusion, () => boolean> {
   const m = mail as Mail & { replyAddressId?: string; replyMailboxId?: string; scheduledAt?: string };
   return {
     marketing: () => m.kind === 'marketing', template: () => !!m.template, replyAddressId: () => !!m.replyAddressId, replyMailboxId: () => !!m.replyMailboxId,
     scheduledAt: () => !!m.scheduledAt, topicId: () => !!m.topicId, inReplyTo: () => !!m.headers?.some(h => h.name.toLowerCase() === 'in-reply-to'),
     tooManyHeaders: () => { try { sesHeaders((m.headers?.length ?? 0) + (m.unsubscribe && m.kind === 'transactional' ? 2 : 0)); return false; } catch { return true; } },
     idempotencyKey: () => vector.idempotencyKey !== null && !validIdempotencyKey(vector.idempotencyKey),
-    'contract:screen': () => m.screen === true, 'contract:nameFrom': () => normalizeSender(m).from !== m.from, 'contract:attachments': () => m.attachments.length > 0,
+    'contract:screen': () => m.screen === true,
+    'contract:nameFrom': () => {
+      const norm = normalizeSender(m);
+      if (norm.from === m.from) return false;
+      return batch || !/^[\x20-\x7e]*$/.test(m.from) || (norm.fromName !== undefined && contractFromName(norm.fromName));
+    },
+    'contract:attachments': () => m.attachments.length > 0,
     'contract:nul': () => strings(m).some(s => s.includes('\0')), 'contract:html': () => m.html !== undefined,
-    'contract:fromName': () => m.fromName !== undefined && (!/^[\x20-\x7e]*$/.test(m.fromName) || /[@<>]/.test(m.fromName) || m.fromName.includes('=?')),
+    'contract:fromName': () => m.fromName !== undefined && contractFromName(m.fromName),
     'contract:region': () => m.region !== undefined && !regionPattern.test(m.region),
     'contract:unsubscribeUrl': () => !!m.unsubscribe && !contractUnsubscribe(m.unsubscribe.url),
     'contract:bom': () => vector.body.startsWith('﻿'), 'contract:duplicateKey': () => duplicateKey(vector.body.replace(/^﻿/, '')),
@@ -760,6 +789,26 @@ function batchCorpus(): Vector[] {
   at('html', { html: '<p>Hi</p>' });
   at('attachments', { attachments: ['att_1'] });
   at('name-from', { from: 'Acme <sender@example.com>' });
+  add('name-from-no-key', emails([I(0, { from: 'Acme <sender@example.com>' })]), null);
+  add('name-from-html', emails([I(0, { from: 'Acme <sender@example.com>', html: '<p>Hi</p>' })]));
+  add('name-from-html-no-key', emails([I(0, { from: 'Acme <sender@example.com>', html: '<p>Hi</p>' })]), null);
+  add('name-from-quoted', emails([I(0, { from: '"Acme, Inc." <sender@example.com>' })]));
+  add('name-from-quoted-escapes', emails([I(0, { from: '"Acme \\"Billing\\" \\\\ Team" <sender@example.com>' })]));
+  add('name-from-extra-spaces', emails([I(0, { from: '  Acme Billing   <  sender@example.com  >  ' })]));
+  add('name-from-equal-fromName', emails([I(0, { from: 'Acme <sender@example.com>', fromName: 'Acme' })]));
+  add('name-from-conflicting-fromName', emails([I(0, { from: 'Acme <sender@example.com>', fromName: 'Other' })]));
+  add('name-from-empty', emails([I(0, { from: '<sender@example.com>' })]));
+  add('name-from-empty-quoted', emails([I(0, { from: '"   " <sender@example.com>' })]));
+  add('name-from-201', emails([I(0, { from: 'n'.repeat(201) + ' <sender@example.com>' })]));
+  add('name-from-461', emails([I(0, { from: ' '.repeat(436) + 'Acme <sender@example.com>' })]));
+  add('name-from-at-sign', emails([I(0, { from: 'a@b <sender@example.com>' })]));
+  add('name-from-angle', emails([I(0, { from: 'Acme <x <sender@example.com>' })]));
+  add('name-from-control', emails([I(0, { from: 'Ac\u0007me <sender@example.com>' })]));
+  add('name-from-tab', emails([I(0, { from: 'Acme\t<sender@example.com>' })]));
+  add('name-from-non-ascii', emails([I(0, { from: 'Élodie <sender@example.com>' })]));
+  add('name-from-emoji', emails([I(0, { from: 'Acme 🚀 <sender@example.com>' })]));
+  add('name-from-encoded-word', emails([I(0, { from: '=?utf-8?q?Acme?= <sender@example.com>' })]));
+  add('name-from-several-brackets', emails([I(0, { from: 'Acme <one@example.com> <sender@example.com>' })]));
   at('screen-true', { screen: true }, [['middle', 2]]);
   at('nul-text', { text: 'a\u0000b' }, [['last', 4]]);
   at('topic', { topicId: 'top_1' }, [['middle', 2]]);
@@ -849,7 +898,7 @@ function batchCorpus(): Vector[] {
 const BATCH_EXCLUSIONS: string[] = [...EXCLUSIONS.slice(0, EXCLUSIONS.indexOf('idempotencyKey') + 1), 'batchContent', ...EXCLUSIONS.slice(EXCLUSIONS.indexOf('idempotencyKey') + 1)];
 const BODY_LEVEL = ['idempotencyKey', 'batchContent', 'contract:bom', 'contract:duplicateKey', 'contract:bodySize'];
 function batchExclusion(vector: Vector, mails: Mail[]): string | null {
-  const checks = mails.map(mail => exclusionChecks(vector, mail));
+  const checks = mails.map(mail => exclusionChecks(vector, mail, true));
   for (const reason of BATCH_EXCLUSIONS) {
     if (reason === 'batchContent') { if (batchContent(mails) > SEND_LIMITS.batchContentChars) return reason; continue; }
     if (BODY_LEVEL.includes(reason)) { if (checks[0]![reason as Exclusion]()) return reason; continue; }

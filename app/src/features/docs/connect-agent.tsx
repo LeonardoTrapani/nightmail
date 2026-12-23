@@ -135,8 +135,7 @@ function SetupPrompt() {
   const prompt = (setupToken: string | null | undefined) => agentPrompt({ origin: base, domain: undefined, email: identity?.email ?? null, multiTenant: identity?.multiTenant === true, setupToken })
   return <section className="stack connect-agent__prompt" aria-label="Agent prompt">
     <AgentPromptPanel value={setup.copy(prompt)} preview={prompt(null)} setup={setup} pending={!origin}
-      idle="Paste it into your coding agent."
-      line="Paste it into your coding agent: it connects with a device code." />
+      idle="Paste into your coding agent." />
   </section>
 }
 
@@ -201,7 +200,7 @@ export function ConnectAgentDialog({ open, onOpenChange, inboxId }: { open: bool
     : <><Button disabled={busy} onClick={() => { setView('agent'); setError('') }}>Back</Button><Button variant="primary" loading={busy} disabled={!chosen} onClick={() => void create()}>Create API key</Button></>
   const hasPrompt = canAdminister && Boolean(identity)
   const activeMode = hasPrompt ? mode : 'mcp'
-  return <Dialog open={open} onOpenChange={next => { if (!next) close() }} title={inboxView ? 'Connect your agent to one inbox' : 'Connect your agent'} analytics="Connect an agent" className="connect-agent-dialog" sensitive={!!result} footer={footer}>
+  return <Dialog open={open} onOpenChange={next => { if (!next) close() }} title={inboxView ? 'Connect to one inbox' : 'Connect your agent'} analytics="Connect an agent" className="connect-agent-dialog" sensitive={!!result} footer={footer}>
     {!inboxView ? <>
       {hasPrompt && <Tabs label="How to connect" value={activeMode} onValueChange={value => setMode(value as 'prompt' | 'mcp')} items={[{ value: 'prompt', label: 'Agent prompt' }, { value: 'mcp', label: 'MCP' }]} />}
       <div className="stack connect-agent">
@@ -211,14 +210,14 @@ export function ConnectAgentDialog({ open, onOpenChange, inboxId }: { open: bool
       {!result && <>
         {searchable && <SearchField aria-label="Search inboxes" placeholder="Search address or name" value={query} onChange={event => setQuery(event.target.value)} />}
         {inboxes.error && !inboxes.data && !active.length ? <ErrorState error={inboxes.error} onRetry={() => void inboxes.refetch()} />
-          : inboxes.isPending || active.length || searchable ? <Field label="Inbox" hint={search && !inboxes.isFetching && !inboxes.data?.data.length ? 'No active inbox matches.' : inboxes.data?.nextCursor ? 'Showing first 100 active inboxes — search above to find others.' : undefined}>
+          : inboxes.isPending || active.length || searchable ? <Field label="Inbox" hint={search && !inboxes.isFetching && !inboxes.data?.data.length ? 'No matching inboxes.' : inboxes.data?.nextCursor ? 'Showing first 100. Search to find others.' : undefined}>
           <Select mask aria-label="Inbox" value={chosen} onValueChange={id => { setInbox(id); setPicked(active.find(box => box.id === id) ?? null) }} disabled={inboxes.isPending} placeholder="Loading inboxes…" options={active.map(box => ({ value: box.id, label: label(box) }))} />
         </Field> : <div className="connect-agent__empty"><span>No active agent inboxes</span><Link className="ui-button ui-button--secondary ui-button--sm" to="/receiving/inboxes" onClick={close}>Create an agent inbox</Link></div>}
-        <Checkbox checked={reply} onCheckedChange={setReply} label="Let it reply to senders (the inbox needs replies on)" />
+        <Checkbox checked={reply} onCheckedChange={setReply} label="Allow replies (requires replies enabled on inbox)" />
         {/* Before the key exists: only the client, so the config made with the key is for the right one. */}
         <Field label="MCP client"><Select value={client} onValueChange={value => setClient(value as McpClient)} options={clientTabs} /></Field>
       </>}
-      {result && <Alert tone="success" title="API key created">Copy the key now: it’s shown only once.</Alert>}
+      {result && <Alert tone="success" title="API key created">Shown once. Copy it now.</Alert>}
       {error && <Alert tone="danger">{error}</Alert>}
       {result?.key && <SecretField label="API key" value={result.key} copyLabel="Copy API key" />}
       {result?.key && <McpClientSetup client={client} onClient={setClient} url={url} auth={{ key: result.key, env: inboxKeyEnv }} />}

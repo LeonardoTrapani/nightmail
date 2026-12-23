@@ -1,6 +1,6 @@
 import { supportActionsApi, supportApi, type CurrentSupportConversation } from '../../data/support'
 import { ApiError } from '../../data/types'
-import { FileError, parseServerMessage, sniff, type ClientMessage, type Connection, type FiledTicket, type SupportTransport, type TransportEvent } from './protocol'
+import { CHAT_IDLE_MS, FileError, parseServerMessage, sniff, type ClientMessage, type Connection, type FiledTicket, type MessageKind, type SupportTransport, type TicketFiled, type TransportEvent } from './protocol'
 import { hostedHosts, productName, supportHost } from '../../../../api/src/brand'
 import { readStorage, writeStorage } from '../../lib/storage'
 
@@ -14,14 +14,24 @@ class StartError extends Error { constructor(readonly status: number, readonly c
 
 // What rejoins a conversation on reload without an extra round trip (PROTOCOL.md §1): its ID and the socket URL until
 // its token expires. Keyed by user and workspace in sessionStorage; cleared on sign-out or account change.
-type Saved = { conversationId: string; socketUrl?: string; expiresAt?: string }
+type Saved = { conversationId: string; socketUrl?: string; expiresAt?: string; lastActivityAt?: number }
+export type CachedPart = { kind: 'text'; text: string } | { kind: 'ticket'; ticket: TicketFiled; screenshots: number }
+export type CachedMessage = { id: string; role: 'assistant' | 'user'; kind: MessageKind; parts: CachedPart[]; author?: string | null; images?: { url: null; name: string }[] }
+export type CachedHistory = { conversationId: string | null; lastActivityAt: number; messages: CachedMessage[] }
+const MAX_CACHED_MESSAGES = 40
+const MAX_CACHED_BYTES = 64 * 1024
 const storageKey = (userId: string, workspaceId: string) => `bane.support.conversation.${userId}.${workspaceId}`
+const historyKey = (userId: string, workspaceId: string) => `bane.support.history.${userId}.${workspaceId}`
 // `parked`: words not yet with the chat or filed (store.ts), sent on their own while the box still holds exactly them.
 const draftKey = (mode: 'demo' | 'live', userId: string, workspaceId: string, slot: 'draft' | 'parked' = 'draft') => `bane.support.${slot}.${mode}.${userId}.${workspaceId}`
-/** Forgets every account's saved conversations and drafts (a sign-out). */
+const isStale = (at: number | string | null | undefined) => {
+  const ms = typeof at === 'number' ? at : typeof at === 'string' ? Date.parse(at) : NaN
+  return Number.isFinite(ms) && Date.now() - ms >= CHAT_IDLE_MS
+}
+/** Forgets every account's saved conversations, cached history and drafts (a sign-out). */
 export function forgetSaved() {
   try {
-    for (const key of Object.keys(sessionStorage)) if (/^bane\.support\.(conversation|last|draft|parked)\./.test(key)) sessionStorage.removeItem(key)
+    for (const key of Object.keys(sessionStorage)) if (/^bane\.support\.(conversation|history|last|draft|parked)\./.test(key)) sessionStorage.removeItem(key)
   } catch { /* Session-only. */ }
 }
 export const loadDraft = (mode: 'demo' | 'live', userId: string, workspaceId: string, slot: 'draft' | 'parked' = 'draft'): string =>
@@ -29,12 +39,30 @@ export const loadDraft = (mode: 'demo' | 'live', userId: string, workspaceId: st
 export function saveDraft(mode: 'demo' | 'live', userId: string, workspaceId: string, draft: string, slot: 'draft' | 'parked' = 'draft') {
   writeStorage(draftKey(mode, userId, workspaceId, slot), draft || null, 'session')
 }
+/** Recent (< 24 h) finalized messages kept in sessionStorage so reopening after a reload paints without a flash. */
+export function loadHistory(userId: string, workspaceId: string, resume?: string | null): CachedHistory | null {
+  const key = historyKey(userId, workspaceId)
+  const raw = readStorage(key, 'session')
+  if (!raw) return null
+  let parsed: CachedHistory | null = null
+  try { parsed = JSON.parse(raw) as CachedHistory } catch { /* Not ours: forgotten below. */ }
+  if (!parsed || typeof parsed.lastActivityAt !== 'number' || !Array.isArray(parsed.messages)) { writeStorage(key, null, 'session'); return null }
+  if (isStale(parsed.lastActivityAt)) { writeStorage(key, null, 'session'); return null }
+  if (resume && parsed.conversationId !== resume) return null
+  return parsed
+}
+export function saveHistory(userId: string, workspaceId: string, value: CachedHistory | null) {
+  const key = historyKey(userId, workspaceId)
+  if (!value || !value.messages.length || isStale(value.lastActivityAt)) { writeStorage(key, null, 'session'); return }
+  const payload = JSON.stringify({ ...value, messages: value.messages.slice(-MAX_CACHED_MESSAGES) })
+  writeStorage(key, payload.length <= MAX_CACHED_BYTES ? payload : null, 'session')
+}
 function load(key: string): Saved | null {
   const raw = readStorage(key, 'session')
   if (!raw) return null
   let saved: Saved | null = null
   try { saved = JSON.parse(raw) as Saved } catch { /* Not ours: forgotten below. */ }
-  if (typeof saved?.conversationId !== 'string') { save(key, null); return null }
+  if (typeof saved?.conversationId !== 'string' || isStale(saved.lastActivityAt)) { save(key, null); return null }
   return saved
 }
 const save = (key: string, value: Saved | null) => { writeStorage(key, value ? JSON.stringify(value) : null, 'session') }
@@ -113,6 +141,8 @@ export function createSocketTransport({ origin, userId, workspaceId, resume }: {
   const saved = load(key)
   let socket: WebSocket | null = null, state: Connection = 'idle'
   let started: Started | null = saved?.socketUrl && fresh(saved.expiresAt) ? { conversationId: saved.conversationId, chatToken: '', socketUrl: saved.socketUrl, expiresAt: saved.expiresAt! } : null
+  let lastActivityAt: number | undefined = saved?.lastActivityAt
+  let checkedEmptyAt = 0
   let wantCreate = false, connecting: Promise<void> | null = null
   // A handoff not spent yet (its token lasts 10 minutes): retrying after the support service failed reuses it rather than
   // signing another, so an outage doesn't use up the person's handoffs for the hour (10, api/src/support/routes.ts) and keep the
@@ -140,28 +170,53 @@ export function createSocketTransport({ origin, userId, workspaceId, resume }: {
   // or start one only when `wantCreate` is true (the person sent a message, attached a screenshot or asked for a person).
   // A conversation /chat/resume refused is never tried again in this open(), even when Nightmail still lists it as the
   // open one: it starts fresh instead (or stays ready), and a few tries in all bound the loop.
+  const persistSaved = (next?: Started | null) => {
+    const entry = next ?? started
+    if (!entry) return
+    save(key, { conversationId: entry.conversationId, socketUrl: entry.socketUrl, expiresAt: entry.expiresAt, ...(lastActivityAt !== undefined ? { lastActivityAt } : {}) })
+  }
   async function open(): Promise<Started | null> {
     let conversationId = load(key)?.conversationId ?? null
     const refused = new Set<string>()
     for (let tries = 0; ; tries++) {
       try {
         if (!conversationId) {
-          const found = await currentConversation()
-          conversationId = found?.id && !refused.has(found.id) ? found.id : null
-          if (!conversationId && !wantCreate) return null
+          // If the initial open check just saw no active chat, go straight to /chat/start (which also checks D1 for resume).
+          const skipCheck = wantCreate && checkedEmptyAt > 0 && Date.now() - checkedEmptyAt < 60_000
+          const found = skipCheck ? null : await currentConversation()
+          if (found && isStale(found.lastMessageAt ?? found.createdAt)) {
+            conversationId = null
+          } else {
+            conversationId = found?.id && !refused.has(found.id) ? found.id : null
+            if (found && conversationId) {
+              const ms = Date.parse(found.lastMessageAt ?? found.createdAt)
+              if (Number.isFinite(ms)) lastActivityAt = ms
+            }
+          }
+          if (!conversationId) {
+            if (!skipCheck) checkedEmptyAt = Date.now()
+            if (!wantCreate) return null
+          } else {
+            checkedEmptyAt = 0
+          }
         }
         const token = await nextHandoff()
         const result = conversationId
           ? await post(origin, '/chat/resume', { conversationId, handoff: token })
           : await post(origin, '/chat/start', { handoff: token, resume: true })
         unspent = null
+        checkedEmptyAt = 0
+        if (!conversationId) lastActivityAt = Date.now()
         return result
       } catch (error) {
+        checkedEmptyAt = 0
         if (!(error instanceof StartError)) throw error
         // Stale or closed conversation, or an email conversation: forget it, then stay ready or start fresh if sending.
         if (conversationId && (error.status === 404 || error.code === 'EMAIL_CONVERSATION')) {
           refused.add(conversationId)
           save(key, null)
+          saveHistory(userId, workspaceId, null)
+          lastActivityAt = undefined
           conversationId = null
           if (!wantCreate) return null
           if (tries < OPEN_TRIES) continue
@@ -186,7 +241,11 @@ export function createSocketTransport({ origin, userId, workspaceId, resume }: {
   async function connect(options?: { create?: boolean }) {
     if (options?.create) wantCreate = true
     if (disposed || (state === 'open' && socket)) return
-    if (state === 'connecting') { if (connecting) await connecting; return }
+    if (state === 'connecting') {
+      while (connecting) await connecting
+      const after = state as Connection
+      if (!options?.create || started || disposed || after === 'open' || after === 'unavailable' || after === 'offline') return
+    }
     clearTimeout(retry)
     const current = ++generation
     setState('connecting')
@@ -215,7 +274,7 @@ export function createSocketTransport({ origin, userId, workspaceId, resume }: {
         return
       }
       if (current !== generation || disposed || !started) return
-      save(key, { conversationId: started.conversationId, socketUrl: started.socketUrl, expiresAt: started.expiresAt })
+      persistSaved(started)
       let opened = false
       const ws = socket = new WebSocket(started.socketUrl)
       ws.onopen = () => {
@@ -229,7 +288,13 @@ export function createSocketTransport({ origin, userId, workspaceId, resume }: {
         // GRANT_EXPIRED: account access ended; a fresh handoff renews it and the agent carries on.
         if (message.type === 'error' && message.code === 'GRANT_EXPIRED') { started = null; teardown(); state = 'idle'; void connect(); return }
         if (message.type === 'error' && message.code === 'BAD_MESSAGE') console.warn('[support] the server refused a message from the panel', message.message)
-        if (message.type === 'closed' || message.type === 'hello' && message.status === 'closed') { save(key, null); wantCreate = false }
+        if (message.type === 'history') {
+          const latest = Array.isArray(message.messages) ? message.messages.reduce((max, item) => { const ms = Date.parse(item.at); return Number.isFinite(ms) && ms > max ? ms : max }, 0) : 0
+          if (latest > 0) { lastActivityAt = latest; persistSaved() }
+        } else if (message.type === 'message.start' || message.type === 'message.end' || message.type === 'ticket.filed' || message.type === 'consent.request' || message.type === 'action.request') {
+          lastActivityAt = Date.now(); persistSaved()
+        }
+        if (message.type === 'closed' || message.type === 'hello' && message.status === 'closed') { save(key, null); saveHistory(userId, workspaceId, null); lastActivityAt = undefined; wantCreate = false }
         emit({ type: 'server', message })
       }
       ws.onclose = event => {
@@ -251,6 +316,7 @@ export function createSocketTransport({ origin, userId, workspaceId, resume }: {
   function send(message: ClientMessage) {
     if (!socket || socket.readyState !== WebSocket.OPEN) return false
     socket.send(JSON.stringify(message))
+    if (message.type === 'user.message') { lastActivityAt = Date.now(); persistSaved() }
     return true
   }
   const online = () => { if (state === 'offline') { attempt = 0; void connect() } }
@@ -290,13 +356,16 @@ export function createSocketTransport({ origin, userId, workspaceId, resume }: {
         throw new Error(UPLOAD_ERRORS[body?.error?.code ?? ''] ?? 'The upload failed. Try again.')
       }
     },
-    restart() { save(key, null); started = null; wantCreate = false; generation++; teardown(); attempt = 0; setState('ready') },
+    restart() { save(key, null); saveHistory(userId, workspaceId, null); started = null; lastActivityAt = undefined; checkedEmptyAt = 0; wantCreate = false; generation++; teardown(); attempt = 0; setState('ready') },
     // The ticket's conversation is this person's chat now (Nightmail put the message in their open chat, or opened one):
     // reconnecting resumes it, never starts another.
     async file(text) {
       const ticket = await fileTicket(text)
       wantCreate = false
-      if (started?.conversationId !== ticket.conversationId) { started = null; save(key, { conversationId: ticket.conversationId }) }
+      checkedEmptyAt = 0
+      lastActivityAt = Date.now()
+      if (started?.conversationId !== ticket.conversationId) { started = null; save(key, { conversationId: ticket.conversationId, lastActivityAt }) }
+      else persistSaved()
       return ticket
     },
     dispose() { disposed = true; generation++; clearTimeout(retry); teardown(); window.removeEventListener('online', online); listeners.clear() },

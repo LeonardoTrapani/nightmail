@@ -8,7 +8,6 @@ import { request } from '../../data/live'
 import { errorText, type Domain } from '../../data/types'
 import { recordsFor } from '../settings/domain-records'
 import { McpSignInSetup } from './connect-agent'
-import { mcpServerUrl } from '../../../../api/src/mcp-clients'
 import './developer.css'
 import { apiKeyEnv, productName, sdkPackage, secretPrefixes } from '../../../../api/src/brand'
 import { builtinLimitsText } from '../../../../api/src/domains/builtin-limits'
@@ -21,7 +20,7 @@ function receivingMx(domain: Domain) {
 }
 
 /** What the prompt says in place of the setup token until it is copied, when copying adds one. */
-export const setupTokenPlaceholder = `${secretPrefixes.agentSetup}… (added when you copy this prompt)`
+export const setupTokenPlaceholder = `${secretPrefixes.agentSetup}… (added on copy)`
 // The agent's own API key (api/src/agent/setup.ts): from the setup token a copy carries, else the device flow, which an
 // owner or admin approves at /connect.
 function keyLines(origin: string, token: string | null | undefined) {
@@ -65,7 +64,7 @@ export function agentPrompt({ origin, domain, email, multiTenant, setupToken }: 
   const to = email ?? (membersOnly ? `the email address I sign in to ${productName} with (ask me which)` : 'an address I control (ask me which)')
   lines.push(
     // A new workspace's built-in domain sends from its first moment: a send while it finishes setting up waits for it.
-    `- Sending domain: ${domain.name} (${multiTenant ? '' : `region ${domain.regionId}, `}${domain.builtIn ? 'built-in: it needs no DNS and sends now; a send in its first seconds waits while it finishes setting up' : `status: ${verified ? 'verified' : `pending; its DNS records are in GET /v1/domains/${domain.id} (dns: each record's name, type, value and status): publish them at the DNS provider (or ask me to), then POST /v1/domains/${domain.id}/verify checks them now. They also verify automatically, and sending works once verified. One-click DNS setup is mine to do in the dashboard`}`}}).`,
+    `- Sending domain: ${domain.name} (${multiTenant ? '' : `region ${domain.regionId}, `}${domain.builtIn ? 'built-in: it needs no DNS and sends now; a send in its first seconds waits while it finishes setting up' : `status: ${verified ? 'verified' : `pending; its DNS records are in GET /v1/domains/${domain.id} (dns: each record's name, type, value and status): publish them at the DNS provider (or ask me to), then POST /v1/domains/${domain.id}/verify checks them now. They also verify automatically, and sending works once verified. One-click DNS setup is mine to do in the dashboard`}`}).`,
     `- Send a first email from hello@${domain.name} to ${to} with sendEmail (POST /v1/emails/send)${multiTenant ? '' : `, region "${domain.regionId}"`} and an Idempotency-Key header. Give it a short, real subject and plain text: "test" or placeholder words in either send it to spam. 202 means queued, not delivered.`,
   )
   // The built-in domain's limits up front, so the agent doesn't find them one refused send at a time.
@@ -130,11 +129,11 @@ const agentName = (keyName: string) => keyName.replace(/, set up \d{4}-\d{2}-\d{
 const sampleKey = 'Agent, set up 0000-00-00'
 const setupLines: Record<AgentSetupState, (keyName: string) => ReactNode> = {
   idle: () => null,
-  waiting: () => 'Waiting for your agent to use the setup token. It works once, for 15 minutes.',
-  connected: keyName => <>Your agent connected. Its key, <strong title={keyName}>{agentName(keyName)}</strong>, is under API keys.</>,
-  expired: () => 'The setup token expired before your agent used it. Copy the prompt again for a new one.',
-  replaced: () => 'A newer copy replaced this setup token. Use the prompt you copied last.',
-  failed: () => 'Couldn’t add a setup token, so the copied prompt connects with a device code instead.',
+  waiting: () => 'Waiting for your agent. Token valid once for 15 minutes.',
+  connected: keyName => <>Connected. Key <strong title={keyName}>{agentName(keyName)}</strong> added to API keys.</>,
+  expired: () => 'Setup token expired. Copy again for a new one.',
+  replaced: () => 'Token replaced. Use your latest copy.',
+  failed: () => 'Couldn’t add a setup token; copied prompt uses a device code.',
 }
 // `idle`: the line before the first copy, where a page words it its own way (onboarding, the docs' card). `setup` is
 // null for a reader whose copy carries no setup token: the line stays idle, in the same cell, so it is as tall as an
@@ -146,7 +145,7 @@ export function AgentSetupStatus({ setup, idle }: { setup: AgentSetup | null; id
       {(key === 'connected' || key === 'waiting') && <span className="agent-setup-status__mark" aria-hidden="true">{key === 'connected' ? <Check size={14} strokeWidth={2.5} /> : <span className="connect-agent__pulse" />}</span>}
       <span>{key === 'idle' && idle ? idle : setupLines[key](key === state ? keyName : sampleKey)}</span>
     </p>)}
-    <span className="sr-only" role="status">{state === 'idle' ? '' : state === 'connected' ? `Your agent connected. Its key is ${keyName}.` : state === 'failed' ? `Couldn’t add a setup token: ${errorText(setup?.error)}` : String(setupLines[state](keyName))}</span>
+    <span className="sr-only" role="status">{state === 'idle' ? '' : state === 'connected' ? `Connected. Key ${keyName} added to API keys.` : state === 'failed' ? `Couldn’t add a setup token: ${errorText(setup?.error)}` : String(setupLines[state](keyName))}</span>
   </div>
 }
 
@@ -159,11 +158,11 @@ export function AgentSetupStatus({ setup, idle }: { setup: AgentSetup | null; id
  * pressed (with a fresh setup token); `preview` is what the box shows. `pending`: the prompt is still loading; Copy keeps
  * its place, hidden. A fragment, so the page lays it out.
  */
-export function AgentPromptPanel({ value, preview, setup, idle, line, pending = false, variant = 'primary', collapsed = false }: { value: string | (() => Promise<string>); preview: string; setup: AgentSetup | null; idle?: ReactNode; line: ReactNode; pending?: boolean; variant?: 'primary' | 'secondary'; collapsed?: boolean }) {
+export function AgentPromptPanel({ value, preview, setup, idle, line, pending = false, variant = 'primary', collapsed = false }: { value: string | (() => Promise<string>); preview: string; setup: AgentSetup | null; idle?: ReactNode; line?: ReactNode; pending?: boolean; variant?: 'primary' | 'secondary'; collapsed?: boolean }) {
   const [shown, setShown] = useState(!collapsed)
   return <>
     <div className="agent-prompt__actions" data-pending={pending || undefined} inert={pending}><CopyButton value={value} label="Copy agent prompt" look="button" text="Copy agent prompt" variant={variant} /></div>
-    {setup ? <AgentSetupStatus setup={setup} idle={idle} /> : <p className="muted agent-prompt__line">{line}</p>}
+    {setup ? <AgentSetupStatus setup={setup} idle={idle} /> : line ? <p className="muted agent-prompt__line">{line}</p> : null}
     {collapsed && <button type="button" className="agent-prompt__toggle" aria-expanded={shown} aria-controls="agent-prompt-box" onClick={() => setShown(open => !open)}><ChevronRight size={14} aria-hidden />{shown ? 'Hide prompt' : 'Show prompt'}</button>}
     <PromptBox text={preview} hidden={!shown} />
   </>
@@ -179,8 +178,7 @@ function PromptBox({ text, hidden = false }: { text: string; hidden?: boolean })
 }
 
 // The hosted MCP server, set up as you: the same URL and one-line setups as Connect an agent (connect-agent.tsx).
-// `compact` (onboarding) is the setup alone, without the docs' lead line.
-export function McpSetup({ compact = false }: { compact?: boolean }) {
+export function McpSetup() {
   return <section id="mcp" className="section stack developer-section" aria-label="MCP server">
     <SectionHeader title="MCP server" />
     <McpSignInSetup />

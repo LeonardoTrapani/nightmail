@@ -25,7 +25,9 @@ import { operatorActor, type OperatorIdentity } from '../routes.js';
 
 // How much a shared kind says. An edge needs 1: one strong signal, two medium, or one medium and two weak. A network
 // counts as medium only when the two also share a browser. Similar mail is corroboration, never identity on its own.
-const STRONG = ['email', 'provider', 'card'], MEDIUM = ['email_alias', 'email_domain', 'send_domain', 'content'], WEAK = ['net', 'link'];
+// email_alias is one mailbox, not a likeness: it exists only at providers that document which addresses reach the same
+// one (monitor.ts ALIASES), so two sign-ins with it are one person, as two with the same exact address are.
+const STRONG = ['email', 'email_alias', 'provider', 'card'], MEDIUM = ['email_domain', 'send_domain', 'content'], WEAK = ['net', 'link'];
 // Fingerprints of sent mail. The free allowance is judged on account and payment signals alone.
 const MAIL = ['content', 'link', 'send_domain'];
 const MEMBERS_MOST = 40, STEPS_MOST = 6, LINKS_A_STEP = 600, SEEDS_A_RUN = 100, RESCORED_A_RUN = 50;
@@ -256,7 +258,7 @@ const ClusterDetail = ClusterSummary.extend({
 }).openapi('OperatorAbuseClusterDetail');
 const summaryColumns = sql`c.id,c.score,c.band,c.peak,c.accounts,c.workspaces,c.reasons,${utc(sql`c.first_at`)} AS "firstAt",${utc(sql`c.changed_at`)} AS "changedAt",${utc(sql`c.scored_at`)} AS "scoredAt"`;
 /** The staff-only record of a read, on the operator's own trail: who, what and when (kept 90 days). Never what was shown. */
-export const accessed = (c: Ctx, operator: OperatorIdentity, action: 'abuse.list' | 'abuse.cluster_read' | 'abuse.alerts', cluster?: string) => recordAudit(c.env.db, operatorContext(c, { id: operator.userId, role: operator.role, via: 'console', userId: operator.userId }),
+export const accessed = (c: Ctx, operator: OperatorIdentity, action: 'abuse.list' | 'abuse.cluster_read' | 'abuse.alerts' | 'abuse.senders', cluster?: string) => recordAudit(c.env.db, operatorContext(c, { id: operator.userId, role: operator.role, via: 'console', userId: operator.userId }),
   { action, workspaceId: null, target: cluster ? { type: 'abuse_cluster', id: cluster } : null, internal: true, retention: 'access' });
 
 export function registerAbuse(app: App) {

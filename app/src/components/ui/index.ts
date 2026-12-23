@@ -3,7 +3,7 @@ export { Button, ButtonLink, buttonClass, Kbd, IconButton, Input, SearchField, T
 export type { ButtonProps, ButtonLinkProps, ButtonVariant, ButtonSize, CopyButtonProps, SelectProps, SelectOption, DialogProps, Column, Tone, SkeletonColumn, CardSlot, MenuItem, PageHeaderProps } from './primitives';
 export { Icon, ICON_SIZES, ICON_STROKES } from './icon';
 export type { IconSize, IconTone } from './icon';
-export { Banner, ListPage, ListToolbar, DetailHeader, FactsRow, Identifier, SubNav } from './patterns';
+export { Banner, ListPage, ListToolbar, DetailHeader, FactsRow, Identifier, SubNav, Panel, SettingRow, PageColumns } from './patterns';
 export type { BannerProps, Fact, SubNavGroup, SubNavItem } from './patterns';
 export { Sheet } from './sheet';
 export { elapsed, FacetRail, KeyValues, Meter, MetricRow, Sparkline, SplitPane, Waterfall } from './data';

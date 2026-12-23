@@ -1,5 +1,5 @@
 /* UI notes mode: every part is fixed to the viewport, so the page under it never moves. The layer adds no box of its
-   own; its parts stack above the page (sidebar 20, tab bar 30, Help 41) and below dialogs (80), except the note panel.
+   own; its parts stack above the page, under a dialog (80), except the note panel, which sits over one (95).
    The panel, the pill and the tray are solid overlay surfaces on a soft drop, with no edge or inner rule; only the
    outline and the highlight around the element being noted draw a line, on purpose. */
 .uin-layer { display: contents; }
@@ -21,7 +21,7 @@ html[data-ui-notes-armed], html[data-ui-notes-armed] * { cursor: crosshair !impo
 /* Pins: a numbered dot on the element's top-left corner. Its hit area is 44 px on a touch screen; with a mouse it stays
    small, so it never covers what is next to it. */
 .uin-pin { position: fixed; top: 0; left: 0; z-index: 63; display: grid; place-items: center; min-width: 18px; height: 18px; padding: 0 var(--space-4); border: 0; border-radius: 999px; background: var(--color-contrast); color: var(--color-on-contrast);
-  box-shadow: var(--shadow-popover); font-family: var(--font-mono); font-size: var(--text-label); font-weight: 700; line-height: 18px; font-variant-numeric: tabular-nums; transition: scale 120ms var(--ease-out-strong), background-color 100ms ease-out; }
+  box-shadow: var(--shadow-popover); font-size: var(--text-label); font-weight: var(--font-weight-bold); line-height: 18px; font-variant-numeric: tabular-nums; transition: scale 120ms var(--ease-out-strong), background-color 100ms ease-out; }
 .uin-pin::before { content: ''; position: absolute; inset: -4px; }
 @media (pointer: coarse) { .uin-pin::before { inset: -13px; } }
 .uin-pin[data-status='in_progress'], .uin-number[data-status='in_progress'] { background: var(--color-accent); color: var(--color-on-accent); }
@@ -35,9 +35,8 @@ html[data-ui-notes-armed], html[data-ui-notes-armed] * { cursor: crosshair !impo
 .uin-form { display: flex; flex-direction: column; gap: var(--space-8); min-width: 0; }
 .uin-head { display: flex; align-items: center; gap: var(--space-8); min-width: 0; min-height: 24px; }
 .uin-where { min-width: 0; font-weight: var(--font-weight-bold); overflow-wrap: anywhere; }
-.uin-route, .uin-kind { flex: 1; min-width: 0; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); overflow-wrap: anywhere; }
+.uin-route, .uin-kind { flex: 1; min-width: 0; color: var(--color-muted); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .uin-route { text-align: right; }
-.uin-kind { font-family: var(--font-body); }
 .ui-textarea.uin-text { min-height: 76px; }
 .uin-body { max-height: 200px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .uin-meta { color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
@@ -56,33 +55,33 @@ html[data-ui-notes-armed], html[data-ui-notes-armed] * { cursor: crosshair !impo
 .uin-foot { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-6); min-height: 28px; margin-top: var(--space-4); }
 .uin-confirm { margin-right: auto; color: var(--color-danger); font-family: var(--font-body); font-size: var(--text-xs); white-space: nowrap; }
 .ui-button.uin-delete { margin-right: auto; }
-.uin-number { display: inline-grid; flex: none; place-items: center; min-width: 18px; height: 18px; padding: 0 var(--space-4); border-radius: 999px; background: var(--color-contrast); color: var(--color-on-contrast); font-family: var(--font-mono); font-size: var(--text-label); font-weight: 700; line-height: 18px; font-variant-numeric: tabular-nums; }
+.uin-number { display: inline-grid; flex: none; place-items: center; min-width: 18px; height: 18px; padding: 0 var(--space-4); border-radius: 999px; background: var(--color-contrast); color: var(--color-on-contrast); font-size: var(--text-label); font-weight: var(--font-weight-bold); line-height: 18px; font-variant-numeric: tabular-nums; }
 .uin-number[data-status='fixed'], .uin-number[data-status='wontfix'] { background: var(--color-layer-3); color: var(--color-muted); }
 .uin-sheet .uin-form { padding-top: var(--space-4); }
 
 /* The tray: a pill at the bottom left that says notes mode is on, and the page's notes above it. */
-.uin-tray { position: fixed; left: calc(var(--sidebar-width) + var(--page-inset) + var(--space-16)); bottom: var(--launcher-inset); z-index: 64; }
-.uin-pill { display: inline-flex; align-items: center; gap: var(--space-6); height: var(--launcher-size); padding: 0 var(--space-12) 0 var(--space-8); border: 0; border-radius: var(--radius-sm); background: var(--color-overlay-surface, var(--color-layer-1)); color: var(--color-text);
+.uin-tray { position: fixed; left: var(--space-16); bottom: calc(var(--frame-pad) + var(--space-16)); z-index: 64; }
+.uin-pill { display: inline-flex; align-items: center; gap: var(--space-6); height: var(--control-height-lg); padding: 0 var(--space-12) 0 var(--space-8); border: 0; border-radius: var(--radius-sm); background: var(--color-overlay-surface, var(--color-layer-1)); color: var(--color-text);
   box-shadow: var(--shadow-popover); font-weight: var(--font-weight-bold); white-space: nowrap; transition: scale 120ms var(--ease-out-strong); }
 .uin-pill:active { scale: .97; }
-.uin-pill:focus-visible { background: var(--color-overlay-hover, var(--color-hover)); }
+.uin-pill:focus-visible { background: var(--color-hover); }
 .uin-pin:focus-visible { background: var(--color-contrast-hover); }
 .uin-pill__dot { width: 6px; height: 6px; border-radius: 50%; background: var(--color-accent); }
-.uin-pill__count { min-width: 1ch; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.uin-pill__count { min-width: 1ch; color: var(--color-muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .uin-tray__panel { position: absolute; bottom: calc(100% + var(--space-8)); left: 0; display: flex; flex-direction: column; width: min(344px, calc(100vw - 24px)); max-height: min(420px, 60dvh); padding: var(--space-4);
   border-radius: var(--radius-sm); background: var(--color-overlay-surface, var(--color-layer-1)); box-shadow: var(--shadow-popover); transform-origin: bottom left; animation: uin-pop 160ms var(--ease-out-strong); }
 .uin-list { flex: 1; min-height: 0; margin: 0; padding: 0; overflow: auto; list-style: none; }
 .uin-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--space-8); width: 100%; min-height: 32px; padding: var(--space-4) var(--space-8); border: 0; border-radius: var(--radius-xs); background: transparent; text-align: left; }
 .uin-row[data-resolved] { color: var(--color-muted); }
-@media (hover: hover) and (pointer: fine) { .uin-row:hover { background: var(--color-overlay-hover, var(--color-hover)); transition-duration: 0ms; } }
-.uin-row:focus-visible { background: var(--color-overlay-hover, var(--color-hover)); }
+@media (hover: hover) and (pointer: fine) { .uin-row:hover { background: var(--color-hover); transition-duration: 0ms; } }
+.uin-row:focus-visible { background: var(--color-hover); }
 .uin-row__body { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .uin-row__tag { color: var(--color-muted); font-size: var(--text-xs); white-space: nowrap; }
 .uin-tray__empty { padding: var(--space-8); color: var(--color-muted); }
 .uin-tray__foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); margin-top: var(--space-8); padding: 0 var(--space-4) 0 var(--space-8); }
 .uin-tray__foot a { color: var(--color-accent); text-decoration: none; }
 @media (max-width: 899px) {
-  .uin-tray { left: var(--space-12); bottom: calc(var(--tab-bar-height, 56px) + env(safe-area-inset-bottom) + var(--space-12)); }
+  .uin-tray { left: var(--space-12); bottom: calc(var(--frame-pad) + env(safe-area-inset-bottom) + var(--space-12)); }
 }
 @media (pointer: coarse) {
   /* A finger needs 44 px: chips, tray rows, and the panel's and tray's buttons. */

@@ -1,5 +1,5 @@
 import {mxCredentials,mxRingSetting} from './protocol/mx-keys.js';
-import {gatewayLane,mxRequestLane,runtimeLine} from './protocol/admission.js';
+import {gatewayLane,mxRequestLane} from './protocol/admission.js';
 import { getPath } from 'hono/utils/url';
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import type { Config, FeedbackItem, Runtime } from './core/types.js';
@@ -8,20 +8,22 @@ import { CampaignRoom } from './campaigns/room.js';
 import { durableInboxWake } from './mailbox/inboxes/wake.js';
 import { ROOM_PEER_HEADER } from './campaigns/room-protocol.js';
 import type { PlatformReply, SupportPlatformApi, SupportPlatformRpc } from './support/platform.js';
-import { SECURITY_HEADERS } from './core/security-headers.js';
-import { clientIpHeader, clientNetworkHeader, healthService, legacyClientIpHeaders, requestHeaderNames, setting } from './brand.js';
+import * as admission from './core/admission.js';
+import * as logging from './log.js';
+import { healthService, legacySlugs, requestHeaderNames, setting } from './brand.js';
 import { oldDashboardReference } from './docs/dashboard-reference.js';
 import { isMissingComparePage, isMissingDocsPage, isMissingLegalPage, isPublicPage, movedPage, SITE_INDEX, withSiteIndex } from './docs/site-index.js';
 import { linkHostRequest, sharedLinkPage } from './domains/link-hosts.js';
+import { clientHeaders, originOrLocal, originRequest, workerResponse } from './adapters/origin-edge.js';
 export { DispatcherShard, CampaignRoom };
 
 // Keep top-level evaluation empty so cold-started isolates answer /health without
 // loading OpenAPI/Zod schemas, Better Auth, MCP, Drizzle, pg or AWS SDK clients.
-function fastSecure(response: Response): Response {
-  const headers = new Headers(response.headers);
-  for (const [name, value] of Object.entries(SECURITY_HEADERS)) if (!headers.has(name)) headers.set(name, value);
-  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
-}
+const fastSecure = admission.secureResponse;
+// Edge rate limiters fail open on Cloudflare binding outages (matching allowPreview/allowAnalytics) so a limiter fault
+// does not 503-brick auth or SNS ingress; per-key DB budgets and per-isolate caps still apply.
+const allowLimit = (limiter: RateLimit, options: RateLimitOptions, code: string) =>
+  limiter.limit(options).then(r => r.success, () => { logging.log('warn', { code }); return true; });
 
 // A page this Worker answers from the static assets (the homepage, a dashboard route's shell, a page not found), as
 // Workers Assets sent it but never transformed on the way, and compressed here, which no-transform stops Cloudflare
@@ -67,12 +69,12 @@ async function withSitePages(response: Response, assets: Fetcher, url: URL): Pro
 
 function initRuntimeDeps() {
   return Promise.all([
-    import('pg'), import('drizzle-orm/node-postgres'), import('drizzle-orm/sql'),
+    import('pg'), import('./db/pooled.js'), import('drizzle-orm/sql'),
     import('./config.js'), import('./adapters/storage.js'),
     import('./core/jobs.js'), import('./core/errors.js'), import('./core/http.js'), import('./log.js'),
-    import('./adapters/browser-rendering.js'), import('./adapters/public-image.js'), import('./adapters/feedback-queue.js'), import('./screening/shadow.js'),
-  ]).then(([{ Pool }, { drizzle }, { sql }, { CONFIG_KEYS, loadConfig }, { r2Storage }, { followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY }, errors, http, logging, { browserImageRenderer }, { publicImageImporter }, { feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs }, { enqueueShadow, consumeShadow, writeComparisons, writtenComparisons }]) => ({
-    Pool, drizzle, sql, CONFIG_KEYS, loadConfig, r2Storage, followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY, core: { ...errors, ...http, ...logging }, browserImageRenderer, publicImageImporter, feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs, enqueueShadow, consumeShadow, writeComparisons, writtenComparisons,
+    import('./adapters/browser-rendering.js'), import('./adapters/public-image.js'), import('./adapters/feedback-queue.js'),
+  ]).then(([{ Pool }, { pooledDb }, { sql }, { CONFIG_KEYS, loadConfig }, { r2Storage }, { followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY }, errors, http, logging, { browserImageRenderer }, { publicImageImporter }, { feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs }]) => ({
+    Pool, pooledDb, sql, CONFIG_KEYS, loadConfig, r2Storage, followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY, core: { ...errors, ...http, ...logging }, browserImageRenderer, publicImageImporter, feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs,
   }));
 }
 async function toModuleLoadError(error: unknown): Promise<never> {
@@ -96,7 +98,35 @@ let nextShard: number | undefined;
 let lastPriorityLagWrite = 0, lastPriorityLagHigh = false;
 const rateCache = new Map<string, { rate: number; until: number }>();
 const RATE_CACHE_MS = 60_000;
-async function wakeDispatchers(env: Env, region: string, accountId?: string, emails?: number, kind?: 'shared' | 'byo', priority = false, maxSendRate?: number, lookupRate?: (region: string, accountId?: string) => Promise<number | undefined>) {
+async function lookupDispatchRate(db: Runtime['db'], sql: Awaited<ReturnType<typeof loadRuntimeDeps>>['sql'], region: string, accountId?: string) {
+  const { rows: [lim] } = await db.execute<{ rate: number | null }>(accountId
+    ? sql`SELECT max_send_rate AS rate FROM provider_account_limits WHERE aws_account_id=${accountId} AND region=${region} AND max_send_rate>0`
+    : sql`SELECT max(max_send_rate) AS rate FROM sending_region_limits WHERE region=${region} AND max_send_rate>0`);
+  return typeof lim?.rate === 'number' && lim.rate > 0 ? lim.rate : undefined;
+}
+async function wakeDispatchers(env: Env, region: string, accountId?: string, emails?: number, kind?: 'shared' | 'byo', priority = false, maxSendRate?: number, lookupRate?: (region: string, accountId?: string) => Promise<number | undefined>, checkOwner = false, defaultRustPartitions: readonly string[] = []) {
+  let ownerRows: readonly import('./operator/overrides.js').CachedOverride[] = [];
+  let defaultRust: readonly string[] = [];
+  let ownerMod: Pick<typeof import('./operator/overrides.js'), 'dispatchPartitionKey' | 'resolveDispatchOwner' | 'peekLiveDispatchLease'> | undefined;
+  if (checkOwner && kind === 'shared' && accountId && env.HYPERDRIVE) {
+    const ov = await import('./operator/overrides.js').catch(() => undefined);
+    if (ov) {
+      const now = Date.now();
+      ownerRows = ov.peekDispatchOwnerOverrides(env.HYPERDRIVE, now);
+      if (defaultRustPartitions.length && ov.hasFreshRuntimeOverrides(env.HYPERDRIVE, now)) {
+        defaultRust = defaultRustPartitions;
+      }
+      if (ownerRows.length || defaultRust.length) {
+        ownerMod = ov;
+        const base = ov.dispatchPartitionKey(region, accountId);
+        const hasShardRule = Boolean(base) && (
+          ownerRows.some(r => r.scope && 'partition' in r.scope && r.scope.partition.startsWith(`${base}:`))
+          || defaultRust.some(p => p.startsWith(`${base}:`))
+        );
+        if (base && !hasShardRule && ov.resolveDispatchOwner(ownerRows, base, now, defaultRust) === 'rust' && ov.peekLiveDispatchLease(env.HYPERDRIVE, base, now)) return;
+      }
+    }
+  }
   const cacheKey = `${accountId ?? ''}:${region}`, now = Date.now();
   let rate = typeof maxSendRate === 'number' && Number.isFinite(maxSendRate) && maxSendRate > 0 ? maxSendRate : undefined;
   if (rate !== undefined) {
@@ -116,13 +146,25 @@ async function wakeDispatchers(env: Env, region: string, accountId?: string, ema
   }
   const fallback = kind === 'byo' ? 1 : shardCount('DISPATCH_SHARDS' in env ? env.DISPATCH_SHARDS : undefined);
   const count = shardsForRate(rate, fallback);
+  let candidates = Array.from({ length: count }, (_, i) => i);
+  if ((ownerRows.length || defaultRust.length) && ownerMod && accountId && env.HYPERDRIVE) {
+    const now = Date.now();
+    candidates = candidates.filter(index => {
+      const key = ownerMod.dispatchPartitionKey(region, accountId, { index, count });
+      return !key || ownerMod.resolveDispatchOwner(ownerRows, key, now, defaultRust) !== 'rust' || !ownerMod.peekLiveDispatchLease(env.HYPERDRIVE, key, now);
+    });
+    if (!candidates.length) return;
+  }
   nextShard ??= Math.floor(Math.random() * 0x100000000);
-  const indexes = emails !== undefined && emails <= 6 ? [nextShard++ % count] : Array.from({ length: count }, (_, i) => i);
-  await Promise.all(indexes.map(index => {
-    const identity = { accountId, region, shard: { index, count }, autoScale: true };
-    const stub = env.DISPATCHER.get(env.DISPATCHER.idFromName(dispatcherName(identity)), { locationHint: 'enam' });
-    return stub.fetch(`https://dispatcher/wake?region=${encodeURIComponent(region)}&shard=${index}&count=${count}${accountId ? `&account=${encodeURIComponent(accountId)}` : ''}${priority ? '&priority=1' : ''}&auto=1`);
-  }));
+  const indexes = emails !== undefined && emails <= 6 ? [candidates[nextShard++ % candidates.length]!] : candidates;
+  for (let i = 0; i < indexes.length; i += 4) {
+    await Promise.all(indexes.slice(i, i + 4).map(async index => {
+      const identity = { accountId, region, shard: { index, count }, autoScale: true };
+      const stub = env.DISPATCHER.get(env.DISPATCHER.idFromName(dispatcherName(identity)), { locationHint: 'enam' });
+      const res = await stub.fetch(`https://dispatcher/wake?region=${encodeURIComponent(region)}&shard=${index}&count=${count}${accountId ? `&account=${encodeURIComponent(accountId)}` : ''}${kind ? `&kind=${kind}` : ''}${priority ? '&priority=1' : ''}&auto=1`);
+      await res.body?.cancel();
+    }));
+  }
 }
 
 // An agent's read or save, told to the campaign's room (src/campaigns/room.ts) beside the request, never in its way. A
@@ -174,32 +216,131 @@ const queueName = (env: Env, key: 'FEEDBACK_QUEUE_NAME' | 'FEEDBACK_PRIORITY_QUE
   const value: unknown = (env as unknown as Record<string, unknown>)[key];
   return typeof value === 'string' && value ? value : fallback;
 };
-/** Database connections for a drain of `concurrency` jobs plus the orchestration's own, within the six simultaneous
- *  outbound connections a Worker invocation may open. */
-const poolSize = (concurrency: number) => Math.min(6, concurrency + 2);
-/** `shadowWaitUntil`: the invocation's waitUntil, for the sends to the second classifier's queue alone, from a handler that
- *  gives no `ctx` here (queue, scheduled: their database connection is closed before they return, as before). */
-async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, max = 1, ctx?: ExecutionContext, shadowWaitUntil?: (sent: Promise<unknown>) => void): Promise<T> {
-  const { Pool, drizzle, sql, CONFIG_KEYS, loadConfig, r2Storage, jobConcurrency, WAKE_SCHEDULE_KEY, core, browserImageRenderer, publicImageImporter, feedbackSink, workWake, enqueueShadow } = await loadRuntimeDeps();
+/** Database connections for a drain of `concurrency` jobs, leaving `reserve` slots inside the six simultaneous
+ *  outbound connections a Worker invocation may open for outbound HTTP/DO calls and background work. */
+const poolSize = (concurrency: number, reserve = 2) => Math.max(1, Math.min(6 - reserve, concurrency + 1));
+// Tracks wall time inside one Worker request's pg Pool (numbers only; never inspects SQL or parameters).
+// Intervals and query timestamps are kept (bounded) so snapshot(since) scopes each internal or detached read
+// (e.g. mcp/events.ts long-poll loops and nested /mcp calls) to [since, now] without mutating outer request totals.
+const MAX_DB_TIMING_RECORDS = 2048;
+const trimTiming = <T>(list: T[]) => { if (list.length >= MAX_DB_TIMING_RECORDS) list.splice(0, MAX_DB_TIMING_RECORDS >> 1); };
+function dbTimer() {
+  const span = () => {
+    let active = 0, started = 0;
+    const intervals: [number, number][] = [];
+    return {
+      enter: () => { if (active++ === 0) started = performance.now(); },
+      leave: () => {
+        const now = performance.now();
+        if (active > 0 && --active === 0) {
+          trimTiming(intervals);
+          intervals.push([started, now]);
+        }
+        return now;
+      },
+      ms: (since: number, now: number) => {
+        let busy = 0;
+        for (let i = intervals.length - 1; i >= 0; i--) {
+          const [s, e] = intervals[i]!;
+          if (e <= since) break;
+          busy += Math.min(e, now) - Math.max(s, since);
+        }
+        if (active > 0 && now > since) busy += now - Math.max(started, since);
+        return Math.max(0, Math.round(busy));
+      },
+    };
+  };
+  const total = span(), connect = span();
+  const queries: { startedAt: number; returnedAt?: number }[] = [];
+  const attach = (pool: import('pg').Pool) => {
+    const rawConnect = pool.connect.bind(pool);
+    pool.connect = ((cb?: (err: Error | undefined, conn: import('pg').PoolClient | undefined, release: (release?: unknown) => void) => void) => {
+      total.enter(); connect.enter();
+      let settled = false;
+      const done = () => { if (settled) return; settled = true; connect.leave(); total.leave(); };
+      if (typeof cb === 'function') {
+        try { return rawConnect((err, conn, release) => { done(); cb(err, conn, release); }); }
+        catch (err) { done(); throw err; }
+      }
+      let res: Promise<import('pg').PoolClient>;
+      try { res = rawConnect(); }
+      catch (err) { done(); throw err; }
+      res.then(done, done);
+      return res;
+    }) as typeof pool.connect;
+    pool.on('connect', conn => {
+      const pending = new Set<() => void>();
+      conn.once('end', () => { for (const finish of [...pending]) finish(); });
+      const rawQuery = conn.query.bind(conn) as (...args: unknown[]) => unknown;
+      conn.query = ((...args: unknown[]) => {
+        const record: { startedAt: number; returnedAt?: number } = { startedAt: performance.now() };
+        trimTiming(queries);
+        queries.push(record);
+        total.enter();
+        let settled = false;
+        const finish = (returned: boolean) => {
+          if (settled) return;
+          settled = true;
+          pending.delete(onEnd);
+          const now = total.leave();
+          if (returned) record.returnedAt = now;
+        };
+        const onEnd = () => finish(false);
+        pending.add(onEnd);
+        const last = args.length > 0 ? args[args.length - 1] : undefined;
+        if (typeof last === 'function') {
+          const cb = last as (...a: unknown[]) => unknown;
+          args[args.length - 1] = (...a: unknown[]) => { finish(true); return cb(...a); };
+          try { return rawQuery(...args); }
+          catch (err) { finish(true); throw err; }
+        }
+        let res: unknown;
+        try { res = rawQuery(...args); }
+        catch (err) { finish(true); throw err; }
+        if (res && typeof (res as Promise<unknown>).then === 'function') {
+          (res as Promise<unknown>).then(() => finish(true), () => finish(true));
+        } else {
+          finish(true);
+        }
+        return res;
+      }) as typeof conn.query;
+    });
+  };
+  const snapshot = (since: number) => {
+    const now = performance.now();
+    let calls = 0, firstReturnedAt: number | undefined;
+    for (let i = queries.length - 1; i >= 0; i--) {
+      const q = queries[i]!;
+      if (q.startedAt < since) break;
+      calls++;
+      if (q.returnedAt !== undefined && (firstReturnedAt === undefined || q.returnedAt < firstReturnedAt)) firstReturnedAt = q.returnedAt;
+    }
+    return {
+      totalMs: total.ms(since, now),
+      connectMs: connect.ms(since, now),
+      ...(firstReturnedAt !== undefined ? { firstMs: Math.max(0, Math.round(firstReturnedAt - since)) } : {}),
+      calls,
+    };
+  };
+  return { attach, snapshot };
+}
+async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, max = 1, ctx?: ExecutionContext): Promise<T> {
+  const { Pool, pooledDb, sql, CONFIG_KEYS, loadConfig, r2Storage, jobConcurrency, WAKE_SCHEDULE_KEY, core, browserImageRenderer, publicImageImporter, feedbackSink, workWake } = await loadRuntimeDeps();
   // Optional Worker variable, default two active jobs; six matches the platform's
   // simultaneous outbound-connection ceiling while the shared SES gate limits rate.
   const concurrency = jobConcurrency('JOB_CONCURRENCY' in env ? env.JOB_CONCURRENCY : undefined, 6);
   const config = configFor(env, CONFIG_KEYS, loadConfig);
-  // Shadow comparisons go to the queue consumer when the drain ends. With no queue bound only comparisons are off.
-  // Nothing here waits for those sends: the invocation's waitUntil keeps them alive after it has answered or
-  // acknowledged. Only a caller with no waitUntil at all (none makes a classifier request) would wait for them at its end.
-  const shadowQueue = env.JEVF_QUEUE, handovers: Promise<void>[] = [];
-  const keepShadow = shadowWaitUntil ?? (ctx ? (sent: Promise<unknown>) => ctx.waitUntil(sent) : undefined);
-  if (!shadowQueue) config.shadow = undefined;
   // Defer Hyperdrive/Pool creation until a handler actually touches db: missing-auth,
   // validation and cached responses never allocate a pool or touch Hyperdrive.
   let client: InstanceType<typeof Pool> | undefined;
   let instance: Runtime['db'] | undefined;
+  const dbTiming = dbTimer();
   const getDb = () => {
     if (!instance) {
       client = new Pool({ connectionString: env.HYPERDRIVE.connectionString, connectionTimeoutMillis: 10000, max });
+      dbTiming.attach(client);
       client.on('error', () => { /* An idle reset surfaces on the next query; teardown ignores it. */ });
-      instance = drizzle(client);
+      instance = pooledDb(client);
     }
     return instance;
   };
@@ -209,20 +350,23 @@ async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, 
       const value: unknown = Reflect.get(target, prop, target);
       return typeof value === 'function' ? value.bind(target) : value;
     },
+    has(_target, prop) {
+      return Reflect.has(getDb(), prop);
+    },
   });
   const nudges: ((runtime: Runtime) => Promise<void>)[] = [];
   const rooms = env.CAMPAIGN_ROOMS;
   try {
     const notify = workWake(env.WAKE_QUEUE, concurrency);
-    return await work({ db, storage: r2Storage(env.ATTACHMENTS), config, shadow: shadowQueue && (items => { const sent = enqueueShadow(shadowQueue, items); if (keepShadow) keepShadow(sent); else handovers.push(sent); }), mailR2: env.MAIL && { bucket:env.MAIL,name:setting(env,'MAIL_BUCKET')!,write:setting(env,'MAIL_STORE')==='r2' }, jwksCacheScope: env.HYPERDRIVE,
-      allowSnsCertMiss: async peer => (await env.SNS_CERT_MISSES.limit({key: `bane:sns-miss:${await core.digest(peer)}`})).success,
-      allowMalformedSns: async peer => (await env.ADMISSION.limit({key:`bane:sns-malformed:${await core.digest(peer)}`})).success,
+    return await work({ db, dbTiming: dbTiming.snapshot, storage: r2Storage(env.ATTACHMENTS), config, mailR2: env.MAIL && { bucket:env.MAIL,name:setting(env,'MAIL_BUCKET')!,write:setting(env,'MAIL_STORE')==='r2' }, jwksCacheScope: env.HYPERDRIVE,
+      allowSnsCertMiss: async peer => allowLimit(env.SNS_CERT_MISSES, { key: `bane:sns-miss:${await core.digest(peer)}` }, 'SNS_RATE_LIMIT_UNAVAILABLE'),
+      allowMalformedSns: async peer => allowLimit(env.ADMISSION, { key: `bane:sns-malformed:${await core.digest(peer)}` }, 'ADMISSION_RATE_LIMIT_UNAVAILABLE'),
       // Weighted so a peer's 20 failed SNS verifications a minute spend the limiter's 6,000 (ses/sns-ingress.ts SnsFailureBudget).
-      allowSnsFailure: async peer => (await env.ADMISSION.limit({key:`bane:sns-invalid:${await core.digest(peer)}`,delta:300} as RateLimitOptions)).success,
+      allowSnsFailure: async peer => allowLimit(env.ADMISSION, { key: `bane:sns-invalid:${await core.digest(peer)}`, delta: 300 } as RateLimitOptions, 'ADMISSION_RATE_LIMIT_UNAVAILABLE'),
       // 6,000 units of 16 KiB a minute per workspace in each location: about 94 MiB of preview memory, eight previews at the limit.
       // The per-isolate budget is the memory bound, so a limiter that rejects the weight fails open.
       allowPreview:(workspaceId,bytes)=>env.ADMISSION.limit({key:`bane:preview:${workspaceId}`,delta:Math.max(1,Math.ceil(bytes/16384))} as RateLimitOptions).then(r=>r.success,()=>{core.log('warn',{code:'PREVIEW_RATE_LIMIT_UNAVAILABLE'});return true;}),
-      allowFeedbackTopic:async arn=>(await env.ADMISSION.limit({key:`feedback:${arn}`})).success,
+      allowFeedbackTopic: arn => allowLimit(env.ADMISSION, { key: `feedback:${arn}` }, 'ADMISSION_RATE_LIMIT_UNAVAILABLE'),
       // Dashboard analytics (src/analytics/routes.ts): their own bucket and limiter where the config binds them. A limiter that
       // fails lets the batch through; the per-process cap still applies.
       analyticsStorage: env.ANALYTICS ? r2Storage(env.ANALYTICS) : undefined,
@@ -262,35 +406,102 @@ async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, 
         throw error;
       }
       core.log('info', { code: 'QUEUE_WAKE', readyJobs, messages: 1 });
-    }, dispatch: (region, accountId, emails, kind, priority, maxSendRate) => wakeDispatchers(env, region, accountId, emails, kind, priority, maxSendRate, async (r, a) => {
-      const { rows: [lim] } = await db.execute<{ rate: number | null }>(a
-        ? sql`SELECT max_send_rate AS rate FROM provider_account_limits WHERE aws_account_id=${a} AND region=${r} AND max_send_rate>0`
-        : sql`SELECT max(max_send_rate) AS rate FROM sending_region_limits WHERE region=${r} AND max_send_rate>0`);
-      return typeof lim?.rate === 'number' && lim.rate > 0 ? lim.rate : undefined;
-    }), feedback: feedbackSink(env.FEEDBACK_QUEUE, config.authSecret, env.FEEDBACK_PRIORITY_QUEUE), renderHtmlImage: browserImageRenderer(env.BROWSER), importPublicImage: publicImageImporter() });
+    // Local Worker dispatch queues residual mail (mcp_, attachments, raw, deferredCampaign, v5, etc.)
+    // that Rust skips, so wake shards even while dispatch.owner === 'rust'.
+    }, dispatch: (region, accountId, emails, kind, priority, maxSendRate) => wakeDispatchers(env, region, accountId, emails, kind, priority, maxSendRate, (r, a) => lookupDispatchRate(db, sql, r, a)), feedback: feedbackSink(env.FEEDBACK_QUEUE, config.authSecret, env.FEEDBACK_PRIORITY_QUEUE), renderHtmlImage: browserImageRenderer(env.BROWSER), importPublicImage: publicImageImporter() });
   } finally {
     if (client) {
       if (ctx) ctx.waitUntil(client.end().catch(() => {}));
       else await client.end();
     }
-    // Sends to the second classifier's queue from a caller that gave no waitUntil: without this they would be cut off.
-    if (handovers.length) await Promise.all(handovers);
     // Dispatch and immediate webhook nudges open no database connection.
-    if (ctx && nudges.length) ctx.waitUntil(withRuntime(env, async runtime => { for (const nudge of nudges) await nudge(runtime); }));
+    if (ctx && nudges.length) afterwards(env, ctx, async runtime => { for (const nudge of nudges) await nudge(runtime); });
   }
 }
-// Optional background work gets a separate connection and never delays its caller. Health samples
-// may be lost; durable Logs tickets have their own recovery cadence. Each task sets its own limits.
+/** At most two background tasks run in parallel per Worker invocation, sharing one bounded pool. */
+const AFTERWARDS_CONCURRENCY = 2;
+/** Outer pool for scheduled(): steps run sequentially and afterwards() uses up to AFTERWARDS_CONCURRENCY beside it. */
+const SCHEDULED_POOL = 2;
+type BackgroundRunner = {
+  env: Env;
+  queue: ((runtime: Runtime) => Promise<unknown>)[];
+  running: boolean;
+  wake?: () => void;
+};
+const backgroundRunners = new WeakMap<ExecutionContext, BackgroundRunner>();
+// Optional background work shares one invocation-scoped bounded pool and never delays its caller or
+// crosses Cloudflare Worker requests. Health samples may be lost; durable Logs tickets have their own recovery cadence.
 function afterwards(env: Env, ctx: ExecutionContext | undefined, work: (runtime: Runtime) => Promise<unknown>) {
-  try { if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(withRuntime(env, async runtime => { await work(runtime); }).catch(() => { /* Background failures do not fail the served request or queue event. */ })); }
-  catch { /* Background failures do not fail the served request or queue event. */ }
+  try {
+    if (typeof ctx?.waitUntil !== 'function') return;
+    let runner = backgroundRunners.get(ctx);
+    if (!runner) { runner = { env, queue: [], running: false }; backgroundRunners.set(ctx, runner); }
+    runner.env = env;
+    runner.queue.push(work);
+    if (runner.running) { runner.wake?.(); return; }
+    runner.running = true;
+    const drain = (async () => {
+      try {
+        while (runner.queue.length) {
+          await withRuntime(runner.env, async runtime => {
+            await new Promise<void>(resolve => {
+              let active = 0, settled = false;
+              const finish = () => { if (!settled && active === 0 && runner.queue.length === 0) { settled = true; runner.wake = undefined; resolve(); } };
+              const pump = () => {
+                while (active < AFTERWARDS_CONCURRENCY && runner.queue.length) {
+                  const task = runner.queue.shift()!;
+                  active++;
+                  void Promise.resolve()
+                    .then(() => task({ ...runtime, config: { ...runtime.config } }))
+                    .catch(() => { /* Background failures do not fail the served request or queue event. */ })
+                    .finally(() => { active--; pump(); finish(); });
+                }
+                finish();
+              };
+              runner.wake = pump;
+              pump();
+            });
+          }, AFTERWARDS_CONCURRENCY);
+        }
+      } catch {
+        runner.queue.length = 0;
+        /* Background failures do not fail the served request or queue event. */
+      } finally {
+        runner.wake = undefined;
+        runner.running = false;
+      }
+    })();
+    try { ctx.waitUntil(drain); }
+    catch { runner.queue.length = 0; runner.wake = undefined; runner.running = false; }
+  } catch { /* Background failures do not fail the served request or queue event. */ }
 }
 // What this isolate counted (its jobs' database errors, its error lines), at most every 20 seconds.
 async function flushDueCounters(env: Env, ctx: ExecutionContext | undefined) {
   try { const { countersDue, flushCounters } = await import('./operator/health/counters.js'); if (countersDue()) afterwards(env, ctx, runtime => flushCounters(runtime.db)); } catch { /* Counted again with the next batch. */ }
 }
-/** A handler's waitUntil as withRuntime's shadowWaitUntil. (A test may call a handler with no context.) */
-const waitUntilOf = (ctx: ExecutionContext | undefined) => typeof ctx?.waitUntil === 'function' ? (sent: Promise<unknown>) => ctx.waitUntil(sent) : undefined;
+const overrideRefreshGate = new WeakMap<object, number>();
+async function refreshDueOverrides(env: Env, ctx: ExecutionContext | undefined) {
+  const scope = env.HYPERDRIVE;
+  if (!scope) return;
+  const now = Date.now();
+  if ((overrideRefreshGate.get(scope) ?? 0) > now) return;
+  overrideRefreshGate.set(scope, now + 5_000);
+  let claimed = 0;
+  let release: ((s: object | undefined, token: number) => void) | undefined;
+  try {
+    const { claimRuntimeOverridesRefresh, releaseRuntimeOverridesRefresh, loadRuntimeOverrides } = await import('./operator/overrides.js');
+    release = releaseRuntimeOverridesRefresh;
+    const lease = claimed = claimRuntimeOverridesRefresh(scope);
+    if (!lease) return;
+    overrideRefreshGate.set(scope, Date.now() + 10_000);
+    afterwards(env, ctx, async runtime => {
+      try { await loadRuntimeOverrides(runtime); }
+      finally { releaseRuntimeOverridesRefresh(scope, lease); }
+    });
+    claimed = 0;
+  } catch { /* Fail-closed; next request retries after backoff. */ }
+  finally { if (claimed) release?.(scope, claimed); }
+}
 /**
  * The support platform's service-binding entrypoint (api/README.md "Support integration"): the bane-support Worker in
  * the same account binds `{ service: "bane-production" | "bane-dev", entrypoint: "SupportPlatform" }` and calls these
@@ -307,7 +518,7 @@ export class SupportPlatform extends WorkerEntrypoint<Env> implements SupportPla
     const config = () => configFor(this.env, CONFIG_KEYS, loadConfig);
     // The conversation of a request() call rides on the runtime, like the caller: no HTTP request can set either.
     return supportPlatform(async (request, conversation) => {
-      if (!(await this.env.ADMISSION.limit({ key: 'bane:support-platform' })).success) return core.admissionDenied({ limiter: 'worker' });
+      if (!(await allowLimit(this.env.ADMISSION, { key: 'bane:support-platform' }, 'ADMISSION_RATE_LIMIT_UNAVAILABLE'))) return core.admissionDenied({ limiter: 'worker' });
       return withRuntime(this.env, async runtime => app.fetch(request, { ...runtime, ...platformRuntime(conversation) }), SUPPORT_POOL, this.ctx);
     }, config);
   }
@@ -406,61 +617,109 @@ export default {
       const kept = await (caches as unknown as { default: Cache }).default.match(new Request(url.origin + pathname)).catch(() => undefined);
       if (kept) return kept;
     }
-    let deps: Awaited<ReturnType<typeof loadHttpDeps>> | undefined;
     try {
-      deps = await loadHttpDeps();
-      const { app, core } = deps;
-      stampLogs(env, core);
+      stampLogs(env, logging);
       const admissionStarted = performance.now();
-      const address = core.admissionPeer(request.headers.get('CF-Connecting-IP') ?? '127.0.0.1');
-      const peer = await core.digest(core.admissionKey(address, request.headers.get('CF-Worker')));
+      const address = admission.admissionPeer(request.headers.get('CF-Connecting-IP') ?? '127.0.0.1');
+      const admissionKey = admission.admissionKey(address, request.headers.get('CF-Worker'));
+      const peer = await admission.digest(admissionKey);
       // SNS shares egress IPs across subscriptions. This byte-bounded route
       // verifies the signature before looking up a topic or queuing feedback.
-      const feedbackIngress = core.snsIngress(pathname) && request.method === 'POST';
+      const feedbackIngress = admission.snsIngress(pathname) && request.method === 'POST';
       const lane = gatewayLane(request.method,pathname,request.headers,'MAILGW_API_TOKEN' in env ? env.MAILGW_API_TOKEN : undefined)
         ?? await mxRequestLane(request,pathname === '/internal/v1/mx' ? mxInboundKey(env) : undefined);
-      if (!feedbackIngress && !(await env.ADMISSION.limit({ key: lane ?? `bane:default:${peer}` })).success) return core.admissionDenied({ limiter: 'worker' });
+      if (!feedbackIngress && !(await allowLimit(env.ADMISSION, { key: lane ?? `${legacySlugs[0]}:default:${peer}` }, 'ADMISSION_RATE_LIMIT_UNAVAILABLE'))) return admission.admissionDenied({ limiter: 'worker' });
       const admissionMs = performance.now() - admissionStarted;
-      const headers = new Headers(request.headers);
-      for (const name of legacyClientIpHeaders) headers.delete(name);
-      headers.set(clientIpHeader, address);
-      // The network Cloudflare resolved the client to, never a value the request carried.
-      headers.delete(clientNetworkHeader);
+      const headers = clientHeaders(request, address);
       // A browser's WebSocket can't send headers: the campaign room's upgrade names its account and workspace in the query,
       // which stand in for the headers the dashboard sends with every other request (campaigns/routes.ts, the room route).
       if (/^\/v1\/campaigns\/[^/]+\/room$/.test(pathname) && request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
         for (const name of ['account', 'workspace']) { const value = url.searchParams.get(name); if (value && !requestHeaderNames(name).some(header => headers.has(header))) headers.set(requestHeaderNames(name)[0]!, value); }
       }
       const cf = (request as Request & { cf?: { asn?: unknown; country?: string; botManagement?: { verifiedBot?: boolean; score?: number } } }).cf;
-      if (typeof cf?.asn === 'number' || typeof cf?.country === 'string') headers.set(clientNetworkHeader, `${typeof cf.asn === 'number' ? `AS${cf.asn}` : ''};${typeof cf.country === 'string' ? cf.country : ''}`);
       const runtimeStarted = performance.now();
-      let response = staticDoc
-        ? await app.fetch(new Request(request, { headers }), {} as Runtime)
-        : await core.guardPublicRequest(pathname, headers, peer, () => withRuntime(env, async runtime =>
-          app.fetch(new Request(request, { headers }), pathname === '/internal/v1/analytics' ? { ...runtime, analyticsPeer: {
+      // Cross-zone Workers share an egress IP. Keep their per-zone buckets at the edge.
+      const origin = admissionKey === address ? originRequest(env, request, url, headers) : undefined;
+      // Don't initialize the OpenAPI routes, database drivers or SDKs just to forward a request.
+      const local = async (body?: ArrayBuffer) => {
+        const { app } = await loadHttpDeps();
+        const req = body !== undefined
+          ? new Request(request.url, { method: request.method, headers, body, redirect: request.redirect })
+          : new Request(request, { headers });
+        if (staticDoc) return app.fetch(req, {} as Runtime);
+        return withRuntime(env, async runtime =>
+          app.fetch(req, pathname === '/internal/v1/analytics' ? { ...runtime, analyticsPeer: {
             ip: request.headers.get('CF-Connecting-IP') ?? '', country: cf?.country,
             bot: cf?.botManagement?.verifiedBot === true || (cf?.botManagement?.score ?? 100) === 1,
-          } } : runtime), 1, ctx));
+          } } : runtime), 1, ctx);
+      };
+      const waitUntil = typeof ctx?.waitUntil === 'function' ? (promise: Promise<unknown>) => ctx.waitUntil(promise) : undefined;
+      let response = staticDoc ? await local() : await admission.guardPublicRequest(pathname, headers, peer,
+        () => origin ? originOrLocal(origin, env, runtimeStarted, local, {
+          waitUntil,
+          onWake: wake => afterwards(env, ctx, async runtime => {
+            // Origin 202 wakes only come from Rust-native sends, so skip shards owned by Rust with a live cached lease.
+            // Warm the 15s override and 10s lease isolate caches here (0 DB queries while warm).
+            const checkOwner = runtime.config.multiTenant && runtime.config.liveEnabled && Boolean(runtime.config.aws);
+            let defaultRust: readonly string[] = [];
+            if (checkOwner && wake.dispatch.length) {
+              const ov = await import('./operator/overrides.js').catch(() => undefined);
+              if (ov) {
+                const rows = await ov.loadRuntimeOverrides(runtime).catch(() => undefined);
+                if (rows) {
+                  const now = Date.now();
+                  const configured = runtime.config.dispatch.rustPartitions ?? [];
+                  if (configured.length && ov.hasLoadedRuntimeOverrides(runtime)) defaultRust = configured;
+                  const hasRustRow = rows.some(r => r.key === 'dispatch.owner' && r.value === 'rust');
+                  if (hasRustRow || defaultRust.length) {
+                    const leaseKeys = new Set<string>();
+                    for (const target of wake.dispatch) {
+                      if (!target.accountId) continue;
+                      const base = ov.dispatchPartitionKey(target.region, target.accountId);
+                      if (!base) continue;
+                      if (hasRustRow || (defaultRust.includes(base) && ov.resolveDispatchOwner(rows, base, now, defaultRust) === 'rust')) {
+                        leaseKeys.add(base);
+                      }
+                      for (const key of defaultRust) {
+                        if (key.startsWith(`${base}:`) && ov.resolveDispatchOwner(rows, key, now, defaultRust) === 'rust') {
+                          leaseKeys.add(key);
+                        }
+                      }
+                    }
+                    if (leaseKeys.size) await Promise.allSettled([...leaseKeys].map(key => ov.hasLiveDispatchLease(runtime, key)));
+                  }
+                }
+              }
+            }
+            const lookupRate = async (r: string, a?: string) => lookupDispatchRate(runtime.db, (await loadRuntimeDeps()).sql, r, a);
+            for (const target of wake.dispatch) {
+              try { await wakeDispatchers(env, target.region, target.accountId, target.count, 'shared', target.priority, undefined, lookupRate, checkOwner, defaultRust); }
+              catch { logging.log('warn', { requestId: wake.requestId, code: 'DISPATCH_WAKE_FAILED', message: 'Queued mail is durable; the dispatcher polls and the scheduler pings it.' }); }
+            }
+            if (wake.jobs > 0) {
+              try { await runtime.wake?.(wake.jobs); }
+              catch { logging.log('warn', { requestId: wake.requestId, code: 'QUEUE_WAKE_FAILED', message: 'The job is durable in Postgres; scheduler will recover it.' }); }
+            }
+          }),
+        }) : local());
       if (pathname === '/llms.txt' && request.method === 'GET' && response.ok && assets) response = await withSitePages(response, assets, url);
       const runtimeMs = performance.now() - runtimeStarted;
       // What this isolate counted (app.ts logRequest), written after the response, at most every 20 seconds. Without a
       // context (a handler called directly) nothing is written, and nothing here can throw into the request.
-      if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(flushDueCounters(env, ctx));
+      if (runtimeDepsPromise && typeof ctx?.waitUntil === 'function') {
+        ctx.waitUntil(flushDueCounters(env, ctx));
+        if ('MULTI_TENANT' in env && env.MULTI_TENANT === 'true' && env.HYPERDRIVE) ctx.waitUntil(refreshDueOverrides(env, ctx));
+      }
       // The campaign room's accepted upgrade goes back as it is: a copy would drop its socket.
       if (response.webSocket) return response;
-      const responseHeaders = new Headers(response.headers);
-      const innerTiming = responseHeaders.get('server-timing');
-      if(innerTiming) responseHeaders.set('server-timing', [innerTiming, `admission;dur=${admissionMs.toFixed(1)}`, `runtime;dur=${runtimeMs.toFixed(1)}`].join(', '));
-      // A config pull or recording probe of the inbound mail server (every few seconds from each server) gets no line here.
-      if (runtimeLine(responseHeaders, response.status, feedbackIngress)) core.log('info', { requestId: responseHeaders.get('x-request-id'), operation: 'worker-runtime', status: response.status, admissionMs: Number(admissionMs.toFixed(1)), runtimeMs: Number(runtimeMs.toFixed(1)) });
-      const answer = core.secureResponse(new Response(response.body, { status: response.status, statusText: response.statusText, headers: responseHeaders }));
-      return answer;
+      return workerResponse(response, admissionMs, runtimeMs, !!origin, feedbackIngress);
     }
     catch (error) {
       const requestId = `req_${crypto.randomUUID().replaceAll('-', '')}`;
-      const known = deps && error instanceof deps.core.ApiError ? error : null;
+      const errors = await import('./core/errors.js').catch(() => null);
+      const known = errors && error instanceof errors.ApiError ? error : null;
       const code = known ? known.code : 'RUNTIME_UNAVAILABLE';
-      if (deps) { stampLogs(env, deps.core); deps.core.logError(known ?? error, { event: 'request', requestId, route: 'worker-runtime', method: request.method, status: 503, code }); }
+      if (errors) errors.logError(known ?? error, { event: 'request', requestId, route: 'worker-runtime', method: request.method, status: 503, code });
       else console.error(JSON.stringify({ level: 'error', timestamp: new Date().toISOString(), service: 'worker', event: 'request', requestId, route: 'worker-runtime', method: request.method, status: 503, code, message: 'Unable to load the Worker runtime modules.' }));
       return fastSecure(Response.json({ error: { code, message: 'Server runtime is unavailable; use the request ID to inspect logs.', requestId, retryable: true } }, { status: 503, headers: { 'x-request-id': requestId, 'cache-control': 'no-store' } }));
     }
@@ -514,23 +773,10 @@ export default {
       await flushDueCounters(env, ctx);
       return;
     }
-    // The second classifier's queue (src/screening/shadow.ts): each message is one request the content screen made. Its
-    // consumer makes the comparisons: wrangler gives it at most
-    // max_batch_size 4 messages an invocation (four calls and the database's connection, of an invocation's six) and
-    // max_concurrency 2 invocations, eight calls in all. A batch whose rows are written is acknowledged; one whose rows
-    // could not be written is delivered again (max_retries, no dead-letter queue), and then only recorded as lost.
-    if (env.JEVF_QUEUE_NAME && batch.queue === env.JEVF_QUEUE_NAME) {
-      const { consumeShadow, writeComparisons, writtenComparisons } = await loadRuntimeDeps();
-      await withRuntime(env, async runtime => {
-        // Drain requests already queued before new comparisons stopped.
-        const settings = runtime.config.screen?.jevf;
-        if (!settings) { batch.ackAll(); return; } // Turned off since they were queued: the messages are dropped.
-        const done = await consumeShadow(settings, { write: rows => writeComparisons(runtime.db, rows), written: ids => writtenComparisons(runtime.db, ids) },
-          batch.messages.map(message => ({ body: message.body, attempts: message.attempts })));
-        if (done) batch.ackAll(); else batch.retryAll();
-      });
-      return;
-    }
+    // The old second classifier's queue (JEVF_QUEUE_NAME): nothing produces its messages since the screen became JevF
+    // alone. The Worker configs still declare it with this consumer, so anything left on it is acknowledged unread: no
+    // request, no row, no database connection.
+    if (env.JEVF_QUEUE_NAME && batch.queue === env.JEVF_QUEUE_NAME) { batch.ackAll(); return; }
     const hooks = batch.queue === env.WEBHOOK_QUEUE_NAME;
     const sample = !hooks && batch.messages.some(m => (m.body as { kind?: string } | null)?.kind === 'abuse-sample');
     const pool = hooks ? 'webhooks' : sample ? 'abuseSample' : 'work';
@@ -546,17 +792,16 @@ export default {
       // Wait in place up to 45 s for a job due soon (paced campaign releases), and schedule at most one follow-up.
       const outcome = await followDueJobs(runtime, () => sample ? drainJobs(runtime,1,1,1000,pool) : drainJobs(runtime,100,concurrency,10000,pool), delaySeconds => (hooks?env.WEBHOOK_QUEUE:env.WAKE_QUEUE).send({ kind: sample ? 'abuse-sample' : 'wake' }, { delaySeconds }), sample ? 0 : 45000,pool);
       core.log('info', { code: 'QUEUE_FOLLOW', outcome });
-      // A campaign's copies are screened in these drains: their repeats go to the second classifier's queue under
-      // waitUntil, so the acknowledgement below never waits for that queue.
-    }, poolSize(concurrency), undefined, waitUntilOf(ctx));
+    }, sample ? 2 : poolSize(concurrency, hooks ? 3 : 2));
     batch.ackAll();
     await flushDueCounters(env, ctx);
   },
   async scheduled(controller, env, ctx) {
     const { jobConcurrency, followDueJobs, core, metricsEffectiveLagMs } = await loadRuntimeDeps();
     stampLogs(env, core);
-    const [{ dispatchPartitions, drainJobs }, { reconcileSharedConnections }, { syncOutboundMessages }, { publicStatsTick }] = await core.wrapModuleLoad(() => Promise.all([
+    const [{ dispatchPartitions, drainJobs }, { reconcileSharedConnections }, { syncOutboundMessages }, { publicStatsTick }, { DLQ, QUEUES }, { FEEDBACK_LAG_MIN_DEPTH, recordFeedbackLag }] = await core.wrapModuleLoad(() => Promise.all([
       import('./dispatch.js'), import('./ses/byo/connections.js'), import('./mailbox/send.js'), import('./analytics/public-stats.js'),
+      import('./operator/health/thresholds.js'), import('./sending/events.js'),
     ]));
     const concurrency = jobConcurrency('JOB_CONCURRENCY' in env ? env.JOB_CONCURRENCY : undefined, 6);
     await withRuntime(env, async runtime => {
@@ -591,7 +836,9 @@ export default {
       await Promise.all([['feedback',env.FEEDBACK_QUEUE],...(env.FEEDBACK_PRIORITY_QUEUE?[['feedback-priority',env.FEEDBACK_PRIORITY_QUEUE]]:[]),['feedback-dlq',env.FEEDBACK_DLQ],['legacy-feedback-dlq',env.LEGACY_FEEDBACK_DLQ],['work',env.WAKE_QUEUE],['webhooks',env.WEBHOOK_QUEUE]].map(async pair=>{
         const [name,q]=pair as [string,Queue]; if(!q?.metrics)return;
         try{const m=await q.metrics(),oldestMs=m.oldestMessageTimestamp?Math.max(0,Date.now()-m.oldestMessageTimestamp.getTime()):0;
-          const alarm=(name.endsWith('feedback-dlq') && m.backlogCount>0) || oldestMs>60000;
+          const dlq = name.endsWith('-dlq'), rule = QUEUES[name], limitSec = rule?.critical ?? rule?.warning;
+          const effectiveOldestMs = metricsEffectiveLagMs(m.backlogCount, m.oldestMessageTimestamp, FEEDBACK_LAG_MIN_DEPTH);
+          const alarm = (dlq && m.backlogCount >= DLQ.depth) || (limitSec !== undefined && effectiveOldestMs >= limitSec * 1000);
           core.log(alarm?'error':'info',{code:alarm?'QUEUE_BACKLOG_ALERT':'QUEUE_BACKLOG',queue:name,depth:m.backlogCount,oldestMs});
           queues.push({name,depth:m.backlogCount,oldestMs});
           if (name === 'feedback') lagSamples.push({ lane: 'routine', depth: m.backlogCount, oldestMessageTimestamp: m.oldestMessageTimestamp });
@@ -601,7 +848,6 @@ export default {
       try {
       if (lagSamples.length) {
         try {
-          const { recordFeedbackLag, FEEDBACK_LAG_MIN_DEPTH } = await import('./sending/events.js');
           // Apply a depth floor on queue-level metrics(): a few poison/unmatchable messages sitting in Cloudflare retry
           // backoff carry their original enqueue timestamp but do not represent a stalled consumer backlog.
           for (const sample of lagSamples) {
@@ -612,16 +858,21 @@ export default {
       }
       try { const { drainFeedbackRecovery } = await import('./ses/feedback.js'); await drainFeedbackRecovery(runtime); }
       catch { core.log('error',{code:'FEEDBACK_RECOVERY_DRAIN_FAILED'}); }
-      await reconcileSharedConnections(runtime); // Installation work must not depend on a workspace or a successful queue drain.
-      // A pool region nothing has sent through yet still gets its SES quota sampled (Glass, the customer share); never throws.
-      await (await core.wrapModuleLoad(() => import('./sending/quota.js'))).refreshPoolQuotas(runtime);
-      // Glass's deliverability sources (SES health, VDM, Spamhaus DBL), each due at its own time; never throws.
-      await (await core.wrapModuleLoad(() => import('./operator/glass-deliverability.js'))).refreshDeliverabilitySources(runtime);
+      try { await reconcileSharedConnections(runtime); } // Installation work must not depend on a workspace or a successful queue drain.
+      catch (error) { core.logError(error, { code: 'SHARED_SETUP_FAILED' }, 'warn'); }
+      // A pool region nothing has sent through yet still gets its SES quota sampled (Glass, the customer share).
+      try { await (await core.wrapModuleLoad(() => import('./sending/quota.js'))).refreshPoolQuotas(runtime); }
+      catch (error) { core.logError(error, { code: 'POOL_QUOTA_REFRESH_FAILED' }, 'warn'); }
+      // Glass's deliverability sources (SES health, VDM, Spamhaus DBL), each due at its own time.
+      try { await (await core.wrapModuleLoad(() => import('./operator/glass-deliverability.js'))).refreshDeliverabilitySources(runtime); }
+      catch (error) { core.logError(error, { code: 'DELIVERABILITY_SOURCES_REFRESH_FAILED' }, 'warn'); }
       try { await syncOutboundMessages(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'MAILBOX_OUTBOUND_SYNC_FAILED' }); }
       // Screen any pre-deploy or rollout-window rows held with screened=false outside the mail room before waking shards.
       try { await (await core.wrapModuleLoad(() => import('./sending/held-screen.js'))).screenHeldMail(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'HELD_SCREEN_SWEEP_FAILED' }); }
       // Received mail queued for the refilling budget comes due within minutes; the drain below runs its release.
       try { await (await core.wrapModuleLoad(() => import('./mailbox/ingest/staging.js'))).scheduleHoldRelease(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'MAILBOX_HOLD_RELEASE_FAILED' }); }
+      // Still wake shared shards while Rust owns dispatch so residual rows (mcp_, attachments, etc.)
+      // and expired Rust leases are picked up on the minute sweep.
       try { await Promise.allSettled((await dispatchPartitions(runtime, true)).map(({ region, accountId, kind, maxSendRate }) => wakeDispatchers(env, region, accountId, undefined, kind, false, maxSendRate))); }
       catch (error) { core.logError(error, { code: 'DISPATCH_PARTITIONS_FAILED' }); }
       } finally {
@@ -641,7 +892,7 @@ export default {
       if (runtime.config.flows) try { await (await core.wrapModuleLoad(() => import('./flows/runner.js'))).seedFlowTicks(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'FLOW_TICK_SEED_FAILED' }); }
       // Minute cron: recover orchestration jobs whose wake was lost. A failing lane skips neither the others nor the steps below.
       const follow = async (lane: string, run: () => Promise<unknown>) => { try { await run(); } catch (error) { core.logError(error, { code: 'FOLLOW_DUE_JOBS_FAILED', lane }); } };
-      await follow('work', () => followDueJobs(runtime, () => drainJobs(runtime, 100, concurrency, 10000,'work'), delaySeconds => env.WAKE_QUEUE.send({ kind: 'wake' }, { delaySeconds }),0,'work'));
+      await follow('work', () => followDueJobs(runtime, () => drainJobs(runtime, 100, Math.min(concurrency, SCHEDULED_POOL), 10000,'work'), delaySeconds => env.WAKE_QUEUE.send({ kind: 'wake' }, { delaySeconds }),0,'work'));
       if (runtime.config.abuseMonitoring) await follow('abuseSample', () => followDueJobs(runtime, async()=>{}, delaySeconds=>env.WAKE_QUEUE.send({kind:'abuse-sample'},{delaySeconds}),0,'abuseSample'));
       if (env.WEBHOOK_QUEUE) await follow('webhooks', () => followDueJobs(runtime, async()=>{}, delaySeconds=>env.WEBHOOK_QUEUE!.send({kind:'wake'},{delaySeconds}),0,'webhooks'));
       // Fold sending_campaign_tallies and sending_metrics_hourly delta rows in bounded chunks every minute.
@@ -649,22 +900,23 @@ export default {
       // The raw-event audit is independent of dispatch, folding, and the hourly whole-workspace tally repairs.
       afterwards(env, ctx, async rt => { await (await import('./sending/tallies.js')).auditSendingOutcomePage(rt); });
       // Last, after recovery: GET /v1/public/stats serves only what this writes. Best-effort and time-bounded.
-      await publicStatsTick(runtime);
+      try { await publicStatsTick(runtime); }
+      catch (error) { core.logError(error, { code: 'PUBLIC_STATS_TICK_FAILED' }, 'warn'); }
       // Sender standing: every ten minutes (elected), the score, limit and ladder of each Hosted workspace.
-      if (runtime.config.multiTenant) await (await core.wrapModuleLoad(() => import('./standing/engine.js'))).standingTick(runtime);
+      if (runtime.config.multiTenant) try { await (await core.wrapModuleLoad(() => import('./standing/engine.js'))).standingTick(runtime); } catch (error) { core.logError(error, { code: 'STANDING_TICK_FAILED' }, 'warn'); }
       // All installation modes need the scanner. Schedule independently of dispatch and ordinary queue recovery.
       afterwards(env, ctx, async score => {
         try { await (await import('./standing/sender-display-score.js')).ensureSenderDisplayDiscovery(score.db); }
         catch { core.log('warn', { code: 'DISPLAY_SCORE_DISCOVERY_FAILED' }); }
       });
-      // The sign-ups list: a sync run while any waitlist row or sign-up is due (src/auth/signups.ts). It never throws.
-      if (runtime.config.multiTenant) await (await core.wrapModuleLoad(() => import('./auth/signups.js'))).signupsTick(runtime);
+      // The sign-ups list: a sync run while any waitlist row or sign-up is due (src/auth/signups.ts).
+      if (runtime.config.multiTenant) try { await (await core.wrapModuleLoad(() => import('./auth/signups.js'))).signupsTick(runtime); } catch (error) { core.logError(error, { code: 'SIGNUPS_TICK_FAILED' }, 'warn'); }
       // Billing: the auto-recharge sweep and Stripe reconciliation (elected every 5 minutes).
       if (runtime.config.multiTenant) try { await (await core.wrapModuleLoad(() => import('./billing/stripe/jobs.js'))).billingMinute(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'BILLING_MINUTE_FAILED' }); }
       // New domains whose records are still missing an hour on: a DNS check each (elected every 5 minutes, src/domains/setup.ts).
       if (runtime.config.multiTenant) try { await (await core.wrapModuleLoad(() => import('./domains/setup.js'))).domainSetupTick(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'DOMAIN_SETUP_TICK_FAILED' }); }
       // Last, as it can take minutes: retention of the sent-side tables (elected every 15 minutes).
       try { await (await core.wrapModuleLoad(() => import('./core/maintenance.js'))).retentionTick(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'RETENTION_TICK_FAILED' }); }
-    }, poolSize(concurrency), undefined, waitUntilOf(ctx)); // The minute cron drains jobs too: as in queue(), nothing waits for the second classifier's queue.
+    }, SCHEDULED_POOL);
   },
 } satisfies ExportedHandler<Env>;

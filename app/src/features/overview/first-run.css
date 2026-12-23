@@ -1,19 +1,20 @@
-/* Overview's get-started strip (first-run.tsx): one calm well over the figures, its three steps side by side, each a
+/* Overview's get-started strip (first-run.tsx): one calm card over the figures, its three steps side by side, each a
    mark, a title, one line and its action, and a dismiss button in the top-right corner. One fixed height per width
-   (STRIP_SPACE), so its arrival and its leaving move nothing; ticking a step changes what is in its cells, never their
-   size. Inside it, controls take the raised steps, as on every well. */
+   (STRIP_SPACE), its 1px edge inside that height, so its arrival and its leaving move nothing; ticking a step changes
+   what is in its cells, never their size. Its controls take the frame's steps. */
 .ov-start {
-  --color-hover: var(--color-raised-hover); --color-control: var(--color-raised-control); --color-control-hover: var(--color-raised-control-hover); --color-control-focus: var(--color-raised-control-focus); --color-control-pressed: var(--color-raised-control-pressed);
   position: relative; display: flex; flex-direction: column; box-sizing: border-box; height: calc(80px + var(--control-height)); padding: var(--space-16) var(--space-40) var(--space-16) var(--space-16);
-  border-radius: var(--radius-sm); background: var(--color-well); transform-origin: 50% 0;
+  border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-card); transform-origin: 50% 0;
 }
+.ov-start:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.ov-start:where(:focus-visible) { border-color: var(--color-border-muted); }
 .ov-start__dismiss { position: absolute; top: var(--space-8); right: var(--space-8); }
 
 .ov-start__steps { display: grid; flex: 1; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-24); min-height: 0; margin: 0; padding: 0; list-style: none; }
 .ov-step { display: grid; grid-template-columns: 20px minmax(0, 1fr); grid-template-rows: 20px 16px auto; align-content: start; gap: var(--space-2) var(--space-12); min-width: 0; }
 .ov-step > :not(.ov-step__mark) { grid-column: 2; min-width: 0; }
 /* The mark: the step's number on a solid dot; done, the dot fills with the text colour and a check draws itself in. */
-.ov-step__mark { display: inline-grid; grid-row: 1; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--color-raised-control); color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-label); line-height: 1; font-variant-numeric: tabular-nums; }
+.ov-step__mark { display: inline-grid; grid-row: 1; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--color-control); color: var(--color-muted); font-size: var(--text-label); line-height: 1; font-variant-numeric: tabular-nums; }
 .ov-step__mark > * { grid-area: 1 / 1; }
 /* Lucide's check draws on: its path is 22.6 units long in the 24-unit box. */
 .ov-step__mark svg { stroke-dasharray: 23; stroke-dashoffset: 23; }
@@ -54,7 +55,8 @@
   .ov-start__steps { grid-template-columns: minmax(0, 1fr); grid-auto-rows: calc(var(--control-height-sm) + var(--space-12)); gap: 0; }
   .ov-step { grid-template-columns: 20px minmax(0, 1fr) auto; grid-template-rows: auto; align-items: center; align-content: center; column-gap: var(--space-8); }
   /* The title reads whole: the row is laid out so it fits a 375px phone, with no fade at its end. */
-  .ov-step__title { overflow: visible; mask-image: none; }
+  /* A row's title is the page's own size here, so it and its button share a phone's width without meeting. */
+  .ov-step__title { overflow: visible; mask-image: none; font-size: var(--text-md); }
   .ov-step > :not(.ov-step__mark) { grid-column: auto; }
   .ov-step__line { display: none; }
   .ov-step__do { margin: 0; }

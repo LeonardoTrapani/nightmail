@@ -6,7 +6,12 @@
     SELECT x.ord, d.email, cause.reason
     FROM jsonb_to_recordset($1::jsonb) AS x(ord int, marketing boolean, destinations jsonb, reply_authors jsonb, topic text)
     CROSS JOIN LATERAL jsonb_array_elements_text(x.destinations) WITH ORDINALITY d(email, n)
-    LEFT JOIN audience_contacts c ON c.workspace_id = $2 AND c.email = d.email
+    LEFT JOIN LATERAL (
+      SELECT c.workspace_id, c.id, c.email, c.marketing_consent, c.suppressed, c.suppression_reason, c.deleted_at, c.risk, c.risk_allowed
+      FROM audience_contacts c
+      WHERE c.workspace_id = $2 AND c.email = d.email
+      LIMIT 1
+    ) c ON true
     CROSS JOIN LATERAL (SELECT CASE
       WHEN x.marketing AND c.marketing_consent = 'unsubscribed' THEN 'unsubscribed'
       WHEN c.suppressed AND NOT coalesce(NOT x.marketing AND c.suppression_reason = 'email_validation'

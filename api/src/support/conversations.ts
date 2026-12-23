@@ -352,6 +352,7 @@ export async function fileChatTicket(tx: DbExecutor, input: { userId: string; wo
   await admit(tx, input.userId);
   const { rows: [open] } = await tx.execute<{ id: string; messages: number }>(sql`SELECT id, messages FROM support_conversations
     WHERE channel = 'chat' AND user_id = ${input.userId} AND workspace_id = ${input.workspaceId} AND status <> 'closed'
+      AND coalesce(last_message_at, created_at) > now() - interval '24 hours'
     ORDER BY coalesce(last_message_at, created_at) DESC, created_at DESC, id DESC LIMIT 1 FOR NO KEY UPDATE`);
   let conversation = open;
   if (!conversation) {
@@ -559,6 +560,7 @@ export function registerSupportConversations(app: App) {
     const { rows: [row] } = await c.env.db.execute<{ id: string; status: 'open' | 'ticketed'; created_at: string; last_message_at: string | null }>(sql`SELECT id, status, created_at::text AS created_at, last_message_at::text AS last_message_at
       FROM support_conversations
       WHERE channel = 'chat' AND user_id = ${userId} AND workspace_id = ${workspaceId} AND status <> 'closed'
+        AND coalesce(last_message_at, created_at) > now() - interval '24 hours'
       ORDER BY coalesce(last_message_at, created_at) DESC, created_at DESC, id DESC LIMIT 1`);
     c.header('Cache-Control', 'no-store');
     return c.json({ conversation: row ? { id: row.id, status: row.status, createdAt: new Date(row.created_at).toISOString(), lastMessageAt: row.last_message_at ? new Date(row.last_message_at).toISOString() : null } : null }, 200);

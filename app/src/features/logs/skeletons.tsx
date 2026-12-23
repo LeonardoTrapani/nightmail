@@ -4,7 +4,7 @@ import { useSearchParams } from 'react-router'
 import { useRegion, useWorkspaceAccess } from '../../data/context'
 import { BackLink, Button, FactsRow, Icon, Input, LoadingRegion, PageHeader, Select, Skeleton, SkeletonText, TableSkeleton, Tabs, type Fact } from '../../components/ui'
 import type { LogDirection, TimeRange } from '../../data/types'
-import { rememberedPageSize } from '../../lib/pagination'
+import { useAdaptivePageSize } from '../../lib/pagination'
 import { logsViewColumnDefs } from './rows'
 import { label } from '../../lib/format'
 import { useDetailLayout } from './detail-layout'
@@ -27,8 +27,8 @@ export function LogsHeader({ region, range, onRange, disabled, end }: { region?:
 export function LogsDirection({ value, onChange, disabled }: { value: LogDirection; onChange: (value: LogDirection) => void; disabled?: boolean }) {
   return <div className="cluster logs-controls"><Tabs label="Direction" value={value} onValueChange={next => onChange(next as LogDirection)} disabled={disabled} items={directions} /></div>
 }
-// Exactly the loaded page: the header with the range and Export, the toolbar with the direction, and the table with its
-// remembered page size.
+// Exactly the loaded page: the header with the range and Export, the toolbar with the direction, and the table with the
+// page size that fits this window.
 export function LogsRouteSkeleton() {
   const { regionId } = useRegion()
   const { canAdminister, multiTenant } = useWorkspaceAccess()
@@ -39,9 +39,12 @@ export function LogsRouteSkeleton() {
   const statusLabel = status && status !== 'all' ? label(status) : 'All statuses', streamLabel = direction !== 'received' && status !== 'received' && status !== 'spam' && (stream === 'transactional' || stream === 'marketing') ? label(stream) : 'All streams'
   // The filters beside the list, as Logs lists them for this direction, without counts yet.
   const statuses = logStatuses(direction, { campaign, canAdminister }), streams = direction !== 'received' && !receivedStatuses.includes(status ?? '')
+  // The rows the list will have: fitted to the window as Logs fits its page (the same hook, the same limits), so a
+  // browser with no remembered size draws the right number from its first frame.
+  const { pageSize, tableRef } = useAdaptivePageSize(5, 100, 'logs')
   return <div className="logs-page"><LogsHeader region={!multiTenant && !canAdminister ? regionId : undefined} range={logRange(params.get('range'))} onRange={() => {}} disabled end={<Button className="logs-export" disabled><Icon icon={Download} /><span>Export</span></Button>} />
     <div className="logs-toolbar"><LogsDirection value={direction} onChange={() => {}} disabled />{campaign && <span className="logs-campaign-chip"><Skeleton width={160} height="var(--control-height-sm)" /></span>}<div className="search-box logs-search"><Icon icon={Search} size="sm" /><Input type="search" aria-label="Search logs" placeholder="Search logs" disabled /><kbd className="ui-kbd" aria-hidden="true">/</kbd></div><Select className="logs-filter" value="all" onValueChange={() => {}} disabled options={[{ value: 'all', label: statusLabel }]} /><Select className="logs-filter" value="all" onValueChange={() => {}} disabled options={[{ value: 'all', label: streamLabel }]} /></div>
-    <LogsBody counts={undefined} filters={{ statuses, status: status ?? 'all', streams }}><TableSkeleton className="logs-table" columns={logsViewColumnDefs(direction)} rows={rememberedPageSize('logs') || 16} pagination /></LogsBody></div>
+    <LogsBody counts={undefined} filters={{ statuses, status: status ?? 'all', streams }}><TableSkeleton className="logs-table" tableRef={tableRef} columns={logsViewColumnDefs(direction)} rows={pageSize} pagination /></LogsBody></div>
 }
 // Sent and received mail open in one layout (email-detail.tsx, received-detail.tsx); only what the data holds differs.
 export type EmailKind = 'sent' | 'received'

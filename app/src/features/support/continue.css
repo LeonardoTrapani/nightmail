@@ -4,9 +4,10 @@
    choice (Answer me by email instead) keeps its place where it isn't offered. The
    email sits in one solid well, no edge. */
 .support-continue { min-height: 100dvh; background: var(--color-deep); }
-.support-continue__text { display: block; min-height: calc(2 * var(--leading-sm)); }
+/* (In lines of the dialog's own description, whatever their height: 1lh.) */
+.support-continue__text { display: block; min-height: 2lh; }
 /* A phone's narrower sheet wraps the longest text (a sign-in that can't confirm the mailbox) to three lines. */
-.ui-dialog--sheet .support-continue__text { min-height: calc(3 * var(--leading-sm)); }
+.ui-dialog--sheet .support-continue__text { min-height: 3lh; }
 .support-continue__action { min-width: 12rem; }
 .support-continue__email { display: grid; align-content: center; gap: var(--space-4); box-sizing: border-box; height: calc(4 * var(--leading-sm) + 2 * var(--space-4) + 2 * var(--space-12));
   padding: var(--space-12); border-radius: var(--radius-sm); background: var(--color-well, var(--color-layer-2)); font-size: var(--text-sm); line-height: var(--leading-sm); }

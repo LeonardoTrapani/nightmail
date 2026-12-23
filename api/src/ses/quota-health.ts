@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import type { Pool as PgPool, PoolClient, QueryResultRow } from 'pg';
 import { sql, type SQL, type Assume } from 'drizzle-orm';
-import { assertSharedAccount } from '../core/ses.js';
+import { abortingFetchHandler, assertSharedAccount } from '../core/ses.js';
 import { databaseCodeOf } from '../core/errors.js';
 import { log } from '../log.js';
 import type { Runtime, Database, DbExecutor } from '../core/types.js';
@@ -82,7 +82,7 @@ function cloudwatch(runtime: Runtime): Reader {
     if (!runtime.config.aws) throw new Error('No platform credentials');
     const [{ CloudWatchClient, GetMetricDataCommand }, { FetchHttpHandler }] = await Promise.all([import('@aws-sdk/client-cloudwatch'), import('@smithy/fetch-http-handler')]);
     const client = new CloudWatchClient({ region: pool.region, credentials: runtime.config.aws, maxAttempts: 1,
-      ignoreConfiguredEndpointUrls: true, requestHandler: new FetchHttpHandler({ requestTimeout: 4000 }) });
+      ignoreConfiguredEndpointUrls: true, requestHandler: abortingFetchHandler(FetchHttpHandler, 4000) });
     try { return (await client.send(new GetMetricDataCommand(query), { abortSignal: signal })).MetricDataResults ?? []; }
     finally { client.destroy(); }
   };

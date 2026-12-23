@@ -83,7 +83,8 @@
 .developer-snippet > .developer-code.developer-code--wrap-always { white-space: pre-wrap; overflow-wrap: anywhere; }
 .connect-agent__open { align-self: flex-start; gap: var(--space-6); }
 .connect-agent__open svg { width: 14px; height: 14px; }
-.connect-agent__who > :last-child:not(:first-child) { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
+.connect-agent__who > :last-child:not(:first-child) { color: var(--color-muted); font-size: var(--text-xs); }
+.docs-page .connect-agent__who > :last-child:not(:first-child) { font-family: var(--font-mono); }
 /* Connected agents: one 53px row each, straight on the dialog's surface. */
 .connect-agent__agents { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
 .connect-agent__agent { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); height: 53px; font-size: var(--text-sm); line-height: var(--leading-sm); }

@@ -12,7 +12,7 @@ import { createHarness } from '../agent/opencode.js';
 import { type TicketInput } from '../agent/tools.js';
 import { productName } from '../../../api/src/brand.js';
 import { log, logError } from '../log.js';
-import { TURNS_PER_CONVERSATION, TOKEN_BUDGET, CHAT_IDLE_MS, EMAIL_IDLE_MS, KEEP_AFTER_CLOSE_MS, MODEL_LABEL, MIRROR_DELAYS, Meta, Transcript, HeldReason, Decision, snapshotOf, briefOf, ticketNote, Outgoing, Snapshot, Route, AnswerRow, Notify, Alert, FollowUp, ActiveTurn, StopReason, platformError, fileName, ticketPerson, spentUsd } from './state.js';
+import { TURNS_PER_CONVERSATION, CHAT_IDLE_MS, EMAIL_IDLE_MS, KEEP_AFTER_CLOSE_MS, MODEL_LABEL, MIRROR_DELAYS, Meta, Transcript, HeldReason, Decision, snapshotOf, briefOf, ticketNote, Outgoing, Snapshot, Route, AnswerRow, Notify, Alert, FollowUp, ActiveTurn, StopReason, platformError, fileName, ticketPerson, spentUsd } from './state.js';
 
 export class ConversationStore {
   constructor(readonly ctx: DurableObjectState, private readonly envOf: () => Env) {
@@ -265,11 +265,10 @@ export class ConversationStore {
     if (!this.env.CONSOLE_GATEWAY_KEY || this.meta()?.modelRetired) return;
     this.ctx.waitUntil(this.agent().then(() => undefined, error => logError(error, { event: 'chat', code: 'AGENT_BOOT_FAILED' }, 'warn')));
   }
-  /** Guards every turn: the conversation's limits, the spend budget, and the model key. */
-  admit(meta: Meta): 'closed' | 'turns' | 'budget' | null {
+  /** Guards every turn: whether the conversation is open and under its turn limit (tokens compact automatically). */
+  admit(meta: Meta): 'closed' | 'turns' | null {
     if (meta.status === 'closed') return 'closed';
     if (meta.turns >= TURNS_PER_CONVERSATION) return 'turns';
-    if (meta.inputTokens + meta.outputTokens + (meta.cacheReadTokens ?? 0) / 10 >= TOKEN_BUDGET) return 'budget';
     return null;
   }
   /**
@@ -515,6 +514,6 @@ export function mirrored(row: MirrorRow, stored: Map<string, Attachment>): Mirro
   const files = attachments.flatMap(id => { const a = stored.get(id); return a ? [{ id, name: a.name.slice(0, 80), type: a.type, size: a.size }] : []; });
   const author = row.role === 'user' ? 'customer' : row.kind === 'notice' || row.kind === 'waiting' || row.kind === 'status' || row.kind === 'unanswered' || row.kind === 'ticket_note' ? 'system' : 'agent';
   return { id: row.id, author, kind: row.kind, text: row.text.slice(0, 16_000), tools: author === 'agent' ? tools : [], attachments, ...files.length ? { files } : {},
-    ...(author === 'customer' || row.kind === 'unanswered') && row.source ? { source: row.source } : {}, ...author === 'agent' && row.kind === 'held' && row.reason ? { reason: row.reason } : {},
+    ...(author === 'customer' || row.kind === 'unanswered') && row.source ? { source: row.source } : {}, ...author === 'agent' && row.kind === 'held' ? { reason: row.reason ?? 'earlier' } : {},
     ...author === 'agent' && row.kind === 'held' ? { delivery: 'held' as const } : author === 'agent' && row.channel === 'email' ? { delivery: 'sent' as const } : {}, at: row.at };
 }

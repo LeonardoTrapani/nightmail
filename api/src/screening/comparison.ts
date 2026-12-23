@@ -2,8 +2,10 @@ import { z } from '@hono/zod-openapi';
 import { sql } from 'drizzle-orm';
 import type { Database } from '../core/types.js';
 
-// The operator's reading of screen_comparisons (src/screening/shadow.ts, migration 452): the content screen's requests beside
-// the same requests repeated to the second classifier. Everything here comes from that one table, by created_at.
+// The operator's reading of screen_comparisons (migration 452): the content screen's requests beside the same requests
+// repeated to a second classifier, as recorded until the screen became JevF alone (#1253). Nothing writes new rows; the
+// historical ones stay readable until retention (src/core/maintenance.ts, 90 days) removes them. Everything here comes
+// from that one table, by created_at.
 
 const Count = z.number().int();
 const Quantiles = z.object({ requests: Count.describe('Requests that were made and timed.'), p50: z.number().nullable(), p95: z.number().nullable(), p99: z.number().nullable() });
@@ -15,7 +17,7 @@ const Hour = z.object({ calls: Count.describe('Requests made.'), rateLimited: Co
   rateLimitedRate: z.number().nullable(), timeoutRate: z.number().nullable(), errorRate: z.number().nullable() });
 export const ScreenComparison = z.object({
   since: z.string(), until: z.string(),
-  configured: z.boolean().describe('Whether this installation is running JevF shadow comparisons.'),
+  configured: z.boolean().describe('Always false: comparisons are no longer made (the screen is JevF alone); the rows read here are historical.'),
   counts: z.object({ pairs: Count.describe('Requests the screen made, each with what became of its repeat.'), digests: Count.describe('Distinct messages and campaign copies.'),
     email: Count, campaignTest: Count, campaignCopy: Count, jevAnswered: Count, jevfAnswered: Count, bothAnswered: Count }),
   coverage: z.object({ called: Count.describe('Requests repeated to the second classifier.'), answered: Count, refusedTooLarge: Count.describe('Refused as over its input limit.'),
@@ -39,7 +41,7 @@ const STATEMENT_MS = 20000, HOURS = 168, RECENT = 50;
 const rate = (n: number, of: number) => of ? n / of : null;
 const number = (value: unknown) => value === null || value === undefined ? null : Number(value);
 
-export async function screenComparison(db: Database, since: Date, configured: boolean): Promise<z.infer<typeof ScreenComparison>> {
+export async function screenComparison(db: Database, since: Date): Promise<z.infer<typeof ScreenComparison>> {
   const from = since.toISOString();
   return db.transaction(async tx => {
     await tx.execute(sql`SELECT set_config('statement_timeout',${String(STATEMENT_MS)},true)`);
@@ -83,7 +85,7 @@ export async function screenComparison(db: Database, since: Date, configured: bo
     const agreement = (row: Record<string, unknown> | undefined, compared: number) => ({ compared, bothFlag: Number(row?.both_flag ?? 0), bothPass: Number(row?.both_pass ?? 0), jevFlagJevfPass: Number(row?.jev_only ?? 0), jevPassJevfFlag: Number(row?.jevf_only ?? 0) });
     const hour = (calls: number, limited: number, timeouts: number, errors: number) => ({ calls, rateLimited: limited, timeouts, errors, rateLimitedRate: rate(limited, calls), timeoutRate: rate(timeouts, calls), errorRate: rate(errors, calls) });
     return {
-      since: from, until: String(t?.until ?? new Date().toISOString()), configured,
+      since: from, until: String(t?.until ?? new Date().toISOString()), configured: false,
       counts: { pairs: n('pairs'), digests: n('digests'), email: n('email'), campaignTest: n('campaign_test'), campaignCopy: n('campaign_copy'), jevAnswered: n('jev_ok'), jevfAnswered: n('jevf_ok'), bothAnswered: n('both_ok') },
       coverage: { called: n('called'), answered: n('jevf_ok'), refusedTooLarge: n('refused'), skippedBreaker: n('skipped_breaker'), skippedRateLimited: n('skipped_rate_limited'), skippedBacklog: n('skipped_backlog'), lost: n('lost'), answeredShare: rate(n('jevf_ok'), n('pairs')) },
       outcomes: { jev: by('jev'), jevf: by('jevf') },

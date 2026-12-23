@@ -60,9 +60,13 @@ export function registerSending(app: App) {
     if (replyAddressId) {
       if (a.domains.length || !a.permissions.includes('manage')) throw denied('MAILBOX_ACCESS_REQUIRED', 'Use manage permission on all domains, or start the thread with a key limited to that address.', { permission: 'sendEmail', level: 'on', scope: `address:${replyAddressId}` });
       if (input.html) await validateHtmlUrls(input.html);
-      const { finishMailboxArchive, trackedAttachments, queueTrackedMailboxSend } = await wrapModuleLoad(() => import('../mailbox/send.js'));
-      let files:Awaited<ReturnType<typeof trackedAttachments>>=[];
-      const result = await idempotent(c.env.db, keyed(c, a), input, tx => queueTrackedMailboxSend(c.env, tx, a, replyAddressId, input, input.replyAddressId ? 'replyAddressId' : 'replyMailboxId',files),{prepare:input.attachments.length ? async()=>{files=await trackedAttachments(c.env,a,replyAddressId,input);} : undefined,fence:c.env.config.claimFence});
+      const { finishMailboxArchive, trackedAttachments, queueTrackedMailboxSend, prescreenTrackedSend, screensMailboxSend } = await wrapModuleLoad(() => import('../mailbox/send.js'));
+      const field = input.replyAddressId ? 'replyAddressId' : 'replyMailboxId';
+      let files:Awaited<ReturnType<typeof trackedAttachments>>=[], prescreen:Awaited<ReturnType<typeof prescreenTrackedSend>>;
+      // The classifier is asked once the key is claimed, before the transaction, never under its locks (mailbox/send.ts
+      // prescreenMailboxSend), as a send's screen is (claimedSend): with attachments once they are resolved.
+      const screened = input.attachments.length > 0 || await screensMailboxSend(c.env, input.screen);
+      const result = await idempotent(c.env.db, keyed(c, a), input, tx => queueTrackedMailboxSend(c.env, tx, a, replyAddressId, input, field, files, prescreen),{prepare:screened ? async()=>{if(input.attachments.length)files=await trackedAttachments(c.env,a,replyAddressId,input);prescreen=await prescreenTrackedSend(c.env,a,replyAddressId,input,field,files);} : undefined,fence:c.env.config.claimFence});
       if(input.attachments.length||result.archived)await finishMailboxArchive(c.env,a.workspaceId,result.mailboxMessageId);
       return c.json(SingleReceipt.parse({ ...result, inboundMessageId: result.mailboxMessageId }), 202);
     }

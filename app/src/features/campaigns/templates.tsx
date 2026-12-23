@@ -5,10 +5,10 @@ import { useNavigate, useParams, useSearchParams } from 'react-router'
 import { useApi, useApiDef, useApiMutation, useApiQuery, useRegion, useWorkspaceAccess } from '../../data/context'
 import { invalidate } from '../../data/invalidation'
 import { errorText, type CampaignTemplate, type CampaignTemplateDraft, type CampaignTemplateSummary } from '../../data/types'
-import { SearchField, Button, ButtonLink, ConfirmDialog, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, Field, IconButton, Input, PageHeader, Pagination, PaginationSkeleton, Select, SkeletonText, StatusBadge, useToast } from '../../components/ui'
+import { SearchField, Button, ButtonLink, ConfirmDialog, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, Field, IconButton, Input, PageHeader, Pagination, Select, SkeletonText, StatusBadge, useToast } from '../../components/ui'
 import { EmailPreview } from '../../components/EmailPreview'
 import { Notices } from '../../components/Notices'
-import { date, shortDateTime, time } from '../../lib/format'
+import { dateTimeZoned, shortDateTime } from '../../lib/format'
 import { CampaignAttachments, type CampaignAttachmentsRef } from './CampaignAttachments'
 import type { EmailComposerRef } from './EmailComposer'
 import { draftAttachments, onIdle, warmTemplateEditor } from './composer-content'
@@ -18,8 +18,7 @@ import { ChunkFallback } from '../../lib/preloadable'
 import { CampaignRouteSkeleton, ComposerSkeleton, templateColumns } from './skeletons'
 import { StaticEmailBody } from './composer-preview'
 import { ComposerSyncStatus, ReplyToRow } from './steps'
-import { CampaignsHeader } from './header'
-import { publishFirst } from './copy'
+import { CampaignsFrame } from './header'
 import './campaigns.css'
 import { replyToAddresses, replyToError } from './reply-to'
 import { useLeaveGuard } from '../../lib/leave-guard'
@@ -89,21 +88,20 @@ export function TemplatesPage() {
     try { const result = await create.mutateAsync(name.trim()); navigate(`/campaigns/templates/${encodeURIComponent(result.id)}`) }
     catch (error) { toast(errorText(error), 'error') }
   }
-  return <div className="campaigns-page">
-    <CampaignsHeader actions={<Button variant="primary" onClick={() => setCreateOpen(true)}>Create template</Button>} />
+  return <CampaignsFrame actions={<Button variant="primary" onClick={() => setCreateOpen(true)}>Create template</Button>}>
     <div className="data-toolbar"><div className="cluster"><SearchField className="search-box--list" aria-label="Search templates" placeholder="Search templates" value={search} onChange={event => setParams(previous => { const next = new URLSearchParams(previous); event.target.value ? next.set('search', event.target.value) : next.delete('search'); next.delete('page'); return next })} /><Select aria-label="Filter templates" value={archived ? 'archived' : 'active'} onValueChange={value => setParams(previous => { const next = new URLSearchParams(previous); value === 'archived' ? next.set('archived', 'true') : next.delete('archived'); next.delete('page'); return next })} options={[{value: 'active', label: 'Active'}, {value: 'archived', label: 'Archived'}]} /></div></div>
     {query.isError ? <ErrorState error={query.error} onRetry={() => query.refetch()} /> : <>
-      <DataTable className="campaigns-table ui-table--two-line" loading={query.isPending} skeletonRows={4} minRows={4} rows={query.data?.items ?? []} rowKey={row => row.id} rowHref={row => `/campaigns/templates/${encodeURIComponent(row.id)}`} onRowIntent={row => { void warmTemplateEditor(cache, api, row.id) }} empty={<EmptyState title={search ? 'No matching templates' : archived ? 'No archived templates' : 'No templates yet'} action={!search && !archived ? <Button variant="primary" onClick={() => setCreateOpen(true)}>Create template</Button> : undefined} />} columns={[
+      <DataTable className="campaigns-table ui-table--two-line" loading={query.isPending} skeletonRows={4} minRows={4} rows={query.data?.items ?? []} rowKey={row => row.id} rowHref={row => `/campaigns/templates/${encodeURIComponent(row.id)}`} onRowIntent={row => { void warmTemplateEditor(cache, api, row.id) }} empty={<EmptyState title={search ? 'No matching templates' : archived ? 'No archived templates' : 'No templates yet'} action={!search && !archived ? <Button onClick={() => setCreateOpen(true)}>Create template</Button> : undefined} />} columns={[
         {...templateColumns[0], render: row => { const about = row.subject || row.description; return <div className="campaign-row-name"><span title={row.name}>{row.name}</span>{about && <span className="muted" title={about}>{about}</span>}</div> }, cardRender: row => row.name},
         {...templateColumns[1], render: row => <StatusBadge status={row.published ? 'Published' : 'Draft'} />},
         {...templateColumns[2], render: row => row.description || row.subject || 'No subject yet'},
-        {...templateColumns[3], render: row => <span className="muted campaign-activity" title={`${date(row.updatedAt)} · ${time(row.updatedAt)} UTC`}>{shortDateTime(row.updatedAt)}</span>},
-        {...templateColumns[4], render: row => archived ? null : <Button size="sm" variant="secondary" title={row.published ? undefined : publishFirst} disabled={!row.published || pending !== null || unavailable} loading={pending === row.id} onClick={event => { event.stopPropagation(); void start(row) }}>Use template</Button>},
+        {...templateColumns[3], render: row => <span className="muted campaign-activity" title={dateTimeZoned(row.updatedAt)}>{shortDateTime(row.updatedAt)}</span>},
+        {...templateColumns[4], render: row => archived || !row.published ? null : <Button size="sm" variant="secondary" disabled={pending !== null || unavailable} loading={pending === row.id} onClick={event => { event.stopPropagation(); void start(row) }}>Use template</Button>},
       ]} />
-      {query.isPending ? <PaginationSkeleton /> : <Pagination page={query.data.page} pageSize={query.data.pageSize} total={query.data.total} nextCursor={query.data.nextCursor} count={query.data.items.length} onPageChange={page => setParams(previous => { const next = new URLSearchParams(previous); next.set('page', String(page)); return next })} />}
+      {!query.isPending && <Pagination page={query.data.page} pageSize={query.data.pageSize} total={query.data.total} nextCursor={query.data.nextCursor} count={query.data.items.length} onPageChange={page => setParams(previous => { const next = new URLSearchParams(previous); next.set('page', String(page)); return next })} />}
     </>}
     <Dialog open={createOpen} onOpenChange={setCreateOpen} title="Create template" footer={<><Button onClick={() => setCreateOpen(false)}>Cancel</Button><Button variant="primary" loading={create.isPending} disabled={!name.trim()} onClick={() => void createTemplate()}>Create</Button></>}><Field label="Name"><Input autoFocus placeholder="Monthly newsletter" value={name} onChange={event => setName(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') void createTemplate() }} /></Field></Dialog>
-  </div>
+  </CampaignsFrame>
 }
 
 export function TemplateEditorPage() {
@@ -196,21 +194,21 @@ function TemplateEditor({ initial }: {initial: CampaignTemplate}) {
     <PageHeader title="Edit template" backTo="/campaigns/templates" actions={<>
       {!phone && <ComposerSyncStatus state={error ? 'offline' : dirty || saving ? 'changed' : 'live'} label={error ? 'Save failed · Retry' : saving ? 'Saving…' : dirty ? 'Unsaved changes' : archived ? 'Archived' : 'Saved'} title={error || undefined} onAction={error ? () => void save() : undefined} disabled={saving} />}
       {phone ? <>
-        <Button variant="primary" disabled={archived || saving || !ready || upToDate} onClick={() => void publish()}>{upToDate ? 'Published' : 'Publish'}</Button>
+        <Button variant="primary" size="sm" disabled={archived || saving || !ready || upToDate} onClick={() => void publish()}>{upToDate ? 'Published' : 'Publish'}</Button>
         <DropdownMenu trigger={<IconButton label={error ? 'More actions. Save failed' : 'More actions'} className="campaign-menu-trigger" data-state={error ? 'offline' : undefined}><MoreHorizontal size={16} /></IconButton>} items={[
           ...(error ? [{ label: 'Save failed · Retry', hint: error, disabled: saving, onSelect: () => void save() }] : []),
-          { label: 'Preview', disabled: saving || dirty || !draft.html, onSelect: () => setPreviewOpen(true) },
+          ...(draft.html ? [{ label: 'Preview', disabled: saving || dirty, onSelect: () => setPreviewOpen(true) }] : []),
           // Offered once there is a published version to start from (Publish is the button beside this menu).
           ...(published ? [{ label: 'Use template', disabled: starting !== null || unavailable, onSelect: () => void start({ id: template.id, name: template.published?.name ?? template.draft.name }) }] : []),
           { label: archived ? 'Restore' : 'Archive', disabled: saving, onSelect: () => void archive() },
           ...(archived ? [{ label: 'Delete', destructive: true, onSelect: () => setDeleteOpen(true) }] : []),
         ]} />
       </> : <>
-        <Button variant="ghost" disabled={saving || dirty || !draft.html} onClick={() => setPreviewOpen(true)}>Preview</Button>
-        {archived && <Button variant="danger" onClick={() => setDeleteOpen(true)}>Delete</Button>}
-        <Button variant="ghost" disabled={saving} onClick={() => void archive()}>{archived ? 'Restore' : 'Archive'}</Button>
-        <Button variant="secondary" title={published ? 'Uses the published version' : publishFirst} disabled={!published || starting !== null || unavailable} loading={starting !== null} onClick={() => void start({ id: template.id, name: template.published?.name ?? template.draft.name })}>Use template</Button>
-        <Button variant="primary" title={upToDate ? undefined : 'New campaigns use the published version'} disabled={archived || saving || !ready || upToDate} onClick={() => void publish()}>{upToDate ? 'Published' : 'Publish'}</Button>
+        {Boolean(draft.html) && <Button variant="secondary" size="sm" disabled={saving || dirty} onClick={() => setPreviewOpen(true)}>Preview</Button>}
+        {archived && <Button variant="danger" size="sm" onClick={() => setDeleteOpen(true)}>Delete</Button>}
+        <Button variant="secondary" size="sm" disabled={saving} onClick={() => void archive()}>{archived ? 'Restore' : 'Archive'}</Button>
+        {published && <Button variant="secondary" size="sm" title="Uses the published version" disabled={starting !== null || unavailable} loading={starting !== null} onClick={() => void start({ id: template.id, name: template.published?.name ?? template.draft.name })}>Use template</Button>}
+        <Button variant="primary" size="sm" title={upToDate ? undefined : 'New campaigns use the published version'} disabled={archived || saving || !ready || upToDate} onClick={() => void publish()}>{upToDate ? 'Published' : 'Publish'}</Button>
       </>}
     </>} />
     <section className="campaign-compose-workspace" aria-label="Template composer"><div className="campaign-compose-scroll"><div className="studio-notices"><Notices /></div><div className="campaign-compose-sheet">

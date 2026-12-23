@@ -2,7 +2,7 @@
 // NODE_OPTIONS="--import=/absolute/worktree/api/scripts/roundtrips-preload.mjs" lab acc …
 // Install only in the server and test processes, never the runner, issuer, migration or subprocesses.
 import { registerHooks } from 'node:module';
-const out = process.env.NIGHTMAIL_ROUNDTRIPS;
+const out = process.env.NIGHTMAIL_ROUNDTRIPS || process.env.NIGHTMAIL_ROUNDTRIPS_FILE;
 if (out && /\/(?:(?:src\/server|api\.acceptance\.test)\.ts|scripts\/roundtrips-fixture\.mjs)$/.test(process.argv[1] ?? '')) {
   const db = new URL(process.env.DATABASE_URL);
   if (process.env.ENABLE_LIVE_SES !== 'false' || !['127.0.0.1','localhost','[::1]'].includes(db.hostname) ||

@@ -250,12 +250,12 @@ function ListDemo() {
     <div className="ds-list__desktop">
       <p className="ds-caption">Desktop</p>
       <ListPage
-        header={<PageHeader title="Domains" actions={<><Tooltip content="Domain guide"><IconButton variant="secondary" label="Domain guide"><Icon icon={BookOpen} /></IconButton></Tooltip><Button variant="primary"><Icon icon={Plus} />Add domain</Button></>} />}
+        header={<PageHeader title="Domains" actions={<><IconButton variant="secondary" label="Domain guide"><Icon icon={BookOpen} /></IconButton><Button variant="primary"><Icon icon={Plus} />Add domain</Button></>} />}
         tabs={<Tabs label="Domain status" value={tab} onValueChange={setTab} items={[{ value: 'all', label: 'All' }, { value: 'verified', label: 'Verified', count: 4 }, { value: 'pending', label: 'Pending', count: 1 }]} />}
         toolbar={<ListToolbar
           search={<SearchField aria-label="Search domains" placeholder="Search domains" value={query} onChange={event => setQuery(event.target.value)} />}
           filters={<Select aria-label="Filter by status" value={status} onValueChange={setStatus} options={[{ value: 'all', label: 'All statuses' }, { value: 'verified', label: 'Verified' }, { value: 'pending', label: 'Pending' }, { value: 'failed', label: 'Failed' }]} />}
-          end={<Tooltip content="Export CSV"><IconButton variant="secondary" label="Export CSV"><Icon icon={Download} /></IconButton></Tooltip>} />}
+          end={<IconButton variant="secondary" label="Export CSV"><Icon icon={Download} /></IconButton>} />}
         pagination={<Pagination page={page} pageSize={3} total={5} onPageChange={setPage} />}>
         <DataTable card={false} columns={domainColumns} rows={domains} rowKey={row => row.id} onRowClick={() => {}} rowLabel={row => row.name} />
       </ListPage>
@@ -326,10 +326,10 @@ export function DesignSheetPage() {
           <div className="ds-pairing__group">
             <h3 className="ds-subhead">Icon only</h3>
             <div className="cluster">
-              <Tooltip content="Copy ID"><IconButton variant="secondary" label="Copy ID"><Icon icon={Copy} /></IconButton></Tooltip>
-              <Tooltip content="More actions"><IconButton label="More actions"><Icon icon={MoreHorizontal} /></IconButton></Tooltip>
-              <Tooltip content="Settings"><IconButton label="Settings"><Icon icon={Settings} /></IconButton></Tooltip>
-              <Tooltip content="Close"><IconButton label="Close"><Icon icon={X} /></IconButton></Tooltip>
+              <IconButton variant="secondary" label="Copy ID"><Icon icon={Copy} /></IconButton>
+              <IconButton label="More actions"><Icon icon={MoreHorizontal} /></IconButton>
+              <IconButton label="Settings"><Icon icon={Settings} /></IconButton>
+              <IconButton label="Close"><Icon icon={X} /></IconButton>
             </div>
           </div>
           <div className="ds-pairing__group">
@@ -392,7 +392,7 @@ export function DesignSheetPage() {
 
       <Section id="detail" title="Detail pattern">
         <DetailHeader backTo="/logs" typeLabel="Sent email" title="Your October receipt from Northwind"
-          actions={<><Button>Send again</Button><Tooltip content="Open in Logs"><IconButton variant="secondary" label="Open in Logs"><Icon icon={ArrowUpRight} /></IconButton></Tooltip></>} />
+          actions={<><Button>Send again</Button><IconButton variant="secondary" label="Open in Logs"><Icon icon={ArrowUpRight} /></IconButton></>} />
         <FactsRow label="Email details" items={[
           { label: 'From', value: 'Northwind Billing <receipts@northwind.example>' },
           { label: 'To', value: 'hello@northwind.example' },

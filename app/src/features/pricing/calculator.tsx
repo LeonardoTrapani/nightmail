@@ -2,6 +2,7 @@ import { useEffect, useState, type CSSProperties, type ReactNode } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { productName } from '../../../../api/src/brand'
 import { COMPARISONS, OFFERS, PRESETS } from './compare'
+import { PRICING_VENDORS } from './docs/registry'
 import { GROUPS } from './page/comparison'
 import { Caption, Checked, SITE_LINKS, TRADEMARKS, Way, type Start } from './page/page'
 import { billMath, count, formatCount, money, nightmail, nightmailBill, ucOf, vendorRows, yearlyFloor, type Offer, type Usage } from './prices'
@@ -35,6 +36,9 @@ function Ours({ sent, received, children }: { sent: number; received: number; ch
 }
 /** A service's comparison: its own, or for a second offer of a vendor's (Resend's marketing plans) the vendor's. */
 const comparisonPath = (offer: Offer) => (COMPARISONS.find(c => c.offer === offer) ?? COMPARISONS.find(c => c.offer.vendor === offer.vendor))!.path
+/** Vendors with more than one offer in the table (Resend / Resend marketing) show each offer's own name. */
+const multiOfferVendors = new Set(OFFERS.filter((offer, _, all) => all.some(other => other !== offer && other.vendor === offer.vendor)).map(offer => offer.vendor))
+const offerLabel = (offer: Offer) => multiOfferVendors.has(offer.vendor) ? offer.name : offer.vendor
 /** A price's bar: its share of the dearest price in the table. */
 const Meter = ({ share }: { share: number }) => <td className="pc-meter" aria-hidden="true"><span data-none={share === 0 ? '' : undefined} style={{ '--share': share } as CSSProperties} /></td>
 
@@ -56,12 +60,13 @@ export function PricingCalculator({ start, header }: { start?: Start; header?: R
   const share = (uc: bigint) => top === 0n ? 0 : Number(uc) / Number(top)
   const emails = u.sent + u.received, lines = [`${productName} ${bill.text} a month.`, `For ${formatCount(emails)} ${emails === 1 ? 'email' : 'emails'}.`]
   // What a screen reader hears, once the reader stops typing for a moment.
-  const summary = `${formatCount(u.sent)} emails sent and ${formatCount(u.received)} received a month, ${formatCount(u.contacts)} contacts: ${productName} ${bill.text} a month${rows.map(row => `; ${row.offer.vendor} ${row.plan} ${money(row.cents)}`).join('')}.`
+  const shownPaths = new Set(rows.map(row => comparisonPath(row.offer)))
+  const moreGroups = GROUPS.map(group => ({ ...group, items: COMPARISONS.filter(c => c.focus === group.focus && !shownPaths.has(c.path)) })).filter(group => group.items.length > 0)
+  const summary = `${formatCount(u.sent)} emails sent and ${formatCount(u.received)} received a month, ${formatCount(u.contacts)} contacts: ${productName} ${bill.text} a month${rows.map(row => `; ${offerLabel(row.offer)} ${row.plan} ${money(row.cents)}`).join('')}.`
   const [said, setSaid] = useState(summary)
   useEffect(() => { const timer = setTimeout(() => setSaid(summary), 700); return () => clearTimeout(timer) }, [summary])
   return <div className="pp pc">
     {header}
-    <nav className="pp-top" aria-label="Breadcrumb"><ol className="pp-crumbs"><li><span aria-current="page">Pricing</span></li></ol></nav>
     <main className="pp-col">
       <section className="pp-hero" aria-labelledby="pp-h1">
         <h1 id="pp-h1" className="pp-verdict" style={{ '--chars': Math.max(HEADING_ROOM, ...lines.map(line => line.length)) } as CSSProperties}>
@@ -97,7 +102,7 @@ export function PricingCalculator({ start, header }: { start?: Start; header?: R
               <td data-align="end"><Ours sent={u.sent} received={u.received}>{bill.text}</Ours></td>
             </tr>
             {rows.map(row => <tr key={row.offer.id} data-offer={row.offer.id}>
-              <th scope="row"><Link to={comparisonPath(row.offer)}>{row.offer.vendor}</Link></th>
+              <th scope="row"><Link to={comparisonPath(row.offer)}>{offerLabel(row.offer)}</Link></th>
               <td data-last="">{row.plan}</td>
               <Meter share={share(ucOf(row.cents))} />
               <td data-align="end">{money(row.cents)}</td>
@@ -124,18 +129,23 @@ export function PricingCalculator({ start, header }: { start?: Start; header?: R
       <section id="terms" className="pp-section" aria-labelledby="terms-title">
         <h2 id="terms-title" className="pp-h2">Terms</h2>
         <ul className="pp-list">
-          <li>{nightmail.perThousand} per 1,000 emails, sent or received, after {formatCount(nightmail.freeSent)} sent and {formatCount(nightmail.freeReceived)} received free every month.</li>
+          <li>{nightmail.perThousand} per 1,000 emails, sent or received, after {formatCount(nightmail.freeSent)} sent and {formatCount(nightmail.freeReceived)} received free every month. Each recipient counts as one email.</li>
           <li>Paid from prepaid credit. Top-ups start at {nightmail.minTopUp} and expire {nightmail.expiresAfterMonths} months after purchase.{floor && ` At this size that’s at least ${floor} a year.`}</li>
           <li>Received mail kept past {nightmail.storageAfterDays} days: {nightmail.storagePerGb} per GB a month after {nightmail.freeStorageGb} GB free.</li>
         </ul>
       </section>
 
       <section id="comparisons" className="pp-section" aria-labelledby="comparisons-title">
-        <h2 id="comparisons-title" className="pp-h2">Every comparison</h2>
-        {GROUPS.map(group => <div key={group.id} className="pc-group">
+        <h2 id="comparisons-title" className="pp-h2">More comparisons</h2>
+        {moreGroups.map(group => <div key={group.id} className="pc-group">
           <h3>{group.title}</h3>
-          <ul className="pc-links">{COMPARISONS.filter(c => c.focus === group.focus).map(c => <li key={c.slug}><Link to={c.path}>{c.offer.vendor}</Link></li>)}</ul>
+          <ul className="pc-links">{group.items.map(c => <li key={c.slug}><Link to={c.path}>{c.offer.vendor}</Link></li>)}</ul>
         </div>)}
+        <div className="pc-group">
+          <h3>Plans and prices</h3>
+          <ul className="pc-links">{PRICING_VENDORS.map(slug => <li key={slug}><Link to={`/pricing/${slug}`}>{COMPARISONS.find(c => c.slug === slug)!.offer.vendor} pricing</Link></li>)}</ul>
+        </div>
+        <p className="pc-all"><Link to="/compare">All {COMPARISONS.length} comparisons</Link></p>
       </section>
     </main>
     <footer className="pp-end"><nav aria-label="More pages">

@@ -134,7 +134,10 @@ Customer stacks name both forever (the template's `ServiceToken` and its update 
 
 ### Dax: one-time IAM for BYO setup
 
-The deploy role's S3 and SNS permissions name their resources, so it can't create these until it has [byo-setup-deploy-policy.json](../aws-shared/byo-setup-deploy-policy.json), with `YOUR_AWS_ACCOUNT_ID` and `YOUR_EVENTS_ORIGIN` substituted (dev: `905840579680`, `https://events.dev.nightmail.dev`; production: `009882681002`, `https://events.nightmail.dev`), as an inline policy on the stage's deploy role. It has no delete permissions. Then set `bane:byoSetup: "true"` in that stage's settings.
+The deploy role's S3 and SNS permissions name their resources, so permissions are split into two inline policies with `YOUR_AWS_ACCOUNT_ID` and `YOUR_EVENTS_ORIGIN` substituted (dev: `905840579680`, `https://events.dev.nightmail.dev`; production: `009882681002`, `https://events.nightmail.dev`). Neither has delete permissions:
+
+1. **Bootstrap (and topic/subscription updates):** attach [byo-setup-bootstrap-policy.json](../aws-shared/byo-setup-bootstrap-policy.json) for the first run after setting `bane:byoSetup: "true"` (or when updating topic/subscription attributes like `signatureVersion` or `deliveryPolicy`). Enable `NIGHTMAIL_BYO_V2="true"` on the stage Worker before subscribing so `/v1/events/cloudformation` confirms the subscription (unconfirmed subscriptions expire after 48 hours).
+2. **Standing CI deploy:** replace the bootstrap inline policy with [byo-setup-deploy-policy.json](../aws-shared/byo-setup-deploy-policy.json), which grants only `s3:PutObject` on `byo/*.yaml` and read-only `Get*`/`List*` for state refresh.
 
 ## Tenant status events
 

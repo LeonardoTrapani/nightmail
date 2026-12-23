@@ -1,7 +1,7 @@
 /* The support inbox list (/support), Signal Log: a dense list beside its facet rail (cards on a phone). Borderless: the
    list sits on the page's own surface; no rule draws a row or a column, and rows show hover and selection as a solid
-   fill. Labels are small mono caps, statuses a dot and a word; the accent stays on buttons. A conversation's own styles
-   are in conversation.css. */
+   fill. Statuses are a dot and a word; the accent stays on buttons. A conversation's own styles are in
+   conversation.css. */
 .sinbox-page { display: flex; flex-direction: column; gap: var(--page-gap); min-width: 0; }
 .sinbox-page > .sinbox-toolbar { padding-bottom: 0; }
 /* A tab's count holds its width while it loads (Tabs draws the slot empty), so the tabs after it never move. */
@@ -10,9 +10,8 @@
 .sinbox-toolbar .sinbox-channel-select { width: 156px; }
 .sinbox-more { align-self: flex-start; margin-top: var(--space-12); }
 
-/* The list: dense rows like the log stream; who and what in the body face, everything else in small mono. */
-.sinbox-table { --table-row-height: var(--row-height-dense); }
-.sinbox-table .ui-table td:is([data-col='status'], [data-col='activity']) { font-family: var(--font-mono); font-size: var(--text-xs); letter-spacing: -.01em; }
+/* The list: dense rows like the log stream; who and what in the body face. */
+.sinbox-table .ui-table td:is([data-col='status'], [data-col='activity']) { font-size: var(--text-xs); letter-spacing: -.01em; }
 .sinbox-table .ui-table td[data-col='activity'] { color: var(--color-muted); }
 /* A tablet's list: narrower status and customer, so the conversation and its last message keep their room. */
 @media (max-width: 1199px) { .sinbox-table { --sinbox-customer: 20%; --sinbox-status: 148px; } }
@@ -37,14 +36,12 @@
 /* A card's own line for the last message, under the subject. */
 .ui-card__segment > .sinbox-preview { display: block; }
 .ui-card__segment .sinbox-subject__text { max-width: none; }
-/* No rule under a row (the shared table draws none in the borderless console either). */
-.sinbox-page .ui-table :is(th, td) { border-bottom: 0; }
 
 /* The shortcuts sheet. */
 .sinbox-keys { display: grid; margin: 0; font-size: var(--text-sm); }
 .sinbox-keys > div { display: grid; grid-template-columns: 96px minmax(0, 1fr); align-items: center; gap: var(--space-12); min-height: var(--row-height-dense); }
 .sinbox-keys dt { display: flex; gap: var(--space-4); }
 .sinbox-keys dd { margin: 0; }
-.sinbox-keys kbd { min-width: 20px; padding: 0 var(--space-4); border-radius: var(--radius-xs); background: var(--color-chip, var(--color-layer-2)); font-family: var(--font-mono); font-size: var(--text-label); line-height: 18px; text-align: center; }
+.sinbox-keys kbd { min-width: 20px; padding: 0 var(--space-4); border-radius: var(--radius-xs); background: var(--color-chip, var(--color-layer-2)); font-size: var(--text-label); line-height: 18px; text-align: center; }
 /* A card leaves out what a row has nothing for (no ticket). */
 .sinbox-table .ui-card__segment:empty { display: none; }

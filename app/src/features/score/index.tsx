@@ -4,7 +4,7 @@ import { ArrowUpRight } from 'lucide-react'
 import { useApiDef, useWorkspaceAccess } from '../../data/context'
 import { queries } from '../../data/queries'
 import type { Domain, SenderScore } from '../../data/types'
-import { number, shortDateTime } from '../../lib/format'
+import { number, shortDateTimeZoned } from '../../lib/format'
 import { openScoreAbout } from '../../lib/score-about'
 import { standingTitle, standingTone, stepAtLeast, type RaisedStep } from '../../lib/standing'
 import { useTween } from '../../components/motion'
@@ -30,15 +30,13 @@ export function SidebarScore() {
   // From Warn up the dot takes the standing's tone and the card goes to Overview's standing card; otherwise the dot and the
   // grade take the score's health and the card opens the explainer.
   const raised = stepAtLeast(report.standing?.step, 'warn') ? report.standing!.step as RaisedStep : null
-  // Before the first grade there is no score to show, never a 0 that reads as a bad grade: a sentence says when it comes,
-  // and the bar fills with the evaluation's emails.
+  // Before the first grade there is no score to show, never a 0 that reads as a bad grade: a sentence says when it comes.
   const pending = graded ? null : untilGraded(report)
   const label = (graded ? `Sender score ${whole(report.score!)}, grade ${report.grade}.` : `Sender score. ${pending}`) + (raised ? ` ${standingTitle[raised]}` : ' About the sender score')
   const note = graded ? scoreMove(report, true) : null
-  // The bar and the figure follow the tweened score as it moves; the tone is the final score's.
+  // The figure follows the tweened score as it moves; the tone is the final score's.
   const tone = graded ? scoreTone(report.score!) : 'neutral'
-  const share = graded ? shown : Math.min(100, report.emails.firstEmails / Math.max(1, report.needed) * 100)
-  const props = { className: 'score-card', 'data-scored': graded || undefined, style: { '--score': share } as CSSProperties, 'aria-label': label }
+  const props = { className: 'score-card', 'data-scored': graded || undefined, 'aria-label': label }
   const inner = <>
     <span className="score-card__head">
       <span className="score-card__label">Sender score</span>
@@ -51,7 +49,6 @@ export function SidebarScore() {
       <span className="score-card__figure"><b>{whole(shown)}</b></span>
       {note && <span className="score-card__note">{note}</span>}
     </span> : <span className="score-card__pending">{pending}</span>}
-    <span className={`score-card__bar ui-tone--${tone}`} aria-hidden="true"><i /></span>
   </>
   return raised ? <Link to="/overview#standing" {...props}>{inner}</Link>
     : <button type="button" onClick={() => openScoreAbout()} {...props}>{inner}</button>
@@ -67,12 +64,12 @@ export function ScoreAboutHost() {
 export function limitNotes(report: SenderScore | undefined): { text: string; tone?: 'warning' }[] {
   const limit = report?.limit, standing = report?.standing
   const notes: { text: string; tone?: 'warning' }[] = []
-  if (limit?.override) notes.push({ text: limit.override.expiresAt ? `Override until ${shortDateTime(limit.override.expiresAt)} UTC` : 'Override with no expiry' })
-  if (limit?.restore) notes.push({ text: `${number(limit.restore.daily)} a day after a resume, until ${shortDateTime(limit.restore.until)} UTC` })
-  if (limit?.strikeCapUntil) notes.push({ text: `Capped at 50% until ${shortDateTime(limit.strikeCapUntil)} UTC` })
+  if (limit?.override) notes.push({ text: limit.override.expiresAt ? `Override until ${shortDateTimeZoned(limit.override.expiresAt)}` : 'Override with no expiry' })
+  if (limit?.restore) notes.push({ text: `${number(limit.restore.daily)} a day after a resume, until ${shortDateTimeZoned(limit.restore.until)}` })
+  if (limit?.strikeCapUntil) notes.push({ text: `Capped at 50% until ${shortDateTimeZoned(limit.strikeCapUntil)}` })
   if (standing && !stepAtLeast(standing.step, 'warn')) {
     if (standing.step === 'notice') notes.push({ text: standing.reasons[0]?.message ?? `${productName} noticed a first problem.`, tone: 'warning' })
-    if (standing.marketingRelease) notes.push({ text: `Marketing at ${standing.marketingRelease.percent}% until ${shortDateTime(standing.marketingRelease.until)} UTC` })
+    if (standing.marketingRelease) notes.push({ text: `Marketing at ${standing.marketingRelease.percent}% until ${shortDateTimeZoned(standing.marketingRelease.until)}` })
   }
   return notes
 }
@@ -102,7 +99,7 @@ export function useNextSteps(report: SenderScore | undefined): { items: NextItem
   const setup = useApiDef(queries.overviewSetup(), { enabled: canAdminister })
   const list = setup.data?.domains ?? []
   const receiving = list.find(d => d.receiving === 'verified')
-  const inbound = useApiDef(queries.inboundDomains(), { enabled: canAdminister && !!receiving })
+  const inbound = useApiDef(queries.inboundDomains(), { enabled: canAdminister })
   if (!canAdminister) return { items: [], ready: true }
   const ready = !setup.isPending && !(receiving && inbound.isPending && !inbound.error)
   const items: NextItem[] = []

@@ -40,8 +40,8 @@ export function defaultReceivingHost(domain: string, ses: Ses) {
   return receivingCandidates(domain).find(host => !baneRecordUse(host, domain, ses)) ?? `reply.${domain}`;
 }
 
-/** The providers a report names besides the one its expected record is (Amazon SES, or the product for our own MX hostname). */
-const providerOf = (mx: MxReport) => mx.providers.filter(name => name !== expectedProvider(mx)).join(', ') || null;
+/** The providers a report names besides the one its expected record is (Amazon SES, or the product for our own MX hostname) and our own. */
+const providerOf = (mx: MxReport) => mx.providers.filter(name => name !== expectedProvider(mx) && name !== productName).join(', ') || null;
 /** What an observed MX state means for receiving at `host`. Null when nothing needs attention. */
 export function issueFor(host: string, mx: MxReport, suggestion: string | null, established: boolean): ReceivingIssue | null {
   const instead = suggestion && suggestion !== host ? ` Use ${suggestion} for receiving instead.` : '';
@@ -109,12 +109,12 @@ function refusal(host: string, domain: string, ses: Ses, region: string, owners:
  */
 const DNS_BUDGET_MS = 5000;
 type Probe = { mx: MxReport; delegated: boolean };
-function dnsBudget(domain: string, region: string, mxHost: string | null, unavailable: () => Error) {
+function dnsBudget(domain: string, region: string, mxHost: string | null, unavailable: () => Error, transitionMxHost: string | null = null) {
   const controller = new AbortController(), timer = setTimeout(() => controller.abort(), DNS_BUDGET_MS), seen = new Map<string, Promise<Probe>>();
   const probe = (host: string) => {
     let pending = seen.get(host);
     if (!pending) {
-      pending = Promise.all([checkMx(host, region, mxHost, controller.signal), host === domain || host.startsWith('*.') ? false : delegatedZone(host, controller.signal)]).then(([mx, delegated]) => {
+      pending = Promise.all([checkMx(host, region, mxHost, controller.signal, transitionMxHost), host === domain || host.startsWith('*.') ? false : delegatedZone(host, controller.signal)]).then(([mx, delegated]) => {
         if (mx.state === 'error' || delegated === null) throw unavailable();
         return { mx, delegated };
       });
@@ -146,11 +146,12 @@ export type HostObservation = { mx: MxReport; issue: ReceivingIssue | null };
 /**
  * One receiving observation for a hosted claim, from public DNS only, under one time budget: the domain's own row (`own`,
  * null once the owner removed it) and every other host the domain receives on (`hosts`, by host). Used by "Check MX now"
- * (domain.verify), the hourly sweep (domain.mx) and an explicit choice.
+ * (domain.verify), the hourly sweep (domain.mx) and an explicit choice. `transitionMxHost`: the own MX hostname a domain on
+ * Amazon SES may move to (hosted.ts transitionMxHost), accepted beside SES's.
  */
 export type DomainObservation = { own: ReceivingObservation | null; hosts: Map<string, HostObservation> };
-export async function observeReceiving(db: Pick<DbExecutor, 'execute'>, row: HostedRow, wid: string, unavailable: () => Error): Promise<DomainObservation> {
-  const dns = dnsBudget(row.name, row.region, row.mx_host, unavailable);
+export async function observeReceiving(db: Pick<DbExecutor, 'execute'>, row: HostedRow, wid: string, unavailable: () => Error, transitionMxHost: string | null = null): Promise<DomainObservation> {
+  const dns = dnsBudget(row.name, row.region, row.mx_host, unavailable, transitionMxHost);
   try {
     const others = (row.hosts ?? []).filter(h => !h.own && !hostRemoved(h.status));
     const removed = row.hosts?.find(h => h.own)?.status === 'disabled';

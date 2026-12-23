@@ -1,16 +1,21 @@
-/* Sender score. Flat: solid cards (no edge line), mono figures; hue only in the status marks (the dot, the grade's ink,
-   the bar) and the parts' meters. Every block has a fixed height in every state (loading, calibrating, graded), so
-   loading never shifts layout. */
-/* The score card (the sidebar's, and Overview's where there is no sidebar): one neutral control fill (--score-neutral,
-   which Overview sets to its well). The label with a status dot and the grade, the figure with its 14-day move, and a
-   2px bar along the foot, as far as the score out of 100 (before a grade, the evaluation's emails sent). 64px in every
-   state, so nothing moves when it loads. */
+/* Sender score. Flat: a card with one hairline, figures in Inter with tabular numerals; hue only in the status marks (the
+   dot, the grade's ink) and the parts' meters. Every block has a fixed height in every state (loading, calibrating,
+   graded), so loading never shifts layout. */
+/* The score card (Overview's, and the More sheet's): the page's card look. The label with a status dot and the grade,
+   then the figure with its 14-day move (before a grade, when it comes). 64px in every state, so nothing moves when it
+   loads. In the bar it is words in a slot, not a card (styles/app.css, .topbar-score). */
 .score-card {
-  position: relative; display: flex; flex-direction: column; justify-content: space-between; width: 100%; height: 64px; padding: var(--space-12) var(--space-12) var(--space-8); overflow: hidden;
-  border: 0; border-radius: var(--radius-sm); background-color: var(--score-neutral);
+  display: flex; flex-direction: column; justify-content: space-between; width: 100%; height: 64px; padding: var(--space-12) var(--space-12) var(--space-8); overflow: hidden;
+  border: 1px solid transparent; border-radius: var(--radius-md); background-color: var(--color-card);
   color: var(--color-text); font: inherit; text-align: left; text-decoration: none; font-variant-numeric: tabular-nums;
   transition: transform 160ms var(--ease-out-strong);
 }
+.score-card:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.score-card:where(:focus-visible) { border-color: var(--color-border-muted); }
+/* The bar's item keeps its own look (styles/app.css, .topbar-score): no card of its own, so no edge. The edge's line is
+   removed only while the button shows no keyboard focus: with focus the outline is the focus ring's, as everywhere. */
+.topbar-score > .score-card { border: 0; }
+.topbar-score > .score-card:where(:not(:focus-visible)) { outline: 0; }
 :is(a, button).score-card { cursor: pointer; }
 :is(a, button).score-card:active { transform: scale(.98); }
 @media (hover: hover) and (pointer: fine) { :is(a, button).score-card:hover { background-color: var(--score-neutral-hover); } }
@@ -22,21 +27,14 @@
 .score-card__dot { width: 6px; height: 6px; border-radius: 50%; background: var(--tone-marker); animation: score-dot-in 240ms var(--ease-out-strong) both; }
 @keyframes score-dot-in { from { opacity: 0; transform: scale(.4); } }
 /* The grade: a small chip in the grade's ink, on the segment fill, which stands off the card in either theme. */
-.score-card__grade { display: inline-flex; align-items: center; height: 16px; padding: 0 var(--space-4); border-radius: var(--radius-xs); background: var(--color-segment); color: var(--tone-ink); font-family: var(--font-mono); font-size: var(--text-label); line-height: 16px; font-weight: var(--font-weight-semibold); }
+.score-card__grade { display: inline-flex; align-items: center; height: 16px; padding: 0 var(--space-4); border-radius: var(--radius-xs); background: var(--color-segment); color: var(--tone-ink); font-size: var(--text-label); line-height: 16px; font-weight: var(--font-weight-semibold); }
 /* The number, and (when there is one) the 14-day move at the end. */
 .score-card__row { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-8); height: 28px; }
 .score-card__figure { display: flex; align-items: baseline; }
-.score-card__figure b { color: var(--color-text); font-family: var(--font-mono); font-size: var(--text-figure); line-height: 28px; font-weight: var(--font-weight-regular); letter-spacing: -.02em; }
-.score-card__note { min-width: 0; overflow: hidden; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-label); line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
+.score-card__figure b { color: var(--color-text); font-size: var(--text-figure); line-height: 28px; font-weight: var(--font-weight-regular); letter-spacing: -.02em; }
+.score-card__note { min-width: 0; overflow: hidden; color: var(--color-muted); font-size: var(--text-label); line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
 /* Before a grade: the sentence in the row's 28px, two lines at most. */
 .score-card__pending { display: -webkit-box; max-height: 28px; overflow: hidden; color: var(--color-text); font-size: var(--text-xs); line-height: 14px; text-wrap: pretty; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
-/* The bar: the card's own corners clip it. Its track is the scope's pressed control step, past the card's fill wherever
-   the card sits (the frame's deep set, Overview's page, the More sheet's overlay set); the plain meter track is the
-   card's own fill on the frame. */
-.score-card__bar { position: absolute; inset: auto 0 0; height: 2px; background: var(--color-control-pressed); }
-.score-card__bar > i { position: absolute; inset: 0 auto 0 0; width: calc(clamp(0, var(--score, 0), 100) * 1%); background: var(--tone-marker); }
-.score-card__bar.ui-tone--neutral > i { background: var(--color-series-strong); }
-
 /* Next steps: a short list of places to go; rows fade up in sequence. */
 .next-steps { display: flex; flex-direction: column; gap: var(--space-8); min-width: 0; }
 .next-steps ul { margin: 0; padding: 0; list-style: none; }
@@ -64,7 +62,7 @@
 .standing-card__head h2 { flex: 1; min-width: 0; color: var(--tone-ink); font-size: var(--text-sm); line-height: var(--leading-sm); font-weight: var(--font-weight-bold); }
 .standing-card__dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--tone-marker); }
 .standing-card__part { display: flex; flex-direction: column; gap: var(--space-4); }
-.standing-card__part h3 { color: var(--color-muted); font-family: var(--font-body); font-size: var(--text-xs); line-height: 14px; font-weight: 400; }
+.standing-card__part h3 { color: var(--color-muted); font-family: var(--font-body); font-size: var(--text-xs); line-height: 14px; font-weight: var(--font-weight-regular); }
 .standing-card__part p, .standing-card__action p { margin: 0; text-wrap: pretty; }
 .standing-card__part ul, .standing-checklist { display: flex; flex-direction: column; gap: var(--space-4); margin: 0; padding-inline-start: var(--space-20); font-variant-numeric: tabular-nums; }
 .standing-card__action { display: flex; align-items: center; gap: var(--space-8); }
@@ -82,14 +80,14 @@
    over one sentence on what the score is and what it sets. */
 .score-about__hero { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; column-gap: var(--space-20); row-gap: var(--space-8); min-height: 56px; font-variant-numeric: tabular-nums; }
 .score-about__figure { display: flex; grid-row: span 2; flex-direction: column; gap: var(--space-2); }
-.score-about__number { display: flex; align-items: baseline; gap: var(--space-2); font-family: var(--font-mono); }
+.score-about__number { display: flex; align-items: baseline; gap: var(--space-2); }
 .score-about__number > b { font-size: var(--text-display); line-height: 32px; font-weight: var(--font-weight-regular); letter-spacing: -.03em; }
 .score-about__of { color: var(--color-faint); font-size: var(--text-sm); line-height: 16px; }
-.score-about__move { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-label); line-height: 16px; white-space: nowrap; }
+.score-about__move { color: var(--color-muted); font-size: var(--text-label); line-height: 16px; white-space: nowrap; }
 .score-about__facts { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-8); }
 .score-about__grade, .score-about__fact { display: inline-flex; align-items: center; gap: var(--space-6); min-height: 24px; padding: var(--space-4) var(--space-8); border-radius: var(--radius-xs); background: var(--color-control); font-size: var(--text-sm); line-height: 16px; }
 .score-about__grade > i { width: 6px; height: 6px; border-radius: 50%; background: var(--tone-marker); }
-.score-about__grade strong { color: var(--tone-ink); font-family: var(--font-mono); font-weight: var(--font-weight-semibold); }
+.score-about__grade strong { color: var(--tone-ink); font-weight: var(--font-weight-semibold); }
 .score-about__grade.ui-tone--neutral strong { color: var(--color-text); }
 .score-about__to { color: var(--color-muted); }
 .score-about__to::before { content: '·'; margin-right: var(--space-6); color: var(--color-faint); }
@@ -103,7 +101,7 @@
 .score-about__band:first-child > .score-about__band-track { border-radius: var(--radius-2xs) 0 0 var(--radius-2xs); }
 .score-about__band:last-child > .score-about__band-track { border-radius: 0 var(--radius-2xs) var(--radius-2xs) 0; }
 .score-about__band-track > i { position: absolute; inset: 0 auto 0 0; width: var(--share); background: var(--tone-marker); }
-.score-about__band-label { display: flex; align-items: baseline; gap: var(--space-4); color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); line-height: 14px; font-variant-numeric: tabular-nums; }
+.score-about__band-label { display: flex; align-items: baseline; gap: var(--space-4); color: var(--color-faint); font-size: var(--text-label); line-height: 14px; font-variant-numeric: tabular-nums; }
 .score-about__band-label > b { color: var(--color-muted); font-weight: var(--font-weight-semibold); }
 .score-about__band[data-current] .score-about__band-label > b { color: var(--tone-ink); }
 .score-about__band[data-current] .score-about__band-label { color: var(--color-text); }
@@ -123,7 +121,7 @@
 .score-about__factors .ui-metric__unit { margin-left: var(--space-8); }
 .score-about__none { color: var(--color-muted); font-family: var(--font-body); }
 /* The part's score in a fixed width, so every row's measured value ends on one line. */
-.score-about__part-score { display: inline-block; min-width: 7ch; color: var(--color-text); font-family: var(--font-mono); font-size: var(--text-sm); text-align: right; }
+.score-about__part-score { display: inline-block; min-width: 7ch; color: var(--color-text); font-size: var(--text-sm); text-align: right; }
 .score-about__out-of { color: var(--color-faint); }
 /* When it last updated, at the footer's start; a phone's sheet keeps its footer to Done at full width (the grading
    notes say it updates hourly). Always rendered, so the footer never changes as the score arrives. */

@@ -57,3 +57,9 @@ export const initials = (name: string | null | undefined, email?: string | null)
   const letters = words.length > 1 ? words[0][0] + words[words.length - 1][0] : (words[0] ?? email ?? '?').slice(0, 1)
   return letters.toUpperCase()
 }
+const WORKSPACE_GLYPH = /[\p{L}\p{N}]/u
+export const workspaceMark = (name: string | null | undefined, email?: string | null) => {
+  const pick = (value: string | null | undefined) => (value ?? '').replace(/[0-9#*]\uFE0F?\u20E3/gu, '').match(WORKSPACE_GLYPH)?.[0]
+  const glyph = pick(name) ?? pick(email)
+  return glyph ? Array.from(glyph.toUpperCase())[0]! : '?'
+}

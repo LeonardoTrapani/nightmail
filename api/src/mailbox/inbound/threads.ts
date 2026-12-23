@@ -20,7 +20,8 @@ import { accessibleMessages, EmailThread, liveBox, threadBlock, threadView, visi
 import { replyText } from '../store.js';
 import { displayText, safeMailText } from '../inboxes/content.js';
 import { boundedHtmlFragment } from '../../sending/bounded-html.js';
-import { archiveMailboxFiles, sendFromMailbox, finishMailboxArchive, type OutgoingMessage } from '../send.js';
+import { archiveMailboxFiles, sendFromMailbox, finishMailboxArchive, prescreenMailboxSend, screensMailboxSend, type OutgoingMessage } from '../send.js';
+import type { Prescreen } from '../../sending/front-door.js';
 import { idempotent, idempotentRequest, SendIdempotencyHeaders } from '../../core/idempotency.js';
 import { SuppressionReason } from '../../core/types.js';
 
@@ -595,16 +596,22 @@ export async function wakeMailboxSend(c: Ctx, actor: Actor, runnable: number) {
   if (runnable) try { await c.env.wake?.(runnable,'webhook'); } catch { /* durable */ }
 }
 export async function queueInboundThreadMessage(c: Ctx, actor: Actor, prepare: (db: DbExecutor) => Promise<Omit<OutgoingMessage, 'actor'>>) {
-  let runnable = 0,fileSent=false,prepared:Omit<OutgoingMessage,'actor'>|undefined;
+  let runnable = 0,fileSent=false,prepared:Omit<OutgoingMessage,'actor'>|undefined,prescreen:Prescreen|undefined;
   const body=await c.req.json<{attachments?:unknown[]}>();
-  // Never resolve the parent, recipients, or attachments on replay. The path already binds the thread.
+  // The classifier is asked once the key is claimed, before the transaction, never under its locks (prescreenMailboxSend),
+  // as a send's screen is (claimedSend). A message with attachments is prepared once, then; one without is prepared again
+  // in the transaction, where only a verdict for exactly the content it then queues counts, and where a message that
+  // couldn't be prepared before is refused, as it was. Never resolve the parent, recipients, or attachments on replay.
+  // The path already binds the thread.
+  const screened=!body.attachments?.length&&await screensMailboxSend(c.env);
   const result = await idempotent(c.env.db, { ...idempotentRequest(c), workspaceId: actor.workspaceId, actorKeyId: actor.keyId }, body, async db => {
     const outgoing = prepared ?? await prepare(db);
     fileSent=outgoing.mailbox.kind==='inbox'||outgoing.mailbox.retentionMode==='forever';
-    const queued = await sendFromMailbox(c.env, db, { ...outgoing, actor });
+    const queued = await sendFromMailbox(c.env, db, { ...outgoing, actor, prescreen });
     runnable = queued.runnable;
     return messageView(queued.message, [outgoing.mailbox.id]);
-  },{prepare:body.attachments?.length ? async()=>{prepared=await prepare(c.env.db);} : undefined,fence:c.env.config.claimFence});
+  },{prepare:body.attachments?.length ? async()=>{prepared=await prepare(c.env.db);prescreen=await prescreenMailboxSend(c.env,{...prepared,actor});}
+    : screened ? async()=>{try{prescreen=await prescreenMailboxSend(c.env,{...await prepare(c.env.db),actor});}catch{/* refused in the transaction */}} : undefined,fence:c.env.config.claimFence});
   if(fileSent||result.attachmentCount) await finishMailboxArchive(c.env,actor.workspaceId,result.id);
   await wakeMailboxSend(c, actor, runnable);
   return result;

@@ -7,7 +7,7 @@ import { Alert, Button, ConfirmDialog, DataTable, Dialog, EmptyState, Field, Inp
 import { useApi, useRegion } from '../../data/context'
 import { regionCatalogKey, regionDiscoveryKey, useRegionAccess, useRegionCatalog, useRegionDiscovery } from '../../data/regions'
 import type { AutoValidationMode, RegionCatalog, RegionCatalogEntry, SesDiscovery, Stream } from '../../data/types'
-import { date, label, number } from '../../lib/format'
+import { label, number, shortDateTimeZoned } from '../../lib/format'
 import { RegionDiscoverySkeleton, settingsColumns } from './skeletons'
 import { awaitingConfirmationOnly, SetupChecklist } from './setup-checklist'
 import { ReputationSection } from './reputation'
@@ -15,7 +15,7 @@ import { ReputationSection } from './reputation'
 const activeJob = (entry: RegionCatalogEntry) => entry.provisionStatus === 'pending' || entry.provisionStatus === 'running'
 const flag = (value: boolean | null | undefined, yes = 'Yes', no = 'No') => value == null ? 'Unknown' : value ? yes : no
 const amount = (value: number | null | undefined) => value == null ? 'Unknown' : number(value)
-const checkedAt = (value: string) => date(value, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' })
+const checkedAt = (value: string) => shortDateTimeZoned(value)
 function regionStatus(entry: RegionCatalogEntry) {
   if (!entry.enabled) return 'Disabled'
   if (activeJob(entry)) return entry.provisionStatus === 'pending' ? 'Queued' : 'Provisioning'
@@ -147,7 +147,7 @@ function DiscoveryReport({report, entry}: {report: SesDiscovery; entry: RegionCa
     <details className="settings-aws-details">
       <summary>AWS details</summary>
       <div className="stack">
-        <div className="cluster"><a className="ui-button ui-button--secondary" href={`https://${report.region}.console.aws.amazon.com/ses/home?region=${report.region}#/account`} target="_blank" rel="noopener noreferrer">AWS console <ArrowUpRight size={16} aria-hidden /></a><span className="muted">Checked {checkedAt(report.checkedAt)} UTC</span></div>
+        <div className="cluster"><a className="ui-button ui-button--secondary" href={`https://${report.region}.console.aws.amazon.com/ses/home?region=${report.region}#/account`} target="_blank" rel="noopener noreferrer">AWS console <ArrowUpRight size={16} aria-hidden /></a><span className="muted">Checked {checkedAt(report.checkedAt)}</span></div>
         <dl className="settings-facts"><div><dt>Account sending</dt><dd>{flag(account?.sendingEnabled, 'Enabled', 'Disabled')}</dd></div><div><dt>Enforcement</dt><dd>{account?.enforcementStatus ? label(account.enforcementStatus.toLowerCase()) : 'Unknown'}</dd></div>{entry.provisionJobId && <div className="settings-fact-wide"><dt>Job ID</dt><dd><code>{entry.provisionJobId}</code></dd></div>}{entry.provisionError && <div><dt>Error code</dt><dd><code>{entry.provisionError}</code></dd></div>}</dl>
         <DataTable rows={(['transactional', 'marketing'] as const).map(kind => ({kind, ...resources[kind]}))} rowKey={row => row.kind} columns={[
           {...settingsColumns.configurationSets[0], render: row => row.name}, {...settingsColumns.configurationSets[1], render: row => flag(row.exists)}, {...settingsColumns.configurationSets[2], render: row => flag(row.owned)}, {...settingsColumns.configurationSets[3], render: row => flag(row.sendingEnabled, 'Enabled', 'Disabled')}, {...settingsColumns.configurationSets[4], render: row => flag(row.eventDestinationExists, 'Exists', 'Missing')}, {...settingsColumns.configurationSets[5], render: row => flag(row.eventWired, 'Ready', 'Not connected')},

@@ -11,7 +11,7 @@ import { firstOverview, useOverview, type Overview } from './overview'
 import type { DryRun } from './trace'
 import { queries } from '../../data/queries'
 import { ApiError, type InboundAddress, type InboundMessage, type InboundThread, type InboundThreadDetail, type InboundThreadPatch, type InboundThreadView, type MailAddress, errorText } from '../../data/types'
-import { date, label, time } from '../../lib/format'
+import { dateTimeZoned, label } from '../../lib/format'
 import { useCursorPagination } from '../../lib/pagination'
 import { ownAddressesOf, replyRecipients, senderOf } from '../../lib/reply-recipients'
 import { addressName, addressOption, cleanName, idempotencyFor, nameOf, when } from './shared'
@@ -117,7 +117,7 @@ function MessageCard({ message, addressId, parent, expanded, onToggle, onReply, 
         <span className="mailbox-message__meta">
           {unread && <StatusBadge status="New" tone="info" />}
           {outbound && <StatusBadge status={label(message.status)} tone={statusTone(message.status)} />}
-          <time dateTime={message.receivedAt} title={`${date(message.receivedAt)} ${time(message.receivedAt)} UTC`}>{when(message.receivedAt)}</time>
+          <time dateTime={message.receivedAt} title={dateTimeZoned(message.receivedAt)}>{when(message.receivedAt)}</time>
         </span>
       </button>
       <p className="mailbox-message__context">

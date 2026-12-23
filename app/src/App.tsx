@@ -164,14 +164,14 @@ function useRememberDashboardReady() {
 }
 export function App() {
   useRememberDashboardReady()
-  return <AppErrorBoundary><Routes>{routes}</Routes></AppErrorBoundary>
+  return <AppErrorBoundary><Routes>{buildRoutes()}</Routes></AppErrorBoundary>
 }
 // A route's handle (lib/routes.ts RouteHandle) names the code its page needs and the shell's skeleton while that loads.
 const load = (...chunks: { preload: () => Promise<unknown> }[]) => () => Promise.all(chunks.map(c => c.preload()))
 const booting = (page: ReactNode) => <ChunkFallback.Provider value={<BootLoader />}><Suspense fallback={<BootLoader />}>{page}</Suspense></ChunkFallback.Provider>
 const rules = '/receiving?tab=rules'
 // The route table, also given to analytics (a page view names its template) and to the signed-out pages (lib/routes.ts).
-const routes = <>
+function buildRoutes() { return <>
   <Route handle={{ preload: legal.preload, early: true }} path="legal/:doc?" element={booting(<LegalPage />)} />
   <Route handle={{ preload: pricing.preload, early: true }}>
     {['pricing', 'pricing/:vendor', 'alternatives/:vendor', 'email-for-ai-agents', 'cheapest-email-api', 'free-email-api', 'compare', 'compare/:vendor'].map(path => <Route key={path} path={path} element={booting(<PricePage />)} />)}
@@ -262,8 +262,8 @@ const routes = <>
     <Route handle={{ preload: load(overview, supportAction), skeleton: <OverviewRouteSkeleton /> }} path="support/actions/:id" element={<><OverviewPage /><ChunkFallback.Provider value={null}><SupportActionDialog /></ChunkFallback.Provider></>} />
     <Route path="*" element={<EmptyState headingAs="h1" title="Page not found" action={<Link to="/overview">Return to overview</Link>} />} />
   </Route>
-</>
-setRouteTable(createRoutesFromChildren(routes))
+</> }
+setRouteTable(createRoutesFromChildren(buildRoutes()))
 
 // Preload the first screen's code alongside /v1/me. A workspace that may need onboarding waits for /v1/me, unless the
 // route's code loads early.

@@ -771,7 +771,14 @@ async fn a_failed_statement_is_answered_here_once_and_never_passed_through() {
         "The database is briefly unavailable. Retry the request.",
     );
     for (reply, status, (code, message)) in [
-        (Reply::HangUp, 503, unavailable),
+        (
+            Reply::HangUp,
+            503,
+            (
+                "SEND_RESULT_UNKNOWN",
+                "The send result is unknown. Check the send before retrying, or use the same Idempotency-Key.",
+            ),
+        ),
         (Reply::Error("55P03", "lock timeout"), 503, unavailable),
         (Reply::Error("57014", "canceled"), 503, unavailable),
         (
@@ -794,7 +801,7 @@ async fn a_failed_statement_is_answered_here_once_and_never_passed_through() {
         let mut server = server(vec![reply]).await;
         let answer = exchange(server.address, &post(BODY, Some("k1"))).await;
         let (got, head, body) = read(&answer);
-        let retry = status == 503;
+        let retry = status == 503 && code != "SEND_RESULT_UNKNOWN";
         assert_eq!(
             (got, body),
             (status, envelope(head, code, message, retry, "").as_str())
@@ -1198,11 +1205,15 @@ static MINUTE_STALLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 
 /// Forty 401s relayed for a credentialed request: the failed-request budget of this minute, used up.
 async fn fail_forty(server: &mut Server) {
-    let me = format!(
-        "GET /v1/me HTTP/1.1\r\nHost: a\r\nConnection: close\r\nAuthorization: Bearer {KEY}\r\n\r\n"
+    let domains = format!(
+        "GET /v1/domains HTTP/1.1\r\nHost: a\r\nConnection: close\r\nAuthorization: Bearer {KEY}\r\n\r\n"
     );
     for _ in 0..40 {
-        assert!(exchange(server.address, &me).await.ends_with("upstream"));
+        assert!(
+            exchange(server.address, &domains)
+                .await
+                .ends_with("upstream")
+        );
         server.upstream.recv().await.unwrap();
     }
     assert_eq!(server.owned.failures.count(&digest("127.0.0.1")), 40);
@@ -1314,12 +1325,13 @@ async fn a_statement_past_its_deadline_is_answered_once_and_its_connection_never
     let answer = exchange(server.address, &post(BODY, Some("k1"))).await;
     assert!(started.elapsed() < Duration::from_secs(3));
     let (status, head, body) = read(&answer);
-    let message = "The database is briefly unavailable. Retry the request.";
+    let message = "The send result is unknown. Check the send before retrying, or use the same Idempotency-Key.";
+    assert!(values(head, "retry-after").is_empty());
     assert_eq!(
         (status, body),
         (
             503,
-            envelope(head, "DATABASE_UNAVAILABLE", message, true, "").as_str()
+            envelope(head, "SEND_RESULT_UNKNOWN", message, false, "").as_str()
         )
     );
     sent_as(&SEND_KEY, &server.statements.recv().await.unwrap());

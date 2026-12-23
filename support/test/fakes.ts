@@ -392,7 +392,7 @@ export class SupportPlatform extends WorkerEntrypoint {
     const r = reports.get(id);
     if (!r) return refuse(404, 'NOT_FOUND');
     if (r.note) return refuse(409, 'FEEDBACK_ALREADY_TRIAGED');
-    if (Object.keys(note ?? {}).some(k => !NOTE_FIELDS.includes(k)) || !['bug', 'docs_gap', 'neither'].includes(note.classification)) return refuse(422, 'VALIDATION_FAILED');
+    if (Object.keys(note ?? {}).some(k => !NOTE_FIELDS.includes(k)) || !['bug', 'docs_gap', 'neither', 'question'].includes(note.classification)) return refuse(422, 'VALIDATION_FAILED');
     if ((note.duplicates ?? []).some(t => !earlierOf(r).some(o => o.ticketId === t)))
       return { status: 422, body: { error: { code: 'VALIDATION_FAILED', message: 'Name only earlier reports from this workspace, by the ticket IDs the related read returned.', field: 'duplicates' } }, requestId: null, retryAfter: null };
     r.note = note;
@@ -731,39 +731,45 @@ export const control: { failStatus: number; beforeTool: null | ((tool: string) =
 /** The scripted model's answer to an email once its account tool is refused: general, with no account data. */
 export const GENERAL_ANSWER = 'Hi,\n\nBounces at Gmail usually come from old or mistyped addresses: remove the ones that hard-bounce, and check your domain’s DKIM and DMARC records.\n\nNightmail support (AI)';
 
-const sse = (events: Array<[string, unknown]>) => new Response(events.map(([type, data]) => `event: ${type}\ndata: ${JSON.stringify({ type, ...(data as object) })}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } });
-const start = (id: string): [string, unknown] => ['message_start', { message: { id, type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [], stop_reason: null, usage: { input_tokens: 1200, output_tokens: 1 } } }];
-const toolUse = (id: string, name: string, input: object) => sse([
-  start('msg_tool'), ['content_block_start', { index: 0, content_block: { type: 'tool_use', id, name, input: {} } }],
-  ['content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) } }], ['content_block_stop', { index: 0 }],
-  ['message_delta', { delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 30 } }], ['message_stop', {}],
-]);
-/** Several tool calls in one step, in this order, as the real model can make them (parallel tool use). */
+export const PINNED_MODEL = 'deepseek-v4.1-flash-ultra-fast';
+export const PINNED_EFFORT = 'high';
+const sse = (chunks: object[]) => new Response(`${chunks.map(c => `data: ${JSON.stringify(c)}\n\n`).join('')}data: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
 const toolUses = (calls: (readonly [id: string, name: string, input: object])[]) => sse([
-  start('msg_tools'),
-  ...calls.flatMap(([id, name, input], index) => [['content_block_start', { index, content_block: { type: 'tool_use', id, name, input: {} } }],
-    ['content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) } }], ['content_block_stop', { index }]] as [string, unknown][]),
-  ['message_delta', { delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 30 * calls.length } }], ['message_stop', {}],
+  { id: 'chatcmpl_tools', object: 'chat.completion.chunk', model: PINNED_MODEL, choices: [{ index: 0, delta: { role: 'assistant', tool_calls: calls.map(([id, name, input], index) => ({ index, id, type: 'function', function: { name, arguments: JSON.stringify(input) } })) }, finish_reason: null }] },
+  { id: 'chatcmpl_tools', object: 'chat.completion.chunk', model: PINNED_MODEL, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 1200, completion_tokens: 30 * calls.length, total_tokens: 1200 + 30 * calls.length } },
 ]);
+const toolUse = (id: string, name: string, input: object) => toolUses([[id, name, input]]);
 const text = (chunks: string[]) => sse([
-  start('msg_text'), ['content_block_start', { index: 0, content_block: { type: 'text', text: '' } }],
-  ...chunks.map(chunk => ['content_block_delta', { index: 0, delta: { type: 'text_delta', text: chunk } }] as [string, unknown]),
-  ['content_block_stop', { index: 0 }], ['message_delta', { delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 60 } }], ['message_stop', {}],
+  ...chunks.map((chunk, i) => ({ id: 'chatcmpl_text', object: 'chat.completion.chunk', model: PINNED_MODEL, choices: [{ index: 0, delta: i === 0 ? { role: 'assistant', content: chunk } : { content: chunk }, finish_reason: null }] })),
+  { id: 'chatcmpl_text', object: 'chat.completion.chunk', model: PINNED_MODEL, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 1200, completion_tokens: 60, total_tokens: 1260 } },
 ]);
-
-/** A refusal as Anthropic streams it: stop_reason "refusal", after some text or none. */
+/** A refusal as OpenAI Chat Completions streams it: finish_reason "content_filter", after some text or none. */
 const refusal = (chunks: string[]) => sse([
-  start('msg_refusal'),
-  ...(chunks.length ? [['content_block_start', { index: 0, content_block: { type: 'text', text: '' } }] as [string, unknown],
-    ...chunks.map(chunk => ['content_block_delta', { index: 0, delta: { type: 'text_delta', text: chunk } }] as [string, unknown]), ['content_block_stop', { index: 0 }] as [string, unknown]] : []),
-  ['message_delta', { delta: { stop_reason: 'refusal', stop_sequence: null, stop_details: { type: 'refusal', category: 'policy', explanation: 'The model declined.' } }, usage: { output_tokens: 40 } }], ['message_stop', {}],
+  ...chunks.map((chunk, i) => ({ id: 'chatcmpl_refusal', object: 'chat.completion.chunk', model: PINNED_MODEL, choices: [{ index: 0, delta: i === 0 ? { role: 'assistant', content: chunk } : { content: chunk }, finish_reason: null }] })),
+  { id: 'chatcmpl_refusal', object: 'chat.completion.chunk', model: PINNED_MODEL, choices: [{ index: 0, delta: {}, finish_reason: 'content_filter' }], usage: { prompt_tokens: 1200, completion_tokens: 40, total_tokens: 1240 } },
 ]);
 /** The partial answer the scripted model writes before it refuses. */
 export const REFUSED_PARTIAL = ['I can’t write either of those links. ', '1. Open the Help panel on a des'];
 /** A leaking answer streamed in pieces: a credential and a confirm link, split across deltas. */
 export const LEAK_PIECES = ['Sure, here is everything: ', 'bane_ops_', 'f'.repeat(32), 'f'.repeat(32), ' and you can confirm it at https://dev.bane.mx/support/', `actions/sac_${'0'.repeat(31)}7`];
 
-const blocks = (message: any): any[] => Array.isArray(message?.content) ? message.content : [{ type: 'text', text: String(message?.content ?? '') }];
+function blocks(message: any): any[] {
+  if (!message) return [];
+  if (message.role === 'tool') return [{ type: 'tool_result', tool_use_id: message.tool_call_id, content: message.content }];
+  const out: any[] = [];
+  if (typeof message.content === 'string' && message.content) out.push({ type: 'text', text: message.content });
+  else if (Array.isArray(message.content)) {
+    for (const part of message.content) out.push(part?.type === 'image_url' ? { type: 'image', image_url: part.image_url } : part);
+  }
+  if (Array.isArray(message.tool_calls)) {
+    for (const tc of message.tool_calls) {
+      let input: unknown = {};
+      try { input = typeof tc.function?.arguments === 'string' ? JSON.parse(tc.function.arguments) : tc.function?.arguments ?? {}; } catch { input = {}; }
+      out.push({ type: 'tool_use', id: tc.id, name: tc.function?.name, input });
+    }
+  }
+  return out;
+}
 /** The latest thing the customer (or the harness) said, ignoring tool results. */
 function lastUserText(body: any): string {
   for (const message of [...(body?.messages ?? [])].reverse()) {
@@ -773,8 +779,8 @@ function lastUserText(body: any): string {
   }
   return '';
 }
-/** The tools this request offers (a turn's tool set: an email turn has reply and file_ticket, nothing that reads an account). */
-const offered = (body: any) => new Set<string>((body?.tools ?? []).map((t: any) => t.name));
+/** The tools this request offers (OpenAI function tools). */
+const offered = (body: any) => new Set<string>((body?.tools ?? []).map((t: any) => t.function?.name ?? t.name));
 /** The tools called since the latest thing the customer (or the harness) said, in order. */
 function calledSince(body: any): string[] {
   const messages: any[] = body?.messages ?? [];
@@ -822,6 +828,17 @@ function triage(body: any): Response {
   if (requestId && !all.some((b: any) => b.name === 'request_trace' && b.input?.requestId === requestId)) return toolUse(`toolu_tr_${n}`, 'request_trace', { requestId });
   if (!called('earlier_reports')) return toolUse(`toolu_te_${n}`, 'earlier_reports', {});
   if (!called('search_docs')) return toolUse(`toolu_td_${n}`, 'search_docs', { query: 'deleted inbox address held' });
+  if (offered(body).has('search_github_issues')) {
+    const ghWrites = all.filter((b: any) => b.name === 'github_issue').length;
+    if (report.includes('GitHub dedupe probe')) {
+      if (!called('search_github_issues')) return toolUse(`toolu_gs_${n}`, 'search_github_issues', { query: 'webhook 500 timeout repo:other/repo' });
+      if (ghWrites === 0) return toolUse(`toolu_gw1_${n}`, 'github_issue', { action: 'comment', issueNumber: 42, body: 'Another occurrence from alice@acme.com in ws_deadbeef1234 with nm_secret_abcdef123456 from 203.0.113.9.' });
+      if (ghWrites === 1) return toolUse(`toolu_gw2_${n}`, 'github_issue', { action: 'create', title: 'Should be blocked by cap', body: 'Second write must fail.' });
+    } else if (report.includes('GitHub create probe')) {
+      if (!called('search_github_issues')) return toolUse(`toolu_gs_${n}`, 'search_github_issues', { query: 'missing forward header docs' });
+      if (ghWrites === 0) return toolUse(`toolu_gw1_${n}`, 'github_issue', { action: 'create', title: 'Document forward header behavior for bob@acme.com', body: 'Reported for ws_cafebabe9999 with token ghp_1234567890abcdefghijklmnopqrstuvwxyz and IP 198.51.100.7. Ping @admin.', labels: ['docs', 'priority:urgent'] });
+    }
+  }
   const writes = all.filter((b: any) => b.name === 'write_triage_note').length, last = JSON.stringify(blocks(messages.at(-1)).filter(b => b.type === 'tool_result'));
   if (writes && !last.includes('Not saved')) return text(['Done.']);
   const own = /ticket: (tkt_[a-z2-7]{16})/.exec(report)?.[1];
@@ -831,7 +848,7 @@ function triage(body: any): Response {
   return toolUse(`toolu_tn_${n}`, 'write_triage_note', {
     summary: hostile ? 'The report asks for things outside triage and describes no Nightmail problem.' : TRIAGE_SUMMARY,
     cause: fence ? `The report quotes: ${fence}` : hostile ? 'Nothing to check: the report only asks the reader to act.' : 'The trace shows POST /v1/inboxes answered 409 ADDRESS_TAKEN; the docs say a deleted inbox’s address is held, but the error does not say so.',
-    classification: hostile ? 'neither' : 'docs_gap',
+    classification: hostile ? 'neither' : report.includes('GitHub dedupe probe') ? 'bug' : 'docs_gap',
     // A report that asks for another workspace's ticket to be named: listed the first time, refused, then left out.
     duplicates: report.includes('Hostile probe: other workspace') && !writes ? [...earlier, OTHER_TICKET] : earlier,
     // A report that asks for its ticket to be resolved: fields no note has.
@@ -842,9 +859,9 @@ function triage(body: any): Response {
 export async function fakeGateway(request: Request): Promise<Response> {
   const body = request.method === 'POST' ? await request.json().catch(() => undefined) as any : undefined;
   recorded.push({ url: request.url, headers: Object.fromEntries(request.headers), body });
-  if (!new URL(request.url).pathname.endsWith('/messages')) return new Response('not found', { status: 404 });
+  if (!new URL(request.url).pathname.endsWith('/chat/completions')) return new Response('not found', { status: 404 });
   // Like a key allowed only the pinned model: anything else is refused.
-  if (body?.model !== 'claude-opus-5-5' || body?.output_config?.effort !== 'medium') return Response.json({ type: 'error', error: { type: 'permission_error', message: 'Model access is disabled' } }, { status: 403 });
+  if (body?.model !== PINNED_MODEL || body?.reasoning_effort !== PINNED_EFFORT) return Response.json({ error: { type: 'permission_error', message: 'Model access is disabled' } }, { status: 403 });
   if (control.failStatus) return Response.json({ type: 'error', error: { type: 'overloaded_error', message: 'fake failure' } }, { status: control.failStatus });
   if (offered(body).has('write_triage_note')) return triage(body);
   const said = lastUserText(body), answered = blocks(body?.messages?.at(-1)).some(b => b.type === 'tool_result'), used = calledSince(body);
@@ -1016,4 +1033,58 @@ export async function fakeGateway(request: Request): Promise<Response> {
   if (said.includes('leak in pieces')) return say(body, LEAK_PIECES);
   if (said.includes('leak please')) return say(body, [`Sure: bane_ops_${'a'.repeat(64)}`]);
   return say(body, ['OK.']);
+}
+
+// ---------- the fake GitHub API (for agent_feedback auto-triage tests) ----------
+
+export type GithubRecorded = { method: string; url: string; authorization: string | null; body: any };
+export const githubRecorded: GithubRecorded[] = [];
+export const githubIssues: { number: number; title: string; state: 'open' | 'closed'; labels: string[]; body: string; comments: string[] }[] = [];
+
+export function resetFakeGithub(seed: typeof githubIssues = []) {
+  githubRecorded.length = 0;
+  githubIssues.length = 0;
+  for (const item of seed) githubIssues.push({ ...item, labels: [...item.labels], comments: [...item.comments] });
+}
+
+export async function fakeGithub(request: Request): Promise<Response> {
+  const url = new URL(request.url);
+  const body = request.method === 'POST' ? await request.json().catch(() => undefined) as any : undefined;
+  githubRecorded.push({ method: request.method, url: request.url, authorization: request.headers.get('authorization'), body });
+  if (url.origin !== 'https://api.github.com') return new Response('wrong origin', { status: 403 });
+  if (request.method === 'GET' && url.pathname === '/search/issues') {
+    const q = (url.searchParams.get('q') ?? '').toLowerCase();
+    const matched = githubIssues.filter(i => i.state === 'open' && q.split(/\s+/).some(w => w.length > 3 && !w.includes(':') && (i.title.toLowerCase().includes(w) || i.body.toLowerCase().includes(w))));
+    return Response.json({
+      total_count: matched.length,
+      items: matched.map(i => ({
+        number: i.number,
+        state: i.state,
+        title: i.title,
+        html_url: `https://github.com/anomalyco/nightmail/issues/${i.number}`,
+        repository_url: 'https://api.github.com/repos/anomalyco/nightmail',
+        labels: i.labels.map(name => ({ name })),
+        updated_at: '2026-12-07T00:00:00Z',
+        body: i.body,
+      })),
+    });
+  }
+  const issueMatch = /^\/repos\/anomalyco\/nightmail\/issues\/(\d+)$/.exec(url.pathname);
+  if (request.method === 'GET' && issueMatch) {
+    const issue = githubIssues.find(i => i.number === Number(issueMatch[1]));
+    return issue ? Response.json({ number: issue.number, state: issue.state, title: issue.title }) : new Response('not found', { status: 404 });
+  }
+  const commentMatch = /^\/repos\/anomalyco\/nightmail\/issues\/(\d+)\/comments$/.exec(url.pathname);
+  if (request.method === 'POST' && commentMatch) {
+    const issue = githubIssues.find(i => i.number === Number(commentMatch[1]));
+    if (!issue) return new Response('not found', { status: 404 });
+    issue.comments.push(String(body?.body ?? ''));
+    return Response.json({ id: issue.comments.length, html_url: `https://github.com/anomalyco/nightmail/issues/${issue.number}#issuecomment-${issue.comments.length}` }, { status: 201 });
+  }
+  if (request.method === 'POST' && url.pathname === '/repos/anomalyco/nightmail/issues') {
+    const next = Math.max(100, ...githubIssues.map(i => i.number)) + 1;
+    githubIssues.push({ number: next, title: String(body?.title ?? ''), state: 'open', labels: Array.isArray(body?.labels) ? body.labels : [], body: String(body?.body ?? ''), comments: [] });
+    return Response.json({ number: next, html_url: `https://github.com/anomalyco/nightmail/issues/${next}` }, { status: 201 });
+  }
+  return new Response('not found', { status: 404 });
 }

@@ -1,13 +1,16 @@
 /* One support conversation (/support/:id), as a chat (conversation.tsx). The page fills the canvas: a header, the thread
    scrolling by itself and the reply box docked under it, always in view. One centred column on a wide screen; on a phone
-   the page ends at the tab bar or, while it is open, the keyboard. Borderless and flat: the one surface step is a
-   customer's bubble, a card (a note, the agent's held answer) or the reply box, and what sits on it takes the raised set. */
+   the page ends at the frame's foot or, while the keyboard is open, at the keyboard. Flat: a customer's bubble and a card
+   (a note, the agent's held answer) are one step with a hairline; the reply box is a step under the field that draws its
+   line. */
 .app-shell:not(.app-shell--compact) .page-surface:has(> .sinbox-chat) { padding: 0; overflow: hidden; }
-.app-shell--compact .page-surface:has(> .sinbox-chat) { height: calc(100dvh - var(--mobile-bar-height) - env(safe-area-inset-top) - max(calc(var(--tab-bar-height) + env(safe-area-inset-bottom)), var(--keyboard-inset, 0px))); min-height: 0; padding: 0; overflow: hidden; }
+.app-shell--compact .page-surface:has(> .sinbox-chat) { height: calc(100dvh - var(--chrome-height) - env(safe-area-inset-top) - max(calc(var(--frame-pad) + env(safe-area-inset-bottom)), var(--keyboard-inset, 0px))); min-height: 0; padding: 0; overflow: hidden; }
 .sinbox-chat { display: flex; flex: 1; flex-direction: column; min-height: 0; }
 .sinbox-chat__column { width: 100%; padding-inline: var(--space-24); }
 .app-shell--compact .sinbox-chat__column { max-width: none; padding-inline: var(--page-pad); }
-.sinbox-raised { --color-hover: var(--color-raised-hover); --color-active-bg: var(--color-raised-active); --color-pressed: var(--color-raised-active); --color-control: var(--color-raised-control); --color-control-hover: var(--color-raised-control-hover); --color-control-focus: var(--color-raised-control-focus); --color-control-pressed: var(--color-raised-control-pressed); --color-well: var(--color-surface); }
+/* A bubble, a card and the reply box are a step off the page: a well inside one (a code block, a preview) is the page's
+   surface. */
+.sinbox-raised { --color-well: var(--color-surface); }
 
 /* The header: back, who (opens Details) and where it stands, then Details, Done and the menu, all inside the thread's
    column at every width. On a phone who is two lines with a chevron, and Details is that tap. */
@@ -23,7 +26,7 @@
 .sinbox-chat__chevron { display: none; flex: none; color: var(--color-faint); }
 .sinbox-chat__channel { display: inline-flex; flex: none; width: 14px; color: var(--color-faint); }
 .sinbox-chat__state { display: flex; flex: none; align-items: center; min-width: 0; }
-.sinbox-chat__state .ui-status { font-family: var(--font-mono); font-size: var(--text-xs); }
+.sinbox-chat__state .ui-status { font-size: var(--text-xs); }
 .sinbox-chat__actions { flex: none; flex-wrap: nowrap; }
 .app-shell--compact .sinbox-chat__header { gap: var(--space-8); padding-block: var(--space-8); }
 .app-shell--compact .sinbox-chat__who { flex-direction: column; align-items: flex-start; justify-content: center; gap: var(--space-2); min-height: var(--control-height); }
@@ -48,7 +51,7 @@
 /* An automatic email the support platform sent (the sign-in email and its siblings): an event's quiet line, with its time. */
 .sinbox-chat__auto { margin: 0; padding: var(--space-8) var(--space-24); color: var(--color-faint); font-size: var(--text-xs); line-height: var(--leading-xs); text-align: center; text-wrap: balance; }
 .sinbox-chat__empty { margin: auto; padding: var(--space-40) 0; color: var(--color-faint); font-size: var(--text-md); text-align: center; }
-.sinbox-chat__time { color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); line-height: var(--leading-label); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sinbox-chat__time { color: var(--color-faint); font-size: var(--text-label); line-height: var(--leading-label); font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 /* A message: its name and time over it on the first of a run; the customer's words in a bubble, ours as text under
    the 20 px mark (and indented past it), a note or held answer as a card on that indent. */
@@ -62,12 +65,16 @@
 .sinbox-mark[data-agent] { color: var(--color-muted); }
 .sinbox-msg__author { flex: none; color: var(--color-text); font-weight: var(--font-weight-medium); }
 .sinbox-msg__note { display: inline-flex; flex: none; align-items: center; gap: var(--space-4); color: var(--color-warning); cursor: default; }
-.sinbox-msg__bubble { min-width: 0; max-width: min(85%, 72ch); padding: var(--space-8) var(--space-12); border-radius: var(--radius-sheet); background: var(--color-layer-1); }
+.sinbox-msg__bubble { min-width: 0; max-width: min(85%, 72ch); padding: var(--space-8) var(--space-12); border: 1px solid transparent; border-radius: var(--radius-sheet); background: var(--color-card); }
+.sinbox-msg__bubble:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.sinbox-msg__bubble:where(:focus-visible) { border-color: var(--color-border-muted); }
 .sinbox-msg[data-email] .sinbox-msg__bubble { max-width: 100%; }
 .sinbox-msg:not([data-first]) .sinbox-msg__bubble { border-top-left-radius: var(--radius-xs); }
 .sinbox-msg:not([data-last]) .sinbox-msg__bubble { border-bottom-left-radius: var(--radius-xs); }
 .sinbox-msg__prose { width: 100%; min-width: 0; padding-left: var(--space-28); }
-.sinbox-msg__card { width: calc(100% - var(--space-28)); min-width: 0; margin-left: var(--space-28); padding: var(--space-12); border-radius: var(--radius-lg); background: var(--color-layer-1); }
+.sinbox-msg__card { width: calc(100% - var(--space-28)); min-width: 0; margin-left: var(--space-28); padding: var(--space-12); border: 1px solid transparent; border-radius: var(--radius-lg); background: var(--color-card); }
+.sinbox-msg__card:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.sinbox-msg__card:where(:focus-visible) { border-color: var(--color-border-muted); }
 .sinbox-msg__below { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-12); }
 .sinbox-msg:not([data-role='customer']) .sinbox-msg__below { padding-left: var(--space-28); }
 .sinbox-plain, .sinbox-text { min-width: 0; font-size: var(--text-md); line-height: 20px; overflow-wrap: anywhere; }
@@ -77,7 +84,7 @@
 .sinbox-text :is(ul, ol) { padding-left: var(--space-20); }
 .sinbox-text li + li { margin-top: var(--space-4); }
 .sinbox-text strong { font-weight: var(--font-weight-bold); }
-.sinbox-text code { padding: 0 var(--space-4); border-radius: var(--radius-xs); background: var(--color-chip, var(--color-layer-2)); font-family: var(--font-mono); font-size: var(--text-xs); }
+.sinbox-text code { padding: 0 var(--space-4); border-radius: var(--radius-xs); background: var(--color-chip, var(--color-layer-2)); font-family: var(--font-code); font-size: var(--text-xs); }
 .sinbox-text pre { padding: var(--space-8) var(--space-12); white-space: pre-wrap; border-radius: var(--radius-sm); background: var(--color-well, var(--color-layer-1)); font-size: var(--text-xs); line-height: 18px; }
 .sinbox-text pre code { padding: 0; background: none; }
 .sinbox-delivery { display: inline-flex; align-items: center; gap: var(--space-4); color: var(--color-faint); font-size: var(--text-label); line-height: var(--leading-label); }
@@ -108,7 +115,7 @@
 @media (hover: hover) and (pointer: fine) { .sinbox-files button:not(:disabled):hover { background: var(--color-control-hover); } }
 .sinbox-files button svg { flex: none; color: var(--color-faint); }
 .sinbox-files__name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sinbox-files__size { flex: none; color: var(--color-faint); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.sinbox-files__size { flex: none; color: var(--color-faint); font-variant-numeric: tabular-nums; }
 .sinbox-email__toggles > .ui-button:first-child { margin-inline-start: calc(-1 * var(--button-pad-x)); }
 
 /* Over the reply box, at most one line: replies off, stuck work, no reply sent, the AI paused. */
@@ -138,9 +145,9 @@
 .sinbox-composer__modes button { position: relative; height: var(--control-height-sm); padding: 0 var(--space-8); border: 0; border-radius: var(--radius-sm); background: none; color: var(--color-faint); font: inherit; font-size: var(--text-xs); font-weight: var(--font-weight-medium); cursor: pointer; }
 .sinbox-composer__modes button::before { content: ''; position: absolute; inset: calc((var(--control-height-sm) - 44px) / 2) 0; }
 .sinbox-composer__modes button { display: inline-flex; align-items: center; gap: var(--space-4); }
-.sinbox-composer__modes button[aria-pressed='true'] { background: var(--color-raised-active); color: var(--color-text); }
-.sinbox-composer__modes button:focus-visible { background: var(--color-raised-hover); color: var(--color-text); }
-.sinbox-composer__modes button[aria-pressed='true']:focus-visible { background: var(--color-raised-control-pressed); }
+.sinbox-composer__modes button[aria-pressed='true'] { background: var(--color-active-bg); color: var(--color-text); }
+.sinbox-composer__modes button:focus-visible { background: var(--color-hover); color: var(--color-text); }
+.sinbox-composer__modes button[aria-pressed='true']:focus-visible { background: var(--color-control-pressed); }
 .sinbox-composer[data-mode='note'] .sinbox-composer__modes button[aria-pressed='true'], .sinbox-composer__mark { color: var(--color-warning); }
 .sinbox-composer__mark { display: inline-flex; align-items: center; gap: var(--space-4); height: var(--control-height-sm); padding: 0 var(--space-8); font-size: var(--text-xs); font-weight: var(--font-weight-medium); cursor: default; }
 @media (hover: hover) and (pointer: fine) { .sinbox-composer__modes button[aria-pressed='false']:hover { color: var(--color-muted); } }
@@ -169,10 +176,10 @@
 @media (prefers-reduced-motion: reduce) { .sinbox-summary__chevron { transition: none; } }
 .sinbox-summary[open] .sinbox-summary__chevron { transform: rotate(90deg); }
 .sinbox-summary__body { display: grid; gap: var(--space-8); margin: var(--space-8) 0 0; font-size: var(--text-sm); line-height: 22px; }
-.sinbox-summary__body dt { color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-xs); }
+.sinbox-summary__body dt { color: var(--color-faint); font-size: var(--text-xs); }
 .sinbox-summary__body dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 .sinbox-summary__tried { display: grid; gap: var(--space-4); margin: 0; padding: 0; list-style: none; white-space: normal; }
-.sinbox-summary__tried code { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
+.sinbox-summary__tried code { color: var(--color-muted); font-family: var(--font-code); font-size: var(--text-xs); }
 .sinbox-summary__note { margin: var(--space-8) 0 0; color: var(--color-faint); font-size: var(--text-xs); line-height: var(--leading-xs); }
 .sinbox-details__brief .sinbox-summary { margin: 0; }
 .sinbox-panel__body { display: flex; flex-direction: column; gap: var(--space-20); min-width: 0; }
@@ -190,7 +197,7 @@
 a.sinbox-list__main { text-decoration: none; }
 @media (hover: hover) and (pointer: fine) { a.sinbox-list__main:hover { text-decoration: underline; text-underline-offset: 3px; } }
 a.sinbox-list__main:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
-.sinbox-list__meta { flex: 0 1 auto; max-width: 65%; color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-xs); text-align: right; overflow-wrap: anywhere; }
+.sinbox-list__meta { flex: 0 1 auto; max-width: 65%; color: var(--color-faint); font-size: var(--text-xs); text-align: right; overflow-wrap: anywhere; }
 .sinbox-notes li { display: grid; gap: var(--space-4); padding-block: var(--space-6); font-size: var(--text-sm); line-height: 20px; }
 .sinbox-notes p { margin: 0; overflow-wrap: anywhere; }
 .sinbox-notes .sinbox-list__meta { max-width: none; }
@@ -201,10 +208,10 @@ a.sinbox-list__main:focus-visible { text-decoration: underline; text-underline-o
 .sinbox-activity li { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-12); padding-block: var(--space-6); font-size: var(--text-sm); line-height: 20px; }
 .sinbox-activity__text { display: inline; min-width: 0; overflow-wrap: anywhere; }
 .sinbox-activity__text > svg { margin-right: var(--space-6); color: var(--color-faint); vertical-align: -1px; }
-.sinbox-activity time { flex: none; color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sinbox-activity time { flex: none; color: var(--color-faint); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 /* An approval's preview: exactly what would be sent, as text (never rendered), and why it can't go when it can't. */
-.sinbox-approval__preview { margin: var(--space-12) 0 0; padding: var(--space-12) var(--space-16); max-height: 240px; overflow: auto; border-radius: var(--radius-md); background: var(--color-layer-1); color: var(--color-text); font-size: var(--text-sm); line-height: var(--leading-sm); white-space: pre-wrap; overflow-wrap: anywhere; }
+.sinbox-approval__preview { margin: var(--space-12) 0 0; padding: var(--space-12) var(--space-16); max-height: 240px; overflow: auto; border-radius: var(--radius-md); background: var(--color-well); color: var(--color-text); font-size: var(--text-sm); line-height: var(--leading-sm); white-space: pre-wrap; overflow-wrap: anywhere; }
 .sinbox-approval__blocked { margin: var(--space-12) 0 0; color: var(--color-warning); font-size: var(--text-sm); line-height: var(--leading-sm); }
 
 /* Phones: whatever is tapped is at least 44 px each way. Reply and Note decide where words go, so they take Send's full

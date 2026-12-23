@@ -1,7 +1,7 @@
 import type { ActionRequest, ConsentRequest, Connection, ConversationStatus, MessageKind, ServerMessage, SupportTransport, TicketFiled, TransportEvent } from './protocol'
 import type { SupportAction } from '../../data/support'
 import { ApiError } from '../../data/types'
-import { FileError, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_MESSAGE, sniff } from './protocol'
+import { CHAT_IDLE_MS, FileError, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_MESSAGE, sniff } from './protocol'
 import { productName } from '../../../../api/src/brand'
 
 // One conversation's state, built from the transport's events. It lives outside React (one per workspace, see
@@ -142,6 +142,10 @@ function actionError(error: unknown) {
 /** Where the message box survives a reload; `parked` there marks words not yet with the chat or filed, which go on their
  *  own after a reload while the box holds exactly them. */
 export type DraftStore = { read: () => string; write: (draft: string) => void; parked?: { read: () => string; write: (text: string) => void } }
+export type HistoryCache = {
+  read: () => { conversationId: string | null; lastActivityAt: number; messages: ChatMessage[] } | null
+  write: (entry: { conversationId: string | null; lastActivityAt: number; messages: ChatMessage[] } | null) => void
+}
 
 export class SupportStore {
   private state: ChatState = initial()
@@ -165,10 +169,20 @@ export class SupportStore {
   private readonly online = () => { if (this.parked) this.retryParked() }
   /** Local previews of sent screenshots by attachment ID, so history after a reconnect still shows them. */
   private previews = new Map<string, string>()
+  private lastActivityAt: number | null = null
+  private conversationId: string | null = null
+  private fromCache = false
   private readonly unsubscribe: () => void
   private disposed = false
 
-  constructor(readonly transport: SupportTransport, private readonly draftStore?: DraftStore) {
+  constructor(readonly transport: SupportTransport, private readonly draftStore?: DraftStore, private readonly historyCache?: HistoryCache) {
+    const cached = historyCache?.read()
+    if (cached && cached.messages.length && Date.now() - cached.lastActivityAt < CHAT_IDLE_MS) {
+      this.fromCache = true
+      this.lastActivityAt = cached.lastActivityAt
+      this.conversationId = cached.conversationId
+      this.state = { ...this.state, messages: cached.messages }
+    }
     this.unsubscribe = transport.subscribe(event => this.handle(event))
     window.addEventListener('online', this.online)
     const savedDraft = (draftStore?.read() ?? '').slice(0, MAX_MESSAGE)
@@ -204,8 +218,21 @@ export class SupportStore {
     return true
   }
 
+  private persistHistory() {
+    if (this.disposed || !this.historyCache) return
+    if (this.state.closed || this.lastActivityAt === null || Date.now() - this.lastActivityAt >= CHAT_IDLE_MS) { this.historyCache.write(null); return }
+    const messages = this.state.messages.filter(item => !item.local && !item.streaming && !item.failed)
+    this.historyCache.write(messages.length ? { conversationId: this.conversationId, lastActivityAt: this.lastActivityAt, messages } : null)
+  }
   setVisible(visible: boolean) { this.visible = visible; if (visible && this.state.unread) this.set({ unread: false }); if (visible) this.rereadFailed() }
-  start() { if (this.state.connection === 'idle' && !this.state.hello) this.transport.connect() }
+  start() {
+    const busy = this.state.busy || this.state.messages.some(item => item.streaming)
+    if (!busy && !this.outbox.length && this.lastActivityAt !== null && Date.now() - this.lastActivityAt >= CHAT_IDLE_MS) {
+      this.restart()
+      return
+    }
+    if (this.state.connection === 'idle' && !this.state.hello) this.transport.connect()
+  }
   reconnect() { this.transport.connect({ create: this.outbox.length > 0 || this.pendingHumanRequest }) }
   setDraft(draft: string) {
     const next = draft.slice(0, MAX_MESSAGE)
@@ -244,6 +271,7 @@ export class SupportStore {
     const text = this.state.draft.trim(), attached = this.state.attachments
     const ids = attached.map(item => item.attachmentId!), clientMessageId = id()
     const message = { clientMessageId, text, ...ids.length ? { attachments: ids } : {} }
+    this.lastActivityAt = Date.now()
     // Words Nightmail couldn't take go now, as this message (or were replaced by it): their retry is over.
     if (this.parked !== null) { this.park(null); this.cancelFiling() }
     // A refused chat files it at once, as does a lost connection once a ticket is open here; a lost connection otherwise
@@ -459,14 +487,24 @@ export class SupportStore {
     if (this.state.connection === 'ready') { this.pendingHumanRequest = true; this.set({ humanRequested: true }); this.transport.connect({ create: true }) }
   }
   end() { this.transport.send({ type: 'end' }) }
-  restart() { this.lastUserMessage = null; this.unanswered = null; this.cancelFiling(); this.outbox = []; this.pendingHumanRequest = false; this.socketSynced = false; this.set({ ...initial(), draft: this.state.draft }); this.save(); this.transport.restart() }
+  restart() { this.lastUserMessage = null; this.unanswered = null; this.lastActivityAt = null; this.conversationId = null; this.fromCache = false; this.historyCache?.write(null); this.cancelFiling(); this.outbox = []; this.pendingHumanRequest = false; this.socketSynced = false; this.set({ ...initial(), draft: this.state.draft }); this.save(); this.transport.restart() }
   dispose() { this.disposed = true; this.cancelFiling(); window.removeEventListener('online', this.online); for (const controller of this.uploads.values()) controller.abort(); this.unsubscribe(); this.transport.dispose(); this.listeners.clear() }
 
   private handle(event: TransportEvent) {
     if (event.type === 'connection') {
       if (event.state !== 'open') this.socketSynced = false
       const synced = event.state === 'ready' ? true : this.state.synced
-      this.set({ connection: event.state, synced, retryAt: event.retryAt ?? null, reason: event.reason ?? null })
+      if (event.state === 'ready' && this.fromCache) {
+        this.fromCache = false
+        this.conversationId = null
+        this.historyCache?.write(null)
+        const kept = this.state.messages.filter(item => item.local || item.filedId)
+        if (!kept.length) this.lastActivityAt = null
+        this.set({ connection: event.state, synced, messages: kept, retryAt: event.retryAt ?? null, reason: event.reason ?? null })
+      } else {
+        this.set({ connection: event.state, synced, retryAt: event.retryAt ?? null, reason: event.reason ?? null })
+      }
+      if (event.state === 'ready' && (this.outbox.length > 0 || this.pendingHumanRequest)) this.transport.connect({ create: true })
       // A refusal files what the chat couldn't take at once; a lost connection gives it FILE_AFTER_MS to come back first.
       if (event.state === 'unavailable') { this.settle(); this.scheduleFiling(0) }
       if (event.state === 'offline') this.scheduleFiling(FILE_AFTER_MS)
@@ -476,6 +514,7 @@ export class SupportStore {
     const message = event.message
     switch (message.type) {
       case 'hello':
+        this.conversationId = message.conversationId
         this.set({ hello: message, status: message.status, busy: message.busy, closed: message.status === 'closed' ? 'ended' : null })
         break
       case 'history': {
@@ -504,13 +543,18 @@ export class SupportStore {
         if (message.pending?.consent) this.append({ kind: 'consent', request: message.pending.consent, state: 'open' })
         if (message.pending?.ticket?.ticketId) this.append({ kind: 'ticket', ticket: message.pending.ticket, screenshots: imagesSent })
         for (const request of message.pending?.actions ?? []) this.proposeAction(request)
+        this.fromCache = false
+        const latestAt = raw.reduce((max, item) => { const ms = Date.parse(item.at); return Number.isFinite(ms) && ms > max ? ms : max }, 0)
+        this.lastActivityAt = local.length ? Date.now() : (latestAt || null)
         this.socketSynced = true
         if (!this.state.synced) this.set({ synced: true })
+        this.persistHistory()
         this.flush()
         break
       }
       case 'status': this.set({ busy: message.busy }); break
       case 'message.start':
+        this.lastActivityAt = Date.now()
         if (message.kind !== 'staff') this.unanswered = null
         if (this.state.messages.some(item => item.id === message.messageId)) break
         // The reply's placeholder becomes this message (same element, its status line carries on); else a new one. A staff
@@ -540,8 +584,10 @@ export class SupportStore {
         const first = item.parts.findIndex(part => part.kind === 'text')
         const parts: Part[] = !replace ? item.parts : [...item.parts.filter(part => part.kind !== 'text')]
         if (replace && message.text) parts.splice(first < 0 ? parts.length : Math.min(first, parts.length), 0, { kind: 'text', text: message.text })
+        this.lastActivityAt = Date.now()
         this.update(item.id, entry => ({ ...entry, parts, streaming: false }))
         this.set({ announcement: `${productName} Support: ${spoken(message.text ?? '')}`, unread: this.state.unread || !this.visible })
+        this.persistHistory()
         break
       }
       case 'tool.start': this.adopt(message.messageId); this.append({ kind: 'tool', id: message.toolCallId, label: message.label, state: 'running' }, message.messageId); break
@@ -550,11 +596,13 @@ export class SupportStore {
           ? { ...item, parts: item.parts.map(part => part.kind === 'tool' && part.id === message.toolCallId ? { ...part, label: message.label, state: message.ok ? 'done' : 'failed' } : part) } : item) }))
         break
       case 'consent.request':
+        this.lastActivityAt = Date.now()
         this.append({ kind: 'consent', request: { requestId: message.requestId, workspace: message.workspace, why: message.why }, state: 'open' })
         this.set({ announcement: `${productName} Support asks to read the content of your emails in ${message.workspace.name}. ${message.why}`, unread: this.state.unread || !this.visible })
         break
       case 'consent.resolved': this.setConsent(message.requestId, message.decision); break
       case 'action.request':
+        this.lastActivityAt = Date.now()
         this.proposeAction({ actionId: message.actionId, kind: message.kind, summary: message.summary })
         this.set({ announcement: `${productName} Support asks you to confirm a change. ${actionTitle(message.kind)}`, unread: this.state.unread || !this.visible })
         break
@@ -562,9 +610,11 @@ export class SupportStore {
       case 'action.resolved': if (this.actionPart(message.actionId)) void this.readAction(message.actionId); break
       case 'ticket.filed': {
         // Screenshots sent in the conversation go with the ticket (§5.1).
+        this.lastActivityAt = Date.now()
         const ticket: TicketFiled = { ticketId: message.ticketId, ticketType: message.ticketType, category: message.category, replyTo: message.replyTo, expect: message.expect }
         this.append({ kind: 'ticket', ticket, screenshots: this.state.imagesSent })
         this.set({ status: 'ticketed', humanRequested: true, announcement: `${ticketTitle(ticket)}: ${message.ticketId}.${message.expect ? ` Someone will reply by email, ${message.expect}.` : ''}` })
+        this.persistHistory()
         break
       }
       case 'error':
@@ -577,6 +627,8 @@ export class SupportStore {
         else if (message.code === 'BUDGET_EXHAUSTED') { this.settle(); this.set({ limit: { code: message.code, message: message.message, until: null } }) }
         break
       case 'closed':
+        this.fromCache = false
+        this.historyCache?.write(null)
         this.settle()
         this.set({ closed: message.reason, status: 'closed', busy: false })
         break
@@ -586,8 +638,8 @@ export class SupportStore {
 
 // One store per account and workspace (and mode). Switching either starts a new conversation, as the protocol asks.
 let current: { key: string; store: SupportStore } | null = null
-export function supportStore(key: string, create: () => SupportTransport, draft?: DraftStore) {
-  if (current?.key !== key) { current?.store.dispose(); current = { key, store: new SupportStore(create(), draft) } }
+export function supportStore(key: string, create: () => SupportTransport, draft?: DraftStore, historyCache?: HistoryCache) {
+  if (current?.key !== key) { current?.store.dispose(); current = { key, store: new SupportStore(create(), draft, historyCache) } }
   return current.store
 }
 /** Ends the conversation the panel holds (its socket and state): the account in this tab changed or signed out. */

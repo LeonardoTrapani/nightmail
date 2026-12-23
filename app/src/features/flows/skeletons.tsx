@@ -24,7 +24,7 @@ export function SummarySkeleton() {
 }
 /** The flowchart while it loads: the welcome flow's shape (a start, three emails, two waits, an end). */
 export function StepsSkeleton() {
-  const shapes = [[168, 28], ['node', 64], [88, 28], ['node', 64], [88, 28], ['node', 64], [64, 20]] as const
+  const shapes = [[168, 30], ['node', 66], [88, 30], ['node', 66], [88, 30], ['node', 66], [64, 22]] as const
   return <div className="flow-graph-skeleton" aria-hidden="true">{shapes.map(([width, height], i) => <Skeleton key={i} width={width === 'node' ? 'min(100%, 320px)' : width} height={height} />)}</div>
 }
 // kind: the list, a flow's page, or an activation's review. Nothing while flows are off (the pages say Page not found),
@@ -35,8 +35,8 @@ export function FlowsRouteSkeleton({ kind }: { kind: 'list' | 'flow' | 'review' 
   if (kind === 'list') return <div className="stack"><PageHeader title="Flows" /><TableSkeleton columns={flowColumns} rows={4} /></div>
   const title = <SkeletonText width={180} lineHeight={24} />
   if (kind === 'review') return <LoadingRegion label="Loading review" className="stack flow-page">
-    {/* The eyebrow says which kind of request (index.tsx); its line is kept here. The buttons come after the content. */}
-    <PageHeader title={title} eyebrow={<SkeletonText width={112} lineHeight={16} />} backTo="/flows" />
+    {/* The kind of request sits on the title's line (index.tsx). The buttons come after the content. */}
+    <PageHeader title={title} backTo="/flows" />
   </LoadingRegion>
   return <LoadingRegion label="Loading flow" className="stack flow-page">
     {/* A phone shows the flow's status under its title (index.tsx), so its line is kept here. */}

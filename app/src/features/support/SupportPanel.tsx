@@ -1,17 +1,16 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
-import { ArrowUp, Check, CircleAlert, Image as ImageIcon, ImagePlus, Square, UserRound, X } from 'lucide-react'
-import { Button, cx, DropdownMenu, IconButton, Skeleton } from '../../components/ui'
+import { ArrowUp, Check, CircleAlert, Image as ImageIcon, ImagePlus, Square, X } from 'lucide-react'
+import { Button, cx, IconButton, Skeleton } from '../../components/ui'
 import { SheetOpenEffects, useSheetDrag } from '../../components/ui/sheet'
 import { useSession } from '../../data/context'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { TOUCH, matches, usePhone, useTouch } from '../../lib/media'
 import { Markdown, settled } from './markdown'
-import { createSocketTransport, createUnavailableTransport, forgetSaved, loadDraft, saveDraft, supportOrigin } from './socket'
+import { createSocketTransport, createUnavailableTransport, forgetSaved, loadDraft, loadHistory, saveDraft, saveHistory, supportOrigin, type CachedPart } from './socket'
 import { actionResult, actionTitle, actionVerb, endSupport, plural, supportStore, ticketTitle, type ActionPart, type Attachment, type ChatMessage, type ChatState, type Part, type SupportStore } from './store'
 import { ActionSummary } from './actions'
 import { IMAGE_TYPES, MAX_MESSAGE } from './protocol'
 import './support.css'
-import { NightmailMark } from '../../components/NightmailLogo'
 import { productName } from '../../../../api/src/brand'
 
 // The account in this tab changes or signs out (data/context.tsx, or a 401 from the API): its conversation, socket and state
@@ -21,15 +20,15 @@ for (const type of ['nightmail:account-changed', 'nightmail:account-signed-out',
   if (type !== 'nightmail:unauthorized' && type !== 'nightmail:support-reset' && (event as CustomEvent<{ signedOut?: boolean } | null>).detail?.signedOut !== false) forgetSaved()
 })
 const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches
-/** The panel's own first line: shown at the top of the conversation once loaded, with no model call. */
+/** The panel's own first line: shown immediately when the panel opens, with no model or network call. */
 const OPENING = 'Hey, what’s up? How can we help?'
 /** The status line while an answer is being worked on and no step is running. */
 const WORKING = 'Working on it…'
 /** The chat can't take messages now (it refused, or its connection is lost): what is sent goes to the team as a ticket. */
 const down = (state: ChatState) => state.connection === 'offline' || state.connection === 'unavailable'
 
-// The support chat (hosted): Nightmail's AI support agent in a panel docked in the page's bottom-right corner on a desktop,
-// right above Help's launcher, which leaves the page readable beside it, and a sheet above the tab bar on a phone. It is not
+// The support chat (hosted): Nightmail's AI support agent in a panel docked in the window's bottom-right corner on a desktop,
+// opened from Help in the top bar, which leaves the page readable beside it, and a sheet over the page on a phone. It is not
 // modal: on a desktop the page stays usable while the agent works, and the conversation carries on across pages.
 type PanelProps = { mode: 'demo' | 'live'; open: boolean; onClose: () => void; onUnread: (unread: boolean) => void; resume: string | null }
 type Demo = typeof import('./demo')
@@ -53,7 +52,24 @@ function Panel({ mode, open, onClose, onUnread, resume, demo }: PanelProps & { d
     const origin = supportOrigin()
     return origin ? createSocketTransport({ origin, userId, workspaceId, resume }) : createUnavailableTransport()
   }, { read: () => loadDraft(mode, userId, workspaceId), write: draft => saveDraft(mode, userId, workspaceId, draft),
-    parked: { read: () => loadDraft(mode, userId, workspaceId, 'parked'), write: text => saveDraft(mode, userId, workspaceId, text, 'parked') } }), [mode, userId, workspaceId])
+    parked: { read: () => loadDraft(mode, userId, workspaceId, 'parked'), write: text => saveDraft(mode, userId, workspaceId, text, 'parked') } },
+  mode === 'live' ? {
+    read: () => {
+      const cached = loadHistory(userId, workspaceId, resume)
+      if (!cached) return null
+      return { conversationId: cached.conversationId, lastActivityAt: cached.lastActivityAt,
+        messages: cached.messages.map(item => ({ ...item, restored: true, streaming: false })) }
+    },
+    write: entry => saveHistory(userId, workspaceId, entry ? {
+      conversationId: entry.conversationId, lastActivityAt: entry.lastActivityAt,
+      messages: entry.messages.flatMap(item => {
+        const parts = item.parts.filter((part): part is CachedPart => part.kind === 'text' || part.kind === 'ticket')
+        if (!parts.length && !item.images?.length) return []
+        return [{ id: item.id, role: item.role, kind: item.kind, parts, ...(item.author ? { author: item.author } : {}),
+          ...(item.images?.length ? { images: item.images.map(image => ({ url: null, name: image.name })) } : {}) }]
+      }),
+    } : null),
+  } : undefined), [mode, userId, workspaceId])
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot)
   const panel = useRef<HTMLElement>(null), input = useRef<HTMLTextAreaElement>(null)
   useEffect(() => {
@@ -72,9 +88,8 @@ function Panel({ mode, open, onClose, onUnread, resume, demo }: PanelProps & { d
   const close = () => { panel.current?.style.removeProperty('transform'); onClose() }
   const drag = useSheetDrag(close, phone)
   const busy = state.busy || state.messages.some(message => message.streaming)
-  const loading = !state.synced && !state.messages.length && state.connection !== 'offline' && state.connection !== 'unavailable'
   // A screenshot dragged over the panel: a drop target over the conversation (the page beside it isn't one).
-  const canAttach = store.transport.uploads && (state.connection === 'open' || state.connection === 'ready') && !state.closed
+  const canAttach = store.transport.uploads && !down(state) && !state.closed
   const [dragging, setDragging] = useState(false)
   const depth = useRef(0)
   const files = (event: DragEvent) => [...event.dataTransfer.types].includes('Files')
@@ -92,10 +107,10 @@ function Panel({ mode, open, onClose, onUnread, resume, demo }: PanelProps & { d
     {phone && <div className="support-overlay" data-open={open || undefined} aria-hidden="true" onClick={close} />}
     {(phone || touch) && open && <SheetOpenEffects />}
     <section ref={panel} id="support-panel" className={cx('support-panel', phone && 'support-panel--sheet')} role="dialog" aria-modal="false" aria-labelledby="support-title"
-      data-open={open || undefined} data-busy={(busy || loading) || undefined} tabIndex={-1} onKeyDown={onKeyDown} {...drag} {...drop}>
+      data-open={open || undefined} data-busy={busy || undefined} tabIndex={-1} onKeyDown={onKeyDown} {...drag} {...drop}>
       {phone && <div className="ui-sheet__grab" aria-hidden="true"><span /></div>}
-      <Header state={state} store={store} workspaceName={workspaceName} onClose={close} />
-      <Conversation state={state} store={store} open={open} loading={loading} />
+      <Header onClose={close} />
+      <Conversation state={state} store={store} open={open} />
       <Composer state={state} store={store} input={input} busy={busy} canAttach={canAttach} />
       <div className="support-drop" data-active={dragging || undefined} aria-hidden="true"><ImagePlus size={20} /><span>Drop a screenshot to attach</span></div>
       <div className="sr-only" role="status" aria-live="polite">{state.announcement}</div>
@@ -103,33 +118,18 @@ function Panel({ mode, open, onClose, onUnread, resume, demo }: PanelProps & { d
   </>
 }
 
-function Header({ state, store, workspaceName, onClose }: { state: ChatState; store: SupportStore; workspaceName: string | null; onClose: () => void }) {
-  const hello = state.hello
-  // While it connects the header already reads as it will once connected; only the dot turns green.
-  const workspace = hello?.workspace?.name ?? workspaceName
-  const displayName = `${productName} Support`
-  const [tone, subtitle] = state.closed ? ['neutral', 'Conversation ended']
-    : state.connection === 'offline' ? ['warning', 'Offline · reconnecting']
-    : state.connection === 'unavailable' ? ['warning', 'Chat unavailable']
-    : [hello || state.connection === 'ready' ? 'success' : 'neutral', `${workspace ? `${workspace} · ` : ''}${hello?.agent.ai === false ? 'Support' : 'AI-assisted'}`]
-  const ticketed = state.status === 'ticketed' || state.humanRequested
+function Header({ onClose }: { onClose: () => void }) {
   return <header className="support-panel__header">
-    <NightmailMark className="support-panel__mark" size={18} />
     <div className="support-panel__heading">
-      <h2 id="support-title">{displayName}</h2>
-      <p className="support-panel__subtitle" data-tone={tone}><span className="support-panel__dot" aria-hidden="true" /><span key={subtitle} className="support-panel__subtitle-text" title={subtitle}>{subtitle}</span></p>
+      <h2 id="support-title">Support</h2>
     </div>
     <div className="support-panel__actions">
-      {state.connection !== 'unavailable' && <DropdownMenu label="Conversation options" title="Conversation" items={[
-        { label: ticketed ? `Passed to the ${productName} team` : 'Talk to a person', icon: <UserRound size={16} />, disabled: ticketed || (state.connection !== 'open' && state.connection !== 'ready') || Boolean(state.closed), onSelect: () => store.requestHuman() },
-        { label: 'End conversation', icon: <X size={16} />, disabled: Boolean(state.closed) || state.connection !== 'open', onSelect: () => store.end() },
-      ]} />}
       <IconButton label="Close" onClick={onClose}><X size={16} /></IconButton>
     </div>
   </header>
 }
 
-function Conversation({ state, store, open, loading }: { state: ChatState; store: SupportStore; open: boolean; loading: boolean }) {
+function Conversation({ state, store, open }: { state: ChatState; store: SupportStore; open: boolean }) {
   const scroller = useRef<HTMLDivElement>(null), inner = useRef<HTMLDivElement>(null), pinned = useRef(true), touched = useRef(0)
   // The log grows downward from the top, so new text never moves what is already on screen; while the reader is at the
   // bottom it follows the newest line by scrolling. Only the reader's own scrolling (wheel, touch, keys, the scrollbar)
@@ -154,16 +154,10 @@ function Conversation({ state, store, open, loading }: { state: ChatState; store
       else if (performance.now() - touched.current < 600) pinned.current = false
     }}>
     <div ref={inner} className="support-log__inner">
-      {loading ? <div className="support-loading" role="status" aria-busy="true" aria-label="Loading conversation">
-        <div className="support-loading__agent"><Skeleton width="76%" height={14} /><Skeleton width="52%" height={14} /></div>
-        <div className="support-loading__user"><Skeleton width="58%" height={32} /></div>
-        <div className="support-loading__agent"><Skeleton width="84%" height={14} /><Skeleton width="66%" height={14} /><Skeleton width="40%" height={14} /></div>
-      </div> : <>
-        <article className="support-message support-message--agent support-message--opening"><div className="support-text"><p>{OPENING}</p></div></article>
-        {state.messages.map((message, index) => message.role === 'user' ? <UserMessage key={message.key ?? message.id} message={message} onRetry={() => store.retry()}
-          filed={message.filedId && !state.messages[index + 1]?.filedId ? { replyTo: state.ticket?.replyTo ?? null } : null} />
-          : <AgentMessage key={message.key ?? message.id} message={message} store={store} closed={Boolean(state.closed)} />)}
-      </>}
+      <article className="support-message support-message--agent support-message--opening"><div className="support-text"><p>{OPENING}</p></div></article>
+      {state.messages.map((message, index) => message.role === 'user' ? <UserMessage key={message.key ?? message.id} message={message} onRetry={() => store.retry()}
+        filed={message.filedId && !state.messages[index + 1]?.filedId ? { replyTo: state.ticket?.replyTo ?? null } : null} />
+        : <AgentMessage key={message.key ?? message.id} message={message} store={store} closed={Boolean(state.closed)} />)}
       <InlineStatus state={state} store={store} />
     </div>
   </div>

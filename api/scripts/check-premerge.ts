@@ -3,6 +3,7 @@
 // --base is the commit this change lands on (the PR's base tip, the merge group's base, or the previous dev tip).
 // Locally it defaults to the merge-base with dev. docs/ci.md explains each failure and how to fix it.
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { register } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -18,6 +19,9 @@ const argBase = process.argv.indexOf('--base');
 const base = argBase > 0 ? git('rev-parse', '--verify', `${process.argv[argBase + 1]}^{commit}`)
   : ['origin/dev', 'bane/dev', 'dev'].map(ref => tryGit('merge-base', 'HEAD', ref)).find(Boolean) ?? null;
 const atBase = (path: string) => base ? tryGit('show', `${base}:${path}`) : null;
+const changedPaths = (...scopes: string[]) => base
+  ? new Set(execFileSync('git', ['diff', '--name-only', '--no-renames', '-z', base, '--', ...scopes], { cwd: root, encoding: 'utf8', maxBuffer: 64 << 20 }).split('\0').filter(Boolean))
+  : null;
 let failed = 0;
 // GitHub annotations: the message shows on the PR's Files tab and in the job summary.
 function fail(check: string, message: string, file?: string, line?: number) {
@@ -190,15 +194,17 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
   const byNumber = new Map<string, string[]>();
   for (const name of head) { const n = number(name); if (n) byNumber.set(n, [...byNumber.get(n) ?? [], name]); }
   const baseList = base ? (tryGit('ls-tree', '--name-only', `${base}:${dir}`) ?? '').split('\n').filter(Boolean) : [];
+  const baseSet = new Set(baseList), headSet = new Set(head);
+  const changed = baseList.length ? changedPaths(dir) : new Set<string>();
   const baseNumbers = new Map<string, string>();
   for (const name of baseList) { const n = number(name); if (n && !baseNumbers.has(n)) baseNumbers.set(n, name); }
   const baseMax = baseList.map(number).filter(Boolean).sort().at(-1) ?? '000';
-  const added = head.filter(n => !baseList.includes(n));
+  const added = head.filter(n => !baseSet.has(n));
   let next = Math.max(Number(baseMax), ...[...byNumber.keys()].map(Number)) + 1;
   const free = () => String(next++).padStart(3, '0');
   for (const name of baseList) {
-    if (!head.includes(name)) fail('Migrations', `${name} is on the base branch and was deleted or renamed. Applied migrations are permanent: restore it and add a new migration.`, `${dir}/${name}`);
-    else if (atBase(`${dir}/${name}`) !== readFileSync(new URL(`migrations/${name}`, api), 'utf8').trim()) fail('Migrations', `${name} is already on the base branch, and dev has applied it. Editing it fails every upgraded database with MIGRATION_CHANGED: revert the edit and add a new migration.`, `${dir}/${name}`);
+    if (!headSet.has(name)) fail('Migrations', `${name} is on the base branch and was deleted or renamed. Applied migrations are permanent: restore it and add a new migration.`, `${dir}/${name}`);
+    else if (changed?.has(`${dir}/${name}`) && atBase(`${dir}/${name}`) !== readFileSync(new URL(`migrations/${name}`, api), 'utf8').trim()) fail('Migrations', `${name} is already on the base branch, and dev has applied it. Editing it fails every upgraded database with MIGRATION_CHANGED: revert the edit and add a new migration.`, `${dir}/${name}`);
   }
   for (const name of added) {
     const n = number(name);
@@ -234,11 +240,12 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
     return found;
   };
   const files = git('ls-files', '--', 'app/src/*.tsx', 'app/src/*.ts').split('\n').filter(Boolean);
+  const changed = changedPaths('app/src/');
   let total = 0, added = 0;
   for (const file of files) {
     const now = columns(file, readFileSync(new URL(file, root), 'utf8'));
     total += now.length;
-    if (!now.length) continue;
+    if (!now.length || (changed && !changed.has(file))) continue;
     const before = new Set(columns(file, atBase(file) ?? '').map(c => c.key));
     for (const column of now.filter(c => !before.has(c.key))) added++, fail('Card slots', `Table column ${column.key} has no card slot. Below 640 px DataTable renders each row as a card: set card to 'title', 'aside', 'line', 'inline', 'field', 'end' or 'hide' (see Column in app/src/components/ui/primitives.tsx).`, file, column.line);
   }
@@ -323,13 +330,27 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
   const head = (() => { try { return readdirSync(new URL('byo-templates/', api)).filter(n => !n.startsWith('.')).sort(); } catch { return []; } })();
   for (const name of head) if (!named.test(name)) fail('BYO templates', `${name} must be named <major>.<minor>.yaml, the version its stack reports.`, `${dir}/${name}`);
   const baseList = base ? (tryGit('ls-tree', '--name-only', `${base}:${dir}`) ?? '').split('\n').filter(Boolean) : [];
+  const changed = baseList.length ? changedPaths(dir) : new Set<string>();
   for (const name of baseList) {
     if (!head.includes(name)) fail('BYO templates', `${name} is published and connected accounts may run it. Restore it; publish changes as a new version.`, `${dir}/${name}`);
-    else if (atBase(`${dir}/${name}`) !== readFileSync(new URL(`byo-templates/${name}`, api), 'utf8').trim()) fail('BYO templates', `${name} is published and connected accounts may run it. Revert the edit and publish the change as a new version.`, `${dir}/${name}`);
+    else if (changed?.has(`${dir}/${name}`) && atBase(`${dir}/${name}`) !== readFileSync(new URL(`byo-templates/${name}`, api), 'utf8').trim()) fail('BYO templates', `${name} is published and connected accounts may run it. Revert the edit and publish the change as a new version.`, `${dir}/${name}`);
   }
   const version = (name: string) => { const m = named.exec(name); return m ? Number(m[1]) * 1e6 + Number(m[2]) : -1; };
   const newest = Math.max(-1, ...baseList.map(version));
   for (const name of head.filter(n => !baseList.includes(n))) if (version(name) <= newest) fail('BYO templates', `${name} isn't newer than the newest published version. Use a higher version.`, `${dir}/${name}`);
+  const { BYO_TEMPLATE_VERSIONS, BYO_TEMPLATE_SHA256 } = await import('../src/ses/byo/permissions.js');
+  for (const name of head) {
+    const ver = name.replace(/\.yaml$/, '');
+    if (!(BYO_TEMPLATE_VERSIONS as readonly string[]).includes(ver)) fail('BYO templates', `${name} is missing from BYO_TEMPLATE_VERSIONS in api/src/ses/byo/permissions.ts.`, `${dir}/${name}`);
+  }
+  for (const ver of BYO_TEMPLATE_VERSIONS) {
+    const filePath = new URL(`byo-templates/${ver}.yaml`, api);
+    if (!existsSync(filePath)) fail('BYO templates', `${ver}.yaml is listed in BYO_TEMPLATE_VERSIONS but missing on disk.`, `${dir}/${ver}.yaml`);
+    else {
+      const digest = createHash('sha256').update(readFileSync(filePath)).digest('hex');
+      if (BYO_TEMPLATE_SHA256[ver] !== digest) fail('BYO templates', `${ver}.yaml SHA-256 (${digest}) does not match BYO_TEMPLATE_SHA256 in api/src/ses/byo/permissions.ts.`, `${dir}/${ver}.yaml`);
+    }
+  }
   if (failed === before) console.log(`BYO templates: ${head.length} published, ${head.filter(n => !baseList.includes(n)).length} new.`);
 }
 
@@ -367,7 +388,7 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
     // Each comparison's page, drawn from its data (page/page.tsx, from page/comparison.ts: its verdict, its table of every
     // size, its small print). And every size its table can list, with the competitor's price there.
     "const comparisons = Object.entries(compare.comparisons).map(([id, c]) => ({ id, html: at('/compare/' + id, h(view.PricePageView, { doc: page.comparisonDoc(c) })) }))",
-    "const reach = Object.entries(compare.comparisons).map(([id, c]) => ({ id, sizes: prices.reachable(c).map(size => { const u = c.use(size), t = prices.theirPrice(c.offer, u); return { size, sent: u.sent, received: u.received, theirs: t ? t.cents : null } }) }))",
+    "const reach = Object.entries(compare.comparisons).map(([id, c]) => ({ id, sizes: prices.reachable(c).map(size => { const u = c.use(size), t = prices.theirPrice(c.offer, u); return { size, sent: u.sent, received: u.received, contacts: u.contacts, theirs: t ? t.cents : null } }) }))",
     // Each vendor's pricing page (docs/), drawn from its data as the build draws it.
     "const docs = (await import('./src/features/pricing/pages.ts')).PRICE_PAGES.filter(p => p.doc).map(p => ({ path: p.path, html: at(p.path, h(view.PricePageView, { doc: p.doc })) }))",
     'const { OFFERS, resendOverage, resendReceived } = compare',
@@ -377,7 +398,7 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
     "const days = [['2026-11-25'], ['2026-11-25', '2026-11-26'], ['2026-11-30', '2026-12-01'], ['2026-12-31', '2027-01-01']].map(span => checkedOn(span))",
     "process.stdout.write(JSON.stringify({ days, calculator, comparisons, reach, docs, data: { OFFERS, comparisons: compare.comparisons, resendOverage, resendReceived } }, (_k, v) => typeof v === 'bigint' ? String(v) : v))",
   ].join('\n')
-  type Rendered = { days: string[]; calculator: { input: Record<string, string>; path: string; html: string }[]; comparisons: { id: string; html: string }[]; docs: { path: string; html: string }[]; reach: { id: string; sizes: { size: number; sent: number; received: number; theirs: number | null }[] }[]; data: unknown }
+  type Rendered = { days: string[]; calculator: { input: Record<string, string>; path: string; html: string }[]; comparisons: { id: string; html: string }[]; docs: { path: string; html: string }[]; reach: { id: string; sizes: { size: number; sent: number; received: number; contacts: number; theirs: number | null }[] }[]; data: unknown }
   let out: Rendered | null = null
   try {
     out = JSON.parse(execFileSync('node', ['--import', import.meta.resolve('tsx'), '--input-type=module', '-e', script], { cwd: new URL('app/', root), encoding: 'utf8', maxBuffer: 64 << 20, stdio: ['ignore', 'pipe', 'pipe'] })) as Rendered
@@ -443,7 +464,12 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
     // A comparison's page: every size its table can list is one the competitor's page prices, and Nightmail costs less
     // there (a size where it doesn't must not be offered); its Nightmail figure is the billed price for the emails a
     // month written beside it, the competitor's price is dated and linked, and the terms are in its small print.
+    // A newsletter's sizes stop at what one hosted account can mail in a month: its share of the link domain's full day
+    // (wrangler.prod.jsonc, NIGHTMAIL_LINK_WARMUP: src/config.ts), for 30 days (prices.ts, MAX_CONTACTS).
+    const [, , full, share] = /"NIGHTMAIL_LINK_WARMUP":\s*"(\d+):(\d+):\d+:(\d+)"/.exec(readFileSync(new URL('wrangler.prod.jsonc', api), 'utf8')) ?? []
+    const monthly = full && share ? Math.floor(Number(full) * Number(share) / 100) * 30 : Infinity
     for (const { id, sizes } of out.reach) for (const s of sizes) {
+      if (s.contacts && s.sent > monthly) fail('Price pages', `The ${id} control reaches ${n(s.size)}, ${n(s.sent)} emails a month, past the ${n(monthly)} one hosted account can send (api/wrangler.prod.jsonc, NIGHTMAIL_LINK_WARMUP): end the comparison's steps sooner (compare/${id}.ts, MAX_CONTACTS).`, file)
       if (s.theirs === null) fail('Price pages', `The ${id} control reaches ${n(s.size)}, a size ${id}'s page doesn't price: take it out of the comparison's steps (compare/${id}.ts).`, file)
       else if (charged(s.sent, s.received) >= BigInt(s.theirs) * 1_000_000n) fail('Price pages', `The ${id} control reaches ${n(s.size)}, where Nightmail (${dollarsOf(charged(s.sent, s.received))}) isn't cheaper than ${id} (${dollarsOf(BigInt(s.theirs) * 1_000_000n)}): the control must not offer it (compare/${id}.ts, steps).`, file)
     }
@@ -479,8 +505,8 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
   }
 }
 
-// 10. Design rules (app/design-lint.config.ts): borderless, no focus rings, one surface step, tokens for colour, spacing,
-// radius and type, Inter and OpenTUI Mono, Lucide icons, full-width pages, whole labels. app/scripts/design-lint prints
+// 10. Design rules (app/design-lint.config.ts): flat, sentence case, mono only for code, tokens for colour, spacing,
+// radius, type and fonts, Lucide icons, page widths from the page tokens, whole labels. app/scripts/design-lint prints
 // the counts by rule and the first violations, each with why and what to use instead. Rules at level 'report' never
 // fail; one set to 'error' fails here on its first violation.
 {
@@ -731,8 +757,13 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
 // The registry install is the only step that needs network access. The Rust token tests belong to gateway-work.
 {
   const mx = new URL('mx-infra/', root), manifest = 'mx-infra/package.json';
+  const mxInputs = ['mx-infra/', 'api/src/mail-controls.ts', 'gateway/mailgw/src/mx/records.schema.json', 'gateway/mailgw/src/mx/records.rs', 'gateway/core/src/reason.rs'];
+  const mxDiff = changedPaths(...mxInputs);
+  const mxUntracked = git('ls-files', '--others', '--exclude-standard', '--', 'mx-infra/');
   if (!existsSync(new URL(manifest, root))) {
     fail('MX infrastructure', 'Cannot find mx-infra/package.json. Restore the project or update this check for its new path.', manifest);
+  } else if (mxDiff && !mxDiff.size && !mxUntracked) {
+    console.log('MX infrastructure: skipped (no mx-infra/ changes against base).');
   } else {
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const key of Object.keys(env)) {
@@ -751,9 +782,14 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
         throw new Error(`${cmd} ${args.join(' ')}: ${result.error?.message ?? result.signal ?? 'exit ' + result.status}. See the verifier output above.`);
     };
     try {
-      const install = performance.now();
-      run('bun', ['install', '--frozen-lockfile', '--ignore-scripts']);
-      console.log(`MX dependency install: ${seconds(install)}s.`);
+      const depsChanged = !mxDiff || mxDiff.has('mx-infra/package.json') || mxDiff.has('mx-infra/bun.lock');
+      if (depsChanged || !existsSync(new URL('node_modules/', mx))) {
+        const install = performance.now();
+        run('bun', ['install', '--frozen-lockfile', '--ignore-scripts']);
+        console.log(`MX dependency install: ${seconds(install)}s.`);
+      } else {
+        console.log('MX dependency install: skipped (mx-infra/node_modules present).');
+      }
       const suite = performance.now();
       run('bun', ['run', 'tsc', '--noEmit']);
       for (const stage of [[], ['--production']]) {
@@ -764,7 +800,7 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
       run('bun', ['--no-install', 'verify_records.ts']);
       run('shellcheck', readdirSync(new URL('host/', mx)).filter(f => f.endsWith('.sh')).map(f => 'host/' + f), true);
       console.log(`MX offline suite: passed in ${seconds(suite)}s.`);
-      if (!base || git('diff', '--name-only', '--no-renames', base, '--', 'mx-infra/')) {
+      if (!mxDiff || [...mxDiff].some(p => p.startsWith('mx-infra/')) || mxUntracked) {
         const start = performance.now();
         run('python3', ['-B', 'verify_reversions.py']);
         console.log(`MX non-Rust reversions: passed in ${seconds(start)}s.`);
@@ -791,6 +827,18 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
     for (const key of devOnlySettings.filter(key => text.includes(key))) fail('Dev-only settings', `.github/workflows/${name} names ${key}, which only api/wrangler.dev.jsonc may set.`, `.github/workflows/${name}`);
   }
   if (failed === before) console.log(`Dev-only settings: ${devOnlySettings.join(', ')} limited to top-level dev config (${stages.length} checked).`);
+}
+
+// 18. API route complexity and scalability (scripts/lint-api-routes.ts): semantic AST checks ratcheted against
+// scripts/api-route-budget.json (statement count, cyclomatic complexity, inline DB/ext calls in loops, fetch
+// timeouts, unbounded Promise.all(.map) I/O, and the request pool used inside a transaction). Fails on regressions;
+// warns when a budget entry can be tightened.
+{
+  const { lintApiRoutes } = await import('./lint-api-routes.js');
+  const result = lintApiRoutes();
+  for (const w of result.warnings) warn('API routes', w.message, w.file);
+  for (const f of result.failures) fail('API routes', f.message, f.file, f.line);
+  if (!result.failures.length) console.log(`API routes: ${result.routes.length} routes across ${result.files} files checked in ${(result.ms / 1000).toFixed(2)}s (${result.baselined} baselined, ${result.warnings.length} tighten hint${result.warnings.length === 1 ? '' : 's'}).`);
 }
 
 if (failed) {

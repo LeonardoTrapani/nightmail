@@ -157,9 +157,9 @@ export function staffProposal(args: Record<string, unknown>) {
 }
 
 export const TOOLS: ToolSpec[] = [
-  { name: 'account_context', description: 'Start here for any account question: who the customer is, their workspaces and roles, sending setup and limits, domains and verification, failures in the last 24 hours, open enforcement, recent changes and request IDs.',
+  { name: 'account_context', description: 'Start here for any account question: who the customer is, their workspaces and roles, sending setup and limits, domains and verification, failures in the last 24 hours, open enforcement, recent changes and request IDs. A workspace’s contacts count stops at 1,000: 1001 means “more than 1,000”, never a total (audience_health has the sizes).',
     params: { workspaceId: workspaceParam }, label: fixed('Looking up your account…', 'Looked up your account'), execute: read((a, h) => `/v1/support/context${query(a, h)}`) },
-  { name: 'list_workspaces', description: 'The customer’s workspaces with their role, sending connection and resource counts.', params: { workspaceId: workspaceParam },
+  { name: 'list_workspaces', description: 'The customer’s workspaces with their role, sending connection and resource counts (contacts are counted up to 1,000: 1001 means more).', params: { workspaceId: workspaceParam },
     label: fixed('Listing your workspaces…', 'Listed your workspaces'), execute: read((a, h) => `/v1/support/workspaces${query(a, h)}`) },
   { name: 'list_domains', description: 'Domains with sending verification (DKIM, MAIL FROM, DMARC) and receiving state.', params: { workspaceId: workspaceParam },
     label: fixed('Checking your domains…', 'Checked your domains'), execute: read((a, h) => `/v1/support/domains${query(a, h)}`) },
@@ -233,9 +233,9 @@ export const TOOLS: ToolSpec[] = [
     params: { workspaceId: workspaceParam }, label: fixed('Checking verification emails still waiting…', 'Checked verification emails still waiting'), execute: read((a, h) => `/v1/support/receiving/forwards${query(a, h)}`) },
   { name: 'smtp_refusals', description: `Sends from a mail app or SMTP client (signed in to ${productName}’s SMTP with an app password or an SMTP login) that ${productName} refused in the last 7 days, grouped by reply, newest first: the SMTP code and text the app showed (e.g. 550 5.7.1 Rejected, or 550 5.6.1 naming a refused attachment), ${productName}’s error code behind it (e.g. RECIPIENT_INELIGIBLE, SENDER_NOT_OWNED), how many times and when, and the recipients’ domains. No addresses or content.`,
     params: { workspaceId: workspaceParam }, label: fixed('Checking sends your mail apps were refused…', 'Checked sends your mail apps were refused'), execute: read((a, h) => `/v1/support/smtp/refusals${query(a, h)}`) },
-  { name: 'search_docs', description: `Search ${productName}’s published docs (sending limits and the sender score, receiving and routing, rules and endpoints, agent inboxes, MCP, list hygiene, the SDK) for how something works, a limit, a setting or a dashboard path. Returns up to 3 short excerpts, each with its link: cite the link you used. Search instead of guessing; when nothing matches, say you don’t know.`,
+  { name: 'search_docs', description: `Search ${productName}’s published docs, API/MCP operation catalog, SDK guide, and legal pages (privacy, encryption at rest, retention, subprocessors, terms, acceptable use, sending limits, receiving, rules, endpoints, topics, keys, built-in domain, webhook signatures, email events, agent inboxes, migration). Returns up to 6 excerpts, each with its link: cite the link you used. Search instead of guessing; if a first query misses, retry once with different keywords.`,
     params: { query: { type: 'string', description: 'A few keywords, e.g. "catch-all addresses per hour" or "release marketing"', max: 200 } },
-    label: fixed('Searching the docs…', 'Searched the docs'), execute: async (a, h) => toolResult(h.searchDocs(String(a.query ?? '')), h.hidden()) },
+    label: fixed('Searching the docs…', 'Searched the docs'), execute: async (a, h) => toolResult(h.searchDocs(String(a.query ?? '')), h.hidden(), 12_288) },
   { name: 'choose_workspace', description: 'When the customer has several workspaces and you need account data, call this with the workspace they named (an ID from the verified list in <customer>). Narrows access to that one workspace.',
     params: { workspaceId: { type: 'string', description: 'A workspace ID from <customer>', max: 100, pattern: ID } },
     label: fixed('Switching to that workspace…', 'Switched workspace'), execute: (a, h) => h.chooseWorkspace(String(a.workspaceId)) },

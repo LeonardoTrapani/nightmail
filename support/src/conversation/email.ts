@@ -10,7 +10,7 @@ import { ToolFailure, toolNames } from '../agent/tools.js';
 import { untrusted } from '../agent/projection.js';
 import { productName } from '../../../api/src/brand.js';
 import { log, logError } from '../log.js';
-import { EMAIL_BURST, EMAIL_BURST_MS, FIXED_SUBJECT, FIXED, helpLine, HELD, NUDGE, ALREADY_REPLIED, FIXED_LABEL, SIGNIN_CHECKS, CLAIM_WAIT_MS, UNCLAIMED, CLAIMED, unclaimedLine, Snapshot, Incoming, Registration, Decision, Answer, Imported, AnswerRow, Forward, ForwardReason, ActiveTurn, internal, agentSnapshot, AGENT_SUBJECT, credentialOf, agentEmail, snapshotOf, receivedOn, dmarcOf, codeOf, platformError, bodyOf, freshKey, recipientOf, failedTurn, charged, answerJob, answerPayload, answerProgress, cappedRow, nextSignInCheck } from './state.js';
+import { EMAIL_BURST, EMAIL_BURST_MS, TURN_MS, FIXED_SUBJECT, FIXED, helpLine, HELD, NUDGE, ALREADY_REPLIED, FIXED_LABEL, SIGNIN_CHECKS, CLAIM_WAIT_MS, UNCLAIMED, CLAIMED, unclaimedLine, Snapshot, Incoming, Registration, Decision, Answer, Imported, AnswerRow, Forward, ForwardReason, ActiveTurn, internal, agentSnapshot, AGENT_SUBJECT, AGENT_FEEDBACK_SUBJECT, credentialOf, agentEmail, agentTriageReply, snapshotOf, receivedOn, dmarcOf, codeOf, platformError, bodyOf, freshKey, recipientOf, failedTurn, charged, answerJob, answerPayload, answerProgress, cappedRow, nextSignInCheck } from './state.js';
 import type { ConversationStore } from './store.js';
 import type { Access } from './actions.js';
 import type { Inbox } from './inbox.js';
@@ -36,7 +36,7 @@ export class Email {
     // The same message ID as Nightmail's, so the mirror adds nothing twice.
     this.s.record({ id: p.messageId, role: 'user', kind: null, text: p.text, at: p.filedAt, tools: [], channel: 'email' }, false);
     this.s.work.insert({ id: `answer:${p.messageId}`, kind: 'answer', payload: answerPayload({ kind: 'agent_report', base: { messageId: p.messageId, threadId: '', sender: email, dmarc: 'AGENT',
-      route: { addressId: this.s.env.SUPPORT_ADDRESS_ID ?? null, key: `agent:${p.conversationId}` }, agent: { report: p.reportConversationId, credential: p.credential, credentialEnd: p.credentialEnd, filedAt: p.filedAt, subject: p.subject, text: p.text } } }) });
+      route: { addressId: this.s.env.SUPPORT_ADDRESS_ID ?? null, key: `agent:${p.conversationId}` }, agent: { report: p.reportConversationId, credential: p.credential, credentialEnd: p.credentialEnd, filedAt: p.filedAt, subject: p.subject, text: p.text, ...(p.triage ? { triage: p.triage } : {}) } } }) });
     await this.s.arm();
     return { ok: true, started: true };
   }
@@ -47,7 +47,8 @@ export class Email {
    */
   async send(answer: Answer, input: { text: string; to: string; subject?: string }, key: string) {
     if (!answer.agent) return external(nightmailApi(this.s.env).reply(answer.threadId, { replyToMessageId: answer.messageId, text: input.text, to: input.to, addressId: answer.route.addressId, ...input.subject ? { subject: input.subject } : {} }, key));
-    const sent = await external(nightmailApi(this.s.env).startThread({ to: [input.to], subject: AGENT_SUBJECT, text: agentEmail(answer.agent, input.text) }, key));
+    const isFeedback = answer.agent.triage?.classification === 'bug' || answer.agent.triage?.classification === 'docs_gap';
+    const sent = await external(nightmailApi(this.s.env).startThread({ to: [input.to], subject: isFeedback ? AGENT_FEEDBACK_SUBJECT : AGENT_SUBJECT, text: agentEmail(answer.agent, input.text) }, key));
     if (this.s.meta()!.threadId !== sent.threadId || !this.s.meta()!.agentSent) {
       this.s.update(m => { m.threadId = sent.threadId; m.agentSent = { messageId: sent.id, threadId: sent.threadId }; });
       await external(this.s.env.DB.prepare('UPDATE conversations SET thread_id = ?, updated_at = ? WHERE id = ?').bind(sent.threadId, Date.now(), this.s.meta()!.conversationId).run());
@@ -461,6 +462,27 @@ export class Email {
         save();
       }
       if (progress.linked) { progress.text = null; save(); return; }
+      // Triaged bug and docs_gap feedback reports get an immediate output-gated acknowledgement with their triage
+      // summary and verified GitHub issue link (no extra model call).
+      const triage = answer.agent?.triage;
+      if (triage && (triage.classification === 'bug' || triage.classification === 'docs_gap')) {
+        const plain = plainText(agentTriageReply(triage));
+        const checked = gate(plain, gateScope);
+        progress.mode = verified ? 'verified' : 'general';
+        progress.model = plain;
+        progress.replied = true;
+        if (!checked.ok) {
+          this.s.record({ id: progress.gatedDraft ??= newId('msg'), role: 'assistant', kind: 'held', text: plain, at: new Date().toISOString(), tools: [], channel: 'email', reason: 'gate' });
+          progress.gated = checked.reasons;
+          progress.text = HELD;
+          save();
+          await this.heldTicket(progress, save, checked.reasons, body, answer.messageId, dmarc);
+          return;
+        }
+        progress.text = plain;
+        save();
+        return;
+      }
       // The conversation's limits and the daily turn caps, charged once per answer (the nudge included).
       if (progress.allowed === undefined) {
         progress.refused = this.s.admit(meta);
@@ -537,8 +559,11 @@ export class Email {
         for (const prompt of [input, { ...input, text: NUDGE, images: [] }]) {
           if (prompt !== input && (progress.model !== undefined || refused || turn.unticketed || stop.signal.aborted)) break;
           const turns = prompt === input ? 1 : 0;
-          const result: TurnResult = await external(agent.turn(prompt, this.a.toolHost(), () => {}, stop.signal).catch(error => { this.s.chargeLost(error, turns); throw error; }));
-          this.s.charge(result.usage, turns, failedTurn(result, progress.model !== undefined));
+          const timedOut = AbortSignal.timeout(TURN_MS);
+          const result: TurnResult = await external(agent.turn(prompt, this.a.toolHost(), () => {}, AbortSignal.any([stop.signal, timedOut])).catch(error => { this.s.chargeLost(error, turns); throw error; }));
+          const expired = timedOut.aborted && result.aborted && !turn.stopReason;
+          this.s.charge(result.usage, turns, expired || failedTurn(result, progress.model !== undefined));
+          if (expired) { log('warn', { event: 'email', code: 'TURN_TIMED_OUT', conversation: meta.conversationId }); break; }
           refused ||= !!result.refused;
         }
       } finally { if (this.s.turn === turn) this.s.turn = null; }

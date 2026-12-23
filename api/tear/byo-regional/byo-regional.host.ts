@@ -78,7 +78,7 @@ const env = {
   NIGHTMAIL_REGIONAL_SENDING: "true",
   NIGHTMAIL_BYO_V2: "true",
   BYO_TEMPLATE_URL: "https://templates.nightmail.app/v4.yaml",
-  BYO_V5_TEMPLATE_URL: "https://templates.nightmail.app/v5.yaml",
+  BYO_V5_TEMPLATE_URL: `https://nightmail-byo-templates-${PLATFORM_ACCOUNT}.s3.us-east-2.amazonaws.com/byo/6.1.yaml`,
   BYO_EVENTS_ORIGIN: "https://events.nightmail.app",
   AWS_ACCESS_KEY_ID: "AKIATEARPLATFORM0001",
   AWS_SECRET_ACCESS_KEY: "tear-platform-secret",

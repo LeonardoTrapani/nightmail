@@ -36,7 +36,7 @@ export const isSitePage = (pathname: string) => /^\/(?:compare|pricing|alternati
 export const isMissingComparePage = (pathname: string) => pathname === '/compare' || isSitePage(pathname) || (SITE_ROOT_PAGES.some(page => pathname.startsWith(`${page}/`)) && !isSiteRootPage(pathname));
 /** Where a reference page the build didn't make is (app/site-pages.ts writes one per operation): not found, rather than
  *  the docs' "Page not found" with 200, which search engines count as a soft 404. */
-export const isMissingDocsPage = (pathname: string) => pathname.startsWith('/docs/api/');
+export const isMissingDocsPage = (pathname: string) => pathname.startsWith('/docs/api/') || /^\/docs\/[^/]+\.md$/.test(pathname);
 /** Where a legal document the build didn't make a page for is (app/site-pages.ts writes one per document): not found,
  *  for the same reason. (/legal itself, and /legal/ on its way there, are the index.) */
 export const isMissingLegalPage = (pathname: string) => /^\/legal\/[^/]/.test(pathname);

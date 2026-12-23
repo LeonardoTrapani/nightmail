@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties, type FormEvent, type K
 import { Link, useNavigate, useLocation } from 'react-router'
 import { useQueryClient } from '@tanstack/react-query'
 import { ArrowUpRight, Check, ChevronDown, ChevronRight, CreditCard, MoreHorizontal } from 'lucide-react'
-import { Alert, Button, ConfirmDialog, ControlSkeleton, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, IconButton, Input, Meter, Pagination, SectionHeader, Skeleton, StatusBadge, Switch, Tabs, useToast, type Column } from '../../components/ui'
+import { Alert, Button, ConfirmDialog, ControlSkeleton, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, IconButton, Input, Meter, Pagination, Panel, SectionHeader, SettingRow, Skeleton, StatusBadge, Switch, Tabs, useToast, type Column } from '../../components/ui'
 import { useApiDef, useApiQuery, useSession, useWorkspaceAccess } from '../../data/context'
 import { queries } from '../../data/queries'
 import { request } from '../../data/live'
@@ -10,7 +10,8 @@ import { ApiError, errorText, type Identity } from '../../data/types'
 import type { Usage } from '../../data/usage'
 import { billingApi, billingStatus, cardBrand, centsUsd, declineText, fullDay, monthDay, parseDollars, priceUc, total, usd, type AutoRechargeInput, type BillingSummary, type LedgerEntry, type Payment } from '../../data/billing'
 import { useCursorPagination } from '../../lib/pagination'
-import { date, number } from '../../lib/format'
+import { number, shortDateTime, shortDateTimeZoned, utcDate } from '../../lib/format'
+import { ZoneHeader } from '../../components/TimeZoneToggle'
 import './billing.css'
 import { productName } from '../../../../api/src/brand'
 import { GOOD_STANDING } from '../../../../api/src/standing-model'
@@ -21,10 +22,10 @@ type RowProps = { title: ReactNode; error?: ReactNode; children: ReactNode }
 const cardLabel = (card: { brand: string; last4: string }) => `${cardBrand(card.brand)}\u00a0••••\u00a0${card.last4}`
 const final = (payment: Payment | undefined) => !!payment && !['created', 'pending', 'requires_action'].includes(payment.status)
 const gigabytes = (bytes: number) => `${(bytes / 1e9).toLocaleString('en-US', { maximumFractionDigits: bytes > 0 && bytes < 1e8 ? 2 : 1 })} GB`
-/** The UTC calendar month usage counts in, as "Nov 1 – Nov 30". */
+/** The UTC calendar month usage counts in, as "Nov 1 – Nov 30 UTC". */
 function period() {
   const now = new Date(), year = now.getUTCFullYear(), month = now.getUTCMonth()
-  return `${monthDay(new Date(Date.UTC(year, month, 1)).toISOString())} – ${monthDay(new Date(Date.UTC(year, month + 1, 0)).toISOString())}`
+  return `${monthDay(new Date(Date.UTC(year, month, 1)).toISOString())} – ${monthDay(new Date(Date.UTC(year, month + 1, 0)).toISOString())} UTC`
 }
 /** Emails beyond a free allowance at the published price, in µ¢ (billing/rates.ts is the price list). */
 const emailsCost = (count: number, free: number) => BigInt(Math.max(0, count - free)) * RATES.emailUc
@@ -65,9 +66,9 @@ export function BillingSection({ row: Row }: { row: (props: RowProps) => ReactNo
   return <div className="billing">
     {canAdminister && !free && state && <BillingAlerts state={state} summary={b} />}
     <Summary summary={b} usage={usage} state={state} admin={canAdminister} onAdd={() => setAdding(true)} onBalance={() => setAbout(true)} />
-    {canAdminister && !free && <div className="settings-rows billing-rows"><AutoRecharge summary={b} Row={Row} /></div>}
+    {canAdminister && !free && <Panel settings><AutoRecharge summary={b} Row={Row} /></Panel>}
     <UsageSection summary={b} usage={usage} failed={reading.isError} admin={canAdminister} charged={!free && state?.enforcement === 'enforce'} />
-    {limited && <div className="settings-rows billing-rows"><DailyLimit usage={usage} /></div>}
+    {limited && <Panel settings><DailyLimit usage={usage} /></Panel>}
     {canAdminister && <History />}
     {canAdminister && b && <AddCredit open={adding} onOpenChange={setAdding} summary={b} />}
     {canAdminister && b?.balance && <BalanceDetails open={about} onOpenChange={setAbout} balance={b.balance} />}
@@ -100,7 +101,7 @@ function Summary({ summary: b, usage, state, admin, onAdd, onBalance }: { summar
     admin && { label: 'Balance', value: <BalanceFigure summary={b} onOpen={onBalance} />, money: true },
     admin && { label: 'Payment method', value: <CardControl summary={b} />, note: b && card ? `Expires ${String(card.expMonth).padStart(2, '0')}/${String(card.expYear).slice(-2)}` : null },
   ]
-  return <section className="billing-summary" aria-labelledby="billing-plan">
+  return <Panel as="section" settings className="billing-summary" aria-labelledby="billing-plan">
     <div className="billing-summary__head">
       <h2 id="billing-plan" className="billing-summary__plan"><span>{free ? 'Free plan' : 'Pay as you go'}</span><span className="billing-summary__state">{badge && <StatusBadge status={badge.label} tone={badge.tone} />}</span></h2>
       {admin && !free && <Button variant="primary" disabled={!b?.balance} onClick={onAdd}>Add credit</Button>}
@@ -111,7 +112,7 @@ function Summary({ summary: b, usage, state, admin, onAdd, onBalance }: { summar
       <dd className="billing-summary__value" data-money={fact.money || undefined}>{fact.value}</dd>
       <dd className="billing-summary__note">{fact.note}</dd>
     </div>)}</dl>
-  </section>
+  </Panel>
 }
 // The balance, which opens its parts.
 function BalanceFigure({ summary: b, onOpen }: { summary: BillingSummary | undefined; onOpen: () => void }) {
@@ -144,7 +145,7 @@ function UsageSection({ summary: b, usage, failed, admin, charged }: { summary: 
   const unavailable = failed && !usage
   return <section className="billing-section" aria-labelledby="billing-usage-title">
     <SectionHeader title={<span id="billing-usage-title">Usage this month</span>} actions={<Link to="/legal/terms#prices" className="billing-link" title="Pricing">Pricing<ArrowUpRight size={12} aria-hidden="true" /></Link>} />
-    <div className="billing-usage" data-charged={charged || undefined}>
+    <Panel settings><div className="billing-usage" data-charged={charged || undefined}>
       <UsageMeter label="Sent" terms={`${PRICE} beyond free`} used={counts?.billedSent} free={RATES.freeSentEmails} unit="sent" cost={sentCost} unavailable={unavailable} />
       {admin && <UsageMeter label="Received" terms={`${PRICE} beyond free`} used={counts?.billedReceived ?? undefined} free={RATES.freeReceivedEmails} unit="received" cost={receivedCost} unavailable={unavailable} />}
       <UsageMeter label="Stored past 90 days" terms={`${usd(RATES.storageUcPerGbMonth)} per GB a month beyond free`} used={aged ?? undefined} free={freeBytes} format={gigabytes} cost={storageCost} />
@@ -152,7 +153,7 @@ function UsageSection({ summary: b, usage, failed, admin, charged }: { summary: 
         <span>{charged ? 'Total this month' : 'Total at list price'}</span>
         <span className="billing-usage__cost">{total !== null ? usd(total) : unavailable && !admin ? '—' : <Skeleton width={64} height={16} />}</span>
       </div>
-    </div>
+    </div></Panel>
   </section>
 }
 function UsageMeter({ label, terms, used, free, unit, format = number, cost, unavailable }: { label: string; terms: string; used: number | undefined; free: number; unit?: string; format?: (value: number) => string; cost: bigint | null; unavailable?: boolean }) {
@@ -178,12 +179,12 @@ function DailyLimit({ usage }: { usage: Usage | undefined }) {
   const at = daily?.step ?? null, custom = daily?.cap != null && daily.step === null
   const share = daily?.cap != null ? Math.min(1, daily.used / Math.max(1, daily.cap)) : 0, evaluating = daily?.step === 0
   return <details className="usage-limit">
-    <summary className="settings-row">
-      <span className="settings-row__label"><span className="usage-limit__title">Daily limit<ChevronDown size={14} aria-hidden="true" />{custom && <StatusBadge status="Limited" tone="neutral" />}</span></span>
-      <span className="settings-row__control">{daily?.cap != null ? <span className="usage-meter" title={evaluating ? `Evaluation: the first ${number(daily.cap)} recipients, once. Their results take about an hour.` : daily.resetAt ? `Capacity frees up from ${date(daily.resetAt, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })} UTC` : undefined}>
+    <summary className="ui-setting-row">
+      <span className="ui-setting-row__text"><span className="ui-setting-row__title"><span className="usage-limit__title">Daily limit<ChevronDown size={14} aria-hidden="true" />{custom && <StatusBadge status="Limited" tone="neutral" />}</span></span></span>
+      <span className="ui-setting-row__control">{daily?.cap != null ? <span className="usage-meter" title={evaluating ? `Evaluation: the first ${number(daily.cap)} recipients, once. Their results take about an hour.` : daily.resetAt ? `Capacity frees up from ${utcDate(daily.resetAt, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })} UTC` : undefined}>
         <span className="usage-meter__track" data-full={share >= 0.9 || undefined} role="meter" aria-label={evaluating ? 'Evaluation recipients sent' : 'Recipients used in the last 24 hours'} aria-valuemin={0} aria-valuemax={daily.cap} aria-valuenow={daily.used}><i style={{ transform: `scaleX(${share})` }} /></span>
         <span className="usage-meter__count">{number(daily.used)} / {number(daily.cap)}</span>
-      </span> : <Skeleton width={160} height={20} />}</span>
+      </span> : <Skeleton width={200} height={20} />}</span>
     </summary>
     <div className="usage-steps-section">
       <ol className="usage-steps">{steps.map((step, index) => {
@@ -248,7 +249,7 @@ function AutoRecharge({ summary: b, Row }: { summary: BillingSummary | undefined
   const [editing, setEditing] = useState<'edit' | 'enable' | null>(null)
   const [pending, setPending] = useState(false)
   const settings = b?.autoRecharge
-  if (!b || !settings) return <Row title="Auto-recharge"><Skeleton width={96} height={20} /><ControlSkeleton width={104} /></Row>
+  if (!b || !settings) return <SettingRow title="Auto-recharge"><Skeleton width={96} height={20} /><ControlSkeleton width={104} /></SettingRow>
   const hasCard = !!b.paymentMethod
   const status = b.state.autoRecharge === 'capped' ? <StatusBadge status="Limit reached" tone="warning" /> : settings.pending ? <StatusBadge status="Adding credit" tone="info" />
     : <span className="billing-recharge__amounts">{dollars(settings.amountCents)} below {dollars(settings.thresholdCents)}</span>
@@ -257,14 +258,14 @@ function AutoRecharge({ summary: b, Row }: { summary: BillingSummary | undefined
     try { await billingApi.autoRecharge({ enabled: false, thresholdCents: settings!.thresholdCents, amountCents: settings!.amountCents, monthlyCapCents: settings!.monthlyCapCents }); refresh(); toast('Auto-recharge is off', 'success') }
     catch (cause) { toast(errorText(cause), 'error') } finally { setPending(false) }
   }
-  return <Row title="Auto-recharge">
+  return <SettingRow title="Auto-recharge">
     <span className="cluster settings-inline billing-recharge">
       {status}
       <Button size="sm" onClick={() => setEditing('edit')}>Edit</Button>
       <Switch label={<span className="sr-only">Auto-recharge</span>} checked={settings.enabled} disabled={pending || !hasCard} onCheckedChange={on => { if (on) setEditing('enable'); else void turnOff() }} />
     </span>
     {editing && <RechargeDialog key={JSON.stringify(settings)} settings={settings} hasCard={hasCard} enable={editing === 'enable'} capped={b.state.autoRecharge === 'capped'} Row={Row} onClose={() => setEditing(null)} />}
-  </Row>
+  </SettingRow>
 }
 function RechargeDialog({ settings, hasCard, enable, capped, Row, onClose }: { settings: NonNullable<BillingSummary['autoRecharge']>; hasCard: boolean; enable: boolean; capped: boolean; Row: (props: RowProps) => ReactNode; onClose: () => void }) {
   const refresh = useBillingRefresh(), toast = useToast()
@@ -389,7 +390,7 @@ const KIND: Record<Payment['kind'], string> = { checkout: 'Top-up · Checkout', 
 const paymentNote = (p: Payment) => p.status === 'failed' && p.failure ? declineText(p.failure.code) : p.card ? cardLabel(p.card) : null
 const paymentColumns: Column<Payment>[] = [
   { key: 'kind', label: 'Payment', render: p => <span className="billing-stack"><span>{KIND[p.kind]}</span>{paymentNote(p) && <span className="muted billing-stack__note">{paymentNote(p)}</span>}</span>, cardRender: p => KIND[p.kind], card: 'title' },
-  { key: 'at', label: 'Date', width: 124, render: p => date(p.at, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' }), card: 'line' },
+  { key: 'at', label: <ZoneHeader prefix="Date" />, width: 156, render: p => shortDateTime(p.at), cardRender: p => shortDateTimeZoned(p.at), card: 'line' },
   { key: 'amount', label: 'Amount', width: 104, align: 'right', render: p => p.kind === 'setup' ? '—' : centsUsd(p.totalCents ?? p.amountCents), card: 'aside' },
   { key: 'status', label: 'Status', width: 248, render: p => <span className="cluster billing-links"><PaymentStatusBadge payment={p} /><PaymentLinks payment={p} /></span>, card: 'line' },
 ]
@@ -444,22 +445,30 @@ function AddCredit({ open, onOpenChange, summary: b }: { open: boolean; onOpenCh
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>(null)
   const [charging, setCharging] = useState<string | null>(null)
+  // Keep one idempotency key per (amount, method) submission until a terminal outcome or dialog close so retries after
+  // a timeout, lost response, or ambiguous poll cannot double-charge.
+  const submitKey = useRef<{ signature: string; key: string } | null>(null)
+  useEffect(() => { if (!open) submitKey.current = null }, [open])
   useEffect(() => { if (open) { setConfirming(false); setError(null); setMethod(card ? 'saved_card' : 'checkout') } }, [open, card])
   const amount = preset === 'custom' ? parseDollars(custom) : preset
   const invalid = amount === null || amount < CREDIT.minTopUpCents || amount > CREDIT.maxTopUpCents
   const charge = usePaymentPoll(charging, payment => {
     setCharging(null); setBusy(false); refresh()
+    if (final(payment)) submitKey.current = null
     if (payment?.status === 'succeeded') { toast(added(payment.amountCents), 'success'); onOpenChange(false) }
     else setError(new Error(payment?.failure ? `${declineText(payment.failure.code)}.` : 'The charge didn’t finish. Check Payments in a minute.'))
   })
   async function pay() {
-    if (invalid) return
+    if (invalid || busy || charge.waiting) return
     if (amount! > 20_000 && !confirming) { setConfirming(true); return }
+    const signature = `${amount!}:${method}`
+    if (submitKey.current?.signature !== signature) submitKey.current = { signature, key: crypto.randomUUID() }
+    const key = submitKey.current.key
     setBusy(true); setError(null)
     try {
-      const result = await billingApi.topUp({ amountCents: amount!, method })
+      const result = await billingApi.topUp({ amountCents: amount!, method }, key)
       if (result.checkoutUrl) { window.location.assign(result.checkoutUrl); return }
-      if (result.status === 'succeeded' || result.status === 'failed') { setCharging(null); setBusy(false); refresh(); if (result.status === 'succeeded') { toast(added(amount!), 'success'); onOpenChange(false) } else setError(new Error('The card was declined.')); return }
+      if (result.status === 'succeeded' || result.status === 'failed') { submitKey.current = null; setCharging(null); setBusy(false); refresh(); if (result.status === 'succeeded') { toast(added(amount!), 'success'); onOpenChange(false) } else setError(new Error('The card was declined.')); return }
       setCharging(result.attemptId)
     } catch (cause) { setError(cause); setBusy(false) }
   }
@@ -470,13 +479,13 @@ function AddCredit({ open, onOpenChange, summary: b }: { open: boolean; onOpenCh
       <Button variant="primary" loading={working} disabled={invalid} onClick={() => void pay()}>{confirming ? `Add ${centsUsd(amount ?? 0)}` : method === 'checkout' ? 'Continue to Stripe' : `Charge ${amount !== null && !invalid ? centsUsd(amount) : ''}`.trim()}</Button></>}>
     {confirming ? <p className="billing-add__confirm">Add <b>{centsUsd(amount ?? 0)}</b> to this workspace’s balance? {method === 'saved_card' && card ? `${cardLabel(card)} is charged now.` : 'You pay in Stripe Checkout, where any tax is added.'}</p> : <>
       <div className="billing-choice" role="radiogroup" aria-label="Amount" onKeyDown={working ? undefined : radioKeys<number | 'custom'>([...PRESETS, 'custom'], preset, setPreset)}>
-        {[...PRESETS, 'custom' as const].map(value => <button key={value} type="button" role="radio" aria-checked={preset === value} tabIndex={preset === value ? 0 : -1} className="billing-choice__item" disabled={working} onClick={() => setPreset(value)}>{value === 'custom' ? 'Custom' : centsUsd(value).replace('.00', '')}</button>)}
+        {[...PRESETS, 'custom' as const].map(value => <button key={value} type="button" role="radio" aria-checked={preset === value} tabIndex={preset === value ? 0 : -1} className="billing-choice__item" disabled={working} onClick={() => setPreset(value)}>{value === 'custom' ? 'Custom' : centsUsd(value).replace('.00', '')}{preset === value && <Check size={14} aria-hidden="true" className="billing-choice__check" />}</button>)}
       </div>
       {preset === 'custom' && <span className="billing-dollars billing-add__custom"><span aria-hidden="true">$</span><Input autoFocus aria-label={`Amount in dollars, ${dollars(CREDIT.minTopUpCents)} to ${dollars(CREDIT.maxTopUpCents)}`} inputMode="decimal" placeholder="75" value={custom} disabled={working} onChange={event => setCustom(event.target.value)} /></span>}
       {preset === 'custom' && custom && invalid && <p className="ui-field__error" role="alert">Add {dollars(CREDIT.minTopUpCents)} to {dollars(CREDIT.maxTopUpCents)} at a time.</p>}
       <div className="billing-methods" role="radiogroup" aria-label="Pay with" onKeyDown={working ? undefined : radioKeys<typeof method>(card ? ['saved_card', 'checkout'] : ['checkout'], method, setMethod)}>
-        {card && <button type="button" role="radio" aria-checked={method === 'saved_card'} tabIndex={method === 'saved_card' ? 0 : -1} className="billing-method" disabled={working} onClick={() => setMethod('saved_card')}><CreditCard size={16} aria-hidden="true" /><span>Charge {cardLabel(card)}</span></button>}
-        <button type="button" role="radio" aria-checked={method === 'checkout'} tabIndex={method === 'checkout' ? 0 : -1} className="billing-method" disabled={working} onClick={() => setMethod('checkout')}><ArrowUpRight size={16} aria-hidden="true" /><span>Pay with Stripe Checkout</span></button>
+        {card && <button type="button" role="radio" aria-checked={method === 'saved_card'} tabIndex={method === 'saved_card' ? 0 : -1} className="billing-method" disabled={working} onClick={() => setMethod('saved_card')}><CreditCard size={16} aria-hidden="true" /><span>Charge {cardLabel(card)}</span>{method === 'saved_card' && <Check size={14} aria-hidden="true" className="billing-choice__check" />}</button>}
+        <button type="button" role="radio" aria-checked={method === 'checkout'} tabIndex={method === 'checkout' ? 0 : -1} className="billing-method" disabled={working} onClick={() => setMethod('checkout')}><ArrowUpRight size={16} aria-hidden="true" /><span>Pay with Stripe Checkout</span>{method === 'checkout' && <Check size={14} aria-hidden="true" className="billing-choice__check" />}</button>
       </div>
     </>}
     <p className="muted billing-add__terms">{TERMS}</p>

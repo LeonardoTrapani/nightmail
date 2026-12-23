@@ -4,14 +4,15 @@ import { talliesEnabled } from '../sending/tallies.js';
 import { emailAccepted, emailBounced, emailComplained, emailDelivered } from '../sending/outcomes.js';
 import type { z } from '@hono/zod-openapi';
 import { type SQL, sql, and, eq, inArray, gt, lte } from 'drizzle-orm';
-import type { DbExecutor, Actor, JobHandler } from '../core/types.js';
+import type { Config, DbExecutor, Actor, JobHandler } from '../core/types.js';
 import { ApiError } from '../core/errors.js';
 import { retryDatabaseFailures, JobDeferred } from '../core/jobs.js';
 import { CAMPAIGN_ACTIVE } from '../core/states.js';
 import { emails, type CampaignStatsGroup, campaigns, type StoredCampaignStats } from '../db/sending.js';
 import { RAMP_POLICY } from '../sending/admission.js';
 import { type RampLines, RAMP } from '../standing-model.js';
-import { scope, CAMPAIGN_STATS, type CampaignStats, emptyCounts, deliveryView, PROBE, AUTO_PAUSE, RAMP_CHECK } from '../sending/schemas.js';
+import { scope, CAMPAIGN_STATS, type CampaignStats, type LinkDaily, emptyCounts, deliveryView, PROBE, AUTO_PAUSE, RAMP_CHECK } from '../sending/schemas.js';
+import { linkBudget } from '../domains/link-domains.js';
 import type { RunRow } from './materialize.js';
 
 /**
@@ -61,9 +62,12 @@ export function listedStats(row: Pick<typeof campaigns.$inferSelect, 'reviewId' 
  * per-email event indexes for all of them. A stored count that saw more emails than are left is kept: the 30-day
  * retention removed the rest, and a finished campaign's figures outlive its emails.
  */
-export async function campaignStats(db: DbExecutor, a: Pick<Actor, 'workspaceId'>, rows: (typeof campaigns.$inferSelect)[]) {
+export async function campaignStats(db: DbExecutor, a: Pick<Actor, 'workspaceId'>, rows: (typeof campaigns.$inferSelect)[], config?: Config) {
   const result = new Map<string, z.infer<typeof CampaignStats>>();
   if (!rows.length) return result;
+  const linkDaily = config?.linkHost && config.linkWarmup && rows.some(row => row.waitingReason === 'link_budget')
+    ? await linkBudget(db, config, a.workspaceId).then(b => b ? { today: b.share, next: b.nextShare } : null)
+    : null;
   const useTallies = await talliesEnabled(db);
   const countedAt = new Date().toISOString();
   if (useTallies) {
@@ -74,7 +78,7 @@ export async function campaignStats(db: DbExecutor, a: Pick<Actor, 'workspaceId'
       const stored = storedStats(row), counted = grouped.filter(item => item.campaignId === row.id);
       const tallyEmails = counted.reduce((n, item) => n + item.count, 0);
       const kept = stored && (stored.frozen || stored.emails > tallyEmails);
-      result.set(row.id, statsView(row, kept ? stored.groups : counted, kept ? stored.computedAt : countedAt));
+      result.set(row.id, statsView(row, kept ? stored.groups : counted, kept ? stored.computedAt : countedAt, linkDaily));
     }
     return result;
   }
@@ -84,11 +88,11 @@ export async function campaignStats(db: DbExecutor, a: Pick<Actor, 'workspaceId'
   for (const row of rows) {
     const stored = storedStats(row), counted = grouped.filter(item => item.campaignId === row.id);
     const kept = stored && (backgroundCounted(row) || stored.emails > counted.reduce((n, item) => n + item.count, 0));
-    result.set(row.id, statsView(row, kept ? stored.groups : counted, kept ? stored.computedAt : countedAt));
+    result.set(row.id, statsView(row, kept ? stored.groups : counted, kept ? stored.computedAt : countedAt, linkDaily));
   }
   return result;
 }
-function statsView(row: typeof campaigns.$inferSelect, groups: CampaignStatsGroup[], computedAt: string): z.infer<typeof CampaignStats> {
+function statsView(row: typeof campaigns.$inferSelect, groups: CampaignStatsGroup[], computedAt: string, linkDaily: LinkDaily | null = null): z.infer<typeof CampaignStats> {
   const real = { accepted: 0, delivered: 0, bounced: 0, complained: 0, opened: 0, clicked: 0, failed: 0, deliveryDelayed: 0 };
   const counts = emptyCounts(), totals = { ...real, simulated: 0 };
   for (const item of groups) {
@@ -100,7 +104,7 @@ function statsView(row: typeof campaigns.$inferSelect, groups: CampaignStatsGrou
     }
   }
   const rate = (numerator: number, denominator: number, enabled = true) => ({ numerator, denominator, value: denominator && enabled ? numerator / denominator : null });
-  return { id: row.id, name: row.draft.name, state: row.state, tracking: row.draft.tracking, counts, delivery: deliveryView(row), totals,
+  return { id: row.id, name: row.draft.name, state: row.state, tracking: row.draft.tracking, counts, delivery: deliveryView(row, null, [], linkDaily), totals,
     rates: { delivery: rate(real.delivered, real.accepted), bounce: rate(real.bounced, real.accepted), complaint: rate(real.complained, real.accepted), open: rate(real.opened, real.delivered, row.draft.tracking), click: rate(real.clicked, real.delivered, row.draft.tracking) }, computedAt };
 }
 const addGroups = (sum: CampaignStatsGroup[], page: CampaignStatsGroup[]) => {

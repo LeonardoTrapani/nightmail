@@ -2,12 +2,13 @@ import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 're
 import { Link, useNavigate, useSearchParams } from 'react-router'
 import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronDown, ExternalLink } from 'lucide-react'
-import { Alert, Button, Checkbox, ConfirmDialog, CopyButton, SecretCode, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, Field, Input, PageHeader, Select, StatusBadge, Tabs, Textarea, useToast, type Column, type MenuItem, type Tone } from '../../components/ui'
+import { Alert, Button, Checkbox, ConfirmDialog, CopyButton, SecretCode, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, Field, Input, Select, StatusBadge, Textarea, useToast, type Column, type MenuItem, type Tone } from '../../components/ui'
 import { useSession } from '../../data/context'
 import { noteKinds, noteSeverities, noteStatuses, statusLabel, uiNotesApi, uiNotesKey, type NoteKind, type NoteSeverity, type NoteStatus, type UiNote } from '../../data/ui-notes'
-import { relativeTime, shortDateTime } from '../../lib/format'
+import { relativeTime, shortDateTimeZoned } from '../../lib/format'
 import { setUiNotesMode, useUiNotesMode } from '../../lib/ui-notes-mode'
-import { GlassLink, NotesToolbar, noteColumnDefs, operatorTabPath, StaffOnly, useOperatorTabs } from './skeletons'
+import { NotesToolbar, noteColumnDefs, StaffOnly } from './skeletons'
+import { OperatorFrame } from './frame'
 import { InfiniteMore } from './shared'
 import { errorText } from '../../data/types'
 import { useDebounced } from '../../lib/pagination'
@@ -25,7 +26,7 @@ const Thumb = ({ note }: { note: UiNote }) => <span className="op-shot">{note.sc
 
 export function OperatorNotesPage() {
   // Only for the people the API allows (GET /v1/me uiNotes); the API answers 404 to everyone else.
-  const identity = useSession()?.identity, role = identity?.uiNotes === true ? identity.operator ?? null : null, canAct = role === 'operator', tabs = useOperatorTabs()
+  const identity = useSession()?.identity, role = identity?.uiNotes === true ? identity.operator ?? null : null, canAct = role === 'operator'
   const navigate = useNavigate(), client = useQueryClient(), toast = useToast(), notesOn = useUiNotesMode(Boolean(role))
   const [params, setParams] = useSearchParams()
   const status = params.get('status') ?? '', kind = params.get('kind') ?? ''
@@ -61,7 +62,7 @@ export function OperatorNotesPage() {
     { ...columnDef(noteColumnDefs, 'status'), render: note => <Status status={note.status} /> },
     { ...columnDef(noteColumnDefs, 'page'), render: note => <span className="op-cell op-muted-id" title={note.page.path}>{note.page.route}</span> },
     { ...columnDef(noteColumnDefs, 'kind'), render: note => kindLabel(note.kind) },
-    { ...columnDef(noteColumnDefs, 'created'), render: note => <span className="op-cell" title={`${shortDateTime(note.createdAt)} UTC`}>{relativeTime(note.createdAt)}{note.author?.name ? ` · ${note.author.name.split(' ')[0]}` : ''}</span>, cardRender: note => relativeTime(note.createdAt) },
+    { ...columnDef(noteColumnDefs, 'created'), render: note => <span className="op-cell" title={shortDateTimeZoned(note.createdAt)}>{relativeTime(note.createdAt)}{note.author?.name ? ` · ${note.author.name.split(' ')[0]}` : ''}</span>, cardRender: note => relativeTime(note.createdAt) },
     { ...columnDef(noteColumnDefs, 'actions'), render: note => <DropdownMenu label="Note actions" title={note.body.slice(0, 60)} items={[
       { label: 'Open on its page', onSelect: () => openOnPage(note) },
       ...canAct ? noteStatuses.filter(value => value !== note.status).map((value): MenuItem => ({ label: `Mark ${statusLabel[value].toLowerCase()}`, onSelect: () => void uiNotesApi.update(note.id, { status: value }).then(refresh, error => toast(errorText(error, 'Couldn’t update the note.'), 'error')) })) : [],
@@ -73,17 +74,17 @@ export function OperatorNotesPage() {
   const filtered = Boolean(q || kind || status)
   const clearFilters = () => { setSearch(''); setParams(previous => { const next = new URLSearchParams(previous); for (const name of ['q', 'status', 'kind']) next.delete(name); return next }, { replace: true }) }
   return <>
-    <PageHeader title="Operator" actions={<div className="cluster">{canAct && <Button onClick={() => setKeys(true)}>Agent keys</Button>}<GlassLink /></div>} />
-    <div className="op-page">
-      <Tabs value="notes" label="Operator views" items={tabs} onValueChange={value => { if (value !== 'notes') navigate(operatorTabPath(value)) }} />
-      <NotesToolbar search={search} status={status} kind={kind} onSearch={setSearch} onStatus={value => setParam('status', value)} onKind={value => setParam('kind', value)}
-        actions={selected.size ? <DropdownMenu label="Selected notes" title={`${selected.size} selected`} trigger={bulkTrigger} items={bulkItems} /> : bulkTrigger} />
-      {notes.isError && !notes.data ? <ErrorState error={notes.error} onRetry={() => void notes.refetch()} /> : <>
-        <DataTable className="op-notes" loading={notes.isPending} skeletonRows={6} rows={rows} rowKey={row => row.id} onRowClick={row => setOpen(row.id)} columns={columns}
-          empty={<EmptyState title={filtered ? 'No notes match' : 'No open notes'} action={filtered ? <Button onClick={clearFilters}>Clear filters</Button> : notesOn ? undefined : <Button onClick={() => setUiNotesMode(true)}>Turn on UI notes</Button>} />} />
-        <InfiniteMore query={notes} />
-      </>}
-    </div>
+    <OperatorFrame current="notes" actions={canAct ? <Button onClick={() => setKeys(true)}>Agent keys</Button> : undefined}>
+      <div className="op-page">
+        <NotesToolbar search={search} status={status} kind={kind} onSearch={setSearch} onStatus={value => setParam('status', value)} onKind={value => setParam('kind', value)}
+          actions={selected.size ? <DropdownMenu label="Selected notes" title={`${selected.size} selected`} trigger={bulkTrigger} items={bulkItems} /> : bulkTrigger} />
+        {notes.isError && !notes.data ? <ErrorState error={notes.error} onRetry={() => void notes.refetch()} /> : <>
+          <DataTable className="op-notes" loading={notes.isPending} skeletonRows={6} rows={rows} rowKey={row => row.id} onRowClick={row => setOpen(row.id)} columns={columns}
+            empty={<EmptyState title={filtered ? 'No notes match' : 'No open notes'} action={filtered ? <Button onClick={clearFilters}>Clear filters</Button> : notesOn ? undefined : <Button onClick={() => setUiNotesMode(true)}>Turn on UI notes</Button>} />} />
+          <InfiniteMore query={notes} />
+        </>}
+      </div>
+    </OperatorFrame>
     {open && <NoteDialog noteId={open} initial={rows.find(row => row.id === open)} canAct={canAct} onClose={() => setOpen(null)} onChanged={() => void refresh()} onOpenOnPage={openOnPage} />}
     {keys && <KeysDialog onClose={() => setKeys(false)} />}
     <ConfirmDialog open={bulkDelete} onOpenChange={setBulkDelete} danger title={`Delete ${selected.size} ${selected.size === 1 ? 'note' : 'notes'}?`} description="Their screenshots are deleted too. This can’t be undone." confirmLabel="Delete"
@@ -136,7 +137,7 @@ function NoteDialog({ noteId, initial, canAct, onClose, onChanged, onOpenOnPage 
         ['Box', e ? `${e.box.width} × ${e.box.height} at ${e.box.x}, ${e.box.y}` : null],
         ['Styles', styles ? <code className="op-note-styles">{styles}</code> : null],
         ['Shown on', `${note.context.viewport.width} × ${note.context.viewport.height} @${note.context.dpr}x · ${note.context.device} · ${note.context.theme} · build ${note.context.build}`],
-        ['Left', `${shortDateTime(note.createdAt)} UTC${note.author?.name ? ` by ${note.author.name}` : ''}`],
+        ['Left', `${shortDateTimeZoned(note.createdAt)}${note.author?.name ? ` by ${note.author.name}` : ''}`],
         ['Pull request', note.prUrl ? <a href={note.prUrl} target="_blank" rel="noreferrer">{note.prUrl} <ExternalLink size={11} aria-hidden="true" /></a> : null],
         ['ID', <span className="op-muted-id">{note.id}</span>],
       ]} />

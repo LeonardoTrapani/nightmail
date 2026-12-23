@@ -9,11 +9,10 @@ import { activityColumns, AudienceRouteSkeleton, consentColumns } from './skelet
 import { ContactStatus, ContactTable, date, ListPicker, nameTitle, noUnknown, riskLabels, riskSkipped, statusOptions, suppressionText, useAllowRisk, useAudienceLists } from './shared'
 import { ImportContactsDialog } from './import'
 import { BulkSubscribeDialog } from './bulk'
-import { AudienceHeader } from './header'
+import { AudienceFrame } from './header'
 import { useAdaptivePageSize, useCursorPagination, useDebounced, useSearchDraft } from '../../lib/pagination'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { AddressText } from '../../components/AddressText'
-
 // Search, consent status, list and page live in the URL (q, status, list, page), so Back from a contact, a reload or a
 // shared link shows the same contacts. Each change replaces the entry: Back leaves the page instead of undoing typing.
 export function ContactsPage() {
@@ -36,14 +35,13 @@ export function ContactsPage() {
   const served = query.isPlaceholderData ? undefined : query.data?.page
   useEffect(() => { if (served !== undefined && served !== page) update({ page: served }) }, [served, page])
   const filtered = Boolean(search || status || listId)
-  return <div className="audience-page">
-    <AudienceHeader actions={<><Button onClick={() => setImporting(true)}>Import contacts</Button><Button variant="primary" onClick={() => setAdd(true)}>Add contact</Button></>} />
+  return <AudienceFrame actions={<><Button onClick={() => setImporting(true)}>Import contacts</Button><Button variant="primary" onClick={() => setAdd(true)}>Add contact</Button></>}>
     <div className="data-toolbar"><div className="cluster"><SearchField className="search-box--list" aria-label="Search contacts" placeholder="Search email or name" value={draft} onChange={event => type(event.target.value)} /><Select className="audience-status-filter" aria-label="Filter by status" value={status} onValueChange={value => update({ status: value, page: 1 })} options={[{ value: '', label: 'All contacts' }, ...statusOptions]} /><ListPicker className="audience-list-filter" label="Filter by list" emptyLabel="All lists" value={listId} onChange={value => update({ list: value, page: 1 })} /></div>{status === 'unknown' && <Button onClick={() => setBulk(true)}>Mark as subscribed…</Button>}</div>
     {query.isError ? <><ErrorState error={query.error} onRetry={() => query.refetch()} /><Pagination page={page} pageSize={pageSize} onPageChange={next => update({ page: next })} /></> : <><ContactTable tableRef={tableRef} contacts={query.data?.items || []} status={status} lists={lists.data} listsLoading={lists.isPending} loading={query.isPending} minRows={pageSize} empty={filtered ? <EmptyState title={status === 'unknown' && !search ? noUnknown : status === 'risky' && !search && !listId ? 'No risky contacts' : 'No matching contacts'} action={<Button onClick={() => update({ q: '', status: '', list: '', page: 1 })}>Clear filters</Button>} /> : <EmptyState title="No contacts yet" action={<Button onClick={() => setImporting(true)}>Import contacts</Button>} />} />{query.isPending ? <PaginationSkeleton /> : <Pagination page={page} pageSize={pageSize} total={query.data.total} nextCursor={query.data.nextCursor} onPageChange={next => update({ page: next })} />}</>}
     {add && <ContactEditor onClose={() => setAdd(false)} />}
     {importing && <ImportContactsDialog listId={listId} onClose={() => setImporting(false)} />}
     {bulk && <BulkSubscribeDialog listId={listId || undefined} searchIgnored={Boolean(search)} onClose={() => setBulk(false)} />}
-  </div>
+  </AudienceFrame>
 }
 
 function ContactEditor({ contact, onClose }: { contact?: Contact; onClose: () => void }) {

@@ -1,50 +1,44 @@
-/* Overview (index.tsx): an edge-to-edge console with no rules. A 44px control strip, four figures as solid 82px wells
-   12px apart, then, 16px under them, the main column (the 172px activity band over the latest emails) beside a 296px inspector rail on a
-   calm surface of its own. Everything sits on the page's 16px gutter and parts by surface and space, never by a line
-   (latest.ts adds up these heights). Every async block has a fixed height, matched by its skeleton. */
+/* Overview (index.tsx), inside the page's one width: the page header with the range and stream, four figure cards
+   112px tall 12px apart, then, 24px under them, the main column (up to 960px: the 172px activity band over the five
+   latest emails) beside the 352px rail, 64px away (the Console's Activity page). Parts are told apart by card edge and
+   space, never by a rule across the page. Every async block has a fixed height, matched by its skeleton. */
 .ov-page { display: flex; flex: 1; flex-direction: column; width: 100%; min-width: 0; min-height: 0; }
 .ov-page > .ui-loading-layout { display: flex; flex: 1; flex-direction: column; min-height: 0; }
-/* A group's label: tracked mono capitals, faint. */
-.ov-label { margin: 0; color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); line-height: var(--leading-label); font-weight: 400; letter-spacing: var(--tracking-label); text-transform: uppercase; }
+/* A group's label: sentence case, muted. */
+.ov-label { margin: 0; color: var(--color-muted); font-size: var(--text-label); line-height: var(--leading-label); font-weight: var(--font-weight-medium); }
 
 /* The control strip: the title, then the range, the stream and the panel toggle. */
-.ui-page-header.ov-strip { flex: none; flex-wrap: nowrap; gap: var(--space-12); height: 44px; min-height: 44px; margin: 0; padding: 0 var(--space-8) 0 var(--space-16); }
+.ui-page-header.ov-strip { flex: none; flex-wrap: nowrap; gap: var(--space-12); height: var(--control-height); margin: 0 0 var(--page-head-gap); }
 .ov-strip > .cluster:last-child { flex-wrap: nowrap; gap: var(--space-8); min-width: 0; }
 .ov-controls { flex-wrap: nowrap; gap: var(--space-8); }
-/* The range: a flat segmented switch, a solid control track with its selected segment a solid step off it (white on
-   light, #3A3A3A on dark), no outline. It keeps no page bleed (ui.css gives a phone's tab strips one), so the 8px gap
-   to the stream picker stays. */
-.ov-controls .ui-tabs { gap: 0; height: var(--control-height); min-height: 0; margin: 0; padding: var(--space-2); overflow: visible; border-radius: var(--radius-sm); background: var(--color-control); }
-.ov-controls .ui-tabs__marker { display: none; }
-.ov-controls .ui-tab { height: calc(var(--control-height) - 2 * var(--space-2)); min-width: 38px; padding: 0 var(--space-8); border-radius: var(--radius-xs); font-family: var(--font-mono); font-size: var(--text-xs); transition: background var(--motion-duration) var(--ease-standard), color var(--motion-duration) var(--ease-standard); }
+/* The range: a flat segmented switch, a solid control track with its selected segment a step off it, no outline. It
+   keeps no page bleed (ui.css gives a phone's tab strips one), so the 8px gap to the stream picker stays. */
 /* Each segment's hit area reaches the track's edges, so the whole track is the control's target (44px on touch). */
-.ov-controls .ui-tab::before { content: ''; position: absolute; inset: calc(-1 * var(--space-2)) 0; }
-.ov-controls .ui-tab[aria-selected='true'] { background: var(--color-segment); color: var(--color-text); }
-.ov-controls .ui-tab:focus-visible:not([aria-selected='true']) { background: var(--color-control-focus); }
-.ov-controls .ui-tab[aria-selected='true']:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
 .ov-controls .ui-select-trigger { width: 136px; }
 .overview-reputation { display: inline-flex; align-items: center; gap: var(--space-8); padding-right: var(--space-8); color: inherit; text-decoration: none; white-space: nowrap; }
 @media (hover: hover) and (pointer: fine) { .overview-reputation:hover .muted { color: var(--color-text); } }
 .overview-reputation:focus-visible .muted { color: var(--color-text); }
-.ov-lead { flex: none; padding: var(--space-4) var(--space-16) var(--space-12); }
+.ov-lead { flex: none; padding: 0 0 var(--space-16); }
 
-/* Figures: four equal solid wells (#1F1F1F dark, #F4F4F4 light), 82px, 6px corners, 12px apart, on the page's 16px
-   gutter; no outline and no divider. A well is a link to its mail in Logs: a mono label with its hint at the right, the
-   figure (a rate names its limit at the row's right end, so a figure changing width moves nothing), and its buckets as sparkbars or, for a rate, a 20-cell gauge that ends at
-   the limit. Every figure is one mono size with tabular digits, rolling to a new value (@kitlangton/rolling-number).
-   Hover and focus are a solid step. */
-.ov-kpis { display: grid; flex: none; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-12); padding: 0 var(--space-16); }
-.ov-kpi { display: flex; flex-direction: column; min-width: 0; height: 82px; padding: var(--space-12) var(--space-16) var(--space-8); border-radius: var(--radius-sm); background: var(--color-well); color: inherit; text-decoration: none; }
+/* Figures: four equal cards (the card's fill under a faint border), 112px, 6px corners, 16px inside, 12px apart (the
+   Console's dashboard card). A card is a link to its mail in Logs: a label with its hint at the right, the figure (a rate names its limit
+   at the row's right end, so a figure changing width moves nothing), and its buckets as sparkbars or, for a rate, a
+   20-cell gauge that ends at the limit. Every figure is Inter with tabular digits, rolling to a new value
+   (@kitlangton/rolling-number). Hover and focus are a solid step. */
+.ov-kpis { display: grid; flex: none; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-12); }
+.ov-kpi { display: flex; flex-direction: column; min-width: 0; height: 112px; padding: var(--space-16); border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-card); color: inherit; text-decoration: none; }
+.ov-kpi:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.ov-kpi:where(:focus-visible) { border-color: var(--color-border-muted); }
 a.ov-kpi:focus-visible { background: var(--color-well-hover); text-decoration: none; }
 @media (hover: hover) and (pointer: fine) { a.ov-kpi:hover { background: var(--color-well-hover); } }
-.ov-kpi__head { display: flex; align-items: center; gap: var(--space-8); height: 14px; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-label); line-height: 14px; letter-spacing: var(--tracking-label); text-transform: uppercase; white-space: nowrap; }
+.ov-kpi__head { display: flex; align-items: center; gap: var(--space-8); height: var(--leading-xs); color: var(--color-muted); font-size: var(--text-md); line-height: var(--leading-xs); font-weight: var(--font-weight-medium); white-space: nowrap; }
 /* The hint is laid out from the column's right edge and pulled back by its own width, so a tweening count moves nothing. */
-.ov-kpi__hint { position: relative; flex: 1; align-self: stretch; min-width: 0; color: var(--color-faint); letter-spacing: 0; text-transform: none; font-variant-numeric: tabular-nums; }
+.ov-kpi__hint { position: relative; flex: 1; align-self: stretch; min-width: 0; color: var(--color-faint); font-variant-numeric: tabular-nums; }
 .ov-kpi__hint > span { position: absolute; top: 0; left: 100%; transform: translateX(-100%); }
 .ov-kpi .rn-react { font-variant-numeric: tabular-nums; }
-.ov-kpi__value { display: flex; align-items: baseline; gap: var(--space-8); height: 28px; margin-top: var(--space-4); white-space: nowrap; }
-.ov-kpi__figure { color: var(--color-text); font-family: var(--font-mono); font-size: var(--text-figure); line-height: 28px; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
-.ov-kpi__limit { margin-left: auto; color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); font-variant-numeric: tabular-nums; }
+.ov-kpi__value { display: flex; align-items: baseline; gap: var(--space-8); height: 36px; margin-top: var(--space-6); white-space: nowrap; }
+.ov-kpi__figure { color: var(--color-text); font-size: var(--text-figure-lg); line-height: 36px; font-weight: var(--font-weight-medium); letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.ov-kpi__limit { margin-left: auto; color: var(--color-faint); font-size: var(--text-label); font-variant-numeric: tabular-nums; }
 .ov-kpi[data-zone='near'] .ov-kpi__figure { color: var(--color-warning); }
 .ov-kpi[data-zone='over'] .ov-kpi__figure { color: var(--color-danger); }
 .ov-kpi__spark { display: flex; align-items: flex-end; height: 14px; margin-top: auto; }
@@ -58,28 +52,27 @@ a.ov-kpi:focus-visible { background: var(--color-well-hover); text-decoration: n
 .ov-gauge > i[data-on] { background: var(--color-accent-data); }
 .ov-gauge[data-zone='near'] > i[data-on] { background: var(--color-warning-marker); }
 .ov-gauge[data-zone='over'] > i[data-on] { background: var(--color-danger-marker); }
-/* No mail in the period: one quiet well across the four, its label and a sentence where the figures would be, the same
-   height (two rows of wells on a phone), so the figures replace it in place. */
+/* No mail in the period: one quiet card across the four, its label and a sentence where the figures would be, the same
+   height (two rows of cards on a phone), so the figures replace it in place. */
 .ov-kpi--empty { grid-column: 1 / -1; }
-.ov-kpi--empty > p { display: flex; align-items: center; height: 28px; margin-top: var(--space-4); color: var(--color-muted); font-size: var(--text-md); line-height: var(--leading-md); }
+.ov-kpi--empty > p { display: flex; align-items: center; height: 36px; margin-top: var(--space-6); color: var(--color-muted); font-size: var(--text-md); line-height: var(--leading-md); }
 /* Where there is no sidebar to carry it (the compact shell), the sender score card is a row under the figures; its
-   neutral tile is the tiles' well. */
-.ov-kpis > .score-card { grid-column: 1 / -1; --score-neutral: var(--color-well); --score-neutral-hover: var(--color-well-hover); }
+   neutral tile is the cards' fill. */
+.ov-kpis > .score-card { grid-column: 1 / -1; --score-neutral-hover: var(--color-layer-2); }
 
-/* The body: the main column beside the inspector rail, 16px under the wells and 24px apart, on the 16px gutter. The rail
-   is its own calm solid surface (#141414 dark, #F5F5F5 light), its right edge level with the last well's; hover and
-   controls inside it take the frame's solid steps. */
-.ov-split { display: grid; flex: 1; grid-template-columns: minmax(0, 1fr) 296px; column-gap: var(--space-24); min-width: 0; min-height: 0; padding: var(--space-16) var(--space-16) var(--space-16); }
+/* The body: the main column beside the rail (352px, 56px away: the Console's context panel), 24px under the cards, the
+   rail's right edge level with the last card's; hover and controls inside it take the frame's steps. */
+.ov-split { display: grid; flex: none; grid-template-columns: minmax(0, 1fr) var(--page-rail); column-gap: var(--page-rail-gap); min-width: 0; padding: var(--space-24) 0 0; }
 .ov-split__main { display: flex; flex-direction: column; min-width: 0; }
 .ov-split__aside { display: flex; flex-direction: column; gap: var(--space-24); min-width: 0; padding: var(--space-6) 0 0; background: none; }
-/* The rail: compact sections 24px apart, no rule between; labels in mono capitals. */
+/* The rail: compact sections 24px apart, no rule between. */
 .ov-split__aside > * { flex: none; }
-.ov-split__aside > .score-card { --score-neutral: var(--color-well); --score-neutral-hover: var(--color-well-hover); }
+.ov-split__aside > .score-card { --score-neutral-hover: var(--color-layer-2); }
 .ov-rail-section { display: flex; flex-direction: column; gap: var(--space-4); }
 .ov-rail-section > .ov-label { display: flex; align-items: center; height: 24px; }
 .ov-split__aside .next-steps { gap: var(--space-4); }
 .ov-split__aside .next-steps li > a { min-height: 34px; font-size: var(--text-md); }
-.ov-split__aside .next-steps li > a .muted { font-family: var(--font-mono); font-size: var(--text-label); }
+.ov-split__aside .next-steps li > a .muted { font-size: var(--text-label); }
 .ov-campaigns__head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); height: 24px; }
 .ov-campaigns__head .ui-button { margin-inline-end: calc(-1 * var(--button-pad-x)); }
 /* A row's arrow brightens with its row, at once: it doesn't move (score.css's nudge is for the score page's list). */
@@ -98,7 +91,7 @@ a.ov-kpi:focus-visible { background: var(--color-well-hover); text-decoration: n
 .ov-chart { display: flex; flex: none; flex-direction: column; gap: var(--space-4); height: 172px; padding: var(--space-6) 0; }
 .ov-chart__head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-16); height: 20px; }
 .ov-chart__plot { position: relative; height: 135px; }
-.ov-legend { display: flex; flex: none; align-items: center; gap: var(--space-16); color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-label); white-space: nowrap; }
+.ov-legend { display: flex; flex: none; align-items: center; gap: var(--space-16); color: var(--color-muted); font-size: var(--text-label); white-space: nowrap; }
 .ov-legend > span { display: inline-flex; align-items: center; gap: var(--space-6); }
 .ov-legend i { width: 10px; height: 2px; }
 .ov-legend :is(.ov-key--bounces, .ov-key--complaints) { width: 6px; height: 6px; border-radius: 50%; }
@@ -137,12 +130,12 @@ a.ov-kpi:focus-visible { background: var(--color-well-hover); text-decoration: n
 :root:not([data-theme='dark']) .ov-activity .ov-end--complaints { fill: var(--color-danger); }
 /* The readout beside the crosshair: a small overlay, a solid elevated surface on a soft drop, no edge line. */
 .ov-readout { position: absolute; top: 0; z-index: 2; display: grid; gap: var(--space-4); padding: var(--space-6) var(--space-8) var(--space-8); border: 0; border-radius: var(--radius-xs); background: var(--color-overlay-surface); box-shadow: var(--shadow-popover); font-size: var(--text-xs); line-height: 16px; pointer-events: none; }
-.ov-readout strong { color: var(--color-text); font-family: var(--font-mono); font-size: var(--text-label); font-weight: 400; }
-/* Fixed columns: the key, the name, the count, its share; the figures right-aligned in tabular mono. */
+.ov-readout strong { color: var(--color-text); font-size: var(--text-label); font-weight: var(--font-weight-medium); }
+/* Fixed columns: the key, the name, the count, its share; the figures right-aligned in tabular digits. */
 .ov-readout__rows { display: grid; grid-template-columns: 6px minmax(0, 1fr) auto 48px; align-items: center; gap: var(--space-4) var(--space-8); }
 .ov-readout__rows > span { color: var(--color-muted); white-space: nowrap; }
 .ov-readout i { width: 6px; height: 6px; }
-.ov-readout :is(b, em) { color: var(--color-text); font-family: var(--font-mono); font-weight: 400; font-variant-numeric: tabular-nums; text-align: right; }
+.ov-readout :is(b, em) { color: var(--color-text); font-weight: var(--font-weight-regular); font-variant-numeric: tabular-nums; text-align: right; }
 .ov-readout em { color: var(--color-faint); font-style: normal; }
 .ov-readout em[data-zone='near'] { color: var(--color-warning); }
 .ov-readout em[data-zone='over'] { color: var(--color-danger); }
@@ -154,15 +147,17 @@ a.ov-kpi:focus-visible { background: var(--color-well-hover); text-decoration: n
 .ov-legend[data-hidden] { visibility: hidden; }
 .ov-chart__plot--loading { border-radius: var(--radius-xs); background: var(--color-layer-1); animation: ui-pulse 1.2s ease-in-out infinite alternate; }
 
-/* Latest emails: Logs' dense 32px rows under a 32px label row, as many as fill the column (latest.ts). The label sits
-   on the gutter, level with the wells' edges; the head's bar spans the column and the rows' text sits 12px inside it. */
-.ov-latest { display: flex; flex-direction: column; min-width: 0; }
+/* Latest emails: the newest five (latest.ts), Logs' rows under a 32px label row. The label is level with the cards'
+   edges; the head's bar spans the column and the rows' text sits 12px inside it. */
+.ov-latest { display: flex; flex-direction: column; min-width: 0; margin-top: var(--space-12); }
 .ov-latest .ui-section-header { flex: none; flex-wrap: nowrap; height: 32px; margin: 0; padding: 0; }
-.ov-latest .ui-section-header h2 { color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); line-height: var(--leading-label); font-weight: 400; letter-spacing: var(--tracking-label); text-transform: uppercase; }
+.ov-latest .ui-section-header h2 { color: var(--color-muted); font-size: var(--text-label); line-height: var(--leading-label); font-weight: var(--font-weight-medium); }
 .ov-table .ui-table :is(th, td):first-child { padding-left: var(--space-12); }
-/* None yet: one quiet sentence where the head would be, in the rows' inset; the list keeps its height. */
+/* None yet: one quiet sentence at the top of the list, in the rows' inset, as tall as its text; the room the list
+   reserves under it is empty page (ui.css draws no box for an empty table). */
 .ov-latest .ui-table-empty { place-items: start stretch; }
-.ov-latest__empty { position: relative; top: -30px; padding: var(--space-8) var(--space-12); color: var(--color-muted); font-size: var(--text-md); line-height: var(--leading-md); }
+.ov-latest__empty { padding: var(--space-8) var(--space-12); color: var(--color-muted); font-size: var(--text-md); line-height: var(--leading-md); }
+
 
 /* Phone: the section links ("Logs", "All") and the range segments are 44px targets. */
 @media (max-width: 640px) {
@@ -170,7 +165,7 @@ a.ov-kpi:focus-visible { background: var(--color-well-hover); text-decoration: n
   :is(.ov-latest .ui-section-header, .ov-campaigns__head) .ui-button { height: 44px; }
   .ov-legend { gap: var(--space-12); }
 }
-@media (max-width: 1200px) { .ov-split { grid-template-columns: minmax(0, 1fr) 272px; } }
+@media (max-width: 1200px) { .ov-split { grid-template-columns: minmax(0, 1fr) 296px; column-gap: var(--space-32); } }
 /* One column: the main column, the rail, then the latest emails (index.tsx). The rail takes a row only once it has
    something to show. */
 @media (max-width: 960px) {
@@ -186,13 +181,11 @@ a.ov-kpi:focus-visible { background: var(--color-well-hover); text-decoration: n
   :root[data-overview-panel='hidden'] .ov-split__aside { display: none; }
 }
 /* The compact shell (tablets and phones) scrolls the document inside the page's margins: the strip's controls take
-   their own row, the wells sit inside the margins, and the range segments grow to 44px targets. */
+   their own row, the cards sit inside the margins, and the range segments grow to 44px targets. */
 @media (max-width: 899px) {
-  .ui-page-header.ov-strip { flex-wrap: wrap; height: auto; min-height: 0; margin-bottom: var(--space-12); padding: 0; }
+  .ui-page-header.ov-strip { flex-wrap: wrap; height: auto; margin-bottom: var(--space-12); }
   .ov-controls .ui-tab { min-width: 44px; }
-  .ov-kpis { padding: 0; }
-  .ov-lead { padding-inline: 0; }
-  .ov-split { padding: var(--space-12) 0 0; }
+  .ov-split { padding: var(--space-16) 0 0; }
 }
 @media (max-width: 640px) {
   .ov-strip > .cluster:last-child, .ov-controls { flex: 1 1 100%; }
@@ -201,7 +194,7 @@ a.ov-kpi:focus-visible { background: var(--color-well-hover); text-decoration: n
   /* The SES chip keeps its label and verdict; the rates (in its title and on Settings) don't fit beside the tabs. */
   .overview-reputation > .muted:last-child:not(:first-child) { display: none; }
   .ov-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .ov-kpi--empty { grid-row: span 2; height: calc(2 * 82px + var(--space-12)); }
+  .ov-kpi--empty { grid-row: span 2; height: calc(2 * 112px + var(--space-12)); }
   .ov-kpi--empty > p { flex: 1; justify-content: center; height: auto; margin: 0 0 var(--space-12); }
 }
 

@@ -1,0 +1,197 @@
+{
+  "version": 1,
+  "defaults": {
+    "maxStmts": 80,
+    "maxCc": 35,
+    "maxInlineDb": 4,
+    "maxConsecutiveDb": 1
+  },
+  "routes": {
+    "api/src/agent/setup.ts:pollAgentDeviceToken": {
+      "db": 5
+    },
+    "api/src/analytics/routes.ts:POST ANALYTICS_PATH": {
+      "cc": 41
+    },
+    "api/src/audience/imports.ts:commitContactImport": {
+      "cc": 39,
+      "db": 9
+    },
+    "api/src/audience/routes.ts:updateContact": {
+      "db": 5
+    },
+    "api/src/auth/dashboard-session.ts:getCurrentIdentity": {
+      "cc": 45
+    },
+    "api/src/campaigns/routes.ts:deleteCampaign": {
+      "db": 5
+    },
+    "api/src/campaigns/routes.ts:resumeCampaign": {
+      "db": 5
+    },
+    "api/src/domains/routes.ts:getMetrics": {
+      "stmts": 160,
+      "cc": 113,
+      "db": 5
+    },
+    "api/src/flows/activation.ts:approveFlowActivation": {
+      "db": 7
+    },
+    "api/src/logs/routes.ts:listLogs": {
+      "cc": 50
+    },
+    "api/src/mailbox/inbound/overview.ts:getInboundOverview": {
+      "stmts": 82,
+      "cc": 68
+    },
+    "api/src/mailbox/inboxes/routes.ts:createInbox": {
+      "cc": 47
+    },
+    "api/src/mailbox/inboxes/routes.ts:listInboxMessages": {
+      "cc": 38
+    },
+    "api/src/mailbox/routes.ts:createInboundAddress": {
+      "cc": 51
+    },
+    "api/src/mailbox/routes.ts:updateInboundAddress": {
+      "db": 9
+    },
+    "api/src/protocol/gateway.ts:POST /internal/v1/mail": {
+      "stmts": 127,
+      "cc": 78,
+      "db": 10
+    },
+    "api/src/protocol/mx.ts:POST /internal/v1/mx": {
+      "cc": 37
+    },
+    "api/src/rituals/routes.ts:testRules": {
+      "cc": 45
+    },
+    "api/src/ses/byo/connections.ts:deleteConnection": {
+      "db": 10
+    },
+    "api/src/ses/regions.ts:provisionRegion": {
+      "db": 5
+    },
+    "api/src/ses/sns-ingress.ts:receiveSesSnsEvent": {
+      "stmts": 125,
+      "cc": 64,
+      "db": 9
+    },
+    "api/src/support/actions.ts:confirmSupportAction": {
+      "db": 10
+    },
+    "api/src/support/actions.ts:proposeSupportAction": {
+      "db": 6
+    },
+    "api/src/support/actions.ts:proposeSupportApproval": {
+      "db": 7
+    },
+    "api/src/support/agents.ts:operatorApproveSupportAgent": {
+      "db": 6
+    },
+    "api/src/support/conversations.ts:answerSupportConversationByEmail": {
+      "db": 5
+    },
+    "api/src/support/conversations.ts:claimSupportConversation": {
+      "db": 5
+    },
+    "api/src/support/conversations.ts:operatorRegisterSupportConversation": {
+      "db": 11
+    },
+    "api/src/support/conversations.ts:sendSupportSignInLink": {
+      "db": 9
+    },
+    "api/src/support/inbox.ts:operatorDecideSupportApproval": {
+      "db": 5
+    },
+    "api/src/support/inbox.ts:operatorMirrorSupportMessages": {
+      "db": 5
+    },
+    "api/src/support/inbox.ts:operatorMirrorSupportState": {
+      "db": 6
+    }
+  },
+  "rules": {
+    "no-db-in-loop": {
+      "api/src/agent/setup.ts": 1,
+      "api/src/analytics/public-stats.ts": 2,
+      "api/src/analytics/rollups.ts": 4,
+      "api/src/audience/counts.ts": 3,
+      "api/src/audience/hygiene/lists.ts": 4,
+      "api/src/audience/query.ts": 5,
+      "api/src/auth/keys.ts": 1,
+      "api/src/auth/signups.ts": 8,
+      "api/src/billing/cron.ts": 3,
+      "api/src/billing/restore.ts": 1,
+      "api/src/billing/stripe/jobs.ts": 2,
+      "api/src/campaigns/materialize.ts": 2,
+      "api/src/campaigns/newsletters.ts": 1,
+      "api/src/campaigns/run.ts": 1,
+      "api/src/campaigns/views.ts": 2,
+      "api/src/core/jobs.ts": 1,
+      "api/src/core/maintenance.ts": 10,
+      "api/src/docs/deprecation.ts": 1,
+      "api/src/domains/builtin-domain.ts": 1,
+      "api/src/domains/hosted.ts": 1,
+      "api/src/flows/enroll.ts": 2,
+      "api/src/flows/erase.ts": 4,
+      "api/src/flows/keys.ts": 2,
+      "api/src/flows/runner.ts": 1,
+      "api/src/flows/validate.ts": 1,
+      "api/src/logs/bootstrap.ts": 5,
+      "api/src/logs/fold.ts": 1,
+      "api/src/logs/retention.ts": 2,
+      "api/src/logs/worker.ts": 2,
+      "api/src/mailbox/inbound/threads.ts": 1,
+      "api/src/mailbox/routing.ts": 4,
+      "api/src/mailbox/send.ts": 2,
+      "api/src/mailbox/setup.ts": 2,
+      "api/src/mailbox/store.ts": 1,
+      "api/src/migrate.ts": 19,
+      "api/src/operator/abuse/monitor.ts": 5,
+      "api/src/operator/glass-deliverability.ts": 3,
+      "api/src/operator/health/explain.ts": 2,
+      "api/src/protocol/mx.ts": 1,
+      "api/src/rituals/routes.ts": 1,
+      "api/src/rituals/version.ts": 1,
+      "api/src/runner.ts": 1,
+      "api/src/sending/claim.ts": 1,
+      "api/src/sending/front-door.ts": 1,
+      "api/src/sending/held-screen.ts": 2,
+      "api/src/sending/quota.ts": 1,
+      "api/src/sending/tallies.ts": 4,
+      "api/src/ses/byo/connections.ts": 5,
+      "api/src/ses/byo/regional.ts": 2,
+      "api/src/ses/feedback.ts": 4,
+      "api/src/ses/regions.ts": 1,
+      "api/src/support/agents.ts": 1,
+      "api/src/support/conversations.ts": 1,
+      "api/src/support/staff-mail.ts": 6,
+      "api/src/webhooks/crypto.ts": 5,
+      "api/src/webhooks/endpoints.ts": 2
+    },
+    "no-ext-in-loop": {
+      "api/src/analytics/rollups.ts": 1,
+      "api/src/billing/stripe/client.ts": 1,
+      "api/src/core/maintenance.ts": 1,
+      "api/src/mailbox/ingest/pipeline.ts": 1,
+      "api/src/mailbox/ingest/staging.ts": 1,
+      "api/src/mailbox/objects.ts": 2,
+      "api/src/mailbox/send.ts": 2,
+      "api/src/operator/glass-deliverability.ts": 2,
+      "api/src/sending/preview-images.ts": 2,
+      "api/src/ses/feedback.ts": 3,
+      "api/src/ses/setup.ts": 28
+    },
+    "fetch-timeout": {},
+    "no-unbounded-parallel": {
+      "api/src/sending/dispatcher.ts": 1
+    },
+    "no-async-foreach": {},
+    "no-runtime-db-in-tx": {
+      "api/src/campaigns/run.ts": 1
+    }
+  },
+  "runtime": {}
+}

@@ -93,6 +93,7 @@ export const legacySecretPrefixes = ['bane', 'os'] as const;
 /** Current and earlier prefixes for address/inbox bearer keys (nm_mbx_, bane_mbx_, os_mbx_). */
 export const inboxKeyPrefix = /^(?:nm|bane|os)_mbx_/;
 export const inboxKeyBearer = /^(?:nm|bane|os)_mbx_[0-9a-f]{64}$/i;
+export const apiKeyBearer = new RegExp(`^(?:${secretPrefixes.apiKey}|${legacySecretPrefixes[0]}_|${legacySecretPrefixes[1]}_(?:live_)?)[0-9a-f]{64}$`, 'i');
 /** What a key list shows of a new secret: its kind's prefix and the first 8 characters after it. */
 export const shownPrefix = (secret: string) => secret.slice(0, secret.lastIndexOf('_') + 9);
 /** Any secret of ours (current or earlier prefix) inside text, for redaction. Use with replace or matchAll. */

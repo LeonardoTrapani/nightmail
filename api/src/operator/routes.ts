@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createRoute, z } from '@hono/zod-openapi';
-import { sql, type SQL } from 'drizzle-orm';
-import { ApiError, errors, notFound } from '../core/errors.js';
+import { eq, sql, type SQL } from 'drizzle-orm';
+import { ApiError, errors, notFound, wrapModuleLoad } from '../core/errors.js';
 import { dashboardSession } from '../core/access.js';
 import { budgetedRead, json, literalSearch, readLimit, readLimitNote, response, security } from '../core/http.js';
 import type { App, Ctx, DbExecutor, Runtime } from '../core/types.js';
@@ -10,12 +10,18 @@ import { applyChange, type Change } from '../standing/engine.js';
 import { loadDisplayedStanding, scoreView, StandingSchema } from '../standing/sender-score.js';
 import { clearProbe, queueCampaignRun, resumeCampaign, runningState } from '../core/states.js';
 import { productName } from '../brand.js';
+import { auditContext, type AuditContext } from '../auth/audit.js';
 import { placesOpened, readPlaces, setLimit } from '../auth/signups.js';
 import { waitlistNoticeStatus } from '../auth/notices.js';
+import { insertOwnedWorkspace, maxOwnedWorkspaces } from '../auth/workspaces.js';
+import { baneUsers } from '../db/users.js';
 import { ScreenComparison, screenComparison } from '../screening/comparison.js';
 import { diskAlertSetup } from './disk-alert.js';
 import { registerOperatorLists } from './lists.js';
 import { registerMxLevers } from './mx-levers.js';
+import { registerOperatorReparseAppended } from './reparse-appended.js';
+import { ReleaseHeldInput, ReleaseHeldResultSchema, RuntimeOverrideEndInput, RuntimeOverrideInput, RuntimeOverrideSchema, endRuntimeOverride, listRuntimeOverrides, loadRuntimeOverrides, releaseHeldMailTx, setRuntimeOverride, wakeReleasedPartitions } from './overrides.js';
+import { log } from '../log.js';
 
 // The operator API: Anomaly staff with a platform role act on any Hosted workspace through one audited path. The
 // /operator dashboard area, Ryan's support platform (phase 2) and scripts are its clients. Roles live in
@@ -110,7 +116,7 @@ export type OperatorAudit = { action: string; before?: unknown; after?: unknown;
 export const operatorRequestHash = (c: Ctx, body: unknown) => createHash('sha256').update(JSON.stringify([c.req.method, c.req.path, body])).digest('hex');
 /** The audit row for one operator change. Call it inside the transaction that makes the change. */
 export const writeOperatorAudit = (tx: DbExecutor, c: Ctx, operator: OperatorIdentity, workspaceId: string, audit: OperatorAudit) => tx.execute(sql`INSERT INTO hosted_operator_audit(workspace_id,action,details,operator_id,via,reason,ticket_ref,request_id,before,after)
-  VALUES(${workspaceId},${audit.action},${JSON.stringify({ operatorRole: operator.role, ...audit.internal })}::jsonb,${operator.userId},'console',${audit.reason ?? null},${audit.ticketRef ?? null},${c.get('requestId') ?? null},
+  VALUES(${workspaceId},${audit.action},${JSON.stringify({ operatorRole: operator.role, ...operator.agent ? { agentApproval: operator.agent.approvalId } : {}, ...audit.internal })}::jsonb,${operator.userId},${operator.agent ? 'mcp' : 'console'},${audit.reason ?? null},${audit.ticketRef ?? null},${c.get('requestId') ?? null},
     ${JSON.stringify(audit.before ?? null)}::jsonb,${JSON.stringify(audit.after ?? null)}::jsonb)`);
 /**
  * Idempotency, If-Match and the audit row around one mutation, all in one transaction. Billing's operator tools use it
@@ -155,7 +161,7 @@ const done = (result: { version: number; step: string } | null | undefined) => (
 async function standingChange(tx: DbExecutor, operator: OperatorIdentity, wid: string, body: Reasons, action: string, build: (current: Standing) => Built, expectVersion?: number): OperatorChange<ReturnType<typeof done>> {
   const before = await standingOf(tx, wid);
   if (!before) notFound('Hosted workspace');
-  const result = await applyChange(tx, { workspaceId: wid, actor: { kind: 'operator', id: operator.userId, via: 'console' }, expectVersion, ...build(before!),
+  const result = await applyChange(tx, { workspaceId: wid, actor: { kind: 'operator', id: operator.userId, via: operator.agent ? 'mcp' : 'console' }, expectVersion, ...build(before!),
     details: { reason: body.reason, ...(body.ticketRef ? { ticketRef: body.ticketRef } : {}), ...build(before!).details } });
   const after = await standingOf(tx, wid);
   return { result: done(result), audit: { action, before, after, reason: body.reason, ticketRef: body.ticketRef, internal: body.internal } };
@@ -238,6 +244,87 @@ export const hostedWorkspaceOf = (db: DbExecutor, id: string) => hostedWorkspace
 export function registerOperator(app: App) {
   registerOperatorLists(app);
   registerMxLevers(app);
+  registerOperatorReparseAppended(app);
+  app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'get', path: '/v1/operator/overrides', operationId: 'operatorListOverrides',
+    description: 'Lists active break-glass runtime overrides (and optionally those ended or expired in the last 7 days).',
+    request: { query: z.object({ includeEnded: z.enum(['true', 'false']).optional() }) },
+    responses: { 200: response(z.object({ data: z.array(RuntimeOverrideSchema) })), ...errors } }), async c => {
+    await operatorActor(c, 'operator:read');
+    return c.json({ data: await listRuntimeOverrides(c.env.db, c.req.valid('query').includeEnded === 'true') }, 200);
+  });
+  app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'post', path: '/v1/operator/overrides', operationId: 'operatorSetOverride',
+    description: 'Sets a TTL-bounded (1–1440 min) break-glass runtime override, ending any active override for the same key and scope.',
+    request: { headers: z.object({ 'Idempotency-Key': Mutation['Idempotency-Key'] }), body: json(RuntimeOverrideInput) },
+    responses: { 201: response(RuntimeOverrideSchema), ...errors } }), async c => {
+    const operator = await operatorActor(c, 'operator'), body = c.req.valid('json');
+    const created = await mutate(c, operator, 'platform', body, async tx => {
+      const { row, audit } = await setRuntimeOverride(tx, body, operator.userId);
+      return { result: row, audit };
+    });
+    await loadRuntimeOverrides(c.env, { force: true });
+    log('info', { code: 'RUNTIME_OVERRIDE', action: 'set', id: created.id, key: created.key, version: created.version, expiresAt: created.expiresAt });
+    return c.json(created, 201);
+  });
+  app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'delete', path: '/v1/operator/overrides/{id}', operationId: 'operatorEndOverride',
+    description: 'Ends an active runtime override before its expiry. Accepts reason and optional ticketRef in the JSON body or query string.',
+    request: { params: z.object({ id: z.string().min(1).max(100) }),
+      query: z.object({ reason: Reason.optional(), ticketRef: TicketRef }),
+      headers: z.object({ 'Idempotency-Key': Mutation['Idempotency-Key'] }) },
+    responses: { 200: response(RuntimeOverrideSchema), ...errors } }), async c => {
+    const operator = await operatorActor(c, 'operator'), overrideId = c.req.valid('param').id, q = c.req.valid('query');
+    let rawBody: unknown;
+    if (/^application\/json(?:\s*;|$)/i.test(c.req.header('content-type') ?? '')) rawBody = await c.req.json().catch(() => { throw new ApiError(400, 'INVALID_JSON', 'Request body must be valid JSON.'); });
+    const parsed = RuntimeOverrideEndInput.safeParse({
+      reason: rawBody && typeof rawBody === 'object' && 'reason' in rawBody ? (rawBody as { reason?: unknown }).reason : q.reason,
+      ...(rawBody && typeof rawBody === 'object' && 'ticketRef' in rawBody ? { ticketRef: (rawBody as { ticketRef?: unknown }).ticketRef } : q.ticketRef ? { ticketRef: q.ticketRef } : {}),
+    });
+    if (!parsed.success) throw new ApiError(422, 'VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Give a reason of at least 10 characters.', parsed.error.issues[0]?.path.join('.') || 'reason');
+    const ended = await mutate(c, operator, 'platform', { id: overrideId, ...parsed.data }, async tx => {
+      const { row, audit } = await endRuntimeOverride(tx, overrideId, operator.userId, parsed.data.reason, parsed.data.ticketRef);
+      return { result: row, audit };
+    });
+    await loadRuntimeOverrides(c.env, { force: true });
+    log('info', { code: 'RUNTIME_OVERRIDE', action: 'end', id: ended.id, key: ended.key });
+    return c.json(ended, 200);
+  });
+  app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'post', path: '/v1/operator/screen/release-held', operationId: 'operatorReleaseHeldMail',
+    description: 'Atomically releases a bounded batch (<= 500) of held unscreened queued/scheduled emails with attempt_started_at IS NULL, stamping an audited skipped verdict without incrementing hosted_screen_hourly, and wakes dispatchers.',
+    request: { headers: z.object({ 'Idempotency-Key': Mutation['Idempotency-Key'] }), body: json(ReleaseHeldInput) },
+    responses: { 200: response(ReleaseHeldResultSchema), ...errors } }), async c => {
+    const operator = await operatorActor(c, 'operator'), body = c.req.valid('json');
+    let partitions: Awaited<ReturnType<typeof releaseHeldMailTx>>['partitions'] = [];
+    const released = await mutate(c, operator, 'platform', body, async tx => {
+      const out = await releaseHeldMailTx(tx, body, c.env);
+      partitions = out.partitions;
+      return { result: out.result, audit: out.audit };
+    });
+    if (partitions.length) await wakeReleasedPartitions(c.env, partitions);
+    log('info', { code: 'SCREEN_HELD_RELEASED', releaseId: released.releaseId, released: released.released, verdictReason: released.verdictReason });
+    return c.json(released, 200);
+  });
+  app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'post', path: '/v1/operator/users/{userId}/workspaces', operationId: 'operatorCreateWorkspaceForUser',
+    description: `Create a workspace owned and sponsored by a user, bypassing non-staff Hosted eligibility (the hard cap of ${maxOwnedWorkspaces} owned workspaces still applies).`,
+    request: { params: z.object({ userId: z.string().min(1).max(100) }), headers: z.object({ 'Idempotency-Key': Mutation['Idempotency-Key'] }), body: json(z.object({ name: z.string().trim().min(1).max(120) }).strict()) },
+    responses: { 201: response(z.object({ id: z.string(), name: z.string(), slug: z.string() })), ...errors } }), async c => {
+    const operator = await operatorActor(c, 'operator');
+    const { userId } = c.req.valid('param'), body = c.req.valid('json');
+    const operatorAudit: AuditContext = { ...auditContext(c), actor: { type: 'operator', id: operator.userId, userId: operator.userId, via: 'console' } };
+    let fresh = false;
+    // insertOwnedWorkspace writes the single workspace.create row to audit_events (naming both subject userId and operator);
+    // skipping hosted_operator_audit avoids audit_mirror_operator inserting a second row for the same creation.
+    const created = await mutate(c, operator, 'platform', body, async tx => {
+      const [user] = await tx.select({ id: baneUsers.id }).from(baneUsers).where(eq(baneUsers.id, userId)).for('update');
+      if (!user) notFound('User');
+      const row = await insertOwnedWorkspace(tx, userId, body.name, c.env.config.regions[0]!, { ownedBelow: maxOwnedWorkspaces }, operatorAudit, c.env.config,
+        { userId, details: { ownerUserId: userId, operatorUserId: operator.userId } });
+      if (!row) throw new ApiError(409, 'WORKSPACE_LIMIT', `This user already owns ${maxOwnedWorkspaces} workspaces, the most one account can have.`);
+      fresh = true;
+      return { result: row, audit: { action: 'operator-create-workspace', after: { id: row.id, name: row.name, slug: row.slug, userId } } };
+    }, async () => {});
+    if (fresh && c.env.config.multiTenant && c.env.config.builtinDomain)
+      void (await wrapModuleLoad(() => import('../ses/byo/connections.js'))).startHostedMailAfter(c.env, created.id, operatorAudit);
+    return c.json(created, 201);
+  });
   app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'get', path: '/v1/operator/workspaces', operationId: 'operatorListWorkspaces',
     request: { query: z.object({ step: z.enum(['notice', 'warn', 'restrict', 'pause']).optional(), q: z.string().trim().max(200).optional(), limit: z.coerce.number().int().min(1).max(200).default(100) }) },
     responses: { 200: response(z.object({ data: z.array(QueueItem) })), ...errors } }), async c => {
@@ -445,15 +532,15 @@ export function registerOperator(app: App) {
     await (await import('./alerts.js')).signupPlacesAlert(c.env);
     return c.json({ ...result, ...opened }, 200);
   });
-  // The content screen beside the second classifier that repeats its requests (src/screening/shadow.ts): how often they
-  // agree at the threshold, how far their scores are apart, how each one's requests ended and how long they took. Read
+  // The content screen beside the second classifier that repeated its requests, from the rows recorded before the screen
+  // became JevF alone (src/screening/comparison.ts): how often they agreed at the threshold, how far their scores are apart, how each one's requests ended and how long they took. Read
   // from screen_comparisons alone; IDs and digests, never content. `since` defaults to the last 24 hours (rows are kept 90 days).
   app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'get', path: '/v1/operator/screen-comparison', operationId: 'operatorScreenComparison',
     request: { query: z.object({ since: z.string().datetime({ offset: true }).optional().describe('RFC 3339; default 24 hours ago.') }) },
     responses: { 200: response(ScreenComparison), ...errors } }), async c => {
     await operatorActor(c, 'operator:read');
     const { since } = c.req.valid('query'), oldest = Date.now() - 90 * 86400_000;
-    return c.json(await screenComparison(c.env.db, new Date(Math.max(oldest, since ? Date.parse(since) : Date.now() - 86400_000)), !!c.env.config.shadow), 200);
+    return c.json(await screenComparison(c.env.db, new Date(Math.max(oldest, since ? Date.parse(since) : Date.now() - 86400_000))), 200);
   });
   // The database disk alert (src/operator/disk-alert.ts): the URL and Authorization header to give PlanetScale's webhook. The header
   // is a credential derived from the root secret, so only a full operator reads it, and each read is audited.

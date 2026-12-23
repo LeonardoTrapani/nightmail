@@ -30,6 +30,6 @@ export const docsTitle = (page: string | null) => page === null ? `${productName
  *  nothing, the section it's in), cut at a word to 160 characters. */
 export function operationDescription(operation: Pick<OperationEntry, 'method' | 'path' | 'tag' | 'summary' | 'description'>) {
   const lead = `${operation.summary}: ${operation.method.toUpperCase()} ${operation.path}.`
-  return clip(`${lead} ${operation.description || `In the ${tagTitle(operation.tag)} section of the ${productName} API reference.`}`, 160)
+  return clip(`${lead} ${operation.description || `${tagTitle(operation.tag)} · ${productName} API.`}`, 160)
 }
 const clip = (text: string, max: number) => text.length <= max ? text : `${text.slice(0, text.lastIndexOf(' ', max - 1)).replace(/[\s,;:(–—-]+$/, '')}…`

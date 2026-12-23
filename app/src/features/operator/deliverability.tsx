@@ -3,7 +3,7 @@ import { Link, useLocation, useNavigate } from 'react-router'
 import { ArrowUpRight } from 'lucide-react'
 import { ErrorState, StatusBadge, type Tone } from '../../components/ui'
 import { operatorApi, type Deliverability, type DeliverabilityCounts, type MailProvider, type VdmCounts } from '../../data/operator'
-import { date, number } from '../../lib/format'
+import { number, utcDate } from '../../lib/format'
 import { DELIVERABILITY_WINDOWS, DeliverabilityBoard, DeliverabilityControls, deliverabilitySettings, GLASS_REGION_SLOTS, type DeliverabilityFill, type DeliverabilityRow, type DeliverabilityStream, type GlassFill, type GlassTileFill } from './skeletons'
 import { delta, points, rateText, since, Tick, type Periods } from './glass'
 
@@ -97,7 +97,7 @@ function fill(d: Deliverability, stream: DeliverabilityStream, region: string): 
         const open = <a className="glass-link" href={p.url} target="_blank" rel="noreferrer">Open <ArrowUpRight size={14} aria-hidden="true" /></a>
         // Postmaster v2 has no reputation: Gmail's spam rate for the period is the figure, DMARC's pass rate beside it.
         if (p.latest) { const spam = p.spamRatio.current ?? p.latest.spamRatio
-          return [key, { label: p.domain, hint: `Gmail spam rate${p.latest.dmarc === null ? '' : ` · DMARC ${pct(p.latest.dmarc)}`} · ${date(p.latest.day, { month: 'short', day: 'numeric', timeZone: 'UTC' })}`,
+          return [key, { label: p.domain, hint: `Gmail spam rate${p.latest.dmarc === null ? '' : ` · DMARC ${pct(p.latest.dmarc)}`} · ${utcDate(p.latest.day, { month: 'short', day: 'numeric' })}`,
             value: pct(spam), tone: zone(spam, COMPLAINT) }] }
         return [key, { label: p.domain, hint: p.status === 'error' ? `Gmail Postmaster · ${p.error}` : p.status === 'ok' ? 'Gmail Postmaster · no day with enough mail yet' : 'Gmail Postmaster · not connected', value: open }]
       })),
@@ -106,9 +106,9 @@ function fill(d: Deliverability, stream: DeliverabilityStream, region: string): 
       grades: { value: null, cells: [...grades.map(g => number(d.standing.grades[g])), number(d.standing.calibrating)] },
       steps: { value: null, cells: [d.standing.steps.ok, d.standing.steps.notice, d.standing.steps.warn, d.standing.steps.restrict, d.standing.steps.pause].map(number) },
     },
-    complaints: Object.fromEntries(Array.from({ length: 10 }, (_, i) => { const w = d.top.complaints[i]; return [`ws:${i}`, w ? { label: <Link className="glass-ws" to={`/operator/workspaces/${w.workspaceId}`}>{w.workspaceId}</Link>,
+    complaints: Object.fromEntries(Array.from({ length: 10 }, (_, i) => { const w = d.top.complaints[i]; return [`ws:${i}`, w ? { label: <Link className="glass-ws glass-ws--id" to={`/operator/workspaces/${w.workspaceId}`}>{w.workspaceId}</Link>,
       hint: `${pct(ratio(w.complained, w.accepted))} of ${number(w.accepted)}`, value: number(w.complained), tone: zone(ratio(w.complained, w.accepted), COMPLAINT) } : empty(i === 0, 'No complaints')] })),
-    bounces: Object.fromEntries(Array.from({ length: 10 }, (_, i) => { const w = d.top.bounces[i]; return [`ws:${i}`, w ? { label: <Link className="glass-ws" to={`/operator/workspaces/${w.workspaceId}`}>{w.workspaceId}</Link>,
+    bounces: Object.fromEntries(Array.from({ length: 10 }, (_, i) => { const w = d.top.bounces[i]; return [`ws:${i}`, w ? { label: <Link className="glass-ws glass-ws--id" to={`/operator/workspaces/${w.workspaceId}`}>{w.workspaceId}</Link>,
       hint: `${pct(ratio(w.bounced, w.accepted))} of ${number(w.accepted)}`, value: number(w.bounced), tone: zone(ratio(w.bounced, w.accepted), HARD) } : empty(i === 0, 'No bounces')] })),
   }
 
@@ -129,7 +129,7 @@ function fill(d: Deliverability, stream: DeliverabilityStream, region: string): 
   const vdmWords = (r: Deliverability['regions'][number]) => r.vdm.status === 'ok' ? `${r.region} read ${since(r.vdm.checkedAt) ?? ''}`
     : r.vdm.status === 'disabled' ? `${r.region}: VDM is off` : r.vdm.status === 'error' ? `${r.region}: not readable (${r.vdm.error}); the runtime's IAM user needs ses:BatchGetMetricData` : `${r.region}: not read yet`
   const days = regions[0]?.vdm
-  const status = regions.length ? `Amazon's estimates from Virtual Deliverability Manager, single-recipient mail only${days ? `, ${date(days.since, { month: 'short', day: 'numeric', timeZone: 'UTC' })}–${date(days.until, { month: 'short', day: 'numeric', timeZone: 'UTC' })}` : ''}. ${regions.map(vdmWords).join(' · ')}` : 'No pool region.'
+  const status = regions.length ? `Amazon's estimates from Virtual Deliverability Manager, single-recipient mail only${days ? `, ${utcDate(days.since, { month: 'short', day: 'numeric' })}–${utcDate(days.until, { month: 'short', day: 'numeric' })}` : ''}. ${regions.map(vdmWords).join(' · ')}` : 'No pool region.'
   return { domainCount: d.blocklist.length, tile: key => tiles[key] ?? { value: '—' }, providers: providerRows, vdm: { status, rows: vdmRows }, row: (group, row) => groupRows[group]?.[row] ?? { value: '—' } }
 }
 
@@ -149,7 +149,7 @@ export function DeliverabilityView() {
   }
   const partial = data?.coverageFrom && data.coverageFrom > data.previousSince
   const before = DELIVERABILITY_WINDOWS.find(w => w.value === window)!.before
-  const note = data && (partial ? `Against ${before}, partly: figures start ${date(data.coverageFrom!, { month: 'short', day: 'numeric', timeZone: 'UTC' })}` : `Against ${before}`)
+  const note = data && (partial ? `Against ${before}, partly: figures start ${utcDate(data.coverageFrom!, { month: 'short', day: 'numeric' })}` : `Against ${before}`)
   const controls = <DeliverabilityControls window={window} stream={stream} region={region} note={note} onChange={change}
     regions={(data?.regions ?? []).map(r => ({ value: r.region, label: `${r.region} · ${r.place}` }))} />
   if (query.isError && !data) return <ErrorState error={query.error} onRetry={() => void query.refetch()} />

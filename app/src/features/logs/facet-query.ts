@@ -7,6 +7,12 @@ import type { LogCounts, LogFacetFilters, LogFacetRead, LogVisibility, TimeRange
 
 type Published = Extract<LogFacetRead, { counts: LogCounts }>
 const published = (result?: LogFacetRead) => result && ('state' in result ? result.last ?? undefined : result.counts != null ? result : undefined)
+const FRESH_CUT_MS = 30_000
+const cutFreshMs = (cut: Published | undefined, from: string | undefined) => {
+  if (!cut?.asOf || !from || cut.from !== from) return 0
+  const remaining = FRESH_CUT_MS - (Date.now() - Date.parse(cut.asOf))
+  return remaining > 0 ? remaining : 0
+}
 const newer = (current?: Published, next?: Published) => {
   if (!next || !current) return next ?? current
   if (!current.asOf) return next
@@ -49,25 +55,42 @@ export function useLogFacets({ filters, range, visibility, scope, railed, blank,
   const [revoked, setRevoked] = useState<string | null>(null)
   const blocked = scope !== null && revoked === scope
   const canRead = railed && !blank && scope !== null && !blocked && !logFacetAccessLost(rowError)
-  const last = useApiDef(queries.logFacets({ ...filters, mode: 'last', range, visibility }, view), { enabled: canRead && rolling })
+  const memory = scope === null ? null : scope + '\n' + semantic
+  const [accepted, setAccepted] = useState<{ view: string; cut: Published; shown?: boolean } | undefined>(() => { const cut = memory ? shownCuts.get(memory) : undefined; return cut ? { view, cut, shown: true } : undefined })
+  // Counts shown before, for these filters: they need not wait for the rows' own frame.
+  const again = accepted?.view === view && accepted.shown === true
+  const againFreshMs = again ? cutFreshMs(accepted?.cut, filters.from) : 0
+  const againFresh = againFreshMs > 0
+  const last = useApiDef(queries.logFacets({ ...filters, mode: 'last', range, visibility }, view), { enabled: canRead && rolling && !againFresh })
   const historical = last.isSuccess ? published(last.data) : undefined
   const rowsPainted = usePainted(view, canRead && rowsReady)
   const digitsPainted = usePainted(view, canRead && rowsPainted && !!historical)
+  // When mode=last (or a recent in-session cut) already matches this visible window within the 30 s poll window,
+  // wait out the remaining freshness window instead of immediately sending a duplicate mode=refresh request.
+  const freshWaitMs = rolling ? (againFresh ? againFreshMs : cutFreshMs(historical, filters.from)) : 0
+  const [refreshDueView, setRefreshDueView] = useState<string | null>(null)
+  useEffect(() => {
+    if (freshWaitMs <= 0 || refreshDueView === view) return
+    const timer = window.setTimeout(() => setRefreshDueView(view), freshWaitMs)
+    return () => window.clearTimeout(timer)
+  }, [freshWaitMs, view, refreshDueView])
+  const refreshDue = freshWaitMs <= 0 || refreshDueView === view
   const fresh = useApiDef(queries.logFacets({ ...filters, mode: 'refresh', range, visibility }, view), {
-    enabled: canRead && rowsPainted && !logFacetAccessLost(last.error) &&
-      (!rolling || (last.isSuccess || last.isError) && (!historical || digitsPainted)),
+    enabled: canRead && rowsPainted && refreshDue && !logFacetAccessLost(last.error) &&
+      (!rolling || againFresh || ((last.isSuccess || last.isError) && (!historical || digitsPainted))),
     interval: data => facetPollMs(data, view),
     retryInterval: (error, failures) => rolling ? logFacetRefreshRetry(error, failures) : false,
   })
   const denied = logFacetAccessLost(last.error) || logFacetAccessLost(fresh.error) || logFacetAccessLost(rowError)
   useEffect(() => {
     if (!denied || !scope || blocked) return
+    shownCuts.clear()
     setRevoked(scope)
     void cache.invalidateQueries({ queryKey: ['identity'], exact: true })
   }, [denied, scope, blocked, cache])
   useEffect(() => {
     if (!scope) return
-    const leaving = () => setRevoked(scope)
+    const leaving = () => { shownCuts.clear(); setRevoked(scope) }
     window.addEventListener('nightmail:unauthorized', leaving)
     window.addEventListener('nightmail:account-signed-out', leaving)
     window.addEventListener('nightmail:active-session-ended', leaving)
@@ -77,11 +100,6 @@ export function useLogFacets({ filters, range, visibility, scope, railed, blank,
       window.removeEventListener('nightmail:active-session-ended', leaving)
     }
   }, [scope])
-
-  const memory = scope === null ? null : scope + '\n' + semantic
-  const [accepted, setAccepted] = useState<{ view: string; cut: Published; shown?: boolean } | undefined>(() => { const cut = memory ? shownCuts.get(memory) : undefined; return cut ? { view, cut, shown: true } : undefined })
-  // Counts shown before, for these filters: they need not wait for the rows' own frame.
-  const again = accepted?.view === view && accepted.shown === true
   const latest = newer(newer(accepted?.view === view ? accepted.cut : undefined, historical), fresh.isSuccess ? published(fresh.data) : undefined)
   const authorizationLost = denied || blocked
   // A busy server may not have been able to reauthorize a stored band. In that case keep

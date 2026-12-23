@@ -43,7 +43,8 @@ import { StaticEmailBody } from './composer-preview'
 import { composerLoading, invalidSender } from './copy'
 import { campaignRoute, campaignWritable, day } from './shared'
 import { AddressList, PrivateAddress } from '../../components/PrivateAddress'
-import { localLabel, parseUtc, ScheduleField, scheduleError, utcField, utcLabel } from '../../components/ScheduleField'
+import { parseUtc, scheduledLabel, ScheduleField, scheduleError, utcField, utcLabel } from '../../components/ScheduleField'
+import { useTimeZone } from '../../lib/timezone'
 import { useSingleFlight } from '../../lib/single-flight'
 import { modKey, usePhone } from '../../lib/media'
 import { useLeaveGuard } from '../../lib/leave-guard'
@@ -471,16 +472,16 @@ function CampaignEditor({ initial, newsletter, fallbackRegion, preserveEditor }:
       <CampaignPresence present={present} room />
       {!phone && <ComposerSyncStatus state={syncState} label={syncLabel} title={syncTitle} onAction={syncActionable ? syncAction : undefined} disabled={pending} />}
       {phone ? <>
-        <Button variant="primary" disabled={blocked} loading={preparing} onClick={review}>Continue</Button>
+        <Button variant="primary" size="sm" disabled={blocked} loading={preparing} onClick={review}>Continue</Button>
         <DropdownMenu label="More actions" trigger={<IconButton label={syncActionable ? `More actions. ${syncLabel}` : 'More actions'} className="campaign-menu-trigger" data-state={syncActionable ? syncState : undefined}><MoreHorizontal size={16} /></IconButton>} items={[
           ...(syncActionable ? [{ label: `${syncLabel} · ${remote ? 'Choose' : error && !autosavePaused ? 'Details' : 'Retry'}`, hint: syncTitle, disabled: pending, onSelect: syncAction }] : []),
           // A new draft offers a template; once it has saved (named), a test send.
           ...(accepted ? [{ label: 'Send test', disabled: saveDisabled || pending || autosavePaused, onSelect: () => void save('test') }] : [{ label: 'Use a template', disabled: pending, onSelect: () => setTemplatesOpen(true) }]),
         ]} />
       </> : <>
-        {!accepted && <Button variant="ghost" disabled={pending} onClick={() => setTemplatesOpen(true)}>Use a template</Button>}
-        <Button variant="secondary" disabled={!accepted || blocked} title={!accepted ? `Name the ${thing} first` : undefined} onClick={() => save('test')}>Send test</Button>
-        <Button variant="primary" disabled={blocked} loading={preparing} onClick={review} aria-keyshortcuts="Meta+Enter Control+Enter" data-analytics="campaigns/review">Continue<kbd className="ui-kbd" aria-hidden="true">{modKey}↵</kbd></Button>
+        {!accepted && <Button variant="secondary" size="sm" disabled={pending} onClick={() => setTemplatesOpen(true)}>Use a template</Button>}
+        <Button variant="secondary" size="sm" disabled={!accepted || blocked} title={!accepted ? `Name the ${thing} first` : undefined} onClick={() => save('test')}>Send test</Button>
+        <Button variant="primary" size="sm" disabled={blocked} loading={preparing} onClick={review} aria-keyshortcuts="Meta+Enter Control+Enter" data-analytics="campaigns/review">Continue<kbd className="ui-kbd" aria-hidden="true">{modKey}↵</kbd></Button>
       </>}
     </>} />
     {options.isError && <ErrorState error={options.error} onRetry={() => options.refetch()} />}
@@ -601,8 +602,8 @@ function CampaignControlFallback({ id, state, error, refreshing, onRetry }: { id
     finally { setBusy(null) }
   }
   return <div className="campaign-review">
-    <CampaignBar back={state.archivedAt ? '/campaigns?archived=true' : '/campaigns'} title={<h1 className="studio-title">Campaign</h1>} status={<StatusBadge status={campaignDisplayStatus(state)} />}
-      actions={<ButtonLink to={campaignLogs(id)}>View logs</ButtonLink>} />
+    <CampaignBar back={state.archivedAt ? '/campaigns?archived=true' : '/campaigns'} crumb={null} title={<h1 className="studio-title">Campaign</h1>} status={<StatusBadge status={campaignDisplayStatus(state)} />}
+      actions={<ButtonLink size="sm" to={campaignLogs(id)}>View logs</ButtonLink>} />
     <div className="campaign-review__body stack">
       <div className="campaign-scheduled" data-tone="warning" role="status">
         <div className="campaign-scheduled__text">
@@ -763,7 +764,7 @@ function ScheduledBanner({ campaign }: { campaign: Campaign }) {
   const blocked = canAdminister ? undefined : 'Only owners and admins can change a schedule.'
   return <>
     <div className="campaign-scheduled" role="status">
-      <div className="campaign-scheduled__text"><strong>Scheduled for {utcLabel(at)}</strong><span className="muted">{localLabel(at)} · {number(total)} {total === 1 ? 'recipient' : 'recipients'}</span></div>
+      <div className="campaign-scheduled__text"><strong>Scheduled for {scheduledLabel(at)}</strong><span className="muted">{number(total)} {total === 1 ? 'recipient' : 'recipients'}</span></div>
       <div className="cluster"><Button size="sm" disabled={!canAdminister} title={blocked} onClick={() => setDialog('reschedule')}>Reschedule</Button><Button size="sm" disabled={!canAdminister} title={blocked} onClick={() => setDialog('edit')}>Edit</Button><Button size="sm" variant="ghost" disabled={!canAdminister} title={blocked} onClick={() => setDialog('unschedule')}>Unschedule</Button></div>
     </div>
     <ConfirmDialog open={dialog === 'edit'} onOpenChange={open => setDialog(open ? 'edit' : null)} title="Edit this campaign?" description="Editing turns it back into a draft." confirmLabel="Unschedule and edit" onConfirm={() => unschedule(true)} />
@@ -782,7 +783,7 @@ function RescheduleDialog({ campaign, onClose }: { campaign: Campaign; onClose: 
   // Single flight: a second Reschedule before the first answers would send the same change again.
   const reschedule = useSingleFlight('campaigns.reschedule', async (at: string) => {
     setPending(true)
-    try { const next = await api.campaigns.reschedule(campaign.id, at); accept(next); toast(`Rescheduled for ${utcLabel(next.scheduledAt!)}`, 'success'); onClose() }
+    try { const next = await api.campaigns.reschedule(campaign.id, at); accept(next); toast(`Rescheduled for ${scheduledLabel(next.scheduledAt!)}`, 'success'); onClose() }
     catch (cause) { setError(errorText(cause)) }
     finally { setPending(false) }
   }, campaign.id)
@@ -794,7 +795,7 @@ function RescheduleDialog({ campaign, onClose }: { campaign: Campaign; onClose: 
   }
   return <Dialog open onOpenChange={open => { if (!open && !pending) onClose() }} title="Reschedule campaign">
     <form className="stack" onSubmit={submit} noValidate>
-      <ScheduleField id="campaign-reschedule" value={value} onChange={next => { setValue(next); setError('') }} error={error} disabled={pending} />
+      <ScheduleField id="campaign-reschedule" value={value} onChange={next => { setValue(next); setError('') }} error={error} disabled={pending} showLocal />
       <div className="cluster campaign-dialog-actions"><Button type="button" disabled={pending} onClick={onClose}>Cancel</Button><Button variant="primary" type="submit" loading={pending}>Reschedule</Button></div>
     </form>
   </Dialog>
@@ -960,6 +961,7 @@ function CampaignResults({ campaign, stats: statsQuery }: { campaign: Campaign; 
 }
 
 function CampaignReview({ campaign: latest, stats, settings, stale, refreshing, refresh }: { campaign: Campaign; stats: ReturnType<typeof useCampaignStats>; settings: ReturnType<typeof useApiDef<WorkspaceSettings>>; stale: boolean; refreshing: boolean; refresh: () => void }) {
+  const timeZone = useTimeZone()
   // Review joins the draft's room too: someone still writing sees you here, and you see them.
   const { present, room } = useCampaignPresence(campaignWritable(latest) ? latest.id : null, 'review')
   const { campaign, unread, by, readAgain } = useReadCampaign(latest, room, refresh)
@@ -1000,6 +1002,8 @@ function CampaignReview({ campaign: latest, stats, settings, stale, refreshing, 
   // Keep the previous Checks result while a new revision is read, never the previous audience.
   const count = display.isPlaceholderData ? undefined : display.data?.audience
   const audience = { data: count?.data, isError: Boolean(count?.error || display.isError) }
+  const sendEstimate = !display.isPlaceholderData && display.data?.sendEstimate !== undefined ? display.data.sendEstimate : campaign.sendEstimate
+  const campaignWithEstimate = sendEstimate === campaign.sendEstimate ? campaign : { ...campaign, sendEstimate }
   const refreshedDisplayErrors = useRef(new Set<string>())
   useEffect(() => {
     if (!(display.error instanceof ApiError) || !['STALE_CAMPAIGN_REVISION', 'CAMPAIGN_ARCHIVED', 'CAMPAIGN_LOCKED'].includes(display.error.code)) return
@@ -1024,7 +1028,7 @@ function CampaignReview({ campaign: latest, stats, settings, stale, refreshing, 
   const consentError = needsConsent && (!consent.confirmed || consent.source.trim().length < 10) ? 'Confirm that everyone on this list agreed to get this email, and say where that consent comes from (at least 10 characters).' : ''
   // A value that needs fixing keeps the fields open.
   const paceOpen = paceToggled || Boolean(paceError || shareError)
-  const paceLine = [planned ? 'daily batches' : pace.limit && `${number(perDay)} per day`, `${pace.share.trim()}% speed`, !multiTenant && (pace.autoPause ? 'auto-pause on' : 'auto-pause off')].filter(Boolean).join(' · ')
+  const paceLine = [planned ? 'daily batches' : pace.limit && `${number(perDay)} per day`, sharePercent < 100 && `${pace.share.trim()}% speed`, !multiTenant && !pace.autoPause && 'auto-pause off'].filter(Boolean).join(' · ')
   const paceSummary = (input: SendCampaignInput | null) => !input?.pacing ? '' : `${input.pacing.plan && readiness?.plan ? ` Sends in ${readiness.plan.batches.length} daily batches, starting with ${number(readiness.plan.batches[0]!)}.` : ''}${input.pacing.perDay ? ` Sends to up to ${number(input.pacing.perDay)} recipients per day${paceDays ? ` (about ${paceDays} ${paceDays === 1 ? 'day' : 'days'})` : ''}.` : ''}${input.pacing.rateShare != null && input.pacing.rateShare < 1 ? ` Uses at most ${Math.round(input.pacing.rateShare * 100)}% of your sending speed.` : ''}${input.pacing.autoPause === false ? ' Auto-pause on high bounces or complaints is off.' : ''}`
   const toast = useToast()
   const staleRefetch = useStaleRefetch()
@@ -1100,9 +1104,9 @@ function CampaignReview({ campaign: latest, stats, settings, stale, refreshing, 
     ...(unreadNote ? [['warning', unreadNote] as ['warning', ReactNode]] : []),
     ...(error ? [['danger', error] as ['danger', ReactNode]] : []),
   ]
-  const bar = <CampaignBar back={campaign.archivedAt ? '/campaigns?archived=true' : issueOf ? newsletterPath(issueOf.id) : '/campaigns'} crumb={issueOf?.name ?? 'Campaigns'} title={<h1 className="studio-title">{campaign.name}</h1>} status={<StatusBadge status={campaignDisplayStatus(campaign)} />} steps={draft && <CampaignSteps step="review" writeTo={campaignRoute(campaign, 'edit')} />} actions={<><CampaignPresence present={present} room={draft} />{stale && <span className="campaign-note" data-tone="warning" title="Showing the last available counts.">Couldn’t refresh</span>}{!campaignEditable(campaign) && !finished && sentSomething && <ButtonLink to={`/logs?campaign=${encodeURIComponent(campaign.id)}`}>View logs</ButtonLink>}{campaign.archivedAt && <CampaignArchiveButton campaign={campaign} />}</>} />
+  const bar = <CampaignBar back={campaign.archivedAt ? '/campaigns?archived=true' : issueOf ? newsletterPath(issueOf.id) : '/campaigns'} crumb={null} title={<h1 className="studio-title">{campaign.name}</h1>} status={<StatusBadge status={campaignDisplayStatus(campaign)} />} steps={draft && <CampaignSteps step="review" writeTo={campaignRoute(campaign, 'edit')} />} actions={<><CampaignPresence present={present} room={draft} />{stale && <span className="campaign-note" data-tone="warning" title="Showing the last available counts.">Couldn’t refresh</span>}{!campaignEditable(campaign) && !finished && sentSomething && <ButtonLink size="sm" to={`/logs?campaign=${encodeURIComponent(campaign.id)}`}>View logs</ButtonLink>}{campaign.archivedAt && <CampaignArchiveButton campaign={campaign} />}</>} />
   const dialogs = <>
-    <ConfirmDialog open={confirmation !== null} onOpenChange={open => { if (!open && !sendMutation.isPending) setConfirmation(null) }} title={confirmation?.mode === 'schedule' ? `Schedule this ${thing}?` : `Send this ${thing} now?`} description={confirmation?.mode === 'schedule' ? `Send “${campaign.name}”${origin} to ${recipients}${audienceName} on ${utcLabel(confirmation.scheduledAt!)} (${localLabel(confirmation.scheduledAt!)}).${paceSummary(confirmation)}${cost}${noticeNote}${scoreNote} You can change this until sending starts.` : `Send “${campaign.name}”${origin} to ${recipients}${audienceName} now.${paceSummary(confirmation)}${cost}${noticeNote}${scoreNote} You can’t undo this.`} confirmLabel={confirmation?.mode === 'schedule' ? 'Schedule' : 'Send now'} onConfirm={confirmSend} pending={sendMutation.isPending} />
+    <ConfirmDialog open={confirmation !== null} onOpenChange={open => { if (!open && !sendMutation.isPending) setConfirmation(null) }} title={confirmation?.mode === 'schedule' ? `Schedule this ${thing}?` : `Send this ${thing} now?`} description={confirmation?.mode === 'schedule' ? `Send “${campaign.name}”${origin} to ${recipients}${audienceName} on ${scheduledLabel(confirmation.scheduledAt!)}${timeZone === 'local' ? ` (${utcLabel(confirmation.scheduledAt!)})` : ''}.${paceSummary(confirmation)}${cost}${noticeNote}${scoreNote} You can change this until sending starts.` : `Send “${campaign.name}”${origin} to ${recipients}${audienceName} now.${paceSummary(confirmation)}${cost}${noticeNote}${scoreNote} You can’t undo this.`} confirmLabel={confirmation?.mode === 'schedule' ? 'Schedule' : 'Send now'} onConfirm={confirmSend} pending={sendMutation.isPending} />
     {draft && testOpen && <TestEmailDialog campaign={campaign} open={testOpen} onOpenChange={setTestOpen} />}
     {addressFor && <PostalAddressDialog open onOpenChange={open => { if (!open) setAddressFor(null) }} initial={null} required title="Add your postal address" submitLabel="Continue"
       onSaved={() => { if (addressFor.confirmed) void send(addressFor.input); else setConfirmation(addressFor.input) }} />}
@@ -1124,7 +1128,7 @@ function CampaignReview({ campaign: latest, stats, settings, stale, refreshing, 
     const scoreSummary = sendability.data ? checksSummary(sendability.data) : missing.length ? 'After the message is complete' : !campaign.listId ? 'After you choose a list' : sendability.error ? 'Couldn’t check' : 'Checking…'
     const scheduledAt = mode === 'schedule' && scheduled && !scheduleError(scheduled) ? parseUtc(scheduled)!.toISOString() : null
     const messageSummary = missing.length ? `Add ${missing.join(', ').replace(/, ([^,]*)$/, ' and $1')} in Write` : campaign.subject
-    const whenSummary = mode === 'now' ? 'Send now' : scheduledAt ? utcLabel(scheduledAt) : 'Pick a time'
+    const whenSummary = mode === 'now' ? 'Send now' : scheduledAt ? scheduledLabel(scheduledAt) : 'Pick a time'
     const order: ReviewRowId[] = ['to', 'message', 'score', 'when']
     const next = (row: ReviewRowId) => <>{unreadNote && openRow === row && <ul className="campaign-notes"><li className="campaign-note" data-tone="warning"><span>{unreadNote}</span></li></ul>}<Button variant="primary" onClick={() => setOpenRow(order[order.indexOf(row) + 1]!)}>Next</Button></>
     return <div className="campaign-review campaign-review--draft">
@@ -1163,7 +1167,7 @@ function CampaignReview({ campaign: latest, stats, settings, stale, refreshing, 
           <Tabs value={mode} onValueChange={value => { if (!sendMutation.isPending) { setMode(value as 'now' | 'schedule'); setError(''); setScheduleProblem('') } }} items={[{ value: 'now', label: 'Send now' }, { value: 'schedule', label: 'Schedule' }]} />
           {mode === 'schedule' && <ScheduleField id="campaign-schedule" value={scheduled} onChange={value => { setScheduled(value); setScheduleProblem(''); setError('') }} error={scheduleProblem} disabled={sendMutation.isPending} />}
           <div className="campaign-pacing-options" role="group" aria-labelledby="campaign-pacing-label">
-            <div className="campaign-pacing-head"><Button id="campaign-pacing-label" variant="ghost" size="sm" className="campaign-pacing-toggle" aria-expanded={paceOpen} aria-controls="campaign-pacing-fields" onClick={() => setPaceToggled(!paceOpen)}><ChevronRight size={14} aria-hidden="true" />Pace sending</Button>{!paceOpen && <span className="muted campaign-pacing-summary">{paceLine}</span>}</div>
+            <div className="campaign-pacing-head"><Button id="campaign-pacing-label" variant="ghost" size="sm" className="campaign-pacing-toggle" aria-expanded={paceOpen} aria-controls="campaign-pacing-fields" onClick={() => setPaceToggled(!paceOpen)}><ChevronRight size={14} aria-hidden="true" />Pace sending</Button>{!paceOpen && paceLine && <span className="muted campaign-pacing-summary">{paceLine}</span>}</div>
             {paceOpen && <div id="campaign-pacing-fields" className="campaign-pacing-fields">
               {!planned && <Checkbox label="Limit recipients per day" checked={pace.limit} disabled={sendMutation.isPending} onCheckedChange={limit => { setPace({ ...pace, limit }); setError('') }} />}
               {pace.limit && !planned && <Field label="Recipients per day" htmlFor="campaign-per-day" error={paceError}><Input id="campaign-per-day" type="number" inputMode="numeric" min={minPerDay} max={maxPerDay} step={1} value={pace.perDay} onChange={event => { setPace({ ...pace, perDay: event.target.value }); setError('') }} disabled={sendMutation.isPending} /></Field>}
@@ -1172,10 +1176,10 @@ function CampaignReview({ campaign: latest, stats, settings, stale, refreshing, 
               {!multiTenant && <Checkbox label="Pause automatically on high bounces or complaints" checked={pace.autoPause} disabled={sendMutation.isPending} onCheckedChange={autoPause => setPace({ ...pace, autoPause })} />}
             </div>}
           </div>
-          {!planned && <SendEstimateLine campaign={campaign} recipients={audience.data?.eligible ?? null} start={scheduledAt ? Date.parse(scheduledAt) : Date.now()} perDay={pace.limit && !paceError ? perDay : null} rateShare={shareError ? 1 : sharePercent / 100} />}
+          {!planned && <SendEstimateLine campaign={campaignWithEstimate} recipients={audience.data?.eligible ?? null} start={scheduledAt ? Date.parse(scheduledAt) : Date.now()} perDay={pace.limit && !paceError ? perDay : null} rateShare={shareError ? 1 : sharePercent / 100} />}
           {/* Last in the stage, right above Send: it arrives with the audience count and moves nothing when it does. */}
           {readiness && <ReadinessPanel readiness={readiness} start={scheduledAt ? Date.parse(scheduledAt) : Date.now()} choice={choice} onChoice={value => { setPlanChoice(value); setError('') }}
-            consent={consent} onConsent={value => { setConsent(value); setError('') }} needsConsent={needsConsent} disabled={sendMutation.isPending} />}
+            consent={consent} onConsent={value => { setConsent(value); setError('') }} needsConsent={needsConsent} disabled={sendMutation.isPending} checksToFix={toFix} linkAllowance={sendEstimate?.linkAllowance} />}
         </ReviewStage>
       </div>
       {dialogs}

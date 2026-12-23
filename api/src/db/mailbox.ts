@@ -34,7 +34,7 @@ const catchAll = customType<{data:'create_address'|'store';driverData:'create_ma
 });
 export type MailboxPermission = 'read' | 'send' | 'modify' | 'create';
 export type SendLimits = { perHour: number; perDay: number; perRecipientPerHour: number; perThreadPer10Minutes: number };
-export type Verdicts = { simulated?:boolean; spf?: string; dkim?: string; dmarc?: string; spam?: string; virus?: string; /** Set at ingest by forwardEligibility (mailbox-ingest.ts); without it a message is never forwarded. */ forwardEligible?: boolean; /** Set by the store (ingest/store.ts): whether this delivery's author was verified, as received. An object, so no response that lists verdicts shows it. */ author?: { verified: boolean }; toCount?: number; ccCount?: number; replyToCount?: number; referencesCount?: number };
+export type Verdicts = { simulated?:boolean; spf?: string; dkim?: string; dmarc?: string; spam?: string; virus?: string; /** Set at ingest by forwardEligibility (mailbox-ingest.ts); without it a message is never forwarded. */ forwardEligible?: boolean; /** Set by the store (ingest/store.ts): whether this delivery's author was verified, as received. An object, so no response that lists verdicts shows it. */ author?: { verified: boolean }; origin?: string; fields?: boolean; /** Internal marker for client-append body parsing; an object so publicVerdicts omits it. */ body?: { parsed?: boolean }; toCount?: number; ccCount?: number; replyToCount?: number; referencesCount?: number };
 
 const scope = () => ({ workspaceId: text('workspace_id').notNull() });
 const ts = (name: string) => timestamp(name, { withTimezone: true, mode: 'string' });

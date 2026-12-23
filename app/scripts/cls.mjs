@@ -1,32 +1,34 @@
 // CLS gate: cumulative layout shift on every main dashboard page, light and dark, on a cold full load and on in-app
 // navigation, over a throttled network with slow API responses that arrive out of order (web fonts load before any text,
-// the same way every run; CLS_FONTS=late delays them instead); the main pages again on a
-// phone (390 × 844, touch: the tab bar, cards and native selects). Fails when any page's CLS
+// the same way every run; CLS_FONTS=late delays them instead), the desktop passes in the sidebar shell (its groups open,
+// as a reader's own click leaves them: `sidebar` below); the main pages again on a
+// phone (390 × 844, touch: the scrolling row of tabs, cards and native selects). Fails when any page's CLS
 // exceeds 0.001 (or a page errors). The longest task during each in-app navigation is reported, not gated: on CI's
 // shared runner the composer and rules chunks measured 105–179 ms between runs of the same page, too close to a
 // 200 ms budget to fail on without flakes.
 //
 // From app/: bun run cls (builds first), or node scripts/cls.mjs against an existing build.
 //   CLS_ONLY=<regex>   only pages whose name matches
+//   CLS_TIMEZONE=<tz>  browser IANA time zone (default: America/Los_Angeles, deterministic non-UTC)
 //   CLS_WORKERS=<n>    override the number of pages measured at once (default: 2 per CPU, at most 8)
 //   CLS_PG_URL=<url>   Postgres admin URL (CI); otherwise Docker or a local initdb (see cls-fixture.mjs)
 //   CLS_CHROME=<path>  Chrome executable; otherwise the installed Google Chrome
 //   CLS_SHOTS=1        screenshot every page, not only failing ones
 //   CLS_PHONE=0        skip the phone pass
+//   CLS_SCALE=<n>      device pixel ratio of every pass (default 1). At 2 the hairline edges are half a pixel
+//                      (tokens.css, --hairline), as on a phone or a Retina display: the layout must be the same.
 //   CLS_FONTS=late     deliver web fonts 1.8 s late, to measure the fallback-to-web-font swap
-//   CLS_HOME=tv        measure only the homepage's pages (below), on desktop and phone, over a build in app/dist-tv:
-//                      ./node_modules/.bin/vite build --outDir dist-tv
 // Writes .cls/report.json (every shift with its source elements), .cls/summary.md (also appended to
-// $GITHUB_STEP_SUMMARY) and a screenshot per failing page with the shifted elements outlined (with CLS_HOME=tv, in .cls/tv).
+// $GITHUB_STEP_SUMMARY) and a screenshot per failing page with the shifted elements outlined.
 //
 // Live rules (`live`): on Driftwood's rules page, an agent's API key saves the open rule once the page has settled
 // (`apply`: the change lands in the editor and a toast names who made it), or after a keystroke in the editor
 // (`conflict`: the card offering their version or yours opens over the editor's corner). The pages' long poll on
 // /v1/rules/version is always open by design, so it is left out of the network-idle wait.
 //
-// Support chat: the page loads, then Help (the launcher in the page's bottom-right corner) opens the chat (the scripted demo conversation) and the agent's
-// greeting streams in to its end; in-app, the chat stays open on Overview while the sidebar link goes to Logs (on a
-// phone, where the chat is a sheet over the page, the tab bar's link closes it).
+// Support chat: the page loads, then Help (in the top bar; in More on a phone) opens the chat (the scripted demo conversation) and the agent's
+// greeting streams in to its end; in-app, the chat stays open on Overview while the Logs tab goes to Logs (on a
+// phone, where the chat is a sheet over the page, the tab's link closes it).
 //
 // The homepage's television (features/home/tv), playing, takes every core software WebGL can have (12 on a laptop, in
 // SwiftShader): beside other pages on CI's 4-core runner, their page.goto ran past 60 s (Nov 16). Signed out measures it
@@ -35,11 +37,7 @@
 // comes from home.html (home-tv.ts) and the app takes over by itself (tv/shell/boot.js: once the first pictures are in,
 // or after 8 s), with no input: a load waits for that takeover, so it is measured too.
 //
-// CLS_HOME=tv measures the homepage's pages alone, each on desktop and on a phone, over a second build (app/dist-tv;
-// ci.yml runs it in one shard after the rest, from when a build chose its homepage with VITE_HOME): signed out, playing
-// `alone`; signed in and its button to Overview, `still`.
-//
-// Dialogs (`dialog`): once the page has settled, the control whose text starts with `dialog` opens its dialog (a bottom
+// Dialogs (`dialog`): once the page has settled, the control whose text starts with `dialog` (or, for an icon alone, whose label is it) opens its dialog (a bottom
 // sheet on a phone), and the measurement covers the load and the open dialog together, once its entrance has ended.
 //
 // Every measurement also checks the masked addresses on its page (lib/private-address.ts): nothing of a seeded address
@@ -63,12 +61,11 @@ import { liveSource, seed, start } from './cls-fixture.mjs';
 import { isPublicPage } from '../../api/src/docs/site-index.ts';
 
 const LIMIT = 0.001, JOB_TIMEOUT_MS = 90_000;
-const television = process.env.CLS_HOME === 'tv';
-const app = resolve(dirname(fileURLToPath(import.meta.url)), '..'), repo = resolve(app, '..'), out = join(app, '.cls', television ? 'tv' : '');
+const app = resolve(dirname(fileURLToPath(import.meta.url)), '..'), repo = resolve(app, '..'), out = join(app, '.cls');
 const only = process.env.CLS_ONLY ? new RegExp(process.env.CLS_ONLY, 'i') : null;
 // Each in-flight page owns a renderer. Leave room for the fixture API, other shards and their databases.
 const workers = Number(process.env.CLS_WORKERS) || Math.min(8, availableParallelism() * 2);
-// In CI one fixture owns the exclusive measurements and the TV build. The other fixtures hash shared
+// In CI one fixture owns the exclusive measurements. The other fixtures hash shared
 // measurements by page, viewport/theme and navigation mode. With no shard arguments, run both lanes.
 const exclusive = process.env.CLS_SHARD_INDEX === 'alone';
 const shards = Number(process.env.CLS_SHARD_COUNT ?? 1), shard = Number(process.env.CLS_SHARD_INDEX ?? 0);
@@ -77,15 +74,16 @@ if (!Number.isSafeInteger(shards) || shards < 1 || (exclusive ? shards < 2 : !Nu
 const began = Date.now();
 const elapsed = () => `${((Date.now() - began) / 1000).toFixed(1)}s`;
 
-// [name, path, { user, from, click, row, switchTo, support, notes, panel, policyNotice, dialog, tab, still, alone, phoneOnly, notFound, waitlist }]. The in-app navigation starts on `from` and clicks the
-// control whose text starts with `click`, the table row containing `row`, picks the workspace `switchTo` in the account
+// [name, path, { user, from, click, row, switchTo, support, notes, panel, sidebar, dialog, tab, still, alone, phoneOnly, notFound, waitlist }]. The in-app navigation starts on `from` and clicks the
+// control whose text starts with `click` (in the page first, then the shell), the table row containing `row`, picks the workspace `switchTo` in the account
 // switcher, or else a link to `path`; with none of those (pages reached from a dropdown menu) it pushes `path` through
 // the router's history. It must land on `path`. `support` opens the support chat first (`'menu'`: from the workspace menu's
 // Help, on Get started), `dialog` a dialog (see above);
 // `tab` clicks the tab whose text starts with it once the page has settled, and the measurement covers both;
 // `phoneOnly` measures a page in the phone pass alone (a control only a phone shows); `notFound` is a page that must say "Page not found";
 // `waitlist` is the address the refused sign-in's cookie names; `panel` is Overview's saved detail-column choice;
-// `policyNotice` is an announced legal change whose dashboard notice this browser dismissed (components/PolicyBanner.tsx);
+// `sidebar` is the shell's sidebar as this browser left it: every group open unless `'closed'` (none stored), `'hidden'`
+// hidden by its toggle (components/ShellSidebar.tsx);
 // `skipped` is a workspace whose onboarding domain step this browser skipped (data/onboarding.ts); `start` is
 // [workspace, how this browser left Overview's get-started strip for it] (features/overview/first-run.tsx); `wide`
 // measures the page on a 3440 × 1440 1x screen instead of the 1440 × 900 desktop.
@@ -114,8 +112,9 @@ const pages = ids => [
   ['Overview · stream', '/overview?stream=marketing', {}],
   // The detail column hidden (features/overview/panel.ts): the main column takes its width from the first paint.
   ['Overview · panel hidden', '/overview', { from: '/logs', panel: 'hidden' }],
-  // Until an announced legal change takes effect its notice is on every page (api/src/policy-changes.ts); dismissed, it isn't.
-  ['Overview · policy notice dismissed', '/overview', { from: '/logs', policyNotice: 'abuseHolds' }],
+  // The shell's sidebar hidden by its toggle: the panel takes the frame's width from the first paint.
+  ['Overview · sidebar hidden', '/overview', { sidebar: 'hidden' }],
+  ['Logs · sidebar hidden', '/logs', { from: '/overview', sidebar: 'hidden' }],
   ['Logs · from an Overview tile', '/logs?view=sent&status=bounced&range=24h', { from: '/overview', click: 'Bounced' }],
   // "/" is the homepage signed in too: its button opens Overview (cold, then in the app).
   ['Homepage · signed in', '/', { still: true }],
@@ -161,7 +160,7 @@ const pages = ids => [
   // An address deleted elsewhere (an agent, another tab): its page says so, with the way back.
   ['Mail routing · address · deleted', '/receiving/addresses/mbx_deleted_elsewhere', { from: '/receiving' }],
   ['Mail routing · address · where mail goes', `/receiving/addresses/${ids.address}?tab=flow`, { from: `/receiving/addresses/${ids.address}`, click: 'Where mail goes' }],
-  // Its Settings tab shares its name with the sidebar's Settings, so the in-app pass opens it through the router.
+  // Its Settings tab shares its name with the shell's Settings tab, so the in-app pass opens it through the router.
   ['Mail routing · address · settings', `/receiving/addresses/${ids.address}?tab=settings`, { from: `/receiving/addresses/${ids.address}` }],
   // Rules: the list (Mail routing's tab), New rule's recipes, a recipe's form, and a rule's page, its code: a rule made
   // from a recipe, a script, and a new one.
@@ -234,6 +233,9 @@ const pages = ids => [
   ['Audience · risky', '/audience?status=risky', { from: '/audience' }],
   ['Contact', `/audience/contacts/${ids.contact}`, { from: '/audience' }],
   ['Lists', '/audience/lists', { from: '/audience' }],
+  // No group open in this browser: the current page's group opens in the shell's first commit (and in the skeleton).
+  ['Audience · sidebar groups closed', '/audience', { sidebar: 'closed' }],
+  ['Lists · sidebar groups closed', '/audience/lists', { from: '/audience', sidebar: 'closed' }],
   ['List', `/audience/lists/${ids.list}`, { from: '/audience/lists' }],
   ['List · risky', `/audience/lists/${ids.list}?status=risky`, { from: `/audience/lists/${ids.list}` }],
   ['Segments', '/audience/segments', { from: '/audience' }],
@@ -299,6 +301,7 @@ const pages = ids => [
   ['Operator · abuse · cluster', `/operator/abuse/${ids.abuseCluster}`, { from: '/operator?view=abuse', row: 'Several accounts · Shared card' }],
   ['Operator · abuse · alerts', '/operator?view=abuse&show=alerts', { from: '/operator?view=abuse', click: 'Alerts' }],
   ['Operator · abuse · Slack card', '/operator?view=abuse&show=alerts', { dialog: 'High risk' }],
+  ['Operator · abuse · senders', '/operator?view=abuse&show=senders', { from: '/operator?view=abuse', click: 'Senders' }],
   ['Operator · lists', '/operator?view=lists', { from: '/operator?view=abuse', click: 'Lists' }],
   // Health: six facts and one table of what the minute tick last wrote, the open alerts first.
   ['Operator · health', '/operator?view=health', { from: '/operator', click: 'Health' }],
@@ -377,7 +380,7 @@ const pages = ids => [
   // Get started on the built-in domain, ready (onboarding/get-started.tsx): the Agent tab, and By hand's key and send example.
   ['Onboarding · get started', '/onboarding', { user: 'uma' }],
   ['Onboarding · get started by hand', '/onboarding', { user: 'uma', tab: 'By hand' }],
-  // Get started has no sidebar: Help in the workspace menu opens the support chat. With no support Worker here, the chat
+  // Get started has no tabs: Help in its bar opens the support chat. With no support Worker here, the chat
   // says it isn't available and gives the support address.
   ['Onboarding · support chat', '/onboarding', { user: 'uma', support: 'menu' }],
   // The same while the built-in domain is still being set up: the same screen (a test email pressed now waits for it).
@@ -505,9 +508,9 @@ const pages = ids => [
   // Before the first grade: the card's sentence, the explainer's progress, and the evaluation as the daily limit.
   ['Overview · sender score dialog · not graded', '/overview', { user: 'nia', dialog: 'Sender score' }],
   ['Overview · daily limit dialog · evaluation', '/overview', { user: 'nia', dialog: 'Daily limit' }],
-  // Connect your agent: the sidebar's row on a desktop, More's on a phone. The agents list loads (and polls) inside a
-  // dialog of fixed height. More itself: the rest of the pages, Connect your agent, Help and Sign out, and the footer.
-  ['Overview · connect agent dialog', '/overview', { dialog: 'Connect your agent' }],
+  // Connect your agent: in More, at the top bar's end (a menu on a desktop, a sheet on a phone). The agents list loads (and
+  // polls) inside a dialog of fixed height. More itself, on a phone: Connect your agent, the theme, Help and the footer.
+  ['Overview · connect agent dialog', '/overview', { menu: ['More', 'Connect your agent', 'Connect your agent'] }],
   ['Overview · connect agent sheet', '/overview', { menu: ['More', 'Connect your agent', 'Connect your agent'], phoneOnly: true }],
   ['Overview · More sheet', '/overview', { dialog: 'More', phoneOnly: true }],
   // ⌘K, from the command bar's field: the command menu over Logs, its whole list (pages, then actions) at a fixed height.
@@ -559,12 +562,6 @@ const pages = ids => [
   ['Support · continue email · signed out', `/support/continue/${ids.outConversation}/${ids.outMessage}`, { user: null, dialog: 'Answer me by email instead' }],
 ];
 
-// The homepage's pages (CLS_HOME=tv, above), each also in the phone pass.
-const televisionPages = [
-  ['Signed out · television', '/', { user: null, alone: true }],
-  ['Homepage · signed in · television', '/', { still: true }],
-  ['Overview · from the television', '/overview', { from: '/', click: 'Open dashboard', still: true }],
-];
 // The phone pass: the pages someone opens on a phone (every list as cards, the details they open, Settings), light only.
 const phonePages = new Set([
   'Flows', 'Flow', 'Flow · person', 'Flow · person not found', 'Flow · review', 'Flow · review expired', 'Flow · review resume', 'Flow · review stale', 'Flow · review consumed', 'Flow · paused', 'Flow · draft trigger only', 'Flow · draft partial', 'Flow · draft complete', 'Flow · draft odd', 'Flow · draft hostile', 'Flow · draft two conditions', 'Flow · draft eight steps', 'Flow · long words', 'Flow · nothing waiting', 'Flow · member', 'Flow · review · member', 'Flows · none',
@@ -585,8 +582,7 @@ const phonePages = new Set([
   'Overview · range',
   'Overview · stream',
   'Overview · panel hidden',
-  'Overview · policy notice dismissed',
-  // The policy notice over the standing and billing banners, as a phone stacks them.
+  // The standing and billing banners, as a phone stacks them.
   'Overview · restricted',
   'Logs · from an Overview tile',
   'Homepage · signed in',
@@ -686,6 +682,7 @@ const phonePages = new Set([
   'Operator · abuse · cluster',
   'Operator · abuse · alerts',
   'Operator · abuse · Slack card',
+  'Operator · abuse · senders',
   'Glass',
   'Glass · funnel today',
   'Glass · funnel 30 days',
@@ -806,10 +803,11 @@ const phonePages = new Set([
   'Compare · UniOne',
   'Compare · MailChannels',
 ]);
+const SCALE = Number(process.env.CLS_SCALE) || 1;
 const devices = {
-  desktop: { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 },
-  phone: { viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true },
-  wide: { viewport: { width: 3440, height: 1440 }, deviceScaleFactor: 1 },
+  desktop: { viewport: { width: 1440, height: 900 }, deviceScaleFactor: SCALE },
+  phone: { viewport: { width: 390, height: 844 }, deviceScaleFactor: SCALE, isMobile: true, hasTouch: true },
+  wide: { viewport: { width: 3440, height: 1440 }, deviceScaleFactor: SCALE },
 };
 
 // Every API path gets a stable delay of 300–1300 ms in 200 ms steps: slow, and out of request order, the same way
@@ -1330,7 +1328,7 @@ async function measure(browser, job, fx) {
   // load is the painted page's.
   const docs = [job.path, job.from].some(path => path?.startsWith('/docs'));
   const origin = docs && paintedPort ? fx.origins[0] : fx.origins[job.index % fx.origins.length];
-  const context = await browser.newContext({ ...devices[job.device], colorScheme: job.scheme, ...job.still && { reducedMotion: 'reduce' } });
+  const context = await browser.newContext({ ...devices[job.device], colorScheme: job.scheme, timezoneId: process.env.CLS_TIMEZONE || 'America/Los_Angeles', ...job.still && { reducedMotion: 'reduce' } });
   const result = { page: job.name, path: job.path, scheme: job.scheme, device: job.device, mode: job.mode, cls: null, entries: [], longTask: null, error: null };
   let page, net;
   const problems = [];
@@ -1349,7 +1347,7 @@ async function measure(browser, job, fx) {
     // Privacy mode on (lib/privacy.ts; off by default), so the masking checks and the review screenshots see addresses masked.
     // (Init scripts run in every frame too, and an email preview's sandboxed frame has no storage.)
     await context.addInitScript(() => { try { localStorage.setItem('nightmail.privacy.v2', 'on'); } catch {} });
-    // Data Saver turns off the shell's idle warm-up of every other sidebar section: in-app clicks then load the next
+    // Data Saver turns off the shell's idle warm-up of every other section: in-app clicks then load the next
     // page's code and data cold, and cold loads (apart from Overview, which exercises the warm-up in each pass) measure
     // their own page rather than re-fetching all eight sections 170 times.
     if (job.mode === 'in-app' || job.name !== 'Overview') await context.addInitScript(() => {
@@ -1368,8 +1366,14 @@ async function measure(browser, job, fx) {
     if (job.start) await context.addInitScript(([workspace, value]) => { try { localStorage.setItem(`nightmail.overview.start.${workspace}`, value); } catch {} }, job.start);
     // Overview's detail column hidden, as its toggle leaves it (features/overview/panel.ts).
     if (job.panel) await context.addInitScript(panel => { try { localStorage.setItem('nightmail.overview-panel', panel); } catch {} }, job.panel);
-    // An announced legal change's notice dismissed in this browser (components/PolicyBanner.tsx).
-    if (job.policyNotice) await context.addInitScript(change => { try { localStorage.setItem('nightmail.policy-notice', change); } catch {} }, job.policyNotice);
+    // The shell's sidebar (components/ShellSidebar.tsx): every group open, as a reader's clicks leave them. A synthetic
+    // navigation has no recent input, so a group opening as it arrives would be scored; a person's click or key is not.
+    if (job.user && job.sidebar !== 'closed') await context.addInitScript(() => { try { localStorage.setItem('nightmail.sidebar-open', 'inbound,outbound,settings,operator,glass'); } catch {} });
+    if (job.user && job.sidebar === 'hidden') await context.addInitScript(() => { try { localStorage.setItem('nightmail.sidebar-hidden', '1'); } catch {} });
+    // Logs in a browser that has never opened it (every job's context is new, so nothing is remembered): the route
+    // skeleton must already have the rows the list will have. The skeleton and the list are different nodes, so a
+    // skeleton of the wrong height is not a layout shift to the browser; this counts the rows of each frame instead.
+    if (job.path === '/logs' && job.mode === 'load' && job.device === 'desktop') await context.addInitScript(() => { const seen = []; const look = () => { const n = document.querySelectorAll('.logs-table tbody tr:not(.ui-table-spacer)').length; if (n && seen.at(-1) !== n) seen.push(n); requestAnimationFrame(look); }; requestAnimationFrame(look); window.__logRows = seen; });
     page = await context.newPage();
     net = network(page);
     page.on('request', request => {
@@ -1413,7 +1417,15 @@ async function measure(browser, job, fx) {
     if (await page.evaluate(() => !!document.querySelector('#price-shell, #page-shell'))) {
       // A legal or reference page painted for visitors says what the app's says once it takes over, word for word: the
       // frame, menus and contents too, not only the document (app/site-pages.ts checks that much as it builds).
-      const words = () => page.evaluate(() => { const el = document.getElementById('page-shell') ?? document.querySelector('#root > *'); return el?.innerText.replace(/\s+/g, ' ').trim() ?? '' });
+      const words = () => page.evaluate(() => {
+        const el = document.getElementById('page-shell') ?? document.querySelector('#root > *');
+        if (!el) return '';
+        // PublicHeader paints "Get started" at build time and swaps to "Join the waitlist" when /v1/public/signups is
+        // full (cls-fixture.mjs fills the limit); normalize only that live header label when data-full is set.
+        const text = el.innerText.replace(/\s+/g, ' ').trim();
+        const header = el.querySelector('header.public-header .public-header__action[data-full]') ? el.querySelector('header.public-header')?.innerText.replace(/\s+/g, ' ').trim() : null;
+        return header && text.startsWith(header) ? header.replace('Join the waitlist', 'Get started') + text.slice(header.length) : text;
+      });
       // A pick in the painted phone picker goes to the page picked, before the app is up.
       if (job.firstTouch === 'pick') {
         const target = await page.evaluate(() => { const picker = document.querySelector('#page-shell select'); return [...picker?.options ?? []].find(option => !option.disabled && option.value !== picker.value && option.value.startsWith('/docs/api/'))?.value ?? null; });
@@ -1504,14 +1516,14 @@ async function measure(browser, job, fx) {
       if (job.firstTouch === 'copy') { const copies = await page.evaluate(() => window.__clsCopies); if (copies !== 1) problems.push(`the agent prompt was copied ${copies} times for one press`); }
     }
     if (job.support) {
-      // Open the chat and let the greeting finish: the panel is idle and no caret is left in it: from the corner's Help, the
+      // Open the chat and let the greeting finish: the panel is idle and no caret is left in it: from the bar's Help, the
       // phone's More, or the workspace menu (a dropdown opens on pointer down, the phone's sheet on click).
       const opened = job.support === 'menu'
         ? await page.evaluate(() => { const trigger = document.querySelector('#sidebar-workspace'); trigger?.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerType: 'mouse' })); trigger?.click(); return Boolean(trigger); })
           && await page.waitForFunction(() => [...document.querySelectorAll('[role=menuitem], .ui-action-sheet__item')].find(el => el.getClientRects().length && el.textContent.trim() === 'Help'), null, { timeout: 10_000 }).then(item => item.evaluate(el => { el.click(); return true; }), () => false)
         : await page.evaluate(() => { const button = document.getElementById('support-trigger'); button?.click(); return Boolean(button); })
           // A phone or tablet has Help in More.
-          || await page.evaluate(() => { const more = [...document.querySelectorAll('.tab-bar button')].find(el => el.getAttribute('aria-label') === 'More'); more?.click(); return Boolean(more); })
+          || await page.evaluate(() => { const more = [...document.querySelectorAll('.topbar button')].find(el => el.getAttribute('aria-label') === 'More'); more?.click(); return Boolean(more); })
             && await page.waitForFunction(() => [...document.querySelectorAll('.more-sheet__link')].find(el => el.getClientRects().length && el.textContent.trim() === 'Help'), null, { timeout: 10_000 }).then(item => item.evaluate(el => { el.click(); return true; }), () => false);
       if (!opened) problems.push('no Help button');
       else await page.waitForFunction(() => document.querySelector('#support-panel[data-open]:not([data-busy])') && !document.querySelector('#support-panel .support-caret'), null, { timeout: 30_000, polling: 100 });
@@ -1525,7 +1537,8 @@ async function measure(browser, job, fx) {
       } else if (job.device === 'phone') problems.push(`no disclosure “${job.disclose}”`);
     }
     if (job.dialog) {
-      const opened = await page.evaluate(label => { const el = [...document.querySelectorAll('button')].find(el => el.getClientRects().length && el.textContent.trim().startsWith(label)); el?.click(); return Boolean(el); }, job.dialog);
+      // By its words, or (a button that is an icon alone: More, in the top bar) by its label.
+      const opened = await page.evaluate(label => { const buttons = [...document.querySelectorAll('button')].filter(el => el.getClientRects().length); const el = buttons.find(el => el.textContent.trim().startsWith(label)) ?? buttons.find(el => el.getAttribute('aria-label') === label); el?.click(); return Boolean(el); }, job.dialog);
       if (!opened) problems.push(`no control “${job.dialog}”`);
       else {
         const dialog = await page.waitForSelector('[role=dialog][data-state=open]', { timeout: 10_000 }).catch(() => { problems.push(`“${job.dialog}” opened no dialog`); return null; });
@@ -1560,14 +1573,26 @@ async function measure(browser, job, fx) {
       if (job.switchTo) {
         // Open the switcher (a dropdown opens on pointer down, the phone's sheet on click) and pick the other account's workspace.
         await page.evaluate(() => { const trigger = document.querySelector('#sidebar-workspace'); trigger?.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerType: 'mouse' })); trigger?.click(); });
-        const item = await page.waitForFunction(text => [...document.querySelectorAll('[role=menuitem], .account-sheet button')].find(el => el.textContent.includes(text)), job.switchTo, { timeout: 10_000 }).catch(() => null);
+        const item = await page.waitForFunction(text => [...document.querySelectorAll('[role=menuitem], [role=menuitemradio], .account-sheet button')].find(el => el.textContent.includes(text)), job.switchTo, { timeout: 10_000 }).catch(() => null);
         result.via = item ? 'switch' : `no workspace “${job.switchTo}” in the switcher`;
         if (item) await item.evaluate(el => el.click());
       } else result.via = await page.evaluate(({ path, click, row }) => {
         const shown = el => el.getClientRects().length > 0, text = el => el.textContent.replace(/\s+/g, ' ').trim();
         // A table row, or on a phone its card (whose link covers it).
         if (row) { const tr = [...document.querySelectorAll('tbody tr, .ui-card')].find(tr => shown(tr) && text(tr).includes(row)); (tr?.querySelector('.ui-card__link') ?? tr)?.click(); return tr ? 'row' : `no row with “${row}”`; }
-        if (click) { const el = [...document.querySelectorAll('a, button, [role=tab]')].find(el => shown(el) && text(el).startsWith(click)); el?.click(); return el ? 'control' : `no control “${click}”`; }
+        if (click) {
+          // The page's own controls before the shell's: a sidebar row can share a name with a control on the page.
+          const pool = sel => [...(document.querySelector('#main-content')?.querySelectorAll(sel) ?? []), ...document.querySelectorAll(sel)];
+          const el = pool('a, button, [role=tab]').find(el => shown(el) && text(el).startsWith(click));
+          if (el) { el.click(); return 'control'; }
+          // A page's side selector is a picker where its column doesn't fit (a phone): choose the row there, as a person does.
+          const option = [...document.querySelectorAll('.ui-subnav__picker select option')].find(option => shown(option.parentElement.closest('select')) && !option.disabled && text(option).startsWith(click));
+          if (!option) return `no control “${click}”`;
+          const select = option.closest('select');
+          Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, option.value);
+          select.dispatchEvent(new Event('change', { bubbles: true }));
+          return 'picker';
+        }
         const target = new URL(path, location.href);
         const link = [...document.querySelectorAll('a[href]')].find(a => a.href === target.href && shown(a));
         if (link) { link.click(); return 'link'; }
@@ -1629,7 +1654,7 @@ async function measure(browser, job, fx) {
       }
     }
     if (job.user === 'rae') {
-      const leak = await page.evaluate(async () => [document.querySelector('.uin-pill, .uin-pin, .uin-layer') && 'the notes layer', [...document.querySelectorAll('[role=tab], [role=menuitem]')].some(el => el.textContent.startsWith('UI notes')) && 'a UI notes control',
+      const leak = await page.evaluate(async () => [document.querySelector('.uin-pill, .uin-pin, .uin-layer') && 'the notes layer', [...document.querySelectorAll('[role=tab], [role=menuitem], .more-sheet__link, .sidenav__row, .ui-subnav__row, .ui-subnav__picker option')].some(el => el.textContent.startsWith('UI notes')) && 'a UI notes control',
         await fetch('/v1/operator/ui-notes').then(r => r.status !== 404 && `GET /v1/operator/ui-notes answered ${r.status}`)].filter(Boolean));
       for (const what of leak) problems.push(`${what} for an operator outside UI_NOTES_SUBJECTS`);
     }
@@ -1640,17 +1665,18 @@ async function measure(browser, job, fx) {
     if (job.notFound ? broken !== 'Page not found' : broken) problems.push(broken ?? `expected "Page not found", found ${JSON.stringify(await page.evaluate(() => ({ headings: [...document.querySelectorAll('h1,h2')].map(h => h.textContent.slice(0, 60)), text: document.body.innerText.slice(0, 120) })))}`);
     problems.push(...await page.evaluate(flowchartProblems));
     problems.push(...await masking(page, job.mode === 'load' && job.device === 'desktop', job.user !== null));
-    // Overview's latest emails reserve as many 32px rows as reach the page's bottom edge (features/overview/latest.ts):
-    // the list must end less than a row above it and never past it. In one column the list keeps room below it for Help's
-    // launcher (its bottom margin, styles/app.css), which latest.ts counts too, so the room is part of what must fit.
+    // Overview's latest emails are a fixed five rows (features/overview/latest.ts) under the table's 32px head, at the
+    // table row height every list has (48px): 272px, whatever the window and whatever stands over the list. It no
+    // longer grows to the page's bottom edge, so the old rule (end within a row of that edge, never fewer than seven
+    // rows) is gone with the behaviour it checked.
     if (job.device === 'desktop' && job.path === '/overview') {
-      const gap = await page.evaluate(() => {
-        const list = document.querySelector('.ov-latest'), surface = document.querySelector('.page-surface');
-        if (!list || !surface) return null;
-        const bottom = surface.getBoundingClientRect().bottom - parseFloat(getComputedStyle(surface).paddingTop);
-        return Math.round(bottom - list.getBoundingClientRect().bottom - parseFloat(getComputedStyle(list).marginBottom) - surface.scrollTop);
-      });
-      if (gap !== null && (gap < 0 || gap >= 32)) problems.push(`Latest emails end ${gap}px above the page's bottom edge (expected 0–31): latest.ts's fixed heights are out of date`);
+      const table = await page.evaluate(() => { const box = document.querySelector('.ov-latest .ui-table-scroll'); return box ? { height: Math.round(box.getBoundingClientRect().height), rows: box.querySelectorAll('tbody tr:not(.ui-table-spacer)').length } : null; });
+      if (table !== null && table.height !== 32 + 5 * 48) problems.push(`Latest emails are a ${table.height}px table with ${table.rows} rows (expected 272px: a 32px head and five 48px rows; features/overview/latest.ts and --row-height)`);
+    }
+    if (job.path === '/logs' && job.mode === 'load' && job.device === 'desktop') {
+      const rows = await page.evaluate(() => ({ seen: window.__logRows ?? [], fitted: Number(localStorage.getItem('nightmail.page-size.logs')) }));
+      // The fixture's log has more mail than a page holds, so every frame shows a full page: one count, the fitted one.
+      if (!rows.fitted || rows.seen.length !== 1 || rows.seen[0] !== rows.fitted) problems.push(`Logs drew ${rows.seen.join(' then ')} rows in a new browser (the page fits ${rows.fitted}): its route skeleton and the list disagree (features/logs/skeletons.tsx, lib/pagination.ts)`);
     }
     if (result.cls > LIMIT || process.env.CLS_SHOTS) {
       await page.evaluate(() => { for (const n of window.__cls.nodes) if (n.isConnected && n.style) n.style.outline = '2px solid #f0f'; });
@@ -1690,7 +1716,7 @@ function summarize(results, seconds) {
   const lines = [
     `### Layout shift: ${failed.length ? `❌ ${failed.length} of ${results.length} measurements failed` : `✅ ${results.length} measurements, every page at CLS ≤ ${LIMIT}`}`,
     '',
-    `Cold load and in-app navigation, throttled network, API responses delayed 300–1300 ms out of order, web fonts ${lateFonts ? `after ${FONT_DELAY_MS} ms` : 'before any text'}; desktop 1440 × 900, phone 390 × 844 with touch. Limit: CLS ${LIMIT}. Longest task during in-app navigation is reported, not gated. ${seconds}s.`,
+    `Cold load and in-app navigation, throttled network, API responses delayed 300–1300 ms out of order, web fonts ${lateFonts ? `after ${FONT_DELAY_MS} ms` : 'before any text'}; desktop 1440 × 900, phone 390 × 844 with touch, device pixel ratio ${SCALE}. Limit: CLS ${LIMIT}. Longest task during in-app navigation is reported, not gated. ${seconds}s.`,
     '',
     '| Page | Path | Light load | Light in-app | Dark load | Dark in-app | Phone load | Phone in-app | Longest task |',
     '| --- | --- | --: | --: | --: | --: | --: | --: | --: |',
@@ -1741,14 +1767,14 @@ os.execv(chrome, [chrome, *sys.argv[1:]])
 // CI's build name one on this machine), which the first server takes, or null where the build paints none.
 const paintedPort = (() => {
   try {
-    const origin = /<script src="\/theme\.js"[^>]* data-origin="(http:\/\/127\.0\.0\.1:(\d+))"/.exec(readFileSync(join(repo, television ? 'app/dist-tv' : 'app/dist', 'docs/api/sendEmail.html'), 'utf8'));
+    const origin = /<script src="\/theme\.js"[^>]* data-origin="(http:\/\/127\.0\.0\.1:(\d+))"/.exec(readFileSync(join(repo, 'app/dist', 'docs/api/sendEmail.html'), 'utf8'));
     return origin ? Number(origin[2]) : null;
   } catch { return null; }
 })();
-const browserPromise = chromium.launch({ ...chrome ? { executablePath: chrome } : { channel: 'chrome' }, args: ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] })
+const browserPromise = chromium.launch({ ...chrome ? { executablePath: chrome } : { channel: 'chrome' }, args: ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', ...SCALE !== 1 ? [`--force-device-scale-factor=${SCALE}`] : []] })
   .finally(() => { if (launcherDir) rmSync(launcherDir, { recursive: true, force: true }); });
 browserPromise.catch(() => {});
-const fx = await start(repo, { dist: television ? 'app/dist-tv' : 'app/dist', port: paintedPort, servers: Math.min(2, Math.ceil(workers / 8)), delay: apiDelay, fontDelay: lateFonts ? FONT_DELAY_MS : 0, throttle, log: message => console.log(`${elapsed()} ${message}`) }).catch(async error => {
+const fx = await start(repo, { dist: 'app/dist', port: paintedPort, servers: Math.min(2, Math.ceil(workers / 8)), delay: apiDelay, fontDelay: lateFonts ? FONT_DELAY_MS : 0, throttle, log: message => console.log(`${elapsed()} ${message}`) }).catch(async error => {
   await browserPromise.then(b => b.close(), () => {});
   throw error;
 });
@@ -1759,13 +1785,13 @@ try {
   console.log(`${elapsed()} seeded`);
   const jobs = [];
   const passes = [['desktop', 'light'], ['desktop', 'dark'], ...process.env.CLS_PHONE === '0' ? [] : [['phone', 'light']]];
-  for (const [pass, scheme] of passes) for (const [name, path, { user = 'dana', from, click, row, switchTo, support, live, leave, notes, disclose, dialog, tab, menu, still, alone, phoneOnly, notFound, waitlist, guard, panel, policyNotice, skipped, step, start, wide, firstTouch, lands, other }] of television ? televisionPages : pages(ids)) {
-    if (only && !only.test(name) || pass === 'phone' && !television && !phonePages.has(name) || phoneOnly && pass !== 'phone') continue;
+  for (const [pass, scheme] of passes) for (const [name, path, { user = 'dana', from, click, row, switchTo, support, live, leave, notes, disclose, dialog, tab, menu, still, alone, phoneOnly, notFound, waitlist, guard, panel, sidebar, skipped, step, start, wide, firstTouch, lands, other }] of pages(ids)) {
+    if (only && !only.test(name) || pass === 'phone' && !phonePages.has(name) || phoneOnly && pass !== 'phone') continue;
     // `wide` pages take the desktop passes at 3440 × 1440.
     const device = wide && pass === 'desktop' ? 'wide' : pass;
     const slug = `${name}-${device === 'phone' ? 'phone' : scheme}`.toLowerCase().replace(/[^a-z0-9]+/g, '-');
     // What both ways of reaching a page share; a load adds what only a cold load checks, an in-app visit how it gets there.
-    const base = { name, path, user, scheme, device, support, notes, panel, policyNotice, skipped, step, start, still, alone };
+    const base = { name, path, user, scheme, device, support, notes, panel, sidebar, skipped, step, start, still, alone };
     jobs.push({ ...base, live, leave: leave && device === 'desktop' && scheme === 'light', disclose, dialog, tab, menu, notFound, waitlist, guard: guard && device === 'desktop' && scheme === 'light' || guard === 'sign-in-press' && device === 'phone' ? guard : undefined, firstTouch, lands, other, mode: 'load', slug: slug + '-load' });
     if (from) jobs.push({ ...base, from, click, row, switchTo, mode: 'in-app', slug: slug + '-in-app' });
   }
@@ -1773,7 +1799,7 @@ try {
   const weight = job => (job.support ? 4 : 0) + (job.live ? 2 : 0) + (job.name === 'Overview' && job.mode === 'load' ? 3 : 0);
   jobs.forEach((job, index) => { job.index = index; });
   const queue = [...jobs].sort((a, b) => weight(b) - weight(a));
-  inventorySize = jobs.length; // Full production or TV inventory, before assigning a shard.
+  inventorySize = jobs.length; // Full inventory, before assigning a shard.
   const shared = queue.filter(job => !job.alone && !exclusive && (shards === 1 || createHash('sha256').update(job.slug).digest().readUInt32BE(0) % (shards - 1) === shard));
   const alone = queue.filter(job => job.alone && (exclusive || shards === 1));
   console.log(`${elapsed()} shard ${exclusive ? 'alone' : shard}/${shards}: measuring ${shared.length + alone.length} of ${queue.length} page loads, ${workers} at a time`);
@@ -1797,7 +1823,7 @@ try {
 }
 results = results.filter(Boolean);
 if (process.env.SHARD_REPORT) {
-  const id = television ? 'tv' : exclusive ? 'alone' : String(shard);
+  const id = exclusive ? 'alone' : String(shard);
   appendFileSync(process.env.SHARD_REPORT, JSON.stringify({ id, ran: results.length, total: inventorySize }) + '\n');
 }
 const { markdown, failed } = summarize(results, ((Date.now() - began) / 1000).toFixed(0));
