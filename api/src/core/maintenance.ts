@@ -351,6 +351,10 @@ async function retentionDrains(runtime: Runtime): Promise<Drain[]> {
     expired('identity_links', 'identity_links', at('last_at'), linkExpired),
     expired('abuse_clusters', 'abuse_clusters', at('scored_at'), sql`scored_at < now()-interval '30 days'`),
     expired('abuse_alerts', 'abuse_alerts', at('created_at'), sql`created_at < now()-interval '1 year'`),
+    // Sender observations (src/operator/abuse/sender-observations.ts) are kept a year, as the abuse alerts are; how far a workspace's
+    // first mail was read is of no use once it is no longer new (at most 30 days).
+    expired('sender_observations', 'sender_observations', at('observed_at'), sql`observed_at < now()-interval '1 year'`),
+    expired('sender_observation_reads', 'sender_observation_reads', at('read_at'), sql`read_at < now()-interval '60 days'`, unordered),
     // An erasure's floor outlives every record it could still apply to (the sign-in log, 30 days; signals, 90).
     expired('abuse_floors', 'abuse_floors', at('ignore_through'), sql`ignore_through < now()-interval '90 days'`),
     // Delivery history (src/standing/delivery-history.ts): a recipient domain 180 days after a workspace last mailed it; blocklist counts after 180 days.

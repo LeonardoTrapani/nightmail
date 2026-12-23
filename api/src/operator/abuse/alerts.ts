@@ -90,7 +90,7 @@ export function slackCard(publicUrl: string, alert: { cluster: string; band: 're
  * set only from the staff script), or one an operator owns. A customer an operator made free (billing mode exempt) is
  * still a customer: not this.
  */
-const ownWorkspace = (id: SQL, platform: string | undefined) => sql`EXISTS (SELECT FROM workspaces w WHERE w.id=${id} AND (w.exempt_hosted_quotas
+export const ownWorkspace = (id: SQL, platform: string | undefined) => sql`EXISTS (SELECT FROM workspaces w WHERE w.id=${id} AND (w.exempt_hosted_quotas
   OR w.id=${platform ?? null}::text OR EXISTS (SELECT FROM workspace_members m JOIN platform_operators o ON o.user_id=m.user_id WHERE m.workspace_id=w.id AND m.role='owner')))`;
 /**
  * Whether every member of a cluster is staff's own: each workspace one of its own (ownWorkspace), each account an

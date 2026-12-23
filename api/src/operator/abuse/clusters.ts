@@ -258,7 +258,7 @@ const ClusterDetail = ClusterSummary.extend({
 }).openapi('OperatorAbuseClusterDetail');
 const summaryColumns = sql`c.id,c.score,c.band,c.peak,c.accounts,c.workspaces,c.reasons,${utc(sql`c.first_at`)} AS "firstAt",${utc(sql`c.changed_at`)} AS "changedAt",${utc(sql`c.scored_at`)} AS "scoredAt"`;
 /** The staff-only record of a read, on the operator's own trail: who, what and when (kept 90 days). Never what was shown. */
-export const accessed = (c: Ctx, operator: OperatorIdentity, action: 'abuse.list' | 'abuse.cluster_read' | 'abuse.alerts', cluster?: string) => recordAudit(c.env.db, operatorContext(c, { id: operator.userId, role: operator.role, via: 'console', userId: operator.userId }),
+export const accessed = (c: Ctx, operator: OperatorIdentity, action: 'abuse.list' | 'abuse.cluster_read' | 'abuse.alerts' | 'abuse.senders', cluster?: string) => recordAudit(c.env.db, operatorContext(c, { id: operator.userId, role: operator.role, via: 'console', userId: operator.userId }),
   { action, workspaceId: null, target: cluster ? { type: 'abuse_cluster', id: cluster } : null, internal: true, retention: 'access' });
 
 export function registerAbuse(app: App) {

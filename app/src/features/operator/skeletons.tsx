@@ -149,7 +149,7 @@ export function OperatorNotesSkeleton({ canAct = true }: { canAct?: boolean } = 
   </OperatorFrame>
 }
 
-// Abuse (?view=abuse): clusters of related accounts by risk, and the alert outbox (&show=alerts). A phone's card shows
+// Abuse (?view=abuse): clusters of related accounts by risk, the alert outbox (&show=alerts) and observed senders (&show=senders). A phone's card shows
 // the reasons, the risk beside them, then the counts and when it last changed.
 export const clusterColumnDefs: SkeletonColumn[] = [
   { key: 'risk', label: 'Risk', width: 132, card: 'aside' },
@@ -168,6 +168,17 @@ export const listColumnDefs: SkeletonColumn[] = [
   { key: 'blocklist', label: 'Blocklist', width: 84, align: 'right', card: 'inline' },
   { key: 'probe', label: 'Probe', width: 88, card: 'inline' },
   { key: 'launched', label: 'Launched', width: 148, card: 'line' },
+]
+// New senders whose first mail met a rule: what was counted then, and what a daily limit would have kept back since. Two-line
+// rows; a phone's card gives the second lines their own.
+export const senderColumnDefs: SkeletonColumn[] = [
+  { key: 'workspace', label: 'Workspace', card: 'title' },
+  { key: 'rule', label: 'Matched', card: 'line', table: false },
+  { key: 'mail', label: 'First mail', width: '38%', card: 'line' },
+  { key: 'shares', label: 'Shares', card: 'line', table: false },
+  { key: 'later', label: 'Sent later', width: 92, align: 'right', card: 'line' },
+  { key: 'over', label: 'Over limit', width: 92, align: 'right', card: 'inline' },
+  { key: 'met', label: 'When', width: 148, card: 'aside' },
 ]
 export const alertColumnDefs: SkeletonColumn[] = [
   { key: 'alert', label: 'Alert', card: 'title' },
@@ -193,27 +204,29 @@ export const clusterAccountColumnDefs: SkeletonColumn[] = [
 export const bandLabel: Record<AbuseBand, string> = { high: 'High', review: 'Review', watch: 'Watch', low: 'Low' }
 export const bandTone: Record<AbuseBand, Tone> = { high: 'danger', review: 'warning', watch: 'info', low: 'neutral' }
 export const abuseBands: AbuseBand[] = ['high', 'review', 'watch', 'low']
-/** What the Abuse tab shows: ?band=high narrows clusters; ?show=alerts is the alert outbox; ?view=lists or ?show=lists is campaign list risk. */
+/** What the Abuse tab shows: ?band=high narrows clusters; ?show=alerts is the alert outbox; ?show=senders is observed senders; ?view=lists or ?show=lists is campaign list risk. */
 export const abuseView = (search: string) => {
   const params = new URLSearchParams(search), band = params.get('band'), lists = params.get('view') === 'lists' || params.get('show') === 'lists'
-  const alerts = !lists && params.get('show') === 'alerts'
-  return { alerts, lists, band: !alerts && !lists && abuseBands.includes(band as AbuseBand) ? band as AbuseBand : null }
+  const alerts = !lists && params.get('show') === 'alerts', senders = !lists && params.get('show') === 'senders'
+  return { alerts, senders, lists, band: !alerts && !senders && !lists && abuseBands.includes(band as AbuseBand) ? band as AbuseBand : null }
 }
-// The rail beside the list: risk levels with their counts, the alert outbox, and campaign list risk.
-export function abuseFacets({ band, alerts, lists, counts, outbox, onBand, onAlerts, onLists }: { band: AbuseBand | null; alerts: boolean; lists: boolean; counts?: Record<AbuseBand, number>; outbox?: number; onBand?: (band: AbuseBand | null) => void; onAlerts?: () => void; onLists?: () => void }): FacetGroup[] {
+// The rail beside the list: risk levels with their counts, the alert outbox, observed senders, and campaign list risk.
+export function abuseFacets({ band, alerts, senders, lists, counts, outbox, onBand, onAlerts, onSenders, onLists }: { band: AbuseBand | null; alerts: boolean; senders: boolean; lists: boolean; counts?: Record<AbuseBand, number>; outbox?: number; onBand?: (band: AbuseBand | null) => void; onAlerts?: () => void; onSenders?: () => void; onLists?: () => void }): FacetGroup[] {
+  const clusters = !alerts && !senders && !lists
   const pick = (value: AbuseBand | null) => onBand ? () => onBand(value) : undefined
   return [
-    { key: 'risk', title: 'Risk', items: [{ key: 'all', label: 'All', count: counts ? abuseBands.reduce((sum, key) => sum + counts[key], 0) : null, selected: !alerts && !lists && band === null, onSelect: pick(null) },
-      ...abuseBands.map(key => ({ key, label: bandLabel[key], tone: bandTone[key], count: counts ? counts[key] : null, selected: !alerts && !lists && band === key, onSelect: pick(key) }))] },
+    { key: 'risk', title: 'Risk', items: [{ key: 'all', label: 'All', count: counts ? abuseBands.reduce((sum, key) => sum + counts[key], 0) : null, selected: clusters && band === null, onSelect: pick(null) },
+      ...abuseBands.map(key => ({ key, label: bandLabel[key], tone: bandTone[key], count: counts ? counts[key] : null, selected: clusters && band === key, onSelect: pick(key) }))] },
     { key: 'more', title: 'More', items: [
       { key: 'alerts', label: 'Alerts', count: outbox ?? null, selected: alerts, onSelect: onAlerts },
+      { key: 'senders', label: 'Senders', dot: false, count: false, selected: senders, onSelect: onSenders },
       { key: 'lists', label: 'Lists', dot: false, count: false, selected: lists, onSelect: onLists },
     ] },
   ]
 }
 export function AbuseSkeleton({ search }: { search: string }) {
   const view = abuseView(search)
-  return <SplitPane className="op-abuse" collapse="row" rail={<FacetRail label="Abuse views" groups={abuseFacets(view)} />}><TableSkeleton columns={view.lists ? listColumnDefs : view.alerts ? alertColumnDefs : clusterColumnDefs} rows={6} /></SplitPane>
+  return <SplitPane className="op-abuse" collapse="row" rail={<FacetRail label="Abuse views" groups={abuseFacets(view)} />}><TableSkeleton className={view.senders ? 'ui-table--two-line' : undefined} columns={view.lists ? listColumnDefs : view.alerts ? alertColumnDefs : view.senders ? senderColumnDefs : clusterColumnDefs} rows={6} /></SplitPane>
 }
 export const dailyLimitError = 'A whole number from 1 to 10,000,000.'
 export const clusterFacts = ['Risk', 'Score', 'Accounts', 'Workspaces', 'First seen', 'Changed', 'Alert', 'Review'] as const

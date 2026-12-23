@@ -179,7 +179,7 @@ export async function lockClusterMembers(tx: AbuseTx, members: Entity[]) {
 }
 /** Takes the guards' locks for the rest of the transaction, always in the same order. Writers and the privacy command
  *  take them before they read or write anything about the entity, so neither can miss the other's change. */
-async function lockGuards(tx: AbuseTx, guards: (Guard | Entity)[]) {
+export async function lockGuards(tx: AbuseTx, guards: (Guard | Entity)[]) {
   for (const key of [...new Set(guards.map(guardKey))].sort()) await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key},0))`);
 }
 const guardPairs = (guards: Guard[]) => sql.join(guards.map(guard => sql`(${guard.type},${guard.id})`), sql`, `);
@@ -187,10 +187,10 @@ const guardPairs = (guards: Guard[]) => sql.join(guards.map(guard => sql`(${guar
 export const workspaceExcluded = (workspaceId: SQL) => sql`(EXISTS (SELECT FROM abuse_exclusions x WHERE x.entity_type='workspace' AND x.entity_id=${workspaceId})
   OR EXISTS (SELECT FROM abuse_exclusions x JOIN workspace_members m ON m.user_id=x.entity_id AND m.role='owner' WHERE x.entity_type='user' AND m.workspace_id=${workspaceId}))`;
 /** Whether any of these guards is excluded (a workspace also through its owners). */
-const excluded = (guards: Guard[]) => sql`(EXISTS (SELECT FROM abuse_exclusions x WHERE (x.entity_type,x.entity_id) IN (${guardPairs(guards)}))${
+export const excluded = (guards: Guard[]) => sql`(EXISTS (SELECT FROM abuse_exclusions x WHERE (x.entity_type,x.entity_id) IN (${guardPairs(guards)}))${
   sql.join(guards.filter(guard => guard.type === 'workspace').map(guard => sql` OR ${workspaceExcluded(sql`${guard.id}`)}`), sql``)})`;
 /** The latest erasure among these guards: nothing observed at or before it is ever recorded. */
-const floorOf = (guards: Guard[]) => sql`coalesce((SELECT max(f.ignore_through) FROM abuse_floors f WHERE (f.entity_type,f.entity_id) IN (${guardPairs(guards)})),'-infinity'::timestamptz)`;
+export const floorOf = (guards: Guard[]) => sql`coalesce((SELECT max(f.ignore_through) FROM abuse_floors f WHERE (f.entity_type,f.entity_id) IN (${guardPairs(guards)})),'-infinity'::timestamptz)`;
 /**
  * Notes signals for one entity, inside the caller's transaction and after lockGuards: a new row, or a later sighting
  * of a row it has. Nothing is written when a guard is excluded, and nothing observed at or before a guard's floor.
@@ -352,7 +352,7 @@ export async function linkDomains(html?: string | null, text?: string | null): P
 // ----- The stage jobs ----------------------------------------------------------------------------------------------------
 // Work limits of one run. Each stage stops at its limit or its own wall-time budget and continues from committed receipts or its cursor.
 const SIGN_INS_A_RUN = 200, PAYMENTS_A_RUN = 200, WORKSPACE_PAGE = 200, WORKSPACE_PAGES = 10, SAMPLED_A_RUN = 100, MESSAGES_A_WORKSPACE = 6, NEW_ROWS_A_RUN = 5000;
-type Cursors = { signIns?: { at: string; key: string }; payments?: { at: string; id: string }; workspaces?: string };
+type Cursors = { signIns?: { at: string; key: string }; payments?: { at: string; id: string }; workspaces?: string; senders?: { at: string; id: string } };
 type SignInPosition = { at: string; key: string; source_key: string };
 type Run = { signInSeek: SignInPosition | null; scanningSignIns: boolean; batchSize: number; advanced: boolean; since: string; cursors: Cursors; items: number; added: number; deadline: number; cuts: Record<string, Cut>; /** Workspaces the sample read mail of. */ checked?: number };
 /** Why a stage stopped with work left: its share of the time ran out, or it reached a per-run limit. */
@@ -760,9 +760,10 @@ async function sampleWorkspace(runtime: Hosted, tx: AbuseTx, run: Run, workspace
   return added;
 }
 const samplePosition = (id: string) => sql`UPDATE abuse_state SET cursors=jsonb_set(cursors,'{workspaces}',to_jsonb(${id}::text)) WHERE id='monitor'`;
-const STAGES = ['signIns','payments','clusters','sample'] as const;
+// In this order: each stage's advisory lock is its place here. senders (sender-observations.ts) runs only with its private lines set.
+const STAGES = ['signIns','payments','clusters','sample','senders'] as const;
 export type AbuseStage = typeof STAGES[number];
-const budgets: Record<AbuseStage,number> = { signIns: 5000, payments: 5000, clusters: 8000, sample: 20_000 };
+const budgets: Record<AbuseStage,number> = { signIns: 5000, payments: 5000, clusters: 8000, sample: 20_000, senders: 8000 };
 const timeError = (error: unknown) => error instanceof StageDeadline || ['57014','55P03'].includes(databaseCodeOf(error) ?? '');
 
 async function wakeClusters(tx: AbuseTx, members: Entity[]) {
@@ -813,7 +814,7 @@ export async function seedAbuseStages(runtime: Hosted, hourly = false) {
     if (hourly) await tx.execute(sql`UPDATE abuse_state SET signin_scan_block=0,signin_scan_end=NULL
       WHERE id='monitor' AND signin_scan_block<0`);
     await tx.execute(sql`INSERT INTO jobs(id,type,workspace_id,payload) SELECT t,t,'platform','{}'::jsonb
-      FROM unnest(${sql.param(STAGES.map(s => 'abuse.stage.'+s))}::text[]) t ORDER BY t
+      FROM unnest(${sql.param(STAGES.filter(s => s!=='senders' || runtime.config.senderObservations).map(s => 'abuse.stage.'+s))}::text[]) t ORDER BY t
       ON CONFLICT(id) ${hourly ? sql`DO UPDATE SET status='pending',available_at=now(),attempts=0,last_error=NULL,lease_until=NULL,
         payload=jobs.payload-'stalls'-'batchSize' WHERE jobs.status IN ('completed','failed')` : sql`DO NOTHING`}`);
     return true;
@@ -870,8 +871,14 @@ export async function runAbuseStage(host: Hosted, stage: AbuseStage, budget = bu
           items = r.grouped+r.rescored;
           if (r.cut) cut(run,stage,r.cut);
         }
+        if (stage === 'senders') {
+          const { observeSenders } = await import('./sender-observations.js');
+          const r = await observeSenders(runtime,state.since,state.cursors.senders ?? null,runtime.deadline,() => { run.advanced = true; });
+          items = r.read; run.added = r.recorded;
+          if (r.cut) cut(run,stage,r.cut);
+        }
         added = run.added; checked = run.checked ?? 0; stopped = run.cuts[stage];
-        if (!stopped && stage!=='sample' && host.lease) {
+        if (!stopped && stage!=='sample' && stage!=='senders' && host.lease) {
           const {rows:[waiting]} = await bounded(runtime,tx=>tx.execute<{at:string|null}>(sql`SELECT
             CASE WHEN min(retry_after) IS NOT NULL THEN min(greatest(retry_after,slot_due)) END AS at FROM (SELECT live.retry_after,
                 (SELECT min(available_at) FROM abuse_retry_slots WHERE stage=live.stage) AS slot_due FROM (${liveFailures(stage)}) live) due`));
@@ -1025,6 +1032,8 @@ export async function abuseSubject(runtime: Hosted, target: SubjectTarget, actio
       await tx.execute(sql`DELETE FROM abuse_signals WHERE (entity_type,entity_id) IN (${pairs})`);
       // What was derived from them: their links, every alert about them, and the clusters they were in (the other members are grouped again).
       await tx.execute(sql`DELETE FROM identity_links WHERE (a_type,a_id) IN (${pairs}) OR (b_type,b_id) IN (${pairs})`);
+      await tx.execute(sql`DELETE FROM sender_observations WHERE workspace_id=ANY(${sql.param(owned)}::text[])`);
+      await tx.execute(sql`DELETE FROM sender_observation_reads WHERE workspace_id=ANY(${sql.param(owned)}::text[])`);
       await tx.execute(sql`DELETE FROM abuse_alerts WHERE cluster_id IN (SELECT m.cluster_id FROM abuse_cluster_members m WHERE (m.entity_type,m.entity_id) IN (${pairs}))
         OR members && ${sql.param(entities.map(entity => `${entity.type}:${entity.id}`))}::text[]`);
       await tx.execute(sql`WITH left_behind AS (DELETE FROM abuse_clusters c USING abuse_cluster_members m WHERE m.cluster_id=c.id AND (m.entity_type,m.entity_id) IN (${pairs}) RETURNING c.members)
@@ -1034,7 +1043,8 @@ export async function abuseSubject(runtime: Hosted, target: SubjectTarget, actio
       for (const s of subjects) await tx.execute(sql`UPDATE nightmail_signin_attempts SET observed=NULL WHERE issuer=${s.issuer} AND subject=${s.subject} AND observed IS NOT NULL`);
     }
     const { rows: held } = await tx.execute<{ kind: string; values: number; first: string; last: string }>(sql`SELECT kind,count(*)::int AS values,min(first_at)::text AS first,max(last_at)::text AS last
-      FROM abuse_signals WHERE (entity_type,entity_id) IN (${pairs}) GROUP BY kind ORDER BY kind`);
+      FROM abuse_signals WHERE (entity_type,entity_id) IN (${pairs}) GROUP BY kind
+      UNION ALL SELECT 'sender_observation',count(*)::int,min(observed_at)::text,max(observed_at)::text FROM sender_observations WHERE workspace_id=ANY(${sql.param(owned)}::text[]) HAVING count(*)>0 ORDER BY kind`);
     const { rows: sources } = await tx.execute<{ source: string }>(sql`SELECT DISTINCT source FROM abuse_exclusions WHERE (entity_type,entity_id) IN (${guardPairs(own)}) ORDER BY source`);
     // recording: false while anything excludes it, its own exclusions or, for a workspace, an owner's.
     const { rows: [state] } = await tx.execute<{ excluded: boolean }>(sql`SELECT ${excluded(own)} AS excluded`);

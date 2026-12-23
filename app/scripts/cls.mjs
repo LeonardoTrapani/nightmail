@@ -301,6 +301,7 @@ const pages = ids => [
   ['Operator · abuse · cluster', `/operator/abuse/${ids.abuseCluster}`, { from: '/operator?view=abuse', row: 'Several accounts · Shared card' }],
   ['Operator · abuse · alerts', '/operator?view=abuse&show=alerts', { from: '/operator?view=abuse', click: 'Alerts' }],
   ['Operator · abuse · Slack card', '/operator?view=abuse&show=alerts', { dialog: 'High risk' }],
+  ['Operator · abuse · senders', '/operator?view=abuse&show=senders', { from: '/operator?view=abuse', click: 'Senders' }],
   ['Operator · lists', '/operator?view=lists', { from: '/operator?view=abuse', click: 'Lists' }],
   // Health: six facts and one table of what the minute tick last wrote, the open alerts first.
   ['Operator · health', '/operator?view=health', { from: '/operator', click: 'Health' }],
@@ -681,6 +682,7 @@ const phonePages = new Set([
   'Operator · abuse · cluster',
   'Operator · abuse · alerts',
   'Operator · abuse · Slack card',
+  'Operator · abuse · senders',
   'Glass',
   'Glass · funnel today',
   'Glass · funnel 30 days',

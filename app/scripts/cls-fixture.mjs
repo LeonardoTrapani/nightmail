@@ -1289,6 +1289,11 @@ export async function seed(fx) {
   // Slack refused one on every try (red), and didn't answer either post of another (amber, never Sent's green).
   await alert(9, abuseCluster, 'review', 65, 'grew', 'Review risk 65: 3 related accounts (new member)', 'the same payment card', 'failed', null, 4 * hours);
   await alert('a', abuseCluster, 'high', 90, 'raised', 'High risk 90: 3 related accounts (risk raised)', 'the same payment card; near-identical mail; disputed payments', 'unconfirmed', null, 2 * hours);
+  // Observed senders: counts and shares only, one compared with a daily limit and one not.
+  const seen = (people, marketing, plainText, unsubscribe) => JSON.stringify({ people, marketing, plainText, unsubscribe, accountDays: 1.4, score: 0.1, senderHosts: 2, hostsPerDomain: 1, domainDays: 40, silent: 0.5, otherWorkspaces: 0, card: false, listProbes: 0 });
+  await db.query(`INSERT INTO sender_observations(workspace_id,rule,email_count,met_at,observed_at,evidence,per_day,later_recipients,over_recipients,over_days,counted_through) VALUES
+    ('ws_fresh','FIRST_CONTACT_TRANSACTIONAL',212,now()-interval '3 days',now()-interval '71 hours',$1::jsonb,100,940,640,3,(now() AT TIME ZONE 'UTC')::date-1),
+    ('ws_harbor','NEW_ACCOUNT_BROADCAST',1408,now()-interval '9 days',now()-interval '215 hours',$2::jsonb,NULL,12600,0,0,NULL)`, [seen(204, 0, 0.98, 0.02), seen(1390, 1, 0, 1)]);
   // Operator · Health: what a minute tick wrote (api/src/operator/health/routes.ts) on a bad afternoon, and the alerts it holds: a
   // queue and a job type behind, a pile of failed jobs, a campaign that will take twelve hours, a 45-second request.
   // Synthetic like the abuse rows: the fixture runs no job runner, so nothing overwrites it.

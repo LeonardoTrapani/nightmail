@@ -155,6 +155,9 @@ export interface SlackCard { text: string; blocks: { type: string; text?: { text
 /** An operator's decision on an alert. watch: reviewed, raised again only at a higher level. dismiss: not abuse. by: their sign-in address. */
 export interface AbuseReview { action: 'watch' | 'dismiss'; at: string; by: string | null }
 export interface AbuseAlert { id: string; clusterId: string; band: 'review' | 'high'; score: number; kind: 'new' | 'raised' | 'grew'; workspaces: number; status: 'stored' | 'sent' | 'failed' | 'stale' | 'unconfirmed'; staleReason: 'cluster_gone' | 'band_dropped' | 'reviewed' | 'expired' | null; attempts: number; createdAt: string; sentAt: string | null; payload: SlackCard; review: AbuseReview | null }
+/** Operator → Abuse → Senders (GET /v1/operator/abuse/senders): a new sender whose first mail met a rule, what was counted then, and what a daily limit of perDay would have kept back since. Nothing applies it. */
+export interface SenderObservation { workspaceId: string; workspaceName: string | null; rule: 'FIRST_CONTACT_TRANSACTIONAL' | 'NEW_ACCOUNT_BROADCAST'; emails: number; metAt: string; observedAt: string
+  evidence: { people: number; marketing: number; plainText: number; unsubscribe: number }; perDay: number | null; laterRecipients: number; overRecipients: number; overDays: number }
 /** Operator → Lists (GET /v1/operator/lists): a recent marketing campaign to a list, its launch's list-risk measure (shares and counts), what the review said and what happened. */
 export type ListRiskBand = 'low' | 'elevated' | 'high'
 export interface OperatorListRow {
@@ -238,6 +241,7 @@ export const operatorApi = {
     const page = await request<{ data: AbuseAlert[]; nextCursor: string | null; delivery: 'slack' | 'off' }>(`${base}/abuse/alerts${query({ cluster: input.cluster, cursor: input.cursor, limit: input.limit ?? 50 })}`, { signal })
     return { items: page.data, nextCursor: page.nextCursor, delivery: page.delivery }
   },
+  senderObservations: (signal?: AbortSignal) => request<{ data: SenderObservation[]; observing: boolean }>(`${base}/abuse/senders`, { signal }),
   abuseReview: (alertId: string, action: AbuseReview['action']) => request<AbuseAlert>(`${base}/abuse/alerts/${id(alertId)}/review`, { method: 'POST', body: { action } }),
   abusePause: (workspaceId: string, input: AbuseEvidence, guard: OperatorGuard) => write(`/workspaces/${id(workspaceId)}/pause`, 'POST', evidence(input), guard),
   abuseLimit: (workspaceId: string, input: AbuseEvidence & { daily: number }, guard: OperatorGuard) => write(`/workspaces/${id(workspaceId)}/limit`, 'PUT', { daily: input.daily, expiresAt: null, ...evidence(input) }, guard),

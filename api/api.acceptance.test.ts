@@ -45130,6 +45130,226 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       } finally { globalThis.fetch = fetchBefore; runtime.config.abuseSlackWebhookUrl = undefined; }
     });
   });
+  test('abuse monitoring: new senders are observed, never acted on: off without the private lines; each new Hosted workspace\'s first mail is judged after every email and read once; the first match is recorded with counts alone; later days are compared with a limit nobody applies; no alert, no standing, limit or send changes; operators read the list; an erasure removes it', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => {
+      const h = await abuseHarness(runtime, db), { abuse, mail } = h, { loadConfig } = await import('./src/config.js');
+      const { linesDigest, meetsRule, parseSenderObservationLines } = await import('./src/operator/abuse/sender-observation-lines.js');
+      // Lines made up for this test.
+      const lines = { emails: 1200, accountDays: 20, recipientsPerDay: 7, FIRST_CONTACT_TRANSACTIONAL: { people: 6, peoplePerEmail: 0.6, marketingUnder: 0.5, plainText: 0.7, unsubscribeUnder: 0.4 },
+        NEW_ACCOUNT_BROADCAST: { accountDays: 9, people: 4, peoplePerEmail: 0.5, marketing: 0.75 } };
+      const settings = (value: string | undefined, extra: Json = { MULTI_TENANT: 'true', ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google' }) => loadConfig({ PUBLIC_URL: 'https://abuse.example', BANE_ROOT_SECRET: 'local-fixture-'.repeat(4), ...extra, ...(value === undefined ? {} : { NIGHTMAIL_SENDER_OBSERVATIONS: value }) }).senderObservations;
+      assert.deepEqual([settings(undefined), settings('{"emails":5}'), settings('nope'), settings(JSON.stringify(lines), {}), settings(JSON.stringify(lines))], [null, null, null, null, lines]);
+      assert.equal(parseSenderObservationLines(JSON.stringify({ ...lines, extra: 1 })), null);
+      const digest = linesDigest(lines);
+      assert.deepEqual([linesDigest(parseSenderObservationLines(JSON.stringify(Object.fromEntries(Object.entries(lines).reverse())))!), linesDigest({ ...lines, recipientsPerDay: 8 }), linesDigest({ ...lines, emails: 1201 }) === digest], [digest, digest, false]);
+      // Both sides of each line: "under" excludes its value, the others include it, and a rule that isn't named never matches.
+      const direct = { emails: 10, people: 6, marketing: 4, plain: 7, unsubscribe: 3 }, wide = { emails: 8, people: 4, marketing: 6, plain: 0, unsubscribe: 8 };
+      assert.deepEqual([direct, { ...direct, people: 5 }, { ...direct, marketing: 5 }, { ...direct, plain: 6 }, { ...direct, unsubscribe: 4 }, { ...direct, emails: 11 }].map(c => meetsRule(lines, 'FIRST_CONTACT_TRANSACTIONAL', c, 15)), [true, false, false, false, false, false]);
+      assert.deepEqual([meetsRule(lines, 'NEW_ACCOUNT_BROADCAST', wide, 8.9), meetsRule(lines, 'NEW_ACCOUNT_BROADCAST', wide, 9), meetsRule(lines, 'NEW_ACCOUNT_BROADCAST', { ...wide, marketing: 5 }, 1), meetsRule({ emails: 1, accountDays: 1 }, 'NEW_ACCOUNT_BROADCAST', wide, 1)], [true, false, false, false]);
+
+      // Monitoring started a month ago here; nothing from before it is ever read.
+      await db.query(`UPDATE abuse_state SET active_since=now()-interval '30 days' WHERE id='monitor'`);
+      // New workspaces: one writing plain mail to a new person each time, one sending receipts, one sending marketing. Not
+      // read: an older account, one that isn't on Hosted sending, one excluded, one of staff's own.
+      const make = async (name: string, days: number, hosted = true) => {
+        const id = await h.workspace(name);
+        await db.query(`UPDATE workspaces SET created_at=now()-$2*interval '1 day' WHERE id=$1`, [id, days]);
+        if (hosted) await db.query(`INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES ($1,$1,$2,'ready','shared','111122223333','ready')`, [id, REGION]);
+        return id;
+      };
+      const plain = 'A short note in plain text, as one person writes to another.', at = (days: number, minutes: number) => `now()-interval '${days} days'+interval '${minutes} minutes'`;
+      const send = (workspace: string, person: string, minutes: number, more: Json = {}, days = 5) => mail({ workspace, from: `hello@${workspace}.example.net`, to: [person], subject: 'A quick question', text: plain, accepted: null, created: at(days, minutes), ...more });
+      const letters = await make('letters', 6), receipts = await make('receipts', 6), marketer = await make('marketer', 6), older = await make('older', 21), own = await make('own-account', 6, false), left = await make('left-out', 6), staff = await make('staff', 6);
+      // The first two emails go to one person, so the sixth new person is the seventh email.
+      const people = ['ada', 'ada', 'bo', 'cy', 'di', 'ed', 'fay', 'gus', 'hal'].map(name => `${name}@recipient-fixture.example`);
+      for (const workspace of [letters, older, own, left, staff]) for (const [i, person] of people.entries()) await send(workspace, person, i, { snapshot: { screenVerdict: { status: 'passed', spam: 0.2 } } });
+      for (const [i, person] of people.entries()) await send(receipts, person, i, { html: h.offer(i) });
+      for (const [i, person] of people.slice(1, 7).entries()) await send(marketer, person, i, { html: h.offer(i), snapshot: { kind: 'marketing', headers: [{ Name: 'List-Unsubscribe', Value: '<https://example.net/u>' }] } });
+      await h.command('--workspace', left, '--exclude', '--reason', 'Synthetic agreement', '--source', 'agreement');
+      await db.query('UPDATE workspaces SET exempt_hosted_quotas=true WHERE id=$1', [staff]);
+
+      // Off: no job, no read, nothing stored.
+      const stage = () => abuse.runAbuseStage(runtime, 'senders');
+      const observed = async () => (await db.query(`SELECT workspace_id AS w,rule,email_count AS n,evidence,per_day,later_recipients::int AS later,over_recipients::int AS over,over_days AS days,met_at,counted_through::text AS through FROM sender_observations ORDER BY rule,workspace_id`)).rows as Json[];
+      const jobs = async () => (await db.query(`SELECT id FROM jobs WHERE id LIKE 'abuse.stage.%' ORDER BY id`)).rows.map((row: Json) => row.id);
+      await h.hourly();
+      assert.deepEqual([(await stage()).items, await observed(), (await db.query('SELECT count(*)::int AS n FROM sender_observation_reads')).rows[0].n, (await jobs()).includes('abuse.stage.senders')], [0, [], 0, false]);
+
+      // On: a job of its own, one pass. Whatever sending depends on is as it was.
+      const state = async () => (await db.query(`SELECT (SELECT json_agg(s ORDER BY workspace_id) FROM sender_standing s) AS standing,(SELECT json_agg(p ORDER BY id) FROM provider_connections p) AS connections,
+        (SELECT json_agg(w ORDER BY id) FROM (SELECT id,send_cap_override,pending_cap_override FROM workspaces) w) AS caps,(SELECT json_agg(e ORDER BY id) FROM (SELECT id,status,lease_until,updated_at FROM sending_emails) e) AS mail,(SELECT count(*)::int FROM abuse_alerts) AS alerts,(SELECT count(*)::int FROM standing_events) AS events`)).rows[0];
+      const before = await state();
+      runtime.config.senderObservations = lines;
+      await h.hourly();
+      assert.ok((await jobs()).includes('abuse.stage.senders'));
+      const run = await stage();
+      assert.deepEqual([run.items, run.added, run.cut], [3, 2, undefined]);
+      const [first, second, ...none] = await observed();
+      assert.deepEqual([first!.w, first!.rule, first!.n, second!.w, second!.rule, second!.n, none], [letters, 'FIRST_CONTACT_TRANSACTIONAL', 7, marketer, 'NEW_ACCOUNT_BROADCAST', 4, []]);
+      assert.deepEqual(first!.evidence, { people: 6, marketing: 0, plainText: 1, unsubscribe: 0, accountDays: 1, score: 0.2, senderHosts: 1, hostsPerDomain: 1, domainDays: null, silent: 0, otherWorkspaces: 0, card: false, listProbes: 0 });
+      assert.deepEqual([second!.evidence.people, second!.evidence.marketing, second!.evidence.plainText, second!.evidence.unsubscribe, second!.evidence.score], [4, 1, 0, 1, null]);
+      assert.deepEqual(await state(), before, 'No standing, limit, hold, queued mail or alert changed.');
+      const held = JSON.stringify((await db.query('SELECT * FROM sender_observations')).rows) + JSON.stringify((await db.query('SELECT * FROM sender_observation_reads')).rows);
+      for (const secret of ['recipient-fixture', 'example.net', 'quick question', 'short note', '0.6', '0.75']) assert.ok(!held.includes(secret), `${secret} is stored`);
+
+      // Read once: a workspace is visited again only for mail past where it was read, and mail of the last two minutes waits.
+      assert.equal((await stage()).items, 0);
+      await send(receipts, 'ivy@recipient-fixture.example', -1, { html: h.offer(9) }, 0);
+      assert.equal((await stage()).items, 0, 'Too recent to be sure nothing before it is still to appear.');
+      await send(receipts, 'jo@recipient-fixture.example', 20, { html: h.offer(10) });
+      assert.equal((await stage()).items, 1);
+      assert.deepEqual((await db.query('SELECT emails,plain,lines,done FROM sender_observation_reads WHERE workspace_id=$1', [receipts])).rows, [{ emails: 10, plain: 0, lines: digest, done: false }]);
+
+      // Longer than one read: the same email is found however the reads fall, and nothing past the setting's window counts.
+      const long = await make('long', 6), beyond = await make('beyond', 6);
+      const bulk = (workspace: string, from: number, to: number, person: string) => db.query(`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,status,snapshot,simulated,created_at)
+        SELECT $1||'-'||i,$1,$2,'key_fixture','hello@bulk.example.net',jsonb_build_array(${person}),'[]','[]','A quick question','queued',jsonb_build_object('kind','transactional','text','Hello'),false,now()-interval '5 days'+i*interval '1 second' FROM generate_series($3::int,$4::int) i`, [workspace, REGION, from, to]);
+      await bulk(long, 1, 400, `'one@bulk.example'`); await bulk(long, 401, 1150, `'p'||i||'@bulk.example'`);
+      await bulk(beyond, 1, 1199, `'one@bulk.example'`); await bulk(beyond, 1200, 6000, `'p'||i||'@bulk.example'`);
+      assert.deepEqual([(await stage()).items, (await observed()).filter(row => [long, beyond].includes(row.w)).map(row => [row.w, row.n, row.evidence.people])], [2, [[long, 998, 599]]], '(1 + 598) of 998 is the first at 0.6.');
+      assert.deepEqual((await db.query('SELECT emails,done FROM sender_observation_reads WHERE workspace_id=$1', [beyond])).rows, [{ emails: 1200, done: true }]);
+
+      // Later days: whole UTC days after the match, from the meter's recipients, beside a limit of 7 a day. Today isn't over.
+      const used = (workspace: string, ago: number, quantity: number, hour = 3) => db.query(`INSERT INTO billing_usage_hourly AS u (workspace_id,hour,meter,quantity) VALUES ($1,(((now()-interval '5 days'+interval '6 minutes') AT TIME ZONE 'UTC')::date+$2::int)::timestamp AT TIME ZONE 'UTC'+$4::int*interval '1 hour','send',$3)
+        ON CONFLICT (workspace_id,hour,meter,rate_version) DO UPDATE SET quantity=excluded.quantity`, [workspace, ago, quantity, hour]);
+      for (const [ago, quantity, hour] of [[0, 90, 23], [1, 4, 1], [1, 6, 22], [2, 7, 5], [3, 30, 0]] as const) await used(letters, ago, quantity, hour);
+      await db.query('UPDATE sender_observations SET counted_through=NULL');
+      await stage();
+      const compared = async () => { const row = (await observed()).find(row => row.w === letters)!; return [row.per_day, row.later, row.over, row.days]; };
+      assert.deepEqual(await compared(), [7, 47, 26, 2], '3 past it on the first day, none on the second, 23 on the third.');
+      await used(letters, 3, 300); await stage();
+      assert.deepEqual(await compared(), [7, 47, 26, 2], 'A day is counted once it has ended, not again.');
+      runtime.config.senderObservations = { ...lines, recipientsPerDay: 20 };
+      assert.deepEqual([(await stage()).items, await compared()], [0, [20, 347, 310, 1]], 'Another limit is compared without reading any mail again.');
+
+      // Other lines: what is still new is read again from its start; what was recorded stays as it was.
+      const kept = await observed();
+      runtime.config.senderObservations = { ...lines, recipientsPerDay: 20, FIRST_CONTACT_TRANSACTIONAL: { ...lines.FIRST_CONTACT_TRANSACTIONAL, people: 3, plainText: 0 } };
+      assert.ok((await stage()).items >= 4);
+      const after = await observed();
+      assert.deepEqual(after.filter(row => kept.some(k => k.w === row.w && k.rule === row.rule)), kept);
+      assert.deepEqual(after.filter(row => !kept.some(k => k.w === row.w && k.rule === row.rule)).map(row => [row.w, row.n]), [[receipts, 4]]);
+
+      // The list, for staff operators only, and no way to act on it. The read is recorded for staff.
+      const path = '/v1/operator/abuse/senders';
+      error(await local('GET', path), 403, 'OPERATOR_REQUIRED');
+      const { setOperator } = await import('./scripts/set-operator.js');
+      await setOperator(db, [AUTH_SUBJECT, 'operator:read', '--reason', 'Synthetic abuse reader']);
+      await db.query('UPDATE nightmail_sessions SET staff=true WHERE user_id=$1', [manager!.userId]);
+      const list = ok(await local('GET', path)), row = list.data.find((item: Json) => item.workspaceId === letters);
+      assert.deepEqual([list.observing, list.data.length, row.workspaceName, row.rule, row.emails, row.evidence.people, row.perDay, row.laterRecipients, row.overRecipients, row.overDays], [true, 4, letters, 'FIRST_CONTACT_TRANSACTIONAL', 7, 6, 20, 347, 310, 1]);
+      assert.deepEqual((await db.query(`SELECT action,internal,workspace_id FROM audit_events WHERE action LIKE 'abuse.%'`)).rows, [{ action: 'abuse.senders', internal: true, workspace_id: null }]);
+      assert.equal((await local('POST', path, {})).status, 404);
+
+      // A request to see or erase what is held covers it.
+      assert.deepEqual((await h.command('--workspace', letters)).held.map((item: Json) => [item.kind, item.values]), [['sender_observation', 1]]);
+      assert.deepEqual((await h.command('--workspace', letters, '--erase')).held, []);
+      assert.deepEqual([(await observed()).some(item => item.w === letters), (await stage()).items, (await observed()).some(item => item.w === letters)], [false, 0, false], 'Mail from before the erasure is never read again.');
+      // The counts can't depend on when the job ran. The lines at the top again, so what is still new is read afresh.
+      runtime.config.senderObservations = lines;
+      await stage();
+      const reads = async (workspace: string) => (await db.query('SELECT emails,marketing,plain,done FROM sender_observation_reads WHERE workspace_id=$1', [workspace])).rows[0] as Json | undefined;
+      const found = async (workspace: string) => (await observed()).filter(row => row.w === workspace).map(row => [row.rule, row.n, row.evidence, row.met_at.toISOString()]);
+      const person = (n: number) => `p${n}@recipient-fixture.example`, marketing = { snapshot: { kind: 'marketing' } };
+      // The same mail read in one go: what the job would have made of it had it never run before.
+      const atOnce = async (workspace: string) => { for (const table of ['sender_observation_reads', 'sender_observations']) await db.query(`DELETE FROM ${table} WHERE workspace_id=$1`, [workspace]); await stage(); return [await reads(workspace), await found(workspace)]; };
+
+      // Scheduled mail, through the real send, cancel and release: ten emails, every second one marketing.
+      const planned = runtime.config.workspaceId, { jobHandlers } = await import('./src/sending/jobs.js'), { MAX_ATTEMPTS } = await import('./src/core/jobs.js');
+      await db.query(`UPDATE workspaces SET created_at=now()-interval '6 days' WHERE id=$1`, [planned]);
+      await db.query('DELETE FROM platform_operators'); // Its owner became staff above, and staff's own is never read.
+      const connect = () => db.query(`INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES ($1,$1,$2,'ready','shared','111122223333','ready')`, [planned, REGION]);
+      // The fixture's own workspace sends through the simulator; the job sees it as a Hosted one.
+      const simulated = async (work: () => Promise<void>) => {
+        await db.query('DELETE FROM provider_connections WHERE workspace_id=$1', [planned]);
+        Object.assign(runtime.config, { multiTenant: false, liveEnabled: false });
+        await work();
+        Object.assign(runtime.config, { multiTenant: true, liveEnabled: true });
+        await connect();
+      };
+      const release = async (id: string, on = runtime, attempts = 1) => jobHandlers['sending.release']!(on, (await db.query('SELECT payload FROM jobs WHERE id=$1', [`release:${id}`])).rows[0].payload, { id: `release:${id}`, attempts, workspaceId: planned });
+      const ids: string[] = [];
+      await simulated(async () => { for (let i = 0; i < 10; i++) ids.push(ok(await local('POST', '/v1/emails/send', { from: 'sender@example.com', to: person(i), region: REGION, subject: 'A note', text: 'Hello', scheduledAt: new Date(Date.now() + 3_600_000).toISOString() }), 202).id); });
+      await db.query(`UPDATE sending_emails SET created_at=created_at-interval '5 days',simulated=false,snapshot=CASE WHEN id=ANY($2) THEN snapshot||'{"kind":"marketing"}' ELSE snapshot END WHERE id=ANY($1)`, [ids, ids.filter((_, i) => i % 2)]);
+      await db.query(`UPDATE sending_email_events SET created_at=created_at-interval '5 days' WHERE email_id=ANY($1)`, [ids]);
+      assert.deepEqual([(await stage()).items, await reads(planned)], [0, undefined], 'A workspace whose only new mail is still scheduled is not visited.');
+      // One keeps waiting, one is refused at its release, one is canceled, and seven go a day later.
+      await simulated(async () => {
+        await elapse(db, ids.slice(1, 9), 3_601_000);
+        for (const id of ids.slice(1, 8)) await release(id);
+        let tries = 0;
+        const refusing = { ...runtime, db: new Proxy(runtime.db, { get: (target, name) => { if (name === 'transaction' && !tries++) return () => Promise.reject(new Error('Simulated refusal')); const value = Reflect.get(target, name); return typeof value === 'function' ? value.bind(target) : value; } }) };
+        await release(ids[8]!, refusing, MAX_ATTEMPTS);
+        ok(await local('POST', `/v1/emails/${ids[9]}/cancel`));
+      });
+      await db.query(`UPDATE sending_emails SET created_at=created_at-interval '4 days' WHERE id=ANY($1)`, [ids.slice(1, 8)]);
+      // An ordinary email the dispatcher deferred, then canceled with its account: it has a scheduled_at too, and counts.
+      await db.query(`UPDATE sending_emails SET scheduled_at=created_at+interval '1 hour' WHERE id=$1`, [await send(planned, person(10), 200, { status: 'canceled', provider: null }, 4)]);
+      await stage();
+      const released = [await reads(planned), await found(planned)], statuses = (await db.query('SELECT status,count(*)::int AS n FROM sending_emails WHERE workspace_id=$1 GROUP BY status ORDER BY status', [planned])).rows.map((row: Json) => [row.status, row.n]);
+      assert.deepEqual([statuses, ...released], [[['canceled', 2], ['queued', 7], ['rejected', 1], ['scheduled', 1]], { emails: 8, marketing: 4, plain: 8, done: false }, []], 'A scheduled email counts once, when it is released, and never if it isn\'t: half is marketing, so no rule is met.');
+      assert.deepEqual([await atOnce(planned), (await reads(planned))?.emails], [released, 8], 'Read after each change or at the end, the counts are the same.');
+
+      // Mail behind more scheduled emails than are looked at is still read, once.
+      const behind = await make('behind', 6);
+      const schedule = (workspace: string, from: number, to: number) => db.query(`WITH e AS (INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,status,snapshot,simulated,scheduled_at,created_at)
+        SELECT $1||'-later-'||i,$1,$2,'key_fixture','hello@bulk.example.net',jsonb_build_array('later'||i||'@bulk.example'),'[]','[]','A quick question','scheduled','{"kind":"transactional","text":"Hello"}',false,now()+interval '1 day',now()-interval '4 days'+i*interval '1 second' FROM generate_series($3::int,$4::int) i RETURNING id,workspace_id,created_at)
+        INSERT INTO sending_email_events(id,workspace_id,email_id,type,simulated,created_at) SELECT 'evt-'||id,workspace_id,id,'scheduled',false,created_at FROM e`, [workspace, REGION, from, to]);
+      for (let i = 0; i < 8; i++) await send(behind, person(i), i);
+      await schedule(behind, 1, 150);
+      assert.deepEqual([(await stage()).items, (await reads(behind))?.emails, (await found(behind)).map(row => row[1])], [1, 8, [6]], 'The sent mail behind them counts, the scheduled mail doesn\'t.');
+      await schedule(behind, 151, 160);
+      assert.equal((await stage()).items, 0, 'More of it scheduled is nothing to visit it for.');
+
+      // What is recorded describes the mail up to the match, however much more had been sent when the job ran.
+      const steps = await make('steps', 6);
+      for (let i = 0; i < 6; i++) await send(steps, person(i), i, { snapshot: { screenVerdict: { status: 'passed', spam: 0.1 } } });
+      await stage();
+      for (let i = 6; i < 9; i++) await send(steps, person(i), i, { from: `hello@later${i}.example.net`, snapshot: { screenVerdict: { status: 'passed', spam: 0.7 } } });
+      await stage();
+      const inSteps = [await reads(steps), await found(steps)];
+      assert.deepEqual(await atOnce(steps), inSteps, 'Read in two steps or in one, the same observation.');
+
+      // Something else moves first: between the page that lists a workspace and the lock its mail is read under.
+      const { PgDialect } = await import('drizzle-orm/pg-core'), dialect = new PgDialect();
+      const pass = <T extends object>(target: T, name: PropertyKey) => { const value = Reflect.get(target, name); return typeof value === 'function' ? value.bind(target) : value; };
+      const meanwhile = async (workspace: string, change: () => Promise<unknown>) => {
+        let fired = false;
+        await abuse.runAbuseStage({ ...runtime, db: new Proxy(runtime.db, { get: (base, name) => name !== 'transaction' ? pass(base, name)
+          : (work: (tx: import('./src/core/types.js').DbExecutor) => Promise<unknown>) => base.transaction(tx => work(new Proxy(tx, { get: (inner, method) => method !== 'execute' ? pass(inner, method)
+            : async (query: import('drizzle-orm').SQL) => {
+              const { sql: text, params } = dialect.sqlToQuery(query.getSQL());
+              if (!fired && text.includes('pg_advisory_xact_lock(hashtextextended(') && params.includes(`abuse:workspace:${workspace}`)) { fired = true; await change(); }
+              return inner.execute(query);
+            } }))) }) }, 'senders');
+        if (!fired) throw new Error('The workspace was never locked.');
+      };
+      const erased = await make('erased', 6), unread = await make('unread', 6), moved = await make('moved', 6);
+      for (const workspace of [erased, moved]) for (let i = 0; i < 3; i++) await send(workspace, person(i), i, marketing);
+      await stage();
+      await send(erased, person(3), 3, marketing);
+      await meanwhile(erased, () => h.command('--workspace', erased, '--erase'));
+      assert.deepEqual([await reads(erased), await found(erased)], [undefined, []], 'An erasure that came first is not undone.');
+      for (let i = 0; i < 6; i++) await send(unread, person(i), i);
+      await meanwhile(unread, () => h.command('--workspace', unread, '--erase'));
+      assert.deepEqual([await reads(unread), await found(unread)], [undefined, []], 'Nor when it had never been read.');
+      await send(moved, person(3), 3, marketing);
+      await meanwhile(moved, () => db.query(`UPDATE sender_observation_reads SET emails=1,through_id='another' WHERE workspace_id=$1`, [moved]));
+      assert.deepEqual([(await reads(moved))?.emails, await found(moved)], [1, []], 'A position that changed is left for the next pass.');
+
+      // Monitoring starts again later: what was counted from the old start is not carried into the new one.
+      const restarted = await make('restarted', 6);
+      for (let i = 0; i < 3; i++) await send(restarted, person(i), i, marketing);
+      await stage();
+      runtime.config.abuseMonitoring = { since: '2021-01-01T00:00:00.000Z' };
+      await h.hourly();
+      await db.query(`UPDATE abuse_state SET active_since=${at(5, 10)} WHERE id='monitor'`);
+      for (let i = 0; i < 4; i++) await send(restarted, person(i), 20 + i, i ? {} : marketing);
+      await stage();
+      assert.deepEqual([await reads(restarted), await found(restarted)], [{ emails: 4, marketing: 1, plain: 4, done: false }, []], 'One of the four since is marketing, so no rule is met.');
+    });
+  });
+
   test('abuse monitoring: mail that reaches no one outside its workspace (Nightmail\'s own test and setup emails, campaign tests, mail to its own members) is never fingerprinted and the built-in domain is nobody\'s sending domain, so new workspaces do not cluster on onboarding; a value that became common links nobody, even through a link written while it was rare; a waitlist refusal counts only when it repeats', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
       const h = await abuseHarness(runtime, db), { mail, payment, signIn, signals } = h;

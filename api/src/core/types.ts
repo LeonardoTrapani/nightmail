@@ -172,6 +172,8 @@ export interface Config {
   rampLines?: import('../standing/ramp-lines.js').RampLinesOverride | null;
   /** NIGHTMAIL_ABUSE_MONITORING: abuse monitoring (src/operator/abuse/monitor.ts) records from this instant on. Undefined: off. */
   abuseMonitoring?: { since: string };
+  /** NIGHTMAIL_SENDER_OBSERVATIONS: the private lines sender observations are made by (src/operator/abuse/sender-observation-lines.ts). Null: none is made. */
+  senderObservations?: import('../operator/abuse/sender-observation-lines.js').SenderObservationLines | null;
   /** ABUSE_SLACK_WEBHOOK_URL, else OPERATOR_SLACK_WEBHOOK_URL: where abuse-monitoring alerts are posted (src/operator/abuse/alerts.ts). Undefined: stored only. */
   abuseSlackWebhookUrl?: string;
   /** OPERATOR_SLACK_WEBHOOK_URL: where the operator alerts (src/operator/alerts.ts) and the health alerts (src/operator/health/routes.ts) are posted. Undefined: nothing is posted. */

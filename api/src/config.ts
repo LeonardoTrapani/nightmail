@@ -1,6 +1,7 @@
 import {mxCredentials,mxRingSetting} from './protocol/mx-keys.js';
 import { parseListRiskLines } from './audience/hygiene/risk-lines.js';
 import { parseRampLines } from './standing/ramp-lines.js';
+import { parseSenderObservationLines } from './operator/abuse/sender-observation-lines.js';
 import { parseDispatchPartitionKey } from './operator/overrides.js';
 import { createPrivateKey, hkdfSync } from 'node:crypto';
 import { z } from 'zod';
@@ -179,6 +180,8 @@ const values = z.object({
   // Hosted only: abuse monitoring (src/operator/abuse/monitor.ts) is off until this names the instant it starts (RFC 3339, with Z or an
   // offset). Nothing is recorded before it, or before the database first ran with it. Unset turns it off; expiry still runs.
   NIGHTMAIL_ABUSE_MONITORING: optional(z.iso.datetime({ offset: true })),
+  // Hosted only: the private lines sender observations are made by (src/operator/abuse/sender-observation-lines.ts): JSON. Unset, none is.
+  NIGHTMAIL_SENDER_OBSERVATIONS: z.string().optional().refine(raw => raw === undefined || parseSenderObservationLines(raw) !== null, 'JSON of sender-observation lines'),
   // Hosted only: a Slack incoming webhook for abuse-monitoring alerts (src/operator/abuse/alerts.ts). Unset, they go to
   // OPERATOR_SLACK_WEBHOOK_URL; with neither, alerts are stored for operators and nothing is posted. Treat as a secret.
   ABUSE_SLACK_WEBHOOK_URL: optional(z.string().url().max(2048).refine(value => value.startsWith('https://hooks.slack.com/'), 'Use a Slack incoming webhook URL.')),
@@ -370,7 +373,7 @@ const featureSettings = {
   diskWebhook: ['PLANETSCALE_WEBHOOK_SECRET'],
   operatorAlerts: ['OPERATOR_SLACK_WEBHOOK_URL'], operatorMention: ['OPERATOR_SLACK_MENTION'], abuseAlerts: ['ABUSE_SLACK_WEBHOOK_URL'], reputationAlerts: ['REPUTATION_ALERT_SLACK_URL'],
   dashboardAnalytics: ['DASHBOARD_ANALYTICS'], supportAgentAccess: ['SUPPORT_AGENT_ACCESS'], operatorPause: ['OPERATOR_PAUSE_AUTHORIZATION'], domainSetupReminder: ['DOMAIN_SETUP_REMINDER'], noDomainReminder: ['NO_DOMAIN_REMINDER'], flows: ['NIGHTMAIL_FLOWS'], senders: ['NIGHTMAIL_SENDERS'], claimFence: ['NIGHTMAIL_CLAIM_FENCE'],
-  placementShadow: ['NIGHTMAIL_PLACEMENT_SHADOW'], devClaims: ['NIGHTMAIL_DEV_CLAIM_SUFFIX'], abuseMonitoring: ['NIGHTMAIL_ABUSE_MONITORING'],
+  placementShadow: ['NIGHTMAIL_PLACEMENT_SHADOW'], devClaims: ['NIGHTMAIL_DEV_CLAIM_SUFFIX'], abuseMonitoring: ['NIGHTMAIL_ABUSE_MONITORING'], senderObservations: ['NIGHTMAIL_SENDER_OBSERVATIONS'],
   uiNotes: ['UI_NOTES_SUBJECTS'], notices: ['NIGHTMAIL_NOTIFY_FROM'], diskCapacity: ['DATABASE_DISK_GB'], placementDns: ['NIGHTMAIL_PLACEMENT_DBL_ZONE'],
 } satisfies Record<string, (keyof typeof values.shape)[]>;
 type Feature = keyof typeof featureSettings;
@@ -577,6 +580,7 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
     listRisk: parseListRiskLines(v.NIGHTMAIL_LIST_RISK),
     rampLines: parseRampLines(v.NIGHTMAIL_RAMP),
     hygieneDnsUrl: v.NIGHTMAIL_HYGIENE_DNS === 'off' ? null : v.NIGHTMAIL_HYGIENE_DNS ?? (v.MULTI_TENANT === 'true' ? 'https://cloudflare-dns.com/dns-query' : null),
+    senderObservations: v.MULTI_TENANT==='true' ? parseSenderObservationLines(v.NIGHTMAIL_SENDER_OBSERVATIONS) : null,
     abuseSlackWebhookUrl: v.MULTI_TENANT==='true' ? v.ABUSE_SLACK_WEBHOOK_URL ?? v.OPERATOR_SLACK_WEBHOOK_URL : undefined,
     operatorSlackWebhookUrl: v.MULTI_TENANT==='true' ? v.OPERATOR_SLACK_WEBHOOK_URL : undefined,
     operatorSlackMention: v.MULTI_TENANT==='true' ? v.OPERATOR_SLACK_MENTION : undefined,
