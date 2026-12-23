@@ -367,6 +367,9 @@ export const hasUsableScreenVerdict = (v: EmailSnapshot['screenVerdict'] | undef
 /** Coarse source label used when matching optional `scope.source` on runtime overrides. */
 export const screenSourceOf = (keyId?: string, snapshot?: Pick<EmailSnapshot, 'mailApp'>): string =>
   keyId?.startsWith('forward:') ? 'forward' : keyId?.startsWith('relay:') ? 'relay' : snapshot?.mailApp ? 'smtp' : 'api';
+/** Whether the content screen's verdict on a message counts toward the sending workspace's standing. A forward is mail someone else
+ *  wrote: it's screened, and refused, like any send, but the verdict says nothing about the workspace that passes it on. */
+export const ownContent = (keyId?: string): boolean => screenSourceOf(keyId) !== 'forward';
 /** Whether local zero-I/O Hosted content/attachment rules apply (decoupled from `screen.classifier` overrides; keeps NIGHTMAIL_HOSTED_SCREEN=false compatible). */
 export function hostedContentRulesActive(config: Pick<Runtime['config'], 'hostedScreen'> & { multiTenant?: boolean }, overrides?: Pick<ScreenPolicyOverrides, 'contentRules'>): boolean {
   if (overrides?.contentRules === 'off') return false;

@@ -14,7 +14,7 @@ import type { EmailStatus, EmailSnapshot, CampaignDraft, ReviewedRecipient, emai
 import { idempotencyKey } from '../core/idempotency.js';
 import { loadScreen, BatchInput } from './schemas.js';
 import { materializeCampaignEmail, campaignVerdicts } from '../campaigns/materialize.js';
-import { resolveHostedContentPolicy, sharedFormatRefusal, screenSourceOf, attachmentRows, verifiedAttachment } from './mime.js';
+import { resolveHostedContentPolicy, sharedFormatRefusal, screenSourceOf, ownContent, attachmentRows, verifiedAttachment } from './mime.js';
 import { loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
 import { flushScreenObservability, admitEmails } from './front-door.js';
 import { LINK_RECORD_RECHECK_MS } from '../campaigns/run.js';
@@ -209,12 +209,12 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
       const result = await screen.screenSnapshot(scopedRt, copy, required, { emailId: id, workspaceId: wid, region: r.region, kind: copy.kind, required }, deadline);
       if (!result) { await releaseHeld(); return; }
       if (result.spam >= result.threshold && overrides.classifierMode !== 'flag' && (required || settings.mode === 'reject')) {
-        await rejectHeld('CONTENT_REJECTED_SPAM', { spam: result.spam, model: result.model, threshold: result.threshold }, hosted);
+        await rejectHeld('CONTENT_REJECTED_SPAM', { spam: result.spam, model: result.model, threshold: result.threshold }, hosted && ownContent(r.actor_key_id));
         return;
       }
       if (result.spam >= result.threshold) log('warn', { code: 'CONTENT_SPAM_SUSPECTED', workspaceId: wid, emailId: id, spam: result.spam, model: result.model });
       const nextSnap: EmailSnapshot = { ...(rules === 'probation' ? copy : snapshot), screenVerdict: { status: 'passed', spam: result.spam, model: result.model, digest: result.digest, rules } };
-      await passHeld(nextSnap, hosted);
+      await passHeld(nextSnap, hosted && ownContent(r.actor_key_id));
     } catch (error) {
       if (error instanceof ModuleLoadError) { await releaseHeld('other'); throw error; }
       if (error instanceof ApiError && !error.retryable && error.code !== 'CONTENT_SCREEN_UNAVAILABLE') {

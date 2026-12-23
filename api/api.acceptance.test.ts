@@ -43200,10 +43200,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const { screenHeldMail } = await import('./src/sending/held-screen.js'), { runDispatcher } = await import('./src/sending/dispatcher.js'), { initialGate } = await import('./src/sending/quota.js');
       const screen = runtime.config.screen; runtime.config.screen = undefined;
       // The real mailbox send a forward's rule makes: its own key, the forwarded body and loop header, screen: true.
-      const queued = await queueMailboxEmail(runtime, runtime.db, await lockSendScope(runtime.db, wid), { workspaceId: wid, keyId: 'forward:fixture', permissions: ['send'], domains: [] }, {
-        from: 'forwarder@forward.invalid', fromName: 'Sender via forwarder', to: ['reader@example.net'], cc: [], bcc: [], replyTo: [], region: REGION,
-        subject: 'Fwd: Receipt', text: 'Forwarded body', attachments: [], headers: [{ Name: 'X-Nightmail-Loop', Value: 'v1.1.fixture' }], screen: true,
-      }, null);
+      const pass = async (text: string, keyId = 'forward:fixture') => {
+        const send = (held: Parameters<typeof queueMailboxEmail>[2], prescreen?: Parameters<typeof queueMailboxEmail>[6]) => queueMailboxEmail(runtime, runtime.db, held, { workspaceId: wid, keyId, permissions: ['send'], domains: [] }, {
+          from: 'forwarder@forward.invalid', fromName: 'Sender via forwarder', to: ['reader@example.net'], cc: [], bcc: [], replyTo: [], region: REGION,
+          subject: 'Fwd: Receipt', text, attachments: [], headers: [{ Name: 'X-Nightmail-Loop', Value: 'v1.1.fixture' }], screen: true,
+        }, null, prescreen);
+        const verdicts = new Map(); // Asked before the locks, as every mailbox send is.
+        if (runtime.config.screen) await send('none', { verdicts, collect: true });
+        return send(await lockSendScope(runtime.db, wid), { verdicts });
+      };
+      const queued = await pass('Forwarded body');
       // Dispatch rechecks the forward's confirmed endpoint and the original inbound message at claim time.
       await db.query("INSERT INTO mailbox_webhooks(id,workspace_id,type,key,encrypted_target,event_types,verified) VALUES('fixture',$1,'forward','fixture','synthetic-target','[]',true)", [wid]);
       await db.query("INSERT INTO mail_threads(id,workspace_id) VALUES('forward-thread',$1)", [wid]);
@@ -43219,6 +43225,19 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await dispatch()).sent, 1);
       assert.equal(delivered.has('reader@example.net'), true);
       assert.equal((await row()).screened, true);
+
+      // Someone else wrote a forward: spam in one is refused, held or not, and neither verdict is the workspace's standing.
+      const counted = async () => (await db.query('SELECT coalesce(sum(screened),0)::int AS screened,coalesce(sum(rejected),0)::int AS rejected FROM hosted_screen_hourly WHERE workspace_id=$1', [wid])).rows[0];
+      const refused = (keyId?: string) => assert.rejects(pass('SampleMarker prize inside.', keyId), (e: Json) => e.code === 'CONTENT_REJECTED_SPAM');
+      runtime.config.screen = undefined;
+      const spam = await pass('SampleMarker prize inside.');
+      runtime.config.screen = screen;
+      assert.equal((await screenHeldMail(runtime)).rejected, 1);
+      assert.equal((await db.query('SELECT error_code FROM sending_emails WHERE id=$1', [spam.emailId])).rows[0].error_code, 'CONTENT_REJECTED_SPAM');
+      await refused(); await pass('Another forwarded body');
+      assert.deepEqual(await counted(), { screened: 0, rejected: 0 });
+      await refused('key_fixture'); await pass('Written here', 'key_fixture');
+      assert.deepEqual(await counted(), { screened: 2, rejected: 1 }, "The workspace's own mail counts as before.");
     }));
   });
   test('hosted screen: a mailbox send asks the classifier before its transaction, never under its locks, and takes a verdict only for exactly the content it queues', async t => {

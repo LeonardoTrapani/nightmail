@@ -36,7 +36,7 @@ In `GET /v1/sender-score`, no daily limit is `limit.daily: null` with `limit.unl
 | Factor | Weight | Good (100) | Bad (0) |
 | --- | --- | --- | --- |
 | Complaints ÷ delivered | 30 | ≤ 0.01% | ≥ 0.3% |
-| Spam screen rejections ÷ screened | 20 | ≤ 0.1% | ≥ 3% |
+| Spam screen rejections ÷ screened, without forwards | 20 | ≤ 0.1% | ≥ 3% |
 | Hard bounces to known recipients ÷ accepted | 15 | ≤ 0.5% | ≥ 5% |
 | List quality (campaign mail): first-send bounces and suppression hits | 15 | ≤ 2% | ≥ 10% |
 | Authentication: DKIM 40%, aligned SPF 30%, DMARC enforcing 30% | 10 | all three | none |
@@ -48,7 +48,7 @@ In `GET /v1/sender-score`, no daily limit is `limit.daily: null` with `limit.unl
 
 ## When something goes wrong: the ladder
 
-Nightmail checks every 10 minutes. Every feedback or screen line needs **both** the minimum event count and the minimum rate. Feedback rates use accepted mail in the same stream, with one extra day to allow for late feedback (24 hours of events against 48 hours of accepted mail, or 7 days against 8). Screen rates use screened mail in 24 hours. Without volume there is no measured rate.
+Nightmail checks every 10 minutes. Every feedback or screen line needs **both** the minimum event count and the minimum rate. Feedback rates use accepted mail in the same stream, with one extra day to allow for late feedback (24 hours of events against 48 hours of accepted mail, or 7 days against 8). Screen rates use screened mail in 24 hours, without forwards: a forward passes on what someone else wrote, so spam in one is refused but not counted here or in the score. Without volume there is no measured rate.
 
 | Signal | ① Warn | ② Restrict | ③ Pause |
 | --- | --- | --- | --- |

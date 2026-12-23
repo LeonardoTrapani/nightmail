@@ -26,7 +26,7 @@ import { contentBytes, SEND_LIMITS } from './limits.js';
 import { SETUP_SENDER, SETUP_EMAIL } from '../ses/setup-email.js';
 import { isBuiltinHost, assertBuiltinStillSends, assertBuiltinInput, assertBuiltinRecipients, awaitBuiltinSetup, builtinReplyPolicy } from '../domains/builtin-domain.js';
 import { type SendRequest, loadScreen, loadSendingSesv2, sharedAttachmentAccess, domainAttachmentAccess, loadOpsUnsub, scope, SENDING_LIMITS, normalizeSender, ProtocolSendInput, BatchInput, SingleSendInput, batchContent, batchMemory, SendInput, Receipt } from './schemas.js';
-import { escaped, type AttachmentFacts, sesHeaders, validateHtmlUrls, sizeCheck, renderedMimeHeaders, formattedSender, type ContentRules, type ScreenPolicyOverrides, type AttachmentProblem, resolveHostedContentPolicy, sharedFormatRefusal, screenSourceOf, verifiedAttachment, attachmentRefusal, refusedAttachments } from './mime.js';
+import { escaped, type AttachmentFacts, sesHeaders, validateHtmlUrls, sizeCheck, renderedMimeHeaders, formattedSender, type ContentRules, type ScreenPolicyOverrides, type AttachmentProblem, resolveHostedContentPolicy, sharedFormatRefusal, screenSourceOf, ownContent, verifiedAttachment, attachmentRefusal, refusedAttachments } from './mime.js';
 import { hasAnyActiveScreenOverride, loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
 import { scheduledEvent, queueRelease } from './scheduled.js';
 
@@ -422,8 +422,8 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
   }
   const rejected = judged.filter(v => v.rejected);
   if (rejected.length) {
-    // Count every judged real-destination Hosted verdict toward reputation even though nothing enters sending_emails.
-    const hostedJudged = judged.filter(v => v.task.hosted).map(v => ({
+    // Count every judged real-destination Hosted verdict on the workspace's own content toward reputation even though nothing enters sending_emails.
+    const hostedJudged = judged.filter(v => v.task.hosted && ownContent(a.keyId)).map(v => ({
       recipients: [...v.task.message.snapshot.to, ...v.task.message.snapshot.cc, ...v.task.message.snapshot.bcc],
       rejected: v.rejected ? 1 : 0,
     }));
@@ -455,7 +455,7 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
     if (v.task.rules === 'probation') v.task.message.snapshot = v.task.copy;
     v.task.message.snapshot.screenVerdict = { status: 'passed', spam: v.result.spam, model: v.result.model, digest: v.result.digest, rules: v.task.rules };
     v.task.message.screenSummary = { status: 'passed' };
-    if (v.task.hosted) v.task.message.countScreened = true;
+    if (v.task.hosted && ownContent(a.keyId)) v.task.message.countScreened = true;
   }
   await flushScreenObservability(runtime).catch(() => {});
 }
