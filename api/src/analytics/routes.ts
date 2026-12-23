@@ -184,7 +184,7 @@ async function gzip(bytes: Uint8Array) {
 
 const COMPACT_LEASE_KEY = 'maintenance:analytics-compact';
 const COMPACT_CHUNK_SIZE = 64;
-const COMPACT_MAX_OBJECTS = 200;
+const COMPACT_MAX_OBJECTS = 1000;
 const COMPACT_MAX_BYTES = 16 * 1024 * 1024;
 const COMPACT_MAX_LIST_PAGES = 10;
 const COMPACT_CONCURRENCY = 4;
