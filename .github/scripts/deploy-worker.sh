@@ -205,8 +205,8 @@ echo "Content screen: nightmail/$STAGE/JEVF_API_KEY is $jevf_key."
 postmaster_err="$tmp/postmaster.err"
 postmaster=off
 if grant=$(aws secretsmanager get-secret-value --secret-id "nightmail/$STAGE/NIGHTMAIL_POSTMASTER_CREDENTIALS" --query SecretString --output text 2>"$postmaster_err"); then
-  if grant=$(jq -ce 'select(type=="object" and ([.clientId, .clientSecret, .refreshToken] | all(type=="string" and length>0)))' <<<"$grant" 2>/dev/null) && (( ${#grant} <= 4000 )); then
-    # One line after jq -c; the secret parts are masked on their own too, in case a tool prints them alone.
+  if grant=$(jq -cse 'select(length==1) | .[0] | select(type=="object" and ([.clientId, .clientSecret, .refreshToken] | all(type=="string" and length>0)))' <<<"$grant" 2>/dev/null) && (( ${#grant} <= 4000 )); then
+    # Exactly one object, so one line after jq -c; the secret parts are masked on their own too, in case a tool prints them alone.
     echo "::add-mask::$grant"
     echo "::add-mask::$(jq -r .clientSecret <<<"$grant")"
     echo "::add-mask::$(jq -r .refreshToken <<<"$grant")"
@@ -226,24 +226,27 @@ fi
 unset grant
 if [[ $postmaster == off || $postmaster == 'not set' ]]; then obsolete+=(NIGHTMAIL_POSTMASTER_CREDENTIALS); fi
 echo "Gmail Postmaster: nightmail/$STAGE/NIGHTMAIL_POSTMASTER_CREDENTIALS is $postmaster."
-# Private lines (api/src/list-risk-lines.ts, api/src/ramp-lines.ts), optional: nightmail/<stage>/NIGHTMAIL_LIST_RISK and
-# nightmail/<stage>/NIGHTMAIL_RAMP, each a JSON object: the list-risk measure's band lines, and the send review's ramp
-# sizing and a campaign's send guards. As the Postmaster grant above: set and a JSON object of at most 4000 characters,
-# bound with the app secrets as one line; not set (or scheduled for deletion), the Worker keeps none and the code's
-# defaults apply (one left from before is deleted here); malformed, the binding is removed. Any other read failure
-# leaves the Worker as it is. None of these fails the deploy. Not credentials, but kept out of the repository and the log.
-for name in NIGHTMAIL_LIST_RISK NIGHTMAIL_RAMP; do
+# Private lines, optional: nightmail/<stage>/NIGHTMAIL_LIST_RISK (the list-risk measure's band lines,
+# api/src/audience/hygiene/risk-lines.ts), NIGHTMAIL_RAMP (the send review's ramp sizing and a campaign's send guards,
+# api/src/standing/ramp-lines.ts) and NIGHTMAIL_SENDER_OBSERVATIONS (what abuse monitoring observes new senders by). Each is
+# exactly one JSON object of at most 4000 characters, bound with the app secrets as one line: one line is all ::add-mask::
+# hides, so a value holding a second object is refused before anything prints it. Only that is checked here. An object of
+# the wrong shape is still bound; the Worker (api/src/config.ts) then logs OPTIONAL_FEATURE_DISABLED and turns that feature
+# off, as if the value were not set. Not set (or scheduled for deletion), or not one JSON object, the Worker keeps none: one
+# left from before is deleted here. Any other read failure leaves the Worker as it is. None of these fails the deploy. Not
+# credentials, but kept out of the repository and the log.
+for name in NIGHTMAIL_LIST_RISK NIGHTMAIL_RAMP NIGHTMAIL_SENDER_OBSERVATIONS; do
   lines_err="$tmp/$name.err"
   lines_state=off
   if value=$(aws secretsmanager get-secret-value --secret-id "nightmail/$STAGE/$name" --query SecretString --output text 2>"$lines_err"); then
-    if value=$(jq -ce 'select(type=="object")' <<<"$value" 2>/dev/null) && (( ${#value} <= 4000 )); then
+    if value=$(jq -cse 'select(length==1 and (.[0] | type=="object")) | .[0]' <<<"$value" 2>/dev/null) && (( ${#value} <= 4000 )); then
       echo "::add-mask::$value"
       # shellcheck disable=SC2016 # A jq program: $ENV is jq's, not the shell's.
       with_value=$(LINES_NAME=$name LINES_VALUE=$value jq '. + {($ENV.LINES_NAME): $ENV.LINES_VALUE}' "$secrets_file") && printf '%s\n' "$with_value" > "$secrets_file"
       unset with_value
       lines_state=bound
     else
-      echo "::warning::nightmail/$STAGE/$name is not a JSON object of at most 4000 characters: its defaults apply."
+      echo "::warning::nightmail/$STAGE/$name is not one JSON object of at most 4000 characters: the Worker runs without it."
     fi
   elif grep -qE 'ResourceNotFoundException|marked for deletion' "$lines_err"; then
     lines_state='not set'
