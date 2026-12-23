@@ -516,8 +516,10 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
           WHEN starts_with(x.actor_key_id, 'notice:') THEN x.campaign_id IS NULL AND x.workspace_id=${runtime.config.platformDomainWorkspace ?? null}::text
             AND EXISTS (SELECT FROM account_notices n WHERE n.id=substr(x.actor_key_id,8))
           WHEN starts_with(x.actor_key_id, 'user_') THEN EXISTS (${approvedOriginUser(runtime, sql`x.workspace_id`, sql`substr(x.actor_key_id, 6)`, sql`x.campaign_id IS NULL`)})
+          -- Only the mailbox's key is locked: a mail app's next submission holds that row FOR NO KEY UPDATE. Ending the
+          -- inbox revokes its passwords in the same transaction (protocol_stop_on_end); deleting an address takes FOR UPDATE.
           WHEN starts_with(x.actor_key_id, 'app_') THEN EXISTS (
-            SELECT FROM (${principal(runtime, 'smtp', sql`p.id=x.actor_key_id AND b.workspace_id=x.workspace_id`)} FOR SHARE OF p,b) a
+            SELECT FROM (${principal(runtime, 'smtp', sql`p.id=x.actor_key_id AND b.workspace_id=x.workspace_id`)} FOR SHARE OF p FOR KEY SHARE OF b) a
             JOIN mailbox_addresses addr ON addr.workspace_id=a.w AND addr.mailbox_id=a.b AND addr.address=x.sender FOR SHARE OF addr)
           WHEN starts_with(x.actor_key_id, 'mbk_') THEN EXISTS (
             SELECT 1 FROM mailbox_keys k JOIN mailbox_addresses b ON b.workspace_id = k.workspace_id AND b.address = x.sender

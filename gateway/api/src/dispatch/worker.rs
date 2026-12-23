@@ -326,6 +326,11 @@ const CLAIM_GROUP_PARAMS: &[Type] = &[
 /// `conn_rows` waits for a locked connection rather than skipping it (skipped rows count as claimed
 /// elsewhere and are dropped), and reads the connection's own marketing hold from the row it locked:
 /// one committed during that wait is newer than the snapshot `hosted_marketing_held` reads.
+/// The `app_` branch locks the app password, and only the key of its mailbox: a mail app's next
+/// submission holds that row `FOR NO KEY UPDATE`, and a burst of them outlasts `lock_timeout`. What
+/// stops a mailbox sending still waits or is seen: `inbox_end` revokes its passwords in the same
+/// transaction (`protocol_stop_on_end`), and deleting an address takes `FOR UPDATE`. A new way to
+/// stop a mailbox must do one of those, or remove the address row: this lock doesn't see the rest.
 /// When the lease is not this host's at this epoch, `input` has no rows, so nothing is locked,
 /// `hosted_burst_ok` is never called and the update matches nothing. The update repeats the check.
 const CLAIM_GROUP_SQL: &str = r##"WITH lock_cfg AS MATERIALIZED (
@@ -417,7 +422,7 @@ const CLAIM_GROUP_SQL: &str = r##"WITH lock_cfg AS MATERIALIZED (
       WHEN starts_with(x.actor_key_id, 'app_') THEN EXISTS (
         SELECT FROM (SELECT b.workspace_id AS w,b.id AS b,p.id AS k FROM inbox_app_passwords p JOIN mailboxes b ON b.id=p.inbox_id
           WHERE p.id=x.actor_key_id AND b.workspace_id=x.workspace_id AND p.revoked_at IS NULL AND 'smtp'=ANY(p.protocols) AND b.retention_mode='forever' AND b.expires_at IS NULL AND b.delete_after IS NULL
-          AND NOT EXISTS(SELECT FROM mail_grant_objects g WHERE g.kind='protocol' AND g.workspace_id=b.workspace_id AND g.resource=p.id AND NOT mail_receiving_grant(b.workspace_id,g.grant_id,$7::text::jsonb)) FOR SHARE OF p,b) a
+          AND NOT EXISTS(SELECT FROM mail_grant_objects g WHERE g.kind='protocol' AND g.workspace_id=b.workspace_id AND g.resource=p.id AND NOT mail_receiving_grant(b.workspace_id,g.grant_id,$7::text::jsonb)) FOR SHARE OF p FOR KEY SHARE OF b) a
         JOIN mailbox_addresses addr ON addr.workspace_id=a.w AND addr.mailbox_id=a.b AND addr.address=x.sender FOR SHARE OF addr)
       WHEN starts_with(x.actor_key_id, 'mbk_') THEN EXISTS (
         SELECT 1 FROM mailbox_keys k JOIN mailbox_addresses b ON b.workspace_id = k.workspace_id AND b.address = x.sender
@@ -1790,11 +1795,7 @@ impl WorkerInner {
                     item.claim_input.get("held_stream").and_then(Value::as_bool) == Some(true)
                 })
                 .count();
-            let workspaces = sendable
-                .iter()
-                .map(|item| item.workspace_id.as_str())
-                .collect::<HashSet<_>>()
-                .len();
+            let (workspaces, app_password) = group_shape(&sendable);
             crate::log::write(
                 "warn",
                 vec![
@@ -1804,6 +1805,7 @@ impl WorkerInner {
                     ("ms", claim_ms.into()),
                     ("heldStream", held_stream.into()),
                     ("workspaces", workspaces.into()),
+                    ("appPassword", app_password.into()),
                 ],
             );
         }
@@ -1978,6 +1980,7 @@ impl WorkerInner {
     /// locally and Postgres (the staging lease, or the interrupted-attempt sweep) decides.
     async fn claim_failed(&self, key: &str, failure: ClaimFailure, sendable: Vec<Prepared>) {
         let count = sendable.len();
+        let (workspaces, app_password) = group_shape(&sendable);
         let ids: Vec<String> = sendable.into_iter().map(|item| item.email_id).collect();
         let (outcome, error, ms, database_code) = match failure {
             ClaimFailure::RolledBack {
@@ -2004,6 +2007,8 @@ impl WorkerInner {
             ("outcome", outcome.into()),
             ("error", error.into()),
             ("ms", ms.into()),
+            ("workspaces", workspaces.into()),
+            ("appPassword", app_password.into()),
         ];
         if let Some(database_code) = database_code {
             fields.push(("databaseCode", Value::from(database_code)));
@@ -2784,6 +2789,24 @@ fn claim_policy(settings: &crate::config::Owned) -> Option<ClaimPolicy> {
         platform_workspace,
         exact: hosted.is_some() && settings.regional_sending.is_some(),
     })
+}
+
+/// How many workspaces a claim group spans, and how many of its emails a mail app submitted.
+fn group_shape(group: &[Prepared]) -> (usize, usize) {
+    let workspaces: HashSet<&str> = group
+        .iter()
+        .map(|item| item.workspace_id.as_str())
+        .collect();
+    let app_password = group
+        .iter()
+        .filter(|item| {
+            item.claim_input
+                .get("actor_key_id")
+                .and_then(Value::as_str)
+                .is_some_and(|key| key.starts_with("app_"))
+        })
+        .count();
+    (workspaces.len(), app_password)
 }
 
 /// What the claim made of one row (`claim.ts claimGroup` `statuses` and `busy`).
