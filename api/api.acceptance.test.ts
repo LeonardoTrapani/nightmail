@@ -34519,6 +34519,44 @@ test('Brand: internal names are nightmail_* tables, NIGHTMAIL_* settings and nig
   assert.ok(!hasTags([{Key:'nightmail:owner',Value:'nightmail'},{Key:'nightmail:domain-claim',Value:'other'}],want));
   assert.ok(!hasTags([{Key:'opensend:owner',Value:'bane'},{Key:'bane:domain-claim',Value:'token'}],want));
 });
+test('migrate-inbound: a rerun compares destination IDs, leaving conflicting routes alone', async t => {
+  const { migrateInbound }: { migrateInbound(args: string[]): Promise<number> } = await import(new URL('../sdk/src/migrate-inbound.ts', import.meta.url).href);
+  const keys = ['INBOUND_API_KEY', 'NIGHTMAIL_API_KEY'];
+  for (const key of keys) {
+    const previous = process.env[key];
+    process.env[key] = 'synthetic';
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  const address = 'team@example.org';
+  const route = { match: address, enabled: true, to: ['mwh_target', 'mbx_team'] };
+  const pages: Record<string, unknown[]> = {
+    '/api/e2/domains': [{ id: 'src', domain: 'example.org' }],
+    '/api/e2/email-addresses': [{ id: 'one', address, domainId: 'src', endpointId: 'hook' }],
+    '/api/e2/endpoints': [{ id: 'hook', type: 'webhook', name: 'receiver', config: { url: 'https://example.org/mail' } }],
+    '/v1/domains': [{ id: 'dom_one', name: 'example.org' }],
+    '/v1/inbound/addresses': [{ id: 'mbx_team', kind: 'inbox', address }],
+    '/v1/endpoints': [{ id: 'mwh_target', name: 'receiver', type: 'webhook', target: '••••mail' }],
+    '/v1/routing/routes': [route],
+  };
+  const writes: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (init.method !== 'GET') writes.push(path);
+    return Response.json({ data: pages[path] ?? [], config: { rules: [] } });
+  });
+  let plan: Json = {};
+  t.mock.method(console, 'log', (output: string) => { plan = JSON.parse(output); });
+  for (const flags of [[], ['--apply']]) {
+    for (const to of [['mwh_target', 'mbx_team'], ['mbx_team', 'mwh_other'], ['mbx_team'], ['mbx_team', 'mwh_target', 'con_extra']]) {
+      route.to = to;
+      const same = to.length === 2 && to.includes('mwh_target');
+      assert.equal(await migrateInbound([...flags, '--json']), same ? 0 : 1);
+      assert.equal(plan.steps.find((s: Json) => s.kind === 'route').state, same ? 'exists' : 'failed');
+    }
+  }
+  assert.equal(writes.some(path => path.startsWith('/v1/routing/routes')), false);
+});
+
 test('SDK: an Idempotency-Key and every other header are sent whether passed as Headers, [name, value] pairs or an object, beside the generated Content-Type', async () => {
   const [{ sendEmail, getEmail }, { createClient, createConfig }] = await Promise.all([import('../sdk/src/sdk.gen.js'), import('../sdk/src/client/index.js')]);
   let sent: Request | undefined;

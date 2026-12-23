@@ -412,8 +412,18 @@ export async function migrateInbound(argv: string[]): Promise<number> {
       const room = inbox ? 9 : 10
       if (refs.length > room) { notMigrated.push(`${match}: a route takes 10 destinations, so ${refs.length - room} forward(s) were left out. Send them from a rule instead.`); refs = refs.slice(0, room) }
       const existing = have.routes.get(match)
-      // A route already there counts only if it's on and delivers somewhere: a disabled one, [] or 'drop' is flagged.
-      const off = !existing ? null : existing.enabled === false ? 'is disabled' : !Array.isArray(existing.to) ? `drops its mail (to: ${JSON.stringify(existing.to)})` : !existing.to.length ? 'delivers nowhere (to: [])' : null
+      // listRoutes returns destination IDs, while createRoute accepts named references.
+      // Compare the whole set: an extra forward would send a copy elsewhere.
+      const expected = new Set([
+        ...(inbox ? [inbox.id] : []),
+        ...refs.map(ref => have.endpoints.get(ref.slice(ref.indexOf(':') + 1))?.id),
+      ])
+      const off = !existing ? null
+        : existing.enabled === false ? 'is disabled'
+        : !Array.isArray(existing.to) ? `drops its mail (to: ${JSON.stringify(existing.to)})`
+        : !existing.to.length ? 'delivers nowhere (to: [])'
+        : [...expected].some(id => !id || !existing.to.includes(id)) || existing.to.some((id: string) => !expected.has(id))
+          ? 'has different destinations' : null
       later.push({ kind: 'route', name: match, detail: `→ ${[...(inbox ? ['its inbox'] : []), ...refs].join(', ')}`, state: !existing ? 'create' : off ? 'failed' : 'exists',
         ...(off ? { error: `A route for ${match} exists in Nightmail but ${off}. Fix it under Mail routing, then run this again.` } : { run: async () => {
           waitFor(inbox, refs)
