@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { AnalyticsRow } from './routes.js';
 import { analyticsId, viewportClass } from '../analytics-events.js';
 import { ApiError, logError, platformMessage } from '../core/errors.js';
+import { SITE_ROOT_PAGES } from '../docs/site-index.js';
 import type { Runtime, Storage } from '../core/types.js';
 
 export const ANALYTICS_ROOT = 'analytics/v1/';
@@ -12,8 +13,9 @@ export function logAnalyticsFailure(error: unknown, code: string, fields: Record
   const cause = error instanceof ApiError ? error.code : error instanceof SyntaxError ? 'Invalid analytics JSON' : platformMessage(error);
   logError(error, { code, ...fields, cause }, 'warn');
 }
-/** The public pages the public hook reports (the homepage, pricing, comparisons, legal and the docs), by their own path. */
-export const PUBLIC_ROUTE = /^\/(?:(?:pricing|compare|legal|docs)(?:\/(?:api\/)?[A-Za-z][\w-]{0,63})?)?\/?$/;
+/** The public pages the public hook reports (the homepage, pricing, comparisons, alternatives, the pages by use, legal and
+ *  the docs), by their own path. app/public-beacon.js sends the same ones; Postgres reads its source too (operator/glass.ts). */
+export const PUBLIC_ROUTE = new RegExp(`^/(?:(?:pricing|compare|alternatives|legal|docs)(?:/(?:api/)?[A-Za-z][\\w-]{0,63})?|${SITE_ROOT_PAGES.map(page => page.slice(1)).join('|')})?/?$`);
 const publicRoute = (x: unknown) => typeof x === 'string' && x.length <= 128 && PUBLIC_ROUTE.test(x) ? x.replace(/\/$/, '') || '/' : null;
 const host = (x: unknown) => typeof x === 'string' && x.length <= 253 && /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,32}$/i.test(x) ? x.toLowerCase() : null;
 const tag = (x: unknown) => typeof x === 'string' && /^[\w-]{1,48}$/.test(x) ? x : null;

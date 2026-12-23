@@ -22,6 +22,11 @@ export type Table = {
   /** The full note on how the figures were read (which services, the basis, the rates, the day, the pages): in a closed
    *  "How we compared" under the table (page.tsx), and in place of the caption in the Markdown twin (docs/doc.ts). */
   method?: Text
+  /** More in the same closed part, after the note: a vendor's plans and what it costs in a sentence
+   *  (docs/vendor-pricing.ts), what it has that Nightmail doesn't (docs/alternatives.ts), or what each service is free for
+   *  (docs/agents.ts). The Markdown twin has these
+   *  as sections of its own (docs/doc.ts, Doc.copy), so it doesn't print this. */
+  more?: { sections: Section[]; questions?: Question[] }
   head: string[]
   rows: { cells: Text[]; mark?: boolean }[]
   /** The columns whose figures align right. */
@@ -59,7 +64,8 @@ export type PageDoc = {
   title: string
   searchTitle: string
   description: string
-  /** The page's one heading: a line, or lines (the verdict: Nightmail's line, then the other's). */
+  /** The big line, or lines (the verdict: Nightmail's, then the other's): the <h1> on /compare and its pages; elsewhere the
+   *  last breadcrumb is, since it names the page's subject (page.tsx). */
   h1: string | Text[]
   /** The opening lines under it: the size and the day, or the figures an assistant would quote with the day. */
   answer: Text[]

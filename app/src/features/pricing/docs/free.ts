@@ -2,17 +2,18 @@
 import { productName, publicOrigin } from '../../../../../api/src/brand.ts'
 import { BUILTIN_CAPS } from '../../../../../api/src/domains/builtin-limits.ts'
 import { EVALUATION, GROWTH } from '../../../../../api/src/standing-model.ts'
-import { formatCount, listOf, nightmail, shownSources, type Comparison, type Source } from '../prices.ts'
+import { formatCount, listOf, nightmail, PREPAID, shownSources, type Comparison, type Source } from '../prices.ts'
 import { ORDERED } from '../page/comparison.ts'
 import { briefFactsSection } from '../page/facts.ts'
-import { folded, plain, type Doc, type Section, type Table, type Text } from './doc.ts'
+import { folded, pagesOf, plain, type Doc, type Section, type Table, type Text } from './doc.ts'
 import { checkedOn, month as monthOf, spelled } from './alternatives.ts'
 
 // /free-email-api: the search for a free tier (many arrive after SendGrid's became a trial), answered with what the data
 // shows. Nightmail's line is its allowance in full, from the billing code; the rows are the compared services whose standing
 // free allowance is smaller, or that offer only a trial or a one-off, each in the vendor's own units with its caps and its
-// end. Services with a larger free allowance aren't rows, and the scope sentence (first under the table, first in the
-// Markdown copy, in the llms.txt line and the description) says what the list is without naming them. The build stops on
+// end. Services whose free allowance isn't smaller aren't rows: the scope sentence (first under the table, first in the
+// Markdown copy, in the llms.txt line and the description) says what the list is, and the closed note names them with what
+// they give. The build stops on
 // a row whose monthly sending allowance (a daily one times 30 when the vendor states no monthly one) reaches Nightmail's,
 // on a figure missing from the vendor's own quoted words, and on a missing scope sentence or count.
 
@@ -46,7 +47,7 @@ export const FREE: Record<string, Free> = {
   postmark: { kind: 'standing', month: 100, source: tier },
   unione: { kind: 'trial', month: 6_000, length: 'four months', terms: 'four months of 6,000 a month, with a card', source: row('Free every month') },
   mailjet: { kind: 'larger', month: 6_000, day: 200, source: tier },
-  bird: { kind: 'standing', month: 1_000, source: row('Free every month') },
+  bird: { kind: 'standing', month: 1_000, day: 50, source: row('Free every month') },
   mailchimp: { kind: 'standing', month: 500, holds: 250, day: 250, source: tier },
   mailerlite: { kind: 'standing', month: 2_500, holds: 250, source: tier },
   aweber: { kind: 'standing', month: 3_000, holds: 500, source: tier },
@@ -57,13 +58,14 @@ export const FREE: Record<string, Free> = {
   beehiiv: { kind: 'larger', holds: 2_500, terms: 'unlimited email sends', source: tier },
   buttondown: { kind: 'unstated', holds: 100, source: tier },
   robotomail: { kind: 'standing', month: 10, received: 10, holds: 1, terms: 'only with your verified address', source: tier },
-  agentmail: { kind: 'standing', month: 3_000, holds: 3, source: tier },
-  nylas: { kind: 'standing', month: 3_000, holds: 3, source: tier },
+  agentmail: { kind: 'standing', month: 3_000, day: 100, holds: 3, source: tier },
+  // (https://developer.nylas.com/docs/v3/agent-accounts/send-limits.md, 2026-12-22: "The Free plan caps each account at 20 sends per day".)
+  nylas: { kind: 'standing', month: 3_000, holds: 3, terms: '20 a day from each inbox', source: tier },
   postfleet: { kind: 'standing', month: 3_000, day: 100, holds: 3, source: tier },
   lumbox: { kind: 'standing', month: 100, received: 500, holds: 3, source: tier },
   'mails-ai': { kind: 'standing', month: 3_000, holds: 1, source: tier },
-  'dead-simple-email': { kind: 'larger', month: 5_000, holds: 5, source: tier },
-  'agent-identity': { kind: 'unstated', holds: 5, source: tier },
+  'dead-simple-email': { kind: 'larger', month: 5_000, holds: 5, terms: '10 a day from each inbox', source: tier },
+  'agent-identity': { kind: 'standing', day: 100, holds: 3, source: tier },
   inkbox: { kind: 'unstated', holds: 3, source: tier },
 }
 /** Emails a month a free allowance sends, as the comparison counts it: the monthly figure, else a daily one times 30, else a
@@ -74,7 +76,23 @@ const GROUPS = [
   { focus: 'newsletter', title: 'Newsletter services', unit: 'newsletter services' },
   { focus: 'agents', title: 'Agent inboxes', unit: 'agent-inbox services' },
 ] as const
+const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 const unitWord = (c: Comparison, n: number) => c.offer.unit === 'contacts' ? (n === 1 ? 'contact' : 'contacts') : c.offer.unit === 'inboxes' ? (n === 1 ? 'inbox' : 'inboxes') : ''
+
+/** Whether a vendor's allowance counts received email with sent (its offer's counts, or its free tier's `emails`). */
+const together = (c: Comparison) => /sent and received/.test(c.offer.counts) || c.offer.plans.some(plan => plan.tiers.some(t => t.cents === 0 && t.emails !== undefined))
+/** A free allowance's two cells, in the vendor's own units: what is free, and its caps or its end. */
+export function freeCells(c: Comparison, f: Free): [string, string] {
+  const holds = f.holds !== undefined ? `, ${formatCount(f.holds)} ${unitWord(c, f.holds)}` : ''
+  const free = f.kind === 'once' ? `${formatCount(f.once!)}, once` : f.kind === 'trial' ? (f.day !== undefined ? `Trial: ${formatCount(f.day)} a day` : f.terms ? `Trial: ${f.terms}` : 'Trial')
+    : [f.month !== undefined ? `${formatCount(f.month)} ${c.offer.unit === 'contacts' ? 'sends' : together(c) ? 'sent or received' : 'sent'} ${f.period ? `in ${f.period}` : 'a month'}` : f.day !== undefined ? `${formatCount(f.day)} a day` : '',
+      f.received !== undefined ? `${formatCount(f.received)} received a month` : ''].filter(Boolean).join(', ') + holds
+  const limits = [f.kind === 'trial' && !f.terms ? `Ends after ${f.length}` : '', f.kind !== 'trial' && f.month !== undefined && f.day !== undefined ? `${formatCount(f.day)} a day` : '', f.terms && f.kind !== 'trial' ? capital(f.terms) : ''].filter(Boolean).join('; ')
+  return [capital(free.replace(/^, /, '')), limits || '—']
+}
+/** Nightmail's row beside them, its $0 marked with the mail it covers (blue, as on every price page, and read back by
+ *  check-premerge). */
+export const freeRow: Text[] = [[productName], [{ ours: '$0', sent: nightmail.freeSent, received: nightmail.freeReceived }, ` for ${formatCount(nightmail.freeSent)} sent and ${formatCount(nightmail.freeReceived)} received a month`], ['No end date']]
 
 export function freeEmailApi(): Doc {
   const read = ORDERED.map(c => ({ c, f: FREE[c.slug], source: FREE[c.slug]?.source(c) }))
@@ -104,25 +122,19 @@ export function freeEmailApi(): Doc {
   const byGroup = GROUPS.map(g => ({ ...g, all: ORDERED.filter(c => c.focus === g.focus), rows: listed.filter(r => r.c.focus === g.focus) }))
   const apis = byGroup[0]!
 
-  // The cells, in the vendor's own units: what is free, and its caps or its end.
-  const cells = (c: Comparison, f: Free): [string, string] => {
-    const holds = f.holds !== undefined ? `, ${formatCount(f.holds)} ${unitWord(c, f.holds)}` : ''
-    const free = f.kind === 'once' ? `${formatCount(f.once!)}, once` : f.kind === 'trial' ? (f.day !== undefined ? `Trial: ${formatCount(f.day)} a day` : f.terms ? `Trial: ${f.terms}` : 'Trial')
-      : [f.month !== undefined ? `${formatCount(f.month)} ${c.offer.unit === 'contacts' ? 'sends' : 'sent'} ${f.period ? `in ${f.period}` : 'a month'}` : f.day !== undefined ? `${formatCount(f.day)} a day` : '',
-        f.received !== undefined ? `${formatCount(f.received)} received a month` : ''].filter(Boolean).join(', ') + holds
-    const limits = [f.kind === 'trial' && !f.terms ? `Ends after ${f.length}` : '', f.kind !== 'trial' && f.month !== undefined && f.day !== undefined ? `${formatCount(f.day)} a day` : '', f.terms && f.kind !== 'trial' ? capital(f.terms) : ''].filter(Boolean).join('; ')
-    return [capital(free.replace(/^, /, '')), limits || '—']
-  }
-  // Nightmail's row, its $0 marked with the mail it covers (blue, as on every price page, and read back by check-premerge).
-  const ours: Text[] = [[productName], [{ ours: '$0', sent: nightmail.freeSent, received: nightmail.freeReceived }, ` for ${formatCount(nightmail.freeSent)} sent and ${formatCount(nightmail.freeReceived)} received a month`], ['No end date']]
-  const table = (rows: typeof listed, note: Text): Table => ({ kind: 'table', numeric: [], caption: note, head: ['Service', 'Free', 'Limits'], rows: [{ cells: ours }, ...rows.map(({ c, f }) => ({ cells: [[{ text: c.offer.vendor, href: c.path }], ...cells(c, f!).map(t => [t])] as Text[] }))] })
+  // The ones left out because theirs isn't smaller, each with what it gives.
+  const larger = (focus: string) => read.filter(r => r.f?.kind === 'larger' && r.c.focus === focus)
+  const notShown = (focus: string) => larger(focus).length ? ` Not shown, as theirs isn’t smaller: ${listOf(larger(focus).map(({ c, f }) => { const [free, limits] = freeCells(c, f!); return `${c.offer.vendor} (${free}${limits === '—' ? '' : `, ${limits.charAt(0).toLowerCase()}${limits.slice(1)}`})` }))}.` : ''
+  // And the ones whose free plan states no number of emails.
+  const unstated = (focus: string) => { const some = read.filter(r => r.f?.kind === 'unstated' && r.c.focus === focus); return some.length ? ` Not shown, as no number of emails is stated: ${listOf(some.map(({ c, f }) => `${c.offer.vendor} (${freeCells(c, f!)[0]})`))}.` : '' }
+  const table = (rows: typeof listed, note: Text): Table => ({ kind: 'table', numeric: [], caption: note, head: ['Service', 'Free', 'Limits'], rows: [{ cells: freeRow }, ...rows.map(({ c, f }) => ({ cells: [[{ text: c.offer.vendor, href: c.path }], ...freeCells(c, f!).map(t => [t])] as Text[] }))] })
 
   const scope = `Shown: the ${apis.rows.length} of ${apis.all.length} email APIs ${productName} has compared itself with whose free allowance is smaller than its own, or is a trial or a one-off; this is not every email API.`
   const lead = `Listed: the ${listed.length} of ${n} email services ${productName} has compared itself with whose free allowance is smaller than its own, or is a trial or a one-off (${byGroup.map(g => `${g.rows.length} ${g.unit}`).join(', ')}); this is not every email service.`
   const limits = `On a new workspace the first ${formatCount(EVALUATION.recipients)} recipients are a check: more go out once their results are in, then from ${formatCount(GROWTH.start)} an hour, ${GROWTH.factor === 2 ? 'doubling' : 'growing'} each clean hour, for ${GROWTH.hours} hours; the built-in domain sends only to your workspace’s members, ${formatCount(BUILTIN_CAPS.members.perDay)} a day.`
-  const terms = `${productName}: ${formatCount(nightmail.freeSent)} sent and ${formatCount(nightmail.freeReceived)} received free every month, with no end date; past it, ${nightmail.perThousand} per 1,000 emails, sent or received.`
-  const basis = `The others: each one’s free plan, trial or one-off as its own page states it, checked ${when}; a daily allowance counts as 30 days’ worth where no monthly one is stated, and a dash under Limits means none is stated. Each name links to its comparison and the page it was read on.`
-  const note: Text = [`${scope} ${terms} ${limits} ${basis}`]
+  const terms = `${productName}: ${formatCount(nightmail.freeSent)} sent and ${formatCount(nightmail.freeReceived)} received free every month, with no end date; past it, ${nightmail.perThousand} per 1,000 emails, sent or received. Each recipient counts as one email. ${PREPAID}.`
+  const basis = `The others: each one’s free plan, trial or one-off as its own page states it, checked ${when}; a daily allowance counts as 30 days’ worth where no monthly one is stated, and a dash under Limits means none is stated. Each name links to its comparison, and the pages read are listed with this note.`
+  const note: Text = [`${scope}${notShown('developer')} ${terms} ${limits} ${basis}`]
   const h1: Doc['h1'] = [[`${formatCount(nightmail.freeSent)} emails free.`], ['Every month.']]
   // What the shown rows are, in words true of each: a trial isn't a free plan, and a one-off (Mandrill's demo) is neither.
   const kinds = new Set(apis.rows.map(r => r.f!.kind)), unit = kinds.has('once') ? 'allowances' : 'plans'
@@ -134,23 +146,25 @@ export function freeEmailApi(): Doc {
     // (Its headline and first row are the free allowance: the list says the rest.)
     briefFactsSection([], [], { free: false }),
   ]
-  const copySections: Section[] = byGroup.slice(1).filter(g => g.rows.length).map(g => ({ id: g.focus, title: g.title, blocks: [table(g.rows, [`The ${g.rows.length} of ${g.all.length} ${g.unit} ${productName} has compared itself with whose free allowance is smaller than its own, or is a trial; this is not every one.`])] }))
-  const all: Source[] = [...new Map(listed.map(r => shownSources([r.source!], r.c.offer)[0]!).map(s => [s.url, s])).values()]
-  const cited = shownSources(apis.rows.map(r => r.source!), apis.rows[0]!.c.offer).map((s, i) => shownSources([apis.rows[i]!.source!], apis.rows[i]!.c.offer)[0] ?? s)
+  const copySections: Section[] = byGroup.slice(1).filter(g => g.rows.length).map(g => ({ id: g.focus, title: g.title, blocks: [table(g.rows, [`The ${g.rows.length} of ${g.all.length} ${g.unit} ${productName} has compared itself with whose free allowance is smaller than its own, or is a trial; this is not every one.${notShown(g.focus)}${unstated(g.focus)}`])] }))
+  const shownAt = (rows: typeof read) => pagesOf(rows.flatMap(r => shownSources([r.source!], r.c.offer)))
+  const all: Source[] = shownAt([...listed, ...read.filter(r => r.f?.kind === 'larger' || r.f?.kind === 'unstated')]), cited = shownAt([...apis.rows, ...larger('developer')])
 
   const latest = checked.at(-1)!, path = '/free-email-api'
   const searchTitle = `Free email API? ${apis.rows.length} ${what} side by side (${monthOf(latest)})`
-  const smaller = `smaller ${unit}${kinds.has('trial') ? ' or trials' : ''}`, free = `${formatCount(nightmail.freeSent)} sent and ${formatCount(nightmail.freeReceived)} received free a month`
+  const offered = [...['offer less'], ...kinds.has('trial') ? ['a trial'] : [], ...kinds.has('once') ? ['a one-off'] : []].join(', ').replace(/, ([^,]+)$/, ' or $1')
+  const free = `${formatCount(nightmail.freeSent)} sent and ${formatCount(nightmail.freeReceived)} received a month`, listedAs = `${apis.rows.length} ${listOf(['smaller free plans', ...kinds.has('trial') ? ['trials'] : [], ...kinds.has('once') ? ['one-offs'] : []])}`
   const description = [
-    `Free email API plans, checked ${when}: ${productName}, ${free}, beside the ${apis.rows.length} of ${apis.all.length} compared APIs with ${smaller}.`,
-    `Free email API plans, checked ${when}: ${productName}, ${free}, beside the ${apis.rows.length} of ${apis.all.length} compared with ${smaller}.`,
-    `Free email APIs, checked ${when}: ${productName}, ${free}, beside the ${apis.rows.length} of ${apis.all.length} compared with ${smaller}.`,
+    `Free email API plans, checked ${when}: ${productName}, ${free}. ${apis.rows.length} of ${apis.all.length} APIs compared ${offered}, side by side.`,
+    `Free email API plans, checked ${when}: ${productName}, ${free}. ${apis.rows.length} of ${apis.all.length} APIs compared ${offered}.`,
+    `Free email APIs, checked ${when}: ${productName}, ${free}. ${apis.rows.length} of ${apis.all.length} compared ${offered}.`,
   ].find(text => text.length <= 160 && text.length >= 140) ?? ''
   const doc: Doc = {
-    path, title: 'Free email API plans', searchTitle, description, h1, answer: [[caption]], caption: [`${apis.rows.length} ${listOf(['smaller free plans', ...kinds.has('trial') ? ['trials'] : [], ...kinds.has('once') ? ['one-offs'] : []])} · checked ${when.replaceAll(' ', '\u00a0')}`], sections, questions: [],
-    cardWords: { lines: [`${formatCount(nightmail.freeSent)} emails free.`, 'Every month.'], caption: [`${productName}, beside ${spelled(apis.rows.length)} email APIs’ ${what}, checked ${when}.`, `Beside ${apis.rows.length} email APIs’ ${what}, checked ${when}.`].find(t => t.length <= 70)! },
-    sources: [], cited, copy: { sections: copySections, questions: [], sources: all, related: [] }, lead,
+    path, title: 'Free email API plans', searchTitle, description, h1, answer: [[caption]], caption: [`${listedAs} · checked ${when.replaceAll(' ', '\u00a0')}`], sections, questions: [],
+    cardWords: { lines: [`${formatCount(nightmail.freeSent)} emails free.`, 'Every month.'], caption: `${listedAs}, checked ${when}.` },
+    sources: cited, cited, copy: { sections: copySections, questions: [], sources: all, related: [] }, lead,
     related: [
+      { title: 'Email API prices', path: '/cheapest-email-api', line: `${productName} and the email APIs it has compared itself with, a month at three sizes.` },
       { title: 'Compare', path: '/compare', line: `${productName} beside every email service it is compared with.` },
       { title: 'Price calculator', path: '/pricing', line: `What ${productName} costs at your own numbers.` },
     ],
@@ -167,4 +181,3 @@ export function freeEmailApi(): Doc {
   if (missing.length) throw new Error(`/free-email-api leaves out what its list is in ${missing.join(', ')} (docs/free.ts).`)
   return doc
 }
-const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)

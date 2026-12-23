@@ -56,15 +56,17 @@ export const homeMarkdown = () => pricing.homeMarkdown(`${LEAD} Below, what a mo
 
 /** Each public page's Markdown twin, the homepage's first, and llms-full.txt made of them. */
 export const markdownFiles = () => [{ file: 'index.md', source: homeMarkdown() }, ...pricing.markdownFiles()]
-export const llmsFull = () => pricing.llmsFull(markdownFiles())
+/** more: twins made elsewhere (price-pages.ts: /compare's). */
+export const llmsFull = (more: { file: string; source: string }[] = []) => pricing.llmsFull([...markdownFiles(), ...more])
 
 /** A page's JSON-LD, with the product described by what the homepage pitches. */
 export function structuredData(page: Parameters<typeof pricing.structuredData>[0]): object {
-  const data = pricing.structuredData(page) as { '@graph': { '@id'?: string; description?: string; offers?: { description?: string } }[] }
+  const data = pricing.structuredData(page) as { '@graph': { '@id'?: string; description?: string; offers?: { description?: string }[] }[] }
   const app = data['@graph'].find(node => node['@id'] === url('/#app'))
-  if (!app?.offers) throw new Error('The structured data has no product to describe (pricing/readable.ts, app).')
+  const usage = app?.offers?.at(-1)
+  if (!app || !usage) throw new Error('The structured data has no product to describe (pricing/readable.ts, app).')
   app.description = `An email API on Amazon SES that sends and receives transactional and marketing email: ${pricePitch()}.`
-  app.offers.description = `${pricePitch()}. Contacts and teammates: no charge.`
+  usage.description = `${pricePitch()}. Contacts and teammates: no charge.`
   // The homepage's own: the page, and the questions it answers (words.tsx says them on the page).
   if (page === 'home') data['@graph'].unshift(
     { '@type': 'WebPage', '@id': url('/'), url: url('/'), name: `${productName}: ${TITLE}`, description: DESCRIPTION, inLanguage: 'en', isPartOf: { '@id': url('/#website') }, about: { '@id': url('/#app') } } as object,

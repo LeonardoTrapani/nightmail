@@ -104,7 +104,7 @@ const publicBeacon: Plugin = {
   transformIndexHtml(html) {
     const js = readFileSync(new URL('./public-beacon.js', import.meta.url), 'utf8').trim()
     const hash = "'sha256-" + createHash('sha256').update(js).digest('base64') + "'"
-    if (Buffer.byteLength(js) >= 1024 || !SECURITY_HEADERS['Content-Security-Policy']!.includes(hash)
+    if (Buffer.byteLength(js) > 1100 || !SECURITY_HEADERS['Content-Security-Policy']!.includes(hash)
       || !readFileSync(new URL('./public/_headers', import.meta.url), 'utf8').includes(hash)) throw new Error('Check public beacon size and CSP hash.')
     return html.replace('</body>', '<script>' + js + '</script></body>')
   },

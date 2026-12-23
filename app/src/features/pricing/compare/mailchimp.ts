@@ -1,19 +1,20 @@
-import { AUTOMATION, fact, formatCount, gap, nightmail, readOn, tierSizes, type Entry, type Offer, type Tier } from '../prices.ts'
+import { AUTOMATION, fact, gap, readOn, tierSizes, type Entry, type Offer, type Tier } from '../prices.ts'
 
 // Nightmail vs Mailchimp (/compare/mailchimp): a comparison's whole entry (prices.ts, Entry). Every figure was read on
 // Mailchimp's own pages on CHECKED.
-const CHECKED = '2026-11-25'
+const CHECKED = '2026-12-22'
 const read = readOn(CHECKED)
-const GAPS_READ = readOn('2026-11-26')
+const GAPS_READ = readOn('2026-12-22')
 const FEATURES = 'https://mailchimp.com/features/'
 
 const MAILCHIMP = 'https://mailchimp.com/pricing/marketing/'
 const mailchimpTier = (size: number, cents: number, sends: number, quote: string): Tier => ({ size, cents, sends, source: read(MAILCHIMP, quote) })
 const mailchimpFree = read('https://mailchimp.com/help/about-mailchimp-pricing-plans/', 'The Free plan includes up to 250 contacts and 500 sends per month, with a daily send limit of 250.')
-const mailchimpSeats = (count: number | null) => ({ count, source: read(MAILCHIMP, 'Users … Unlimited 5 Seats 3 Seats 1 Seat') })
+const mailchimpSeats = (count: number | null) => ({ count, source: read(MAILCHIMP, 'Users Unlimited 5 Seats 3 Seats 1 Seat') })
 // Every tier the pricing page lists up to 100,000 contacts (it loads them from /forms/pricing/?currency=USD), at list
-// price: the page itself shows a first-year discount. Still 'points': a size between two tiers has no checked price here,
-// because past a tier's sends Mailchimp bills overages, not the next tier.
+// price: the page itself offers 15% off the first 12 months from 10,000 contacts. Premium's tiers start at 10,000. Still
+// 'points': a size between two tiers has no checked price here, because past a tier's sends Mailchimp bills overages, not
+// the next tier.
 const offer: Offer = {
   id: 'mailchimp', vendor: 'Mailchimp', name: 'Mailchimp', pricing: MAILCHIMP, checked: CHECKED, unit: 'contacts', ladder: 'points',
   counts: 'contacts, sends and seats',
@@ -48,7 +49,7 @@ const offer: Offer = {
       mailchimpTier(100_000, 80_000, 1_200_000, '{"value":800 ...},"audience_size":100000,"sends":1200000'),
     ] },
     { name: 'Premium', seats: mailchimpSeats(null), startsAtZero: true, tiers: [
-      mailchimpTier(10_000, 35_000, 150_000, '"premium" ... {"value":350 ...},"audience_size":10000,"sends":150000 (Premium is not offered below 10,000)'),
+      mailchimpTier(10_000, 35_000, 150_000, '"premium" ... {"value":350 ...},"audience_size":10000,"sends":150000'),
       mailchimpTier(15_000, 46_500, 225_000, '{"value":465 ...},"audience_size":15000,"sends":225000'),
       mailchimpTier(20_000, 53_500, 300_000, '{"value":535 ...},"audience_size":20000,"sends":300000'),
       mailchimpTier(25_000, 62_000, 375_000, '{"value":620 ...},"audience_size":25000,"sends":375000'),
@@ -72,19 +73,20 @@ export const mailchimp: Entry = {
   // Every list size Mailchimp's page prices from 500 to 100,000 contacts.
   steps: tierSizes(offer, 500, 100_000),
   lead: 'Mailchimp prices by contacts. Nightmail prices by email.',
-  assume: 'Four emails a month to each contact, 3 teammates, Mailchimp’s cheapest plan. List prices before tax.',
+  assume: 'Four emails a month to each contact, 3 teammates, Mailchimp’s cheapest monthly plan. Its free plan holds up to 250 contacts and 500 emails a month. List prices before tax.',
   rows: [
+    // The month's highest number: also https://mailchimp.com/help/about-additional-charges/ ("your bill will reflect the
+    // highest number of contacts stored in your account that month").
     fact('Contacts at no charge', 'No charge for contacts.', 'Mailchimp counts unsubscribed contacts too, at the month’s highest number.', read('https://mailchimp.com/help/about-mailchimp-pricing-plans/', '"Subscribed, unsubscribed, and non-subscribed contacts are included in your contact count." … "If your contact total increases beyond your contact limit at any time during your monthly billing cycle, we won’t interrupt your service. Instead, you’ll see an additional charge on your bill."'), { shared: 'contacts' }),
     fact('Teammates at no charge', 'No charge for teammates.', `Mailchimp Essentials includes ${offer.plans[1]!.seats!.count} seats and Standard ${offer.plans[2]!.seats!.count}.`, mailchimpSeats(3).source, { shared: 'teammates' }),
     fact('A role that edits but can’t send', 'Every workspace has a role that edits campaigns but can’t send them.', 'Mailchimp’s starts on Standard.', read('https://mailchimp.com/help/manage-user-levels-in-your-account/', 'The Author can create, edit, and delete emails and templates, and view reports. Standard or Premium'), 'Let someone edit campaigns without being able to send them'),
-    { short: 'Receiving email', note: `${nightmail.perThousand} per 1,000 after ${formatCount(nightmail.freeReceived)} free.`, text: `Receiving email, at ${nightmail.perThousand} per 1,000 after ${formatCount(nightmail.freeReceived)} free.`, line: 'Receives email as well as sending it' },
   ],
   // Mailchimp's readers first see the list, the contacts and the team.
   panels: ['campaign', 'contacts', 'team', 'receive', 'free', 'agent', 'route'],
-  // What it offers that Nightmail doesn't, read on its own pages on 26 Nov 2026 (prices.ts, Gap).
+  // What it offers that Nightmail doesn't, read on its own pages on GAPS_READ (prices.ts, Gap).
   gaps: [
-    gap('automation flows', 'Mailchimp has marketing automation flows that automate campaigns.', AUTOMATION, GAPS_READ(FEATURES, 'Marketing Automation Flows Automate your campaigns')),
-    gap('A/B testing', 'Mailchimp tests versions of an email against each other (A/B testing).', /\bA\/B\b|\bsplit[- ]test|\bmultivariate\b/i, GAPS_READ(FEATURES, 'A/B Testing Test and optimize your emails')),
+    gap('automation flows', 'Mailchimp has marketing automation flows: up to 4 flow steps on Essentials, up to 200 flows on the plans above it.', AUTOMATION, GAPS_READ(MAILCHIMP, 'Marketing Automation Flows Up to 200 flows Up to 200 flows Up to 4 flow steps Not included')),
+    gap('A/B testing', 'Mailchimp tests versions of an email against each other (A/B testing), on paid plans.', /\bA\/B\b|\bsplit[- ]test|\bmultivariate\b/i, GAPS_READ(FEATURES, 'A/B Testing Test and optimize your emails … Paid plans unlock SMS marketing, advanced automation, A/B testing')),
     gap('landing pages', 'Mailchimp has a landing page and website builder.', /\blanding pages?\b|\bwebsite builder\b/i, GAPS_READ(FEATURES, 'Landing pages and website builder: Build pages for campaigns or your business without a separate hosting service.')),
     gap('sign-up forms', 'Mailchimp has sign-up forms that collect email addresses from your website or social profiles.', /\bforms?\b/i, GAPS_READ(FEATURES, 'Signup forms: Collect email addresses from your website or social profiles.')),
     gap('SMS marketing', 'Mailchimp sells SMS marketing as an add-on to paid plans, in select countries.', /\bSMS\b|\btext messages?\b/i, GAPS_READ(MAILCHIMP, 'SMS Marketing : SMS is available as an add-on to paid plans in select countries.')),

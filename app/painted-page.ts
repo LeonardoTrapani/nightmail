@@ -35,7 +35,7 @@ export const FIRST_FONTS = [{ family: 'Inter', file: 'inter-basic.woff2', weight
 export const firstFaces = FIRST_FONTS.map(font => `@font-face{font-family:'${font.family}';src:url(${font.url}) format('woff2');font-style:normal;font-weight:${font.weight};font-display:swap;unicode-range:${BASIC}}`).join('')
 /** What a script may set before the app is up, which the page's CSS may select: public/theme.js on <html> before the first
  *  paint, and painted-boot.js on a copy button it has copied with (data-copied, as the app's CopyButton). */
-export const THEME_ATTRIBUTES = ['data-theme', 'data-shell', 'data-member', 'data-overview-panel', 'style', 'data-copied']
+export const THEME_ATTRIBUTES = ['data-theme', 'data-shell', 'data-member', 'data-overview-panel', 'style', 'data-copied', 'data-busy']
 export const WHOLE_FACES = /@font-face\{font-family:(?:Inter|OpenTUI Mono|"Inter"|"OpenTUI Mono");[^}]*\}/g
 
 /** The app's files in index.html, and index.html without them (the boot script starts them). Null where it isn't shaped

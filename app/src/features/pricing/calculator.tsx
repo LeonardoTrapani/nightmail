@@ -2,6 +2,7 @@ import { useEffect, useState, type CSSProperties, type ReactNode } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { productName } from '../../../../api/src/brand'
 import { COMPARISONS, OFFERS, PRESETS } from './compare'
+import { PRICING_VENDORS } from './docs/registry'
 import { GROUPS } from './page/comparison'
 import { Caption, Checked, SITE_LINKS, TRADEMARKS, Way, type Start } from './page/page'
 import { billMath, count, formatCount, money, nightmail, nightmailBill, ucOf, vendorRows, yearlyFloor, type Offer, type Usage } from './prices'
@@ -128,7 +129,7 @@ export function PricingCalculator({ start, header }: { start?: Start; header?: R
       <section id="terms" className="pp-section" aria-labelledby="terms-title">
         <h2 id="terms-title" className="pp-h2">Terms</h2>
         <ul className="pp-list">
-          <li>{nightmail.perThousand} per 1,000 emails, sent or received, after {formatCount(nightmail.freeSent)} sent and {formatCount(nightmail.freeReceived)} received free every month.</li>
+          <li>{nightmail.perThousand} per 1,000 emails, sent or received, after {formatCount(nightmail.freeSent)} sent and {formatCount(nightmail.freeReceived)} received free every month. Each recipient counts as one email.</li>
           <li>Paid from prepaid credit. Top-ups start at {nightmail.minTopUp} and expire {nightmail.expiresAfterMonths} months after purchase.{floor && ` At this size that’s at least ${floor} a year.`}</li>
           <li>Received mail kept past {nightmail.storageAfterDays} days: {nightmail.storagePerGb} per GB a month after {nightmail.freeStorageGb} GB free.</li>
         </ul>
@@ -140,6 +141,10 @@ export function PricingCalculator({ start, header }: { start?: Start; header?: R
           <h3>{group.title}</h3>
           <ul className="pc-links">{group.items.map(c => <li key={c.slug}><Link to={c.path}>{c.offer.vendor}</Link></li>)}</ul>
         </div>)}
+        <div className="pc-group">
+          <h3>Plans and prices</h3>
+          <ul className="pc-links">{PRICING_VENDORS.map(slug => <li key={slug}><Link to={`/pricing/${slug}`}>{COMPARISONS.find(c => c.slug === slug)!.offer.vendor} pricing</Link></li>)}</ul>
+        </div>
         <p className="pc-all"><Link to="/compare">All {COMPARISONS.length} comparisons</Link></p>
       </section>
     </main>

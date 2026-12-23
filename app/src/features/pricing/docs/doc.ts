@@ -21,9 +21,9 @@ export type Doc = PageDoc & {
   /** The pages the visible table's note links, with the day each was read (the page's own sources: its structured data's
    *  citations). */
   cited: Source[]
-  /** What only the Markdown copy carries, for assistants and crawlers: people get the verdict, Get started and one table
-   *  (Ryan: "headline, button, comparison underneath"). The vendor's plans, the questions with their answers, every page
-   *  read and the other pages of its kind, each fact once. */
+  /** What the Markdown copy adds, for assistants and crawlers: people get the verdict, Get started and one table (Ryan:
+   *  "headline, button, comparison underneath"). Every question with its answer, every page read and the other pages of
+   *  its kind, and as sections of its own what the page keeps in the closed How we compared (a vendor's plans). */
   copy: { sections: Section[]; questions: Question[]; sources: Source[]; related: PageDoc['related'] }
   /** The link-preview card's words (app/link-card.ts): two lines of at most 24 characters and a caption of at most 70. */
   cardWords: { lines: [string, string]; caption: string }
@@ -86,14 +86,15 @@ export function docMarkdown(doc: Doc): string {
 
 /** The page's own nodes for its JSON-LD (readable.ts adds the site's and the product's, price-pages.ts the breadcrumb):
  *  the page, with the day its figures were last read, what it is about and the pages its table cites, and an FAQPage
- *  only for questions a visitor can see (a vendor's pricing page shows none). Nothing it doesn't say: no offers, ratings
+ *  only for questions a visitor can see (a vendor's pricing page has two, in its closed How we compared, and marks up neither). Nothing it doesn't say: no offers, ratings
  *  or reviews for anyone. */
 export function docGraph(doc: Doc): object[] {
   const page = url(doc.path)
   return [
     { '@type': 'WebPage', '@id': page, url: page, name: doc.searchTitle, description: doc.description, inLanguage: 'en',
       isPartOf: { '@id': url('/#website') }, dateModified: doc.modified, breadcrumb: { '@id': `${page}#breadcrumb` },
-      about: { '@type': 'SoftwareApplication', name: doc.about.name, url: doc.about.url }, mentions: { '@id': url('/#app') },
+      ...doc.about.url === url('/') ? { about: { '@id': url('/#app') } } : { about: { '@type': 'SoftwareApplication', name: doc.about.name, url: doc.about.url }, mentions: { '@id': url('/#app') } },
+      ...doc.items ? { mainEntity: { '@id': `${page}#list` } } : {},
       citation: pagesOf(doc.cited).map(source => source.url) },
     ...doc.questions.length ? [faqPage(page, doc.questions)] : [],
     ...doc.items ? [{ '@type': 'ItemList', '@id': `${page}#list`, numberOfItems: doc.items.length, itemListElement: doc.items.map((item, i) => ({ '@type': 'ListItem', position: i + 1, name: item.name, url: item.url })) }] : [],

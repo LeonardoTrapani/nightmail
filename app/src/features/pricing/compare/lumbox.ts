@@ -1,8 +1,8 @@
-import { fact, nightmail, readOn, type Entry, type Offer } from '../prices.ts'
+import { LANGUAGES, NO_DEDICATED_IP, TYPESCRIPT_SDK, fact, gap, nightmail, readOn, type Entry, type Offer } from '../prices.ts'
 
-// Nightmail vs Lumbox (/compare/lumbox): a comparison's whole entry (prices.ts, Entry). Every figure was read on
+// Nightmail vs Lumbox (/compare/lumbox): a comparison's whole entry (prices.ts, Entry). Every source was read on
 // Lumbox's own pages on CHECKED.
-const CHECKED = '2026-11-25'
+const CHECKED = '2026-12-22'
 const read = readOn(CHECKED)
 
 const LUMBOX = 'https://lumbox.co/pricing'
@@ -33,11 +33,18 @@ export const lumbox: Entry = {
   // From 10 inboxes (Starter) to 250, Scale's.
   steps: [10, 25, 50, 100, 250],
   lead: 'Lumbox sells inboxes in plans, each with a monthly quota of received and sent mail. Nightmail charges for each email, not each inbox.',
-  assume: 'Each inbox receives 100 emails and sends 50 a month. Lumbox’s cheapest plan that holds the inboxes and both quotas. List prices before tax.',
+  assume: 'Each inbox receives 100 emails and sends 50 a month. Lumbox’s cheapest plan that holds the inboxes and both quotas. Its Free plan holds 3 inboxes, 500 emails received and 100 sent a month. List prices before tax.',
   rows: [
-    fact('No monthly quota', `No monthly quota: past the free allowance, each email is ${nightmail.perThousand} per 1,000.`, 'Once a Lumbox quota runs out, its API refuses sends and new inboxes until the 1st.', read(DOCS, 'When a monthly quota is exceeded the API returns 402 Payment Required on writes (send, create inbox, etc.). Reads keep working. Quotas reset on the first of each month UTC.'), 'No monthly quota on sending'),
+    fact('No monthly quota', `No monthly quota: past the free allowance, email costs ${nightmail.perThousand} per 1,000.`, 'Once a Lumbox quota runs out, its API refuses sends and new inboxes until the 1st.', read(DOCS, 'When a monthly quota is exceeded the API returns 402 Payment Required on writes (send, create inbox, etc.). Reads keep working. Quotas reset on the first of each month UTC.'), 'No monthly quota on sending'),
     fact('Inboxes at no charge', 'No charge per inbox.', 'For more inboxes than its plans hold, Lumbox asks you to email sales.', offer.beyond!.source),
   ],
   // Lumbox's readers first see the agents' inboxes, receiving and the allowances.
   panels: ['agent', 'receive', 'free', 'domain', 'send', 'route', 'team'],
+  // What Lumbox offers that Nightmail doesn't, read on its own pages on CHECKED (prices.ts, Gap). It neither sends SMS nor
+  // sells numbers: it takes texts forwarded from a phone.
+  gaps: [
+    gap('dedicated IPs', 'Lumbox offers dedicated IPs on custom plans, by email to sales.', /\bdedicated IPs?\b/i, offer.beyond!.source, NO_DEDICATED_IP),
+    gap('SMS forwarded to an inbox', 'Lumbox takes text messages forwarded from your own phone into an inbox. It doesn’t send SMS.', /\bSMS\b|\btext messages?\b/i, read('https://lumbox.co/docs/sms-forwarding/', 'Forward selected text messages from your own phone into a Lumbox inbox. … SMS is receive-only in Lumbox.')),
+    gap('an SDK for Python', 'Lumbox has an SDK for Python, for creating inboxes and reading mail. It doesn’t cover sending.', LANGUAGES, read('https://lumbox.co/docs/sdk-quickstart/', 'Use the Node.js or Python SDK. … The Python SDK does not wrap sending.'), TYPESCRIPT_SDK),
+  ],
 }

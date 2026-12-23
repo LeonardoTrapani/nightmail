@@ -47,6 +47,7 @@
 .pp .pp-crumbs a::after { content: ''; position: absolute; inset: -15px -6px; }
 @media (hover: hover) { .pp .pp-crumbs a:hover { color: var(--ink); } }
 .pp-crumbs [aria-current] { color: var(--soft); }
+.pp-crumbs h1 { margin: 0; font: inherit; letter-spacing: inherit; }
 
 .pp-col { box-sizing: border-box; max-width: calc(720px + 48px); margin: 0 auto; padding: 0 24px; }
 
@@ -90,6 +91,10 @@ html:not([data-member]) .pp-way[data-reader='member'], html[data-member] .pp-way
 .pp-consent { margin: 0; color: var(--faint); font-size: 12px; line-height: 16px; text-wrap: balance; }
 .pp .pp-consent a { text-decoration-color: color-mix(in srgb, var(--faint) 50%, transparent); }
 
+/* Reached by a key: the label a step brighter, as under the pointer, and its words underlined. */
+.pp .pp-label:has(> .chyp-go:focus-visible) { filter: brightness(1.06); }
+.pp .pp-label .chyp-go:focus-visible .srt-cta-label { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: .2em; }
+
 /* The page under the verdict. The first section (the price table) follows it closely; the rest are spaced apart. */
 .pp-section { margin-top: 56px; }
 .pp-hero + .pp-section { margin-top: 40px; }
@@ -116,8 +121,8 @@ html:not([data-member]) .pp-way[data-reader='member'], html[data-member] .pp-way
 .pp-table [data-ours], .pp-table tr:has([data-nightmail-sent]) > * { color: var(--ours); }
 .pp-table thead [data-ours] { color: var(--faint); }
 .pp-table td[data-last] { color: var(--soft); font: 400 14px / 1.3 var(--font-body); }
-/* A service's name is its row's link, as tall as a thumb's press. */
-.pp .pp-table tbody a { display: flex; align-items: center; min-height: 44px; text-decoration: none; }
+/* A service's name is its row's link, underlined as every link here is and as tall as a thumb's press. */
+.pp .pp-table tbody a { display: flex; align-items: center; min-height: 44px; }
 @media (hover: hover) { .pp-table tbody tr:hover > * { background: var(--raised); } }
 .pp-table tbody tr:has(a:focus-visible) > * { background: var(--raised); }
 .pp-table tbody tr[data-mark] > * { background: var(--bar); }
@@ -139,6 +144,15 @@ html:not([data-member]) .pp-way[data-reader='member'], html[data-member] .pp-way
 /* How a page compared, closed, straight under its table: one more row. */
 .pp-qa.pp-method { margin-top: 4px; }
 .pp-method p { overflow-wrap: anywhere; }
+/* What else it holds (shape.ts, Table.more): each under its own line, a table there on the open part's edges and its rows a
+   step closer. */
+.pp-qa.pp-method h3 { margin: 24px var(--bleed) 6px; color: var(--ink); }
+.pp-method .pp-table { width: 100%; margin: 0; }
+.pp-method .pp-table :is(th, td) { height: 40px; font-size: 13px; }
+.pp-method .pp-table thead th { height: 36px; font-size: 11px; }
+.pp-method .pp-table caption { padding-bottom: 14px; }
+.pp-method .pp-list { margin: 0 var(--bleed) 14px; color: var(--soft); font-size: 14px; overflow-wrap: anywhere; }
+@media (max-width: 640px) { .pp-method .pp-table thead th { height: auto; padding-block: 8px 10px; white-space: normal; vertical-align: bottom; } }
 .pp-qa p { margin: 0 var(--bleed) 14px; color: var(--soft); font-size: 14px; line-height: 1.55; text-wrap: pretty; }
 /* The facts under the table, and the calculator's terms: one line each. */
 :is(#facts, #terms) .pp-list { gap: 6px; margin: 0; }

@@ -44,14 +44,14 @@
 // A painted page (app/painted-page.ts: the price pages, the legal and docs pages) is drawn at build time for its
 // plain address, so the app draws it instead, from the start (app/painted-boot.js), wherever the address could change what
 // it shows: a query key the app may read (the calculator's sizes, ?auth=, ?invitation=, ?account=), or the hash its
-// script tag names (data-plain). A tracking key (utm_*, ref, a click ID) is read by no page, so it never does: whoever
+// script tag names (data-plain). A tracking key (utm_*, gad_*, ref, a click ID) is read by no page, so it never does: whoever
 // follows a tagged link, crawler or reader, gets the same painted page. A page painted for an address (data-origin: the
 // docs pages, whose examples name it) is the app's anywhere else. A page painted for visitors (data-members) is the
 // app's from the start too where this browser has signed in (data-member, above), so a member gets the app as before.
 ;(() => {
   const set = document.currentScript?.dataset
   if (set?.plain === undefined) return
-  const tracking = name => name.startsWith('utm_') || ['ref', 'gclid', 'gbraid', 'wbraid', 'dclid', 'fbclid', 'msclkid', 'twclid', 'li_fat_id', 'mc_cid', 'mc_eid', 'igshid', 'yclid', 'srsltid', '_hsenc', '_hsmi'].includes(name)
+  const tracking = name => name.startsWith('utm_') || name.startsWith('gad_') || ['ref', 'ref_src', 'gclid', 'gbraid', 'wbraid', 'dclid', 'fbclid', 'msclkid', 'twclid', 'ttclid', 'rdt_cid', '_gl', 'li_fat_id', 'mc_cid', 'mc_eid', 'igshid', 'yclid', 'srsltid', '_hsenc', '_hsmi'].includes(name)
   if ([...new URLSearchParams(location.search).keys()].some(name => !tracking(name)) || (set.plain && location.hash === set.plain)) document.documentElement.dataset.shell = 'off'
   if (set.origin && location.origin !== set.origin) document.documentElement.dataset.shell = 'off'
   // A page that names the hashes it answers (data-anchors: the docs overview's sections) is the app's at any other: the

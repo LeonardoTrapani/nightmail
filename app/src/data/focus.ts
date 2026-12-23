@@ -13,7 +13,7 @@ export const focusLabels: Record<WorkspaceFocus, string> = { marketing: 'Marketi
 
 /**
  * Saves a focus in the background: the session and Settings show it at once, PATCH /v1/settings/workspace follows, and
- * the picks go to analytics (focus_chosen, lead first; focus/skip for none; landing/<focus>[/<comparison page>] for one a
+ * the picks go to analytics (focus_chosen, lead first; focus/skip for none; landing/<focus>[/<price page>] for one a
  * landing link brought, data/landing-focus.ts). A failed save says so and keeps the choice for this visit.
  */
 export function useSaveFocus() {

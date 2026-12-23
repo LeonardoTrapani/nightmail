@@ -388,7 +388,7 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
     // Each comparison's page, drawn from its data (page/page.tsx, from page/comparison.ts: its verdict, its table of every
     // size, its small print). And every size its table can list, with the competitor's price there.
     "const comparisons = Object.entries(compare.comparisons).map(([id, c]) => ({ id, html: at('/compare/' + id, h(view.PricePageView, { doc: page.comparisonDoc(c) })) }))",
-    "const reach = Object.entries(compare.comparisons).map(([id, c]) => ({ id, sizes: prices.reachable(c).map(size => { const u = c.use(size), t = prices.theirPrice(c.offer, u); return { size, sent: u.sent, received: u.received, theirs: t ? t.cents : null } }) }))",
+    "const reach = Object.entries(compare.comparisons).map(([id, c]) => ({ id, sizes: prices.reachable(c).map(size => { const u = c.use(size), t = prices.theirPrice(c.offer, u); return { size, sent: u.sent, received: u.received, contacts: u.contacts, theirs: t ? t.cents : null } }) }))",
     // Each vendor's pricing page (docs/), drawn from its data as the build draws it.
     "const docs = (await import('./src/features/pricing/pages.ts')).PRICE_PAGES.filter(p => p.doc).map(p => ({ path: p.path, html: at(p.path, h(view.PricePageView, { doc: p.doc })) }))",
     'const { OFFERS, resendOverage, resendReceived } = compare',
@@ -398,7 +398,7 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
     "const days = [['2026-11-25'], ['2026-11-25', '2026-11-26'], ['2026-11-30', '2026-12-01'], ['2026-12-31', '2027-01-01']].map(span => checkedOn(span))",
     "process.stdout.write(JSON.stringify({ days, calculator, comparisons, reach, docs, data: { OFFERS, comparisons: compare.comparisons, resendOverage, resendReceived } }, (_k, v) => typeof v === 'bigint' ? String(v) : v))",
   ].join('\n')
-  type Rendered = { days: string[]; calculator: { input: Record<string, string>; path: string; html: string }[]; comparisons: { id: string; html: string }[]; docs: { path: string; html: string }[]; reach: { id: string; sizes: { size: number; sent: number; received: number; theirs: number | null }[] }[]; data: unknown }
+  type Rendered = { days: string[]; calculator: { input: Record<string, string>; path: string; html: string }[]; comparisons: { id: string; html: string }[]; docs: { path: string; html: string }[]; reach: { id: string; sizes: { size: number; sent: number; received: number; contacts: number; theirs: number | null }[] }[]; data: unknown }
   let out: Rendered | null = null
   try {
     out = JSON.parse(execFileSync('node', ['--import', import.meta.resolve('tsx'), '--input-type=module', '-e', script], { cwd: new URL('app/', root), encoding: 'utf8', maxBuffer: 64 << 20, stdio: ['ignore', 'pipe', 'pipe'] })) as Rendered
@@ -464,7 +464,12 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
     // A comparison's page: every size its table can list is one the competitor's page prices, and Nightmail costs less
     // there (a size where it doesn't must not be offered); its Nightmail figure is the billed price for the emails a
     // month written beside it, the competitor's price is dated and linked, and the terms are in its small print.
+    // A newsletter's sizes stop at what one hosted account can mail in a month: its share of the link domain's full day
+    // (wrangler.prod.jsonc, NIGHTMAIL_LINK_WARMUP: src/config.ts), for 30 days (prices.ts, MAX_CONTACTS).
+    const [, , full, share] = /"NIGHTMAIL_LINK_WARMUP":\s*"(\d+):(\d+):\d+:(\d+)"/.exec(readFileSync(new URL('wrangler.prod.jsonc', api), 'utf8')) ?? []
+    const monthly = full && share ? Math.floor(Number(full) * Number(share) / 100) * 30 : Infinity
     for (const { id, sizes } of out.reach) for (const s of sizes) {
+      if (s.contacts && s.sent > monthly) fail('Price pages', `The ${id} control reaches ${n(s.size)}, ${n(s.sent)} emails a month, past the ${n(monthly)} one hosted account can send (api/wrangler.prod.jsonc, NIGHTMAIL_LINK_WARMUP): end the comparison's steps sooner (compare/${id}.ts, MAX_CONTACTS).`, file)
       if (s.theirs === null) fail('Price pages', `The ${id} control reaches ${n(s.size)}, a size ${id}'s page doesn't price: take it out of the comparison's steps (compare/${id}.ts).`, file)
       else if (charged(s.sent, s.received) >= BigInt(s.theirs) * 1_000_000n) fail('Price pages', `The ${id} control reaches ${n(s.size)}, where Nightmail (${dollarsOf(charged(s.sent, s.received))}) isn't cheaper than ${id} (${dollarsOf(BigInt(s.theirs) * 1_000_000n)}): the control must not offer it (compare/${id}.ts, steps).`, file)
     }

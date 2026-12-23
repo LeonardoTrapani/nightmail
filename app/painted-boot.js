@@ -63,6 +63,8 @@
     const button = event.target instanceof Element && event.target.closest(set.press)
     if (!button) return
     window.__nightmailShellPress = button
+    // A sign-in's shows it was taken (tv.css, data-busy) until the app's own button is in its place.
+    if (button.dataset.cta === 'sign-in') { button.setAttribute('aria-busy', 'true'); button.dataset.busy = '' }
     start()
   })
   for (const type of ['pointerdown', 'keydown', 'wheel', 'touchstart']) addEventListener(type, start, { once: true, passive: true })

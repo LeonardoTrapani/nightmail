@@ -1,17 +1,17 @@
-import { fact, readOn, tierSizes, type Entry, type Offer, type Tier } from '../prices.ts'
+import { AUTOMATION, MAX_CONTACTS, fact, gap, readOn, tierSizes, type Entry, type Offer, type Tier } from '../prices.ts'
 
-// Nightmail vs beehiiv (/compare/beehiiv): a comparison's whole entry (prices.ts, Entry). Every figure was read on
-// beehiiv's own pages on CHECKED: its pricing page renders its slider in the browser, so the prices are from pricing.md,
-// which beehiiv generates from the same plan data.
-const CHECKED = '2026-11-25'
+// Nightmail vs beehiiv (/compare/beehiiv): a comparison's whole entry (prices.ts, Entry). Every figure is from
+// beehiiv's pricing.md, which it generates from the same plan data as its pricing page. Its pages sit behind a bot
+// challenge, so a re-check needs a real browser.
+const CHECKED = '2026-12-22'
 const read = readOn(CHECKED)
 
 const BEEHIIV = 'https://www.beehiiv.com/pricing'
 const MD = 'https://www.beehiiv.com/pricing.md'
 const tier = (size: number, cents: number, quote: string): Tier => ({ size, cents, source: read(MD, quote) })
 const soldThrough = read(MD, 'Lite is sold through 100,000 subscribers. Pro is sold through 250,000.')
-// Every plan sends without a cap. Pro's last bucket reads "250,000+", but its limits table stops Pro at 250,000, so
-// 250,000 is its last size here.
+// Every plan sends without a cap: "All beehiiv plans, including the Free plan, include unlimited email sends." (MD). Pro's
+// last bucket reads "250,000+", but its limits table stops Pro at 250,000, so 250,000 is its last size here.
 const offer: Offer = {
   id: 'beehiiv', vendor: 'beehiiv', name: 'beehiiv', pricing: BEEHIIV, checked: CHECKED, unit: 'contacts', ladder: 'complete',
   counts: 'active subscribers',
@@ -55,15 +55,22 @@ export const beehiiv: Entry = {
   model: { per: 'contact', sendsPerContact: 4, seats: 1 },
   sizes,
   // beehiiv's Free plan holds 2,500 subscribers, so the fader starts at its next list size and runs through every one
-  // it prices, to Pro's 250,000.
-  steps: tierSizes(offer, 5_000, 250_000),
+  // it prices up to MAX_CONTACTS: 150,000 is the last.
+  steps: tierSizes(offer, 5_000, MAX_CONTACTS),
   lead: 'beehiiv prices by subscribers. Nightmail prices by email.',
-  assume: 'Four emails a month to each subscriber, 1 teammate, beehiiv’s cheapest plan that holds them. List prices before tax.',
+  assume: 'Four emails a month to each subscriber, 1 teammate, beehiiv’s cheapest plan that holds them. beehiiv’s sends are unlimited, and its free plan ends at 2,500 subscribers. List prices before tax.',
   rows: [
     fact('Your own domain at no charge', 'No charge for your own domains.', 'beehiiv’s custom domains start on Lite.', read(MD, '| Custom domains | — | Yes | Yes | Yes |')),
     fact('Teammates at no charge', 'No charge for teammates.', 'beehiiv Free includes 1 seat, Lite 2 and Pro 10.', read(MD, '| Team seats | 1 | 2 | 10 | Unlimited |'), { shared: 'teammates' }),
   ],
   // A newsletter's readers first see the list, the contacts and what keeps it clean.
   panels: ['campaign', 'contacts', 'hygiene', 'ready', 'domain', 'team', 'free'],
-  without: ['signup forms', 'a web archive', 'a website', 'automations', 'paid subscriptions'],
+  // What it offers that Nightmail doesn't, read on its own pages (prices.ts, Gap).
+  gaps: [
+    gap('signup forms', 'beehiiv has subscribe forms on every plan.', /\bforms?\b/i, read(MD, '| Subscribe forms | Yes | Yes | Yes | Yes |')),
+    gap('a web archive', 'beehiiv’s website has an archive page of past newsletter posts.', /\barchives?\b/i, read('https://www.beehiiv.com/support/article/33699539470615-using-pages-in-advanced-website-builder', 'Archive page: A page that displays an archive of the past web versions of your newsletter posts. This page is accessible at /archive on your site.')),
+    gap('a website builder', 'beehiiv has a website builder on every plan.', /\bwebsite builder\b/i, read(MD, '| Website builder | Yes | Yes | Yes | Yes |')),
+    gap('automations', 'beehiiv has custom automations from Lite: 10 live at once there, unlimited on Pro.', AUTOMATION, read(MD, '| Live custom automations | — | 10 | Unlimited | Unlimited |')),
+    gap('paid subscriptions', 'beehiiv has paid subscriptions from Lite.', /\bpaid (?:subscriptions?|newsletters?)\b/i, read(MD, '| Paid subscriptions | — | Yes | Yes | Yes |')),
+  ],
 }

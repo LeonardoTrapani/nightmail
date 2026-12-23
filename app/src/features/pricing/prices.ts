@@ -49,6 +49,9 @@ export const nightmail = {
   expiresAfterMonths: CREDIT.expiresAfterMonths,
 }
 
+/** How paid usage is bought, as a page's closed note says it. */
+export const PREPAID = `Nightmail is prepaid. Top-ups start at ${nightmail.minTopUp} and expire ${nightmail.expiresAfterMonths} months after purchase`
+
 /** One meter's part of the bill: what was used, what was free, and what it costs. */
 export type BillLine = { used: number; free: number; paid: number; uc: bigint; text: string }
 /** Nightmail's monthly bill for a usage: (sent − free) and (received − free), each at RATES.emailUc, never below zero. */
@@ -74,7 +77,11 @@ export const yearlyFloor = (uc: bigint) => uc > 0n && uc * 12n < ucOf(CREDIT.min
  *  1,000 emails past the tier, from its own source when the tier's page doesn't give it. extra: more units sold on top
  *  of the tier, `per` at a time for `cents` each (inboxes: "+$0.40 per additional account"), adding none of its emails. */
 export type Tier = {
-  size: number; cents: number; sends?: number; receives?: number; emails?: number; overage?: number; overageSource?: Source
+  size: number; cents: number
+  /** The vendor's own limit on what it stores, where size is less than that: a plan that stores 100,000 contacts and sends
+   *  300 emails a day holds a newsletter of 300 (Brevo's Free). The pages say this one and never the size. */
+  stores?: { size: number; source: Source }
+  sends?: number; receives?: number; emails?: number; overage?: number; overageSource?: Source
   extra?: { per: number; cents: number; name: string; source: Source }
   source: Source
 }
@@ -214,6 +221,15 @@ export type Entry = {
   vendor: string
   /** Another name buyers search the vendor by, beside it in the search result's title and description (searchWords). */
   aka?: string
+  /** One more fact with a page of its own: where that name went ("Brevo was called Sendinblue."), or a price no tier
+   *  here holds. In the closed How we compared and the Markdown twin. */
+  aside?: { text: string; source: Source }
+  /** What the vendor's price leaves out and a buyer must also have, after "plus" ("the Mailchimp plan it needs"): said
+   *  wherever its price is quoted alone (a description). */
+  needs?: string
+  /** Whose prices "the least … for that" is of, with its verb, where that isn't every plan the vendor sells
+   *  ("EmailOctopus’s standard plans list"); the vendor's otherwise. */
+  leastOf?: string
   /** Who the page is for, as onboarding asks it (api/src/auth/workspace-focus.ts): its Get started signs in with ?focus=. */
   focus: WorkspaceFocus
   /** How the vendor charges and its price points, each with its source. */
@@ -224,6 +240,9 @@ export type Entry = {
   model: { per: 'contact'; sendsPerContact: number; seats: number } | { per: 'email' } | { per: 'received' } | { per: 'inbox'; receivedPerInbox: number; sentPerInbox: number }
   /** Small, medium and large, in the offer's unit: the page opens at the middle one. */
   sizes: [number, number, number]
+  /** The three sizes its alternatives page prices (docs/alternatives.ts), where the vendor's buyers are elsewhere than
+   *  `sizes`: so two vendors' pages aren't the same table. */
+  alternativesSizes?: [number, number, number]
   /** The sizes the page's fader can reach, each one the vendor prices and Nightmail costs less at (the pre-merge check
    *  proves both). On a 'complete' ladder a typed size between the first and the last is priced too (reachable). */
   steps: number[]
@@ -234,11 +253,9 @@ export type Entry = {
   rows: Row[]
   /** The panels of "Also in the box", in reading order: the first is the lead. */
   panels: PanelId[]
-  /** What the vendor's buyer may count on that Nightmail doesn't do ("signup forms", "a web archive"): said on the page
-   *  and in its twin as "Not in the box", so a comparison on price doesn't stand in for one on features. */
-  without?: string[]
-  /** What the vendor offers that Nightmail doesn't (up to five), each read on the vendor's own page: an alternatives
-   *  page's Markdown copy says them (docs/alternatives.ts, gapsSection). */
+  /** What the vendor offers that Nightmail doesn't (up to five), each read on the vendor's own page, so a comparison on
+   *  price doesn't stand in for one on features: said in a comparison's question (questions.ts) and under an alternatives
+   *  page's How we compared (docs/alternatives.ts, gapsSection). */
   gaps?: Gap[]
 }
 /** Something a vendor offers that Nightmail doesn't, in the vendor's own terms. Each is two claims: the vendor's page says
@@ -315,31 +332,32 @@ export function opening(entry: Pick<Entry, 'offer' | 'model'>, u: Usage) {
 export const fitWords = (texts: string[], max: number, min = 0) => texts.find(text => text.length <= max && text.length >= min) ?? texts.find(text => text.length <= max) ?? texts.at(-1)!
 /** A comparison's title and description in search results and link previews, made from its data: led by what someone
  *  types ("<vendor> alternative", "<vendor> pricing"), then the board's opening size with both monthly prices and the day
- *  the vendor's were read, and how the vendor charges (its lead's first sentence) or what else the page has. A search
- *  the vendor's own page answers (docs/registry.ts) is left to it: with a pricing page (/pricing/<slug>) the comparison
- *  drops "pricing" and keeps "alternative" ("<vendor> alternative: Nightmail vs <vendor>"); with an alternatives page
- *  as well, it is the head-to-head ("Nightmail vs <vendor>: price at every size"). The title fits 60 characters and the
- *  description 160 (price-pages.ts checks both): the first of these that fits. */
+ *  the vendor's were read, and how the vendor charges (its lead's first sentence) or how many sizes the page prices. A
+ *  search the vendor's own page answers (docs/registry.ts) is left to it: with a pricing page (/pricing/<slug>) the
+ *  comparison drops "pricing" and keeps "alternative" ("<vendor> alternative: Nightmail vs <vendor>"); with an
+ *  alternatives page as well, it is the head-to-head ("Nightmail vs <vendor>: prices and key differences"). The title fits
+ *  60 characters and the description 160 (price-pages.ts checks both): the first of these that fits. */
 function searchWords(entry: Entry, u: Usage): { searchTitle: string; description: string } {
   const { vendor } = entry, { size, theirs, plan, ours, day } = opening(entry, u)
   const named = entry.aka ? `${vendor} (${entry.aka})` : vendor, how = entry.lead.split(/(?<=\.) /)[0]!
   const pricing = PRICING_VENDORS.includes(entry.slug), alternatives = ALTERNATIVES_VENDORS.includes(entry.slug)
-  const sideBySide = (head: string) => [
-    `${head} (${plan}), Nightmail ${ours}. Every size ${vendor} prices, side by side.`, `${head}, Nightmail ${ours}. Every size ${vendor} prices, side by side.`,
-    `${head} (${plan}), Nightmail ${ours}. ${how}`, `${head}, Nightmail ${ours}. ${how}`, `${head}, Nightmail ${ours}. Both prices at every size.`, `${head}, Nightmail ${ours}.`,
-  ]
+  const both = `Both prices at ${entry.steps.length} sizes.`
+  // The vendor's price as a sentence quotes it, longest first: with its plan, or always with what it leaves out.
+  const priced = entry.needs ? [`${vendor} ${theirs} plus ${entry.needs}, Nightmail ${ours}.`] : [`${vendor} ${theirs} (${plan}), Nightmail ${ours}.`, `${vendor} ${theirs}, Nightmail ${ours}.`]
+  const words = (head: string, ends: string[]) => [...ends.flatMap(end => priced.map(text => `${head}${text} ${end}`)), ...priced.map(text => head + text)]
+  const sideBySide = [`${both.slice(0, -1)}, side by side.`, how, both]
   if (pricing && !alternatives) return {
     searchTitle: fitWords([`${named} alternative: Nightmail vs ${vendor}`, `${vendor} alternative: Nightmail vs ${vendor}`, `${vendor} alternative · Nightmail`], 60),
-    description: fitWords(sideBySide(`${named} alternative, checked ${day}: at ${size}, ${vendor} ${theirs}`), 160, 140),
+    description: fitWords(words(`${named} alternative, checked ${day}: at ${size}, `, sideBySide), 160, 140),
   }
-  if (pricing) {
-    const head = `Nightmail vs ${named}, checked ${day}: at ${size}, ${vendor} ${theirs}`
-    return { searchTitle: fitWords([`Nightmail vs ${vendor}: price at every size`, `Nightmail vs ${vendor}`], 60), description: fitWords(sideBySide(head), 160, 140) }
+  if (pricing) return {
+    searchTitle: fitWords([`Nightmail vs ${vendor}: prices and key differences`, `Nightmail vs ${vendor}`], 60),
+    description: fitWords(words(`Nightmail vs ${named}, checked ${day}: at ${size}, `, sideBySide), 160, 140),
   }
-  const title = `${named} alternative: Nightmail vs ${vendor} pricing`, head = `${named} pricing vs Nightmail, checked ${day}: ${size}, `
-  const prices = [`${head}${vendor} ${theirs} (${plan}), Nightmail ${ours}.`, `${head}${vendor} ${theirs}, Nightmail ${ours}.`]
-  const words = [...prices.map(text => `${text} ${how}`), ...prices.map(text => `${text} See every size and what each includes.`), ...prices]
-  return { searchTitle: fitWords([title, `${named} alternative and pricing · Nightmail`], 60), description: fitWords(words, 160) }
+  return {
+    searchTitle: fitWords([`${named} alternative: Nightmail vs ${vendor} pricing`, `${vendor} vs Nightmail: alternative and pricing`, `${named} alternative and pricing · Nightmail`], 60),
+    description: fitWords(words(`${named} pricing vs Nightmail, checked ${day}: ${size}, `, [how, both]), 160),
+  }
 }
 /** A comparison's unit as its page names it: the fader's label, the board's head and a size in a sentence. */
 export const UNITS = {
@@ -348,9 +366,10 @@ export const UNITS = {
   inboxes: { label: 'Inboxes', head: 'inboxes', size: 'inboxes' },
 } as const
 /** Every source an entry cites: its price points, its plans' limits and its rows. */
-export const sourcesOf = (entry: Pick<Entry, 'offer' | 'rows'>): Source[] => [
-  ...entry.offer.plans.flatMap(plan => [...plan.tiers.flatMap(tier => [tier.source, ...tier.overageSource ? [tier.overageSource] : [], ...tier.extra ? [tier.extra.source] : []]), ...plan.seats ? [plan.seats.source] : [], ...plan.max ? [plan.max.source] : []]),
+export const sourcesOf = (entry: Pick<Entry, 'offer' | 'rows' | 'aside'>): Source[] => [
+  ...entry.offer.plans.flatMap(plan => [...plan.tiers.flatMap(tier => [tier.source, ...tier.overageSource ? [tier.overageSource] : [], ...tier.extra ? [tier.extra.source] : [], ...tier.stores ? [tier.stores.source] : []]), ...plan.seats ? [plan.seats.source] : [], ...plan.max ? [plan.max.source] : []]),
   ...entry.offer.beyond ? [entry.offer.beyond.source] : [], ...entry.rows.flatMap(row => row.source ? [row.source] : []),
+  ...entry.aside ? [entry.aside.source] : [],
 ]
 /** A script or data file a vendor's pricing page reads its prices from (Postmark's pricing.<hash>.js, Ghost's
  *  pricing.min.js): where the figures were read, but not a page a person opens, and its address changes when the vendor
@@ -362,8 +381,12 @@ export const shownSources = (sources: Source[], offer: Pick<Offer, 'pricing'>): 
   sources.map(source => isDataFile(source.url) && !isDataFile(offer.pricing) ? { ...source, url: offer.pricing } : source)
 /** What a Markdown copy says after a source that is a data file. */
 export const sourceNote = (url: string) => isDataFile(url) ? ' (the pricing page’s own price data)' : ''
-/** The last day any of an entry's figures was read: when its page last changed (the sitemap's lastmod). */
-export const lastChecked = (entry: Pick<Entry, 'offer' | 'rows'>) => [entry.offer.checked, ...sourcesOf(entry).map(source => source.checked)].sort().at(-1)!
+/** The last day anything on an entry's page was read, its gaps included: when the page last changed (the sitemap's lastmod). */
+export const lastChecked = (entry: Pick<Entry, 'offer' | 'rows' | 'gaps' | 'aside'>) => [entry.offer.checked, ...[...sourcesOf(entry), ...(entry.gaps ?? []).map(item => item.source)].map(source => source.checked)].sort().at(-1)!
+/** The most contacts a newsletter's sizes go to: what one account can mail four times a month within the hosted service's
+ *  daily allowance for marketing email (api/wrangler.prod.jsonc, NIGHTMAIL_LINK_WARMUP: a quarter of 100,000 a day, for
+ *  30 days). api/scripts/check-premerge.ts holds every newsletter's steps to it. */
+export const MAX_CONTACTS = 187_500
 /** The tier sizes an offer's page lists from `from` to `to`, in order: a fader's usual steps. */
 export const tierSizes = (offer: Offer, from: number, to: number) =>
   [...new Set(offer.plans.flatMap(plan => plan.tiers.map(tier => tier.size)))].filter(size => size >= from && size <= to).sort((a, b) => a - b)
@@ -382,30 +405,6 @@ export function reachable(c: Comparison): number[] {
   for (let size = Math.ceil(first / unit) * unit; size <= last; size += unit) grid.add(size)
   return [...grid].sort((a, b) => a - b)
 }
-/** The page's headline: the gap as it holds at every size the control can reach, up to 20 times. Every page's Markdown
- *  twin quotes every comparison's (readable.ts, comparisonLinks), and each one prices thousands of sizes, so it is worked
- *  out once a comparison. */
-const claims = new WeakMap<Comparison, string>()
-export function claim(c: Comparison): string {
-  let said = claims.get(c)
-  if (said === undefined) claims.set(c, said = headline(c))
-  return said
-}
-/** One line of nightmailBill, unprinted (a headline prices thousands of sizes and prints none of them). */
-const billedUc = (used: number, free: number) => BigInt(Math.max(0, used - free)) * RATES.emailUc
-function headline(c: Comparison): string {
-  const least = Math.min(...reachable(c).map(size => {
-    const u = c.use(size), ours = billedUc(u.sent, RATES.freeSentEmails) + billedUc(u.received, RATES.freeReceivedEmails), theirs = ucOf(theirPrice(c.offer, u)!.cents)
-    return ours === 0n ? Infinity : Number(theirs) / Number(ours)
-  }))
-  if (!Number.isFinite(least)) return `Nightmail costs less than ${c.offer.vendor}`
-  // Past 20 times the figure says more about Nightmail's free allowance than about either price (agent inboxes that
-  // receive within it), so the headline says no more than 20.
-  if (least > 20) return `${c.offer.vendor} costs at least 20\u00a0times as much as Nightmail`
-  if (least >= 2) return `${c.offer.vendor} costs ${Number.isInteger(least) ? 'at least' : 'over'} ${Math.floor(least)}\u00a0times as much as Nightmail`
-  return `Nightmail costs less than ${c.offer.vendor}`
-}
-
 /** What's wrong with an entry, as the build reports it (app/price-pages.ts): every competitor figure and row must carry
  *  its source (an https page, the day it was read, not after `today`, and the text it was read from), and the page
  *  needs its address, sizes, steps and panels. Empty when the entry can ship. */
@@ -431,11 +430,13 @@ export function entryProblems(entry: Entry, today: string, panels: readonly stri
       checkSource(`offer.plans[${p}].tiers[${t}] (${plan.name} at ${tier.size})`, tier.source)
       if (tier.overageSource) checkSource(`offer.plans[${p}].tiers[${t}].overageSource`, tier.overageSource)
       if (tier.extra) checkSource(`offer.plans[${p}].tiers[${t}].extra`, tier.extra.source)
+      if (tier.stores) checkSource(`offer.plans[${p}].tiers[${t}].stores`, tier.stores.source)
     })
     if (plan.seats) checkSource(`offer.plans[${p}].seats`, plan.seats.source)
     if (plan.max) checkSource(`offer.plans[${p}].max`, plan.max.source)
   })
   if (entry.offer.beyond) checkSource('offer.beyond', entry.offer.beyond.source)
+  if (entry.aside) checkSource('aside', entry.aside.source)
   entry.rows.forEach((row, r) => {
     // A row that names the competitor says something about it: it needs the page that says so. (One that doesn't is
     // about Nightmail alone, such as its own price for received mail.)

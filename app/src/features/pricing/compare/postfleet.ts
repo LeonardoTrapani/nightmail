@@ -2,7 +2,7 @@ import { fact, readOn, type Entry, type Offer } from '../prices.ts'
 
 // Nightmail vs Postfleet (/compare/postfleet): a comparison's whole entry (prices.ts, Entry). Every figure was read on
 // Postfleet's own pages on CHECKED.
-const CHECKED = '2026-11-25'
+const CHECKED = '2026-12-22'
 const read = readOn(CHECKED)
 
 const POSTFLEET = 'https://postfleet.ai/pricing'
@@ -28,12 +28,13 @@ export const postfleet: Entry = {
   offer,
   model: { per: 'inbox', receivedPerInbox: 100, sentPerInbox: 50 },
   sizes,
-  // From 10 mailboxes (Pro) to 150, Scale's.
-  steps: [10, 25, 50, 100, 150],
-  lead: 'Postfleet sells mailboxes in plans, metered by the messages its model reads. Nightmail charges for each email, not each inbox.',
-  assume: 'Each inbox receives 100 emails and sends 50 a month. Postfleet’s cheapest plan that holds the mailboxes and the sends. List prices before tax.',
+  // From 5 mailboxes (Starter) to 150, Scale's. (3 is Free: both cost $0 there.) The model's monthly messages hold what
+  // each size receives on Pro and Scale; on Starter they hold 250 of 5 mailboxes' 500, which the lead says.
+  steps: [5, 10, 25, 50, 100, 150],
+  lead: 'Postfleet sells mailboxes in plans, metered by the messages its model reads. Nightmail charges for each email, not each inbox. On Starter the model reads 250 messages a month; mail past that arrives as cleaned text.',
+  assume: 'Each inbox receives 100 emails and sends 50 a month. Postfleet’s cheapest plan that holds the mailboxes and the sends. Its Free plan holds 3 mailboxes and 3,000 sends a month, up to 100 a day. List prices before tax.',
   rows: [
-    fact('Your own domain from the start', 'Your own domains on every workspace.', 'Postfleet’s custom sending domains start on Pro.', read(POSTFLEET, 'Pro $20 /mo … Custom sending domains … Scale $200 /mo … Multiple custom domains'), 'Your own domains on every account, even a free one'),
+    fact('Your own domain from the start', 'Your own domains on every workspace.', 'Postfleet’s pricing page lists custom sending domains from Pro, at $20 a month.', read(POSTFLEET, 'Pro $20 /mo … Custom sending domains … Scale $200 /mo … Multiple custom domains'), 'Your own domains on every account, even a free one'),
     fact('Inboxes at no charge', 'No charge per inbox.', 'Postfleet’s Scale holds 150 mailboxes for $200 a month.', offer.plans[3]!.tiers[0]!.source),
   ],
   // Postfleet's readers first see the agents' inboxes, receiving and the domain.

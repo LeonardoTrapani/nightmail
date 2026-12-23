@@ -1,9 +1,9 @@
 // (With extensions: the build's config imports this file, through pages.ts.)
 import { productName, publicOrigin } from '../../../../../api/src/brand.ts'
-import { fitWords, formatCount, money, nightmail, quote, shownSources, type Source } from '../prices.ts'
-import { billAt, ORDERED } from '../page/comparison.ts'
+import { fitWords, formatCount, money, nightmail, PREPAID, quote, shownSources, type Source } from '../prices.ts'
+import { billAt, leftOut, ORDERED } from '../page/comparison.ts'
 import { briefFactsSection } from '../page/facts.ts'
-import { folded, plain, type Doc, type Section, type Table, type Text } from './doc.ts'
+import { folded, pagesOf, plain, type Doc, type Section, type Table, type Text } from './doc.ts'
 import { checkedOn, DASH, month, spelled } from './alternatives.ts'
 
 // /cheapest-email-api: the search "cheapest email API", answered with what the data shows and no more. The comparisons
@@ -51,7 +51,7 @@ export function cheapestEmailApi(): Doc {
   const basis = 'One recipient each, nothing received. The others: monthly list prices before tax, each one’s least expensive plan for the size'
   const table = (rows: (typeof group)[number][], note: Text): Table => ({ kind: 'table', numeric: [1, 2, 3], caption: note, head, rows: [nightmailRow, ...rows.map(row)] })
   const rule = `the ${spelled(Math.min(SHOWN_CHEAPEST, priced.length))} lowest, and any priced the same as the last of them`
-  const visibleNote: Text = [`${scope} The table shows the ${shown.length} lowest of those with a price read at ${at} emails a month (${rule}); `, { text: 'the comparisons page', href: '/compare' }, ` has every one. ${claim} ${terms} ${basis}, checked ${when}; each name links to its comparison and the page it was read on.${dash(shown)}`]
+  const visibleNote: Text = [`${scope} The table shows the ${shown.length} lowest of those with a price read at ${at} emails a month (${rule}); `, { text: 'the comparisons page', href: '/compare' }, ` has every one. ${claim} ${terms} ${PREPAID}. ${basis}, checked ${when}; each name links to its comparison, and the pages read are listed with this note.${leftOut(shown.map(row => row.c))}${dash(shown)}`]
   const sections: Section[] = [
     { id: 'apis', title: `Email APIs: a month at ${CHEAPEST_SIZES.map(formatCount).join(', ')} emails`, quiet: true, blocks: [folded(table(shown, visibleNote))] },
     briefFactsSection(),
@@ -59,12 +59,12 @@ export function cheapestEmailApi(): Doc {
   const read = (rows: (typeof group)[number][]) => rows.flatMap(({ c, bills }) => shownSources(bills.flatMap(b => { const q = quote(c.offer, b.u); return q.kind === 'price' ? [q.tier.source, ...q.payg?.tier.overageSource ? [q.payg.tier.overageSource] : []] : [] }), c.offer))
   const cited = read(shown), all: Source[] = [...new Map(read(group).map(source => [source.url, source])).values()]
   const copySections: Section[] = [
-    { id: 'every', title: `All ${n} email APIs compared, at the same sizes`, blocks: [table(group, [`${scope} ${claim} ${terms} ${basis}, no promotions, read ${when} on each service’s pricing page (its comparison names the page and quotes it).${dash(group)}`])] },
+    { id: 'every', title: `All ${n} email APIs compared, at the same sizes`, blocks: [table(group, [`${scope} ${claim} ${terms} ${basis}, no promotions, read ${when} on each service’s pricing page (its comparison names the page and quotes it).${leftOut(group.map(row => row.c))}${dash(group)}`])] },
     ...left.length ? [{ id: 'left', title: 'Not on the page’s table', blocks: [{ kind: 'p' as const, text: [`The page lists the ${shown.length} lowest of those with a price read at ${at} emails a month (${rule}), so it stays one table on a phone. The others here: ${left.map(r => r.c.offer.vendor).join(', ')}.`] }] }] : [],
   ]
 
   const path = '/cheapest-email-api', latest = checked.at(-1)!
-  const searchTitle = fitWords([`Cheapest email API? ${productName} and ${n} others priced (${month(latest)})`, `Cheapest email API? ${n} priced at three sizes (${month(latest)})`, `Cheapest email API? ${n} compared (${month(latest)})`], 60)
+  const searchTitle = fitWords([`Cheapest email API? ${shown.length} of ${n} priced side by side (${month(latest)})`, `Cheapest email API? ${shown.length} of ${n} compared (${month(latest)})`], 60)
   // Every form says "a month" and the day or days read; only the words around them shorten.
   const description = fitWords([
     `Email API prices, checked ${when}: ${productName} and the ${n} email-sending APIs it has compared itself with. At ${at} emails a month, ${productName} ${middle.ours}, the others from ${money(lowestAll)}.`,
@@ -73,9 +73,10 @@ export function cheapestEmailApi(): Doc {
   ], 160, 140)
   const doc: Doc = {
     path, title: 'Email API prices', searchTitle, description, h1, answer: [[caption]], caption: [`${capital(spelled(shown.length))} of ${n} email APIs, per ${at} emails a month · checked ${when.replaceAll(' ', '\u00a0')}`], sections, questions: [],
-    cardWords: { lines: [`${productName} ${middle.ours}.`, `${shown.length} others from ${money(lowest)}.`], caption: fitWords([`${capital(spelled(shown.length))} of ${n} email APIs compared, ${at} emails a month.`, `${capital(spelled(shown.length))} of ${n} email APIs compared, checked ${when}.`], 70) },
-    sources: [], cited, copy: { sections: copySections, questions: [], sources: all, related: [] }, lead: scope,
+    cardWords: { lines: [`${productName} ${middle.ours}.`, `${shown.length} others from ${money(lowest)}.`], caption: fitWords([`${capital(spelled(shown.length))} of ${n} email APIs, ${at} emails a month, checked ${when}.`, `${n} email APIs compared, ${at} emails a month, checked ${when}.`], 70) },
+    sources: pagesOf(cited), cited, copy: { sections: copySections, questions: [], sources: all, related: [] }, lead: scope,
     related: [
+      { title: 'Free email API plans', path: '/free-email-api', line: `${productName}’s free allowance beside the compared email APIs’ smaller free plans.` },
       { title: 'Compare', path: '/compare', line: `${productName} beside every email service it is compared with.` },
       { title: 'Price calculator', path: '/pricing', line: `What ${productName} costs at your own numbers.` },
     ],
