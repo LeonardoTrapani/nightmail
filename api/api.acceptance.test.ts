@@ -34587,6 +34587,51 @@ test('SDK: an Idempotency-Key and every other header are sent whether passed as 
   assert.ok(llms.includes(`${brand.publicOrigin}/v1/emails/send`) && llms.includes(`$${brand.apiKeyEnv}`) && llms.includes(brand.sdkPackage));
 });
 
+test('migrate-inbound: sending-only skips receiving even on reruns and preserves MAIL FROM MX', async t => {
+  const { migrateInbound }: { migrateInbound(args: string[]): Promise<number> } = await import(new URL('../sdk/src/migrate-inbound.ts', import.meta.url).href);
+  for (const key of ['INBOUND_API_KEY', 'NIGHTMAIL_API_KEY']) {
+    const previous = process.env[key];
+    process.env[key] = 'synthetic';
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  const domain = { id: 'dom_one', name: 'example.org', dns: [
+    { type: 'MX', purpose: 'receiving', value: 'in.example.org' },
+    { type: 'MX', purpose: 'mail_from', value: 'bounce.example.org' },
+  ] };
+  const calls: string[] = [];
+  let exists = false;
+  let strict = true;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname;
+    calls.push(init.method + ' ' + path);
+    if (path === '/api/e2/domains') return Response.json({ data: [{ id: 'src', domain: domain.name, isCatchAllEnabled: true, catchAllEndpointId: 'hook' }] });
+    if (path === '/v1/domains' && init.method === 'POST') { exists = true; return Response.json(domain); }
+    if (path === '/v1/domains') return Response.json({ data: exists ? [domain] : [] });
+    if (path === '/v1/domains/dom_one') return Response.json(domain);
+    if (!strict && init.method === 'GET') return Response.json({ data: [], config: { rules: [] } });
+    throw new Error('Unexpected request ' + path);
+  });
+  t.mock.method(console, 'error', () => {});
+  assert.equal(await migrateInbound(['--sending-only', '--create-app-passwords']), 2);
+  assert.equal(calls.length, 0);
+  let plan: Json = {};
+  t.mock.method(console, 'log', (output: string) => { plan = JSON.parse(output); });
+  for (const flags of [[], ['--apply'], ['--apply'], []]) {
+    assert.equal(await migrateInbound(['--sending-only', '--json', ...flags]), 0);
+    assert.deepEqual(plan.steps.map((s: Json) => s.kind), ['domain']);
+    assert.deepEqual(plan.dns.map((r: Json) => r.purpose), exists ? ['mail_from'] : []);
+  }
+  assert.deepEqual(calls.filter(c => c.startsWith('POST')), ['POST /v1/domains']);
+  // Plain dry runs still omit DNS and per-domain manual notes (both before and after creation).
+  strict = false;
+  for (const has of [false, true]) {
+    exists = has;
+    assert.equal(await migrateInbound(['--json']), 0);
+    assert.deepEqual(plan.dns, []);
+    assert.deepEqual(plan.manual, []);
+  }
+});
+
 // PR #55 recheck P2: the overview's recovery path (listInboundWebhooks, paged) must exist wherever the overview does.
 test('inbound webhooks over MCP: the catalog pages by cursor and filters by address', async () => {
   const [{ createOpenApiApp }, { buildMcpCatalog }] = await Promise.all([import('./src/app.js'), import('./src/mcp/catalog.js')]);

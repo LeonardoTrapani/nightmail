@@ -25,6 +25,7 @@ inbound.new to Nightmail. Nothing is created without --apply, nothing is ever de
   --secrets-out <file>     Save new webhook secrets and app passwords to this file (mode 0600)
   --show-secrets           Print new secrets in full instead of masked
   --create-app-passwords   Also create an IMAP/SMTP app password for each migrated mailbox
+  --sending-only           Only add sending domains. Skip receiving hosts, routes, inboxes and receiving MX records.
   --domain <name>          Only migrate this domain (repeatable)
   --json                   Print the plan and results as JSON
   --inbound-base <url>     inbound.new origin (default ${INBOUND_ORIGIN})
@@ -33,7 +34,7 @@ inbound.new to Nightmail. Nothing is created without --apply, nothing is ever de
 NIGHTMAIL_API_KEY must be an unrestricted workspace key with manage permission (API keys → Create key).`
 
 type Json = Record<string, any>
-type Options = { apply: boolean; json: boolean; showSecrets: boolean; appPasswords: boolean; secretsOut?: string; domains: string[]; inboundBase: string; nightmailBase: string }
+type Options = { sendingOnly: boolean; apply: boolean; json: boolean; showSecrets: boolean; appPasswords: boolean; secretsOut?: string; domains: string[]; inboundBase: string; nightmailBase: string }
 type State = 'create' | 'created' | 'exists' | 'waiting' | 'failed'
 type Step = { kind: string; name: string; detail: string; state: State; error?: string; run?: () => Promise<string | void> }
 type Destination = { ref: string; kind: 'webhook' | 'forward' | 'slack' | 'discord' }
@@ -44,12 +45,13 @@ class ApiError extends Error { constructor(readonly status: number, readonly cod
 class UsageError extends Error {}
 
 function parseOptions(argv: string[]): Options {
-  const options: Options = { apply: false, json: false, showSecrets: false, appPasswords: false, domains: [], inboundBase: INBOUND_ORIGIN, nightmailBase: envNames('API_URL').map(key => process.env[key]).find(Boolean) ?? publicOrigin }
+  const options: Options = { sendingOnly: false, apply: false, json: false, showSecrets: false, appPasswords: false, domains: [], inboundBase: INBOUND_ORIGIN, nightmailBase: envNames('API_URL').map(key => process.env[key]).find(Boolean) ?? publicOrigin }
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i]!
     const next = () => { const value = argv[++i]; if (!value || value.startsWith('--')) throw new UsageError(`${flag} needs a value.`); return value }
     if (flag === '--apply') options.apply = true
     else if (flag === '--dry-run') options.apply = false
+    else if (flag === '--sending-only') options.sendingOnly = true
     else if (flag === '--json') options.json = true
     else if (flag === '--show-secrets') options.showSecrets = true
     else if (flag === '--create-app-passwords') options.appPasswords = true
@@ -66,6 +68,7 @@ function parseOptions(argv: string[]): Options {
     options[key] = options[key].replace(/\/+$/, '')
     if (!/^https?:\/\/[^/?#]+$/.test(options[key])) throw new UsageError(`${options[key]} isn't an origin like https://example.com.`)
   }
+  if (options.sendingOnly && options.appPasswords) throw new UsageError('--sending-only cannot create mailbox passwords.')
   return options
 }
 
@@ -196,20 +199,24 @@ export async function migrateInbound(argv: string[]): Promise<number> {
   // ── What inbound.new has ──
   let source: { domains: Json[]; addresses: Json[]; endpoints: Json[]; mailboxes: Json[]; guard: number }
   try {
-    const [domains, addresses, endpoints, mailboxes, guard] = await Promise.all([
-      inboundAll(inbound, '/domains'), inboundAll(inbound, '/email-addresses'), inboundAll(inbound, '/endpoints'), inboundAll(inbound, '/mailboxes'),
-      inbound('GET', '/guard?limit=1').then(page => Number(page.pagination?.total ?? (Array.isArray(page.data) ? page.data.length : 0))).catch(() => 0),
-    ])
+    const [domains, addresses, endpoints, mailboxes, guard]: [Json[], Json[], Json[], Json[], number] = options.sendingOnly
+      ? [await inboundAll(inbound, '/domains'), [], [], [], 0]
+      : await Promise.all([
+          inboundAll(inbound, '/domains'), inboundAll(inbound, '/email-addresses'), inboundAll(inbound, '/endpoints'), inboundAll(inbound, '/mailboxes'),
+          inbound('GET', '/guard?limit=1').then(page => Number(page.pagination?.total ?? (Array.isArray(page.data) ? page.data.length : 0))).catch(() => 0),
+        ])
     source = { domains, addresses, endpoints, mailboxes, guard }
   } catch (error) { console.error(`Couldn't read inbound.new: ${(error as Error).message}`); return 1 }
 
   // ── What Nightmail has ──
   let have: { domains: Map<string, Json>; endpoints: Map<string, Json>; addresses: Map<string, Json>; routes: Map<string, Json>; rules: Set<string> }
   try {
-    const [domains, endpoints, addresses, routes, rules] = await Promise.all([
-      nightmailAll(nightmail, '/v1/domains', 10), nightmailAll(nightmail, '/v1/endpoints', 200), nightmailAll(nightmail, '/v1/inbound/addresses', 100),
-      nightmailAll(nightmail, '/v1/routing/routes', 100), nightmail('GET', '/v1/rules'),
-    ])
+    const [domains, endpoints, addresses, routes, rules] = options.sendingOnly
+      ? [await nightmailAll(nightmail, '/v1/domains', 10), [], [], [], { config: { rules: [] } }] as const
+      : await Promise.all([
+          nightmailAll(nightmail, '/v1/domains', 10), nightmailAll(nightmail, '/v1/endpoints', 200), nightmailAll(nightmail, '/v1/inbound/addresses', 100),
+          nightmailAll(nightmail, '/v1/routing/routes', 100), nightmail('GET', '/v1/rules'),
+        ])
     have = {
       domains: new Map(domains.map(domain => [String(domain.name).toLowerCase(), domain])),
       endpoints: new Map(endpoints.map(endpoint => [String(endpoint.name), endpoint])),
@@ -253,9 +260,9 @@ export async function migrateInbound(argv: string[]): Promise<number> {
     if (isManaged(name)) { notMigrated.push(`${name}: inbound.new's managed *.${MANAGED_ROOT} addresses don't transfer. Move them to a domain you own.`); continue }
     if (!wanted(name)) continue
     domains.set(String(domain.id), name)
-    if (domain.includeSubdomains) manual.push(`${name} receives on every subdomain in inbound.new: add each subdomain you need as a receiving host in Nightmail (Domains → ${name}, up to 20), each with its own MX record.`)
+    if (!options.sendingOnly && domain.includeSubdomains) manual.push(`${name} receives on every subdomain in inbound.new: add each subdomain you need as a receiving host in Nightmail (Domains → ${name}, up to 20), each with its own MX record.`)
     const existing = have.domains.get(name)
-    steps.push({ kind: 'domain', name, detail: `receive at ${name}`, state: existing ? 'exists' : 'create', run: async () => {
+    steps.push({ kind: 'domain', name, detail: options.sendingOnly ? 'sending only' : `receive at ${name}`, state: existing ? 'exists' : 'create', run: async () => {
       const created = existing ?? await nightmail('POST', '/v1/domains', { name }).catch(error => {
         // At most 10 domains may wait for proof of ownership at once: the rest are added once earlier ones are verified.
         if (error instanceof ApiError && error.code === 'DOMAIN_LIMIT_REACHED' && /not yet proven/i.test(error.message))
@@ -263,6 +270,7 @@ export async function migrateInbound(argv: string[]): Promise<number> {
         throw error
       })
       have.domains.set(name, created)
+      if (options.sendingOnly) return
       // confirm: inbound.new receives there today. Nothing moves until the domain's MX record points at Nightmail.
       await nightmail('POST', `/v1/domains/${encodeURIComponent(String(created.id))}/receiving-host`, { host: name, confirm: true })
     } })
@@ -450,7 +458,7 @@ export async function migrateInbound(argv: string[]): Promise<number> {
   }
   for (const domain of source.domains) {
     const name = domains.get(String(domain.id))
-    if (!name || !domain.isCatchAllEnabled || !domain.catchAllEndpointId) continue
+    if (options.sendingOnly || !name || !domain.isCatchAllEnabled || !domain.catchAllEndpointId) continue
     const endpoint = endpointsById.get(String(domain.catchAllEndpointId))
     if (endpoint) routeFor(`*@${name}`, null, destinationsFor(endpoint))
   }
@@ -521,15 +529,18 @@ export async function migrateInbound(argv: string[]): Promise<number> {
 
   // ── DNS records, then imapsync for each mailbox ──
   const dns: Json[] = []
-  if (options.apply) for (const name of migrated) {
+  if (options.apply || options.sendingOnly) for (const name of migrated) {
     const id = have.domains.get(name)?.id
-    if (!id) continue
+    if (!id) {
+      if (!options.apply) manual.push(`${name}: DNS targets are assigned when the domain is added. Review them before publishing.`)
+      continue
+    }
     let current: Json
-    try { current = await nightmail('GET', `/v1/domains/${encodeURIComponent(String(id))}`) } catch (error) {
+    try { current = options.apply ? await nightmail('GET', `/v1/domains/${encodeURIComponent(String(id))}`) : have.domains.get(name)! } catch (error) {
       plan.push({ kind: 'dns', name, detail: 'DNS records to publish', state: 'failed', error: `Couldn't read them: ${(error as Error).message.replace(/\.?$/, '.')} See them in Nightmail (Domains → ${name}), or run this again.` })
       continue
     }
-    for (const record of (current.dns ?? []) as Json[]) if (record.purpose !== 'links') dns.push({ domain: name, type: record.type, name: record.name, value: record.value, priority: record.priority, purpose: record.purpose, status: record.status })
+    for (const record of (current.dns ?? []) as Json[]) if (record.purpose !== 'links' && !(options.sendingOnly && record.purpose === 'receiving')) dns.push({ domain: name, type: record.type, name: record.name, value: record.value, priority: record.priority, purpose: record.purpose, status: record.status })
   }
   const imapsync = mailboxes.map(({ login, address }) => [
     'imapsync',
@@ -579,7 +590,7 @@ export async function migrateInbound(argv: string[]): Promise<number> {
   if (notMigrated.length) { log('Not migrated'); for (const line of notMigrated) log(`  ! ${line}`); log() }
   if (manual.length) { log('Do by hand'); for (const line of manual) log(`  - ${line}`); log() }
   if (dns.length) {
-    log('DNS records to publish (keep inbound.new\'s records until you switch)')
+    log(options.sendingOnly ? 'DNS records to publish (sending only; receiving MX omitted)' : 'DNS records to publish (keep inbound.new\'s records until you switch)')
     for (const record of dns) log(`  ${record.status === 'verified' ? '✓' : '·'} ${String(record.type).padEnd(5)} ${record.name}  ${record.priority === undefined ? '' : `${record.priority} `}${record.value}  (${record.purpose})`)
     log()
   }

@@ -431,13 +431,14 @@ export const guides: Guide[] = [
         <ol className="docs-steps">
           <li>Create an unrestricted <code>manage</code> API key in <Link to="/api-keys">API keys → Create key</Link>.</li>
           <li>Run the migration script as a dry run, then with <code>--apply</code>.</li>
-          <li>Publish the printed DNS records beside inbound.new’s, then re-run <code>--apply</code> until nothing is waiting.</li>
+          <li>Publish the printed DNS records beside inbound.new’s, then re-run <code>--apply</code> until nothing is waiting. For <code>--sending-only</code>, publish the ownership, DKIM and (if configured) <code>mail_from</code> records without changing your receiving MX, re-run until they show <code>✓</code>, test sending and stop here.</li>
           <li>Deploy the new webhook secret, copy IMAP mailboxes with <code>imapsync</code>, and replace the MX record with the one on the domain’s page.</li>
           <li>Test each address in <Link to="/logs?view=received">Logs → Received</Link>, then remove the domain from inbound.new.</li>
         </ol>
       </Section>
       <Section title="Migration script">
         <Code label="command">{migrateRunCode}</Code>
+        <p>Use <code>--sending-only</code> to skip receiving setup and receiving MX records for domains that receive elsewhere.</p>
         <Table head={['inbound.new', productName]} rows={[
           ['Domain', 'Domain receiving at the same host'],
           ['Email address', 'Persistent inbox + route (when attached to webhook/forward)'],
