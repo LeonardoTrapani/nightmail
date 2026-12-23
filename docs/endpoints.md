@@ -86,9 +86,9 @@ Creating a webhook via `POST /v1/endpoints` creates a route-only webhook (`event
 - **Rule payload override:** Calling `endpoints.<name>(customObject)` from a rule sends `customObject` directly as the signed JSON body instead of the `message.received` envelope. Calling `endpoints.<name>()` sends the standard event.
 - **Delivery headers:**
   - `User-Agent: Nightmail-Webhooks/1.0`
-  - `Webhook-Id`: event ID (`mev_…`)
+  - `Webhook-Id`: event ID (`mev_…`), or the delivery ID (`mwd_…`) when a rule called the webhook: rules run once per recipient, so one email can make several calls, each with its own ID
   - `Webhook-Timestamp`: Unix epoch seconds
-  - `Webhook-Signature`: `v1,<hmac>` over `${event.id}.${timestamp}.${body}` (see [/docs/webhook-signatures.md](/docs/webhook-signatures.md))
+  - `Webhook-Signature`: `v1,<hmac>` over `${Webhook-Id}.${timestamp}.${body}` (see [/docs/webhook-signatures.md](/docs/webhook-signatures.md))
   - `Idempotency-Key`: delivery ID (`mwd_…`), included on routed and rule deliveries
   - Inbound webhook test deliveries do **not** send `Nightmail-Test` (that header is sent on email-event `/v1/webhooks` tests only). Instead, `nightmail`-format tests set `data: { test: true }` and `inbound`-format tests use synthetic `msg_example` / `Test delivery` payloads.
 - **Secret rotation:** Call `rotateInboundWebhookSecret` to issue a new `secret` (and `verificationToken` for `inbound` format), shown once. Moving an `inbound`-format webhook to a new `url`, or switching a webhook to or from `inbound` format, rotates its secret automatically and returns the new secret once.

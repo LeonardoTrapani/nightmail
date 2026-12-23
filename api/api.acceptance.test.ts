@@ -58062,6 +58062,37 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           await assert.rejects(attempt(routed,2),(await import('./src/core/jobs.js')).JobDeferred);
         }finally{runtime.webhookFetch=prev;await call('PUT',path,{})}
       });
+      await t.test('rules: each call to one webhook has its own Webhook-Id, the same on every retry', async () => {
+        const { mailboxEventJobs } = await import('./src/mailbox/events.js'), { verifyWebhook } = await import('../sdk/src/webhooks.js');
+        const hook = await call('POST', '/v1/inbound/webhooks', { key: 'perrecipient', url: 'https://hooks.example.org/per-recipient', eventTypes: [] }, 201);
+        const alias = 'per-recipient@receive.example', sharedRoute = await route(alias, [box.id]), previous = runtime.webhookFetch;
+        try {
+          await call('PUT', '/v1/rules', { rules: [{ key: 'per-recipient', source: 'export default function route(email, ctx) { endpoints.perrecipient() }' }], attachments: [{ rule: 'per-recipient', target: box.id }] });
+          const mail = await ingest('rule-per-recipient', [box.address, alias]);
+          const calls = (await db.query("SELECT id,payload FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND payload->>'messageId'=$2 ORDER BY id", [hook.id, mail.id])).rows as Json[];
+          assert.deepEqual(calls.map(c => c.payload.data.recipients).sort(), [[box.address], [alias]].sort());
+          const ids: string[] = [];
+          let status = 503;
+          runtime.webhookFetch = async (_url, init) => {
+            const headers = new Headers(init.headers);
+            assert.equal(await verifyWebhook(String(init.body), headers, hook.secret), true);
+            assert.equal(headers.get('idempotency-key'), headers.get('webhook-id'));
+            ids.push(headers.get('webhook-id')!);
+            return { status };
+          };
+          const attempt = (id: string, attempts: number) => mailboxEventJobs['mailbox.webhook']!(runtime, { deliveryId: id }, { id, workspaceId: wid, attempts });
+          await assert.rejects(attempt(calls[0]!.id, 1));
+          status = 204;
+          await attempt(calls[0]!.id, 2);
+          await attempt(calls[1]!.id, 1);
+          assert.deepEqual(ids, [calls[0]!.id, calls[0]!.id, calls[1]!.id]);
+        } finally {
+          runtime.webhookFetch = previous;
+          await call('PUT', '/v1/rules', {});
+          await call('DELETE', '/v1/routing/routes/' + sharedRoute.id);
+          await call('DELETE', '/v1/inbound/webhooks/' + hook.id);
+        }
+      });
       await t.test('rituals: forwards wait for recipient verification, rewrite From via the inbox and suppress loops and repeats',async()=>{
         const {mailboxEventJobs}=await import('./src/mailbox/events.js');const root='/v1/rules',dest='/v1/endpoints',address='teammate@example.net';
         const d=await call('POST',dest,{type:'forward',name:'team',address,from:box.id},201);assert.equal(d.status,'pending');assert.match(d.nextStep,/Only the recipient can confirm/);

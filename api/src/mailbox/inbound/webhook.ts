@@ -249,11 +249,15 @@ async function send(runtime: Runtime, w: string, h: ClaimedWebhook, secret: stri
   const body = JSON.stringify(payload),
     timestamp = String(Math.floor(Date.now() / 1000));
   if(Buffer.byteLength(body)>POST_LIMIT)throw new ApiError(413,'WEBHOOK_BODY_TOO_LARGE','Webhook metadata exceeds 512 KiB. Read the stored message instead.');
+  // Receivers deduplicate on Webhook-Id. Rules can call one webhook several times for one event (once per recipient,
+  // or with different bodies), so each call is its own ID, the same on every retry.
+  const fromRule = 'ritualAction' in event,
+    webhookId = fromRule ? h.delivery_id : event.id;
   Object.assign(headers, {
-    ...(h.routed||'ritualAction' in event?{'Idempotency-Key':h.delivery_id}:{}),
-    'Webhook-Id': event.id,
+    ...(h.routed||fromRule?{'Idempotency-Key':h.delivery_id}:{}),
+    'Webhook-Id': webhookId,
     'Webhook-Timestamp': timestamp,
-    'Webhook-Signature': 'v1,' + (await hmac(secret, `${event.id}.${timestamp}.${body}`)),
+    'Webhook-Signature': 'v1,' + (await hmac(secret, `${webhookId}.${timestamp}.${body}`)),
   });
   return postWebhook(runtime, h.url, headers, body, h.encrypted_headers, webhookSecretBinding(w, h.webhook_id), h.timeout_seconds ?? 5, bypassBreaker);
 }
