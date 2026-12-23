@@ -44493,7 +44493,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
       // The operator API: staff operators only. An owner, an API key and an operator's session without a staff sign-in
       // are refused; operator:read reads. No answer carries a signal's value or a refused sign-in's stored key.
-      await signIn('sub-refused', 'abusefixture+three@gmail.com', '198.51.100.3'); await h.hourly();
+      // The refused sign-in is A's mailbox under a third alias, from another network and client: the mailbox alone joins it.
+      await signIn('sub-refused', 'abusefixture+three@gmail.com', '198.18.5.3', undefined, 'curl/8.1'); await h.hourly();
       const list = '/v1/operator/abuse/clusters', one = `${list}/${first.id}`;
       error(await local('GET', list), 403, 'OPERATOR_REQUIRED'); error(await local('GET', one), 403, 'OPERATOR_REQUIRED');
       const key = ok(await local('POST', '/v1/api-keys', { name: 'Not an operator', permissions: ['manage'] }), 201); secrets.add(key.secret);
@@ -44518,6 +44519,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const keyOf = (userId: string) => detail.accounts.find((account: Json) => account.userId === userId).key as string;
       assert.deepEqual([edge(keyOf(a), wid).strength, edge(keyOf(a), keyOf(b)).kinds.map((kind: Json) => kind.kind).sort(), edge(keyOf(a), keyOf(b)).strength, edge(wid, wsC).strength, edge(wid, wsE).strength],
         ['owner', ['email_alias', 'net'], 'strong', 'strong', 'strong']);
+      const refused = edge(keyOf(a), detail.accounts.find((account: Json) => account.kind === 'refused').key);
+      assert.deepEqual([refused.strength, refused.kinds], ['strong', [{ kind: 'email_alias', shared: 1 }]]);
       const answers = JSON.stringify([listed, detail]);
       assert.ok(!values.some(value => answers.includes(value)) && !answers.includes('att_') && !/198\.51|fp_abuse|gmail/.test(answers.replaceAll(AUTH_EMAIL, '')));
       // Every read left a staff-only record: who, which cluster, when. Nothing of what was shown, and no workspace's Activity lists it.
